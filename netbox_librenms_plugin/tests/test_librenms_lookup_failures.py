@@ -721,7 +721,7 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert response.status_code == 200
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
     assert [link["local_port"] for link in snapshot["links"]] == ["console0"]
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
 
@@ -797,7 +797,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
         headers={"HX-Request": "true"},
     )
 
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
     target.refresh_from_db()
     assert response.status_code == 200
     assert [link["local_port"] for link in snapshot["links"]] == ["bmc0"]
@@ -815,7 +815,7 @@ def test_primary_ip_sync_reports_a_discovered_id_conflict_without_writes(client,
     make_interface(target, "Ethernet1", iface_type="1000base-t")
     row_id = "198.18.20.10/24"
     port_id = 7020
-    cache_key = sync_snapshot_key(target, TAB_SPECS[SyncTab.IP_ADDRESSES].data_type, server_key)
+    cache_key = sync_snapshot_key(target, TAB_SPECS[SyncTab.IP_ADDRESSES].source.data_type, server_key)
     cache.set(
         cache_key,
         {

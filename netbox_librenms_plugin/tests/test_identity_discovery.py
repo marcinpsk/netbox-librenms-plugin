@@ -302,7 +302,7 @@ def _refresh(client, obj, tab):
 
 def _snapshots(obj):
     """Return the tab data types that hold a snapshot of *obj*."""
-    types = [spec.data_type for spec in TAB_SPECS.values()]
+    types = [spec.source.data_type for spec in TAB_SPECS.values()]
     return [data_type for data_type in types if cache.get(sync_snapshot_key(obj, data_type, SERVER)) is not None]
 
 
