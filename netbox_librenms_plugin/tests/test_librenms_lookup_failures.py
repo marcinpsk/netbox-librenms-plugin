@@ -15,7 +15,6 @@ from django.urls import reverse
 from ipam.models import IPAddress
 
 from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
-from netbox_librenms_plugin.sync_cache import TAB_SPECS, SyncTab, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
@@ -751,6 +750,11 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
         {"status": "ok", "ports": [{"port_id": 71, "ifName": "console0", "ifDescr": "console0"}]},
         method="GET",
     )
+    librenms_server.register(
+        "/api/v0/devices/1278/ports",
+        {"status": "ok", "ports": [{"port_id": 72, "ifName": "console1", "ifDescr": "console1"}]},
+        method="GET",
+    )
     client.force_login(make_superuser("cable-conflict-user"))
 
     response = client.post(
@@ -761,8 +765,7 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert response.status_code == 200
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
-    assert [link["local_port"] for link in snapshot["links"]] == ["console0"]
+    assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["console0"]
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
 
 
@@ -792,7 +795,7 @@ def test_cable_refresh_reports_a_host_discovery_conflict_and_a_controller_failur
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert [message for message in rendered_messages if owner.name in message], rendered_messages
-    assert [message for message in rendered_messages if "controller" in message], rendered_messages
+    assert [message for message in rendered_messages if f"devices/{oob_id}/links" in message], rendered_messages
 
 
 @pytest.mark.django_db
@@ -829,6 +832,11 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
         {"status": "ok", "ports": [{"port_id": 81, "ifName": "bmc0", "ifDescr": "bmc0"}]},
         method="GET",
     )
+    librenms_server.register(
+        "/api/v0/devices/1289/ports",
+        {"status": "ok", "ports": [{"port_id": 82, "ifName": "ge-0/0/9", "ifDescr": "ge-0/0/9"}]},
+        method="GET",
+    )
     client.force_login(make_superuser("cable-own-controller-user"))
 
     response = client.post(
@@ -837,10 +845,9 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
         headers={"HX-Request": "true"},
     )
 
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
     target.refresh_from_db()
     assert response.status_code == 200
-    assert [link["local_port"] for link in snapshot["links"]] == ["bmc0"]
+    assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["bmc0"]
     assert "oob-switch.example.test" in response.content.decode()
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
     assert stored_mapping_for_test(target) == oob_link
