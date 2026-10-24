@@ -12,6 +12,8 @@ the plugin-config lookup is stubbed. VC detection reads the serial normalization
 rules and the member-name pattern, so the outcome tests use the test database.
 """
 
+from netbox_librenms_plugin.tests.source_snapshot_helpers import acquire_ports_record
+
 from io import StringIO
 import json
 import re
@@ -445,13 +447,15 @@ def test_replay_matches_request_with_blank_valued_query_param(recording_server):
     assert b'"port_id"' in body
 
 
+@pytest.mark.django_db
 def test_get_ports_real_fetch_and_parse_via_recording(recording_server):
     """Replay a recording through the real client's request and response parser."""
     from netbox_librenms_plugin.tests.recordings import load_recording
 
     recording = load_recording("cisco-lag-and-subinterface")
     _server, api = recording_server(recording)
-    success, data = api.get_ports(device_id=recording["device_id"])
+    port_record = acquire_ports_record(api, recording["device_id"])
+    success, data = port_record.obtained, port_record.body
 
     assert success is True
     ports = data.get("ports")
@@ -727,12 +731,9 @@ def _assert_virtual_chassis(api, device_id, expected):
 
 def _assert_valid_ports(api, device_id):
     """Return the replayed ports and fail on a payload that the interface sync rejects."""
-    from netbox_librenms_plugin.utils import is_valid_ports_payload
-
-    ok, ports_data = api.get_ports(device_id)
-    assert ok, ports_data
-    assert is_valid_ports_payload(ports_data), f"malformed ports payload: {ports_data!r}"
-    return ports_data["ports"]
+    record = acquire_ports_record(api, device_id)
+    assert record.obtained, f"malformed ports payload: {record.reason}"
+    return record.value
 
 
 def _assert_port_relationships(api, device_id, recording, expected):
@@ -802,6 +803,7 @@ def _assert_vlans(api, device_id, expected):
     assert {"modes": dict(modes), "untagged": dict(untagged), "tagged": dict(tagged)} == expected
 
 
+@pytest.mark.django_db
 def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
     """The _assert_vlans helper counts a port once per VLAN when LibreNMS repeats the VLAN row."""
     import copy
@@ -817,6 +819,7 @@ def test_the_vlans_outcome_counts_a_port_once_per_vlan(recording_server):
     _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
 
 
+@pytest.mark.django_db
 def test_the_vlans_outcome_ignores_an_untagged_vlan_zero(recording_server):
     """An untagged VLAN 0 row is no untagged VLAN to the interface sync, so the outcome must not count it."""
     import copy
@@ -831,6 +834,7 @@ def test_the_vlans_outcome_ignores_an_untagged_vlan_zero(recording_server):
     _assert_vlans(api, recording["device_id"], recording["expected"]["vlans"])
 
 
+@pytest.mark.django_db
 @pytest.mark.parametrize("malformed_ports", [{}, ""], ids=["object", "string"])
 @pytest.mark.parametrize("outcome", ["vlans", "port_relationships", "oob"])
 def test_a_port_outcome_rejects_a_malformed_ports_payload(recording_server, malformed_ports, outcome):

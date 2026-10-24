@@ -19,6 +19,7 @@ from ..constants import (
 )
 from ..inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
+from ..inventory_identity import select_vc_parent_index
 from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -238,18 +239,6 @@ def prefetch_vc_data_for_devices(
             logger.warning("Error prefetching VC data for device %s: %s", device_id, e)
 
     logger.debug(f"VC cache warming complete for {len(device_ids)} devices")
-
-
-def select_vc_parent_index(root_rows: list) -> int | None:
-    """Return the index of the root that holds the stack members: a stack root first, else a chassis root."""
-    for wanted in ("stack", "chassis"):
-        for row in root_rows:
-            if isinstance(row, dict) and row.get("entPhysicalClass") == wanted:
-                # A parent index 0 means no parent, so a root at index 0 holds no member.
-                index = entity_index(row.get("entPhysicalIndex"))
-                if index is not None:
-                    return index
-    return None
 
 
 def _is_junos_vc_chassis(row: dict) -> bool:
