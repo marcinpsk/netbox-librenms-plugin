@@ -11,7 +11,6 @@ from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
 
 from django.contrib import messages
-from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models
 from django.http import HttpResponse, QueryDict
@@ -87,9 +86,6 @@ from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     apply_request_cache_transition,
-    cached_module_inventory,
-    module_inventory_oob_matches,
-    module_snapshot_serial_context,
     schedule_request_cache_mutation,
 )
 from netbox_librenms_plugin.transactions import (
@@ -128,6 +124,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     NO_INCOMING_SERIAL_MESSAGE,
     UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
+    read_module_assessment,
     DeviceIdentity,
     ModuleDisplay,
     _get_item_port_identity,
@@ -306,40 +303,6 @@ def _module_already_on_device(device, incoming, serial_rules, *, exclude_pk=None
     context = locked_type_context(device, rules=serial_rules)
     query = HolderQuery(incoming, device.pk, context, (exclude_pk,) if exclude_pk else ())
     return held_on_devices([query], rules=serial_rules, lock=True)[0] is not None
-
-
-def _get_cached_module_snapshot(sync_device, server_key, get_cache_key):
-    """
-    Return the cached module inventory payload of ``sync_device``, or ``None`` when it is absent or stale.
-
-    Cache entries are namespaced by server key and include ``librenms_id``.
-    When both current and cached IDs are valid positive integers, they must
-    match; otherwise cached data is treated as stale. The OOB controller link must
-    match too, the same check the module table makes. A malformed payload reads as
-    absent. The reader deletes nothing, because another request can store a fresh
-    snapshot under the key after this read.
-
-    Args:
-        sync_device (object): The NetBox device whose inventory is requested.
-        server_key (str): The LibreNMS server key for the cache namespace.
-        get_cache_key (Callable): The function that builds the inventory cache key.
-
-    Returns:
-        dict | None: The payload that :func:`cached_module_inventory` accepts, or ``None``.
-
-    """
-    cached_payload = cache.get(get_cache_key(sync_device, "inventory", server_key=server_key))
-    if cached_module_inventory(cached_payload) is None:
-        return None
-
-    current_librenms_id = _coerce_positive_int(read_mapping(sync_device).own_id(server_key))
-    cached_librenms_id = _coerce_positive_int(cached_payload.get("librenms_id"))
-    if current_librenms_id is None or cached_librenms_id is None or current_librenms_id != cached_librenms_id:
-        return None
-    if not module_inventory_oob_matches(cached_payload, sync_device, server_key):
-        return None
-
-    return cached_payload
 
 
 def _module_write_failure(exc, model, user):
@@ -526,26 +489,27 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     """
     from dcim.models import Device
 
+    from netbox_librenms_plugin.models import RuleConfigurationError
+
     try:
         page_device = Device.objects.select_related("virtual_chassis").get(pk=page_device.pk)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    # A rule error outranks a missing snapshot, so the rule is checked first and named.
+    # A broken rule refuses before a missing snapshot, so the writer names the rule.
     policy = _working_policy(page_device, action)
     try:
-        serial_context = module_snapshot_serial_context(policy, sync_device)
+        assessed = read_module_assessment(sync_device, server_key)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
-    snapshot = _get_cached_module_snapshot(sync_device, server_key, view.get_cache_key)
-    if snapshot is None:
+    except RuleConfigurationError as exc:
+        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
+        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
+    if assessed is None or assessed["inventory"] is None:
         raise GrantRefused(GrantRefusal.CACHE_MISSING)
-    inventory = cached_module_inventory(snapshot)
+    inventory = assessed["inventory"]
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy)
-    # The grant signs the rows and the policy; the merge of those rows must have used the policy's context.
-    if snapshot["serial_context"] != serial_context.fingerprint:
-        raise GrantRefused(GrantRefusal.SNAPSHOT)
     return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory))
 
 
