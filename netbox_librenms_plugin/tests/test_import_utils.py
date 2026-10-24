@@ -1054,8 +1054,8 @@ class TestLegacyLibreNMSIdMigration:
     )
     def test_migration_helper_updates_real_shape(self, stored_value, expected_changed, expected_value):
         from netbox_librenms_plugin.tests.mapping_fixtures import legacy_change
-        from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
 
         device = make_device("legacy-shape-device", librenms_cf=stored_value)
         change = legacy_change(device, "primary")
@@ -1402,25 +1402,34 @@ class TestVCCacheKey:
             ("server-a", 1, ["server-a", "1"]),
         ],
     )
-    def test_cache_key_contains_scope(self, server_key, device_id, expected_parts):
-        from types import SimpleNamespace
+    def test_cache_key_contains_scope(self, server_key, device_id, expected_parts, configure_librenms, librenms_server):
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
         from netbox_librenms_plugin.serial_identity import SerialRules
 
-        key = _vc_cache_key(SimpleNamespace(server_key=server_key), device_id, SerialRules(()))
+        configure_librenms(
+            {server_key: {"librenms_url": librenms_server.url, "api_token": "test-token", "verify_ssl": False}}
+        )
+        key = _vc_cache_key(LibreNMSAPI(server_key=server_key), device_id, SerialRules(()))
 
         assert "librenms_vc_detection" in key
         assert all(part in key for part in expected_parts)
 
-    def test_cache_key_changes_with_server_and_device(self):
-        from types import SimpleNamespace
+    def test_cache_key_changes_with_server_and_device(self, configure_librenms, librenms_server):
 
         from netbox_librenms_plugin.import_utils.virtual_chassis import _vc_cache_key
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
         from netbox_librenms_plugin.serial_identity import SerialRules
 
-        server_a = SimpleNamespace(server_key="server-a")
-        server_b = SimpleNamespace(server_key="server-b")
+        configure_librenms(
+            {
+                key: {"librenms_url": librenms_server.url, "api_token": "test-token", "verify_ssl": False}
+                for key in ("server-a", "server-b")
+            }
+        )
+        server_a = LibreNMSAPI(server_key="server-a")
+        server_b = LibreNMSAPI(server_key="server-b")
         rules = SerialRules(())
 
         assert _vc_cache_key(server_a, 1, rules) != _vc_cache_key(server_b, 1, rules)
