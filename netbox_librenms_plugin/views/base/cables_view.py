@@ -2361,8 +2361,6 @@ class BaseCableTableView(
         else:
             if self._host_refusal:
                 messages.error(request, self._host_refusal)
-            if context["blockers"]:
-                messages.warning(request, source_cache.blocker_notice(context["blockers"]))
             if context["snapshot_cached"]:
                 messages.success(request, "Cable data refreshed successfully.")
             else:
