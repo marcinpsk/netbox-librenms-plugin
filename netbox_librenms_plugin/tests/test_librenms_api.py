@@ -793,6 +793,7 @@ class TestLibreNMSAPIDeviceOperations:
                     {
                         "device_id": 123,
                         "hostname": "test-device",
+                        "hardware": "example-platform",
                         "community": "test-community",
                         "authname": "test-user",
                         "authpass": "test-auth-password",
@@ -808,7 +809,13 @@ class TestLibreNMSAPIDeviceOperations:
         success, device_data = local_librenms_api.get_device_info(device_id=123)
 
         assert success is True
-        assert device_data == {"device_id": 123, "hostname": "test-device", "snmpver": "v3", "authalgo": "SHA"}
+        assert device_data == {
+            "device_id": 123,
+            "hostname": "test-device",
+            "hardware": "example-platform",
+            "snmpver": "v3",
+            "authalgo": "SHA",
+        }
 
     def test_get_device_info_not_found(self, local_librenms_api, librenms_server):
         """A 404 is the one answer that says the device is absent."""
