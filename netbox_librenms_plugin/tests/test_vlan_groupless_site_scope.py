@@ -13,7 +13,6 @@ from django.urls import reverse
 from ipam.models import VLAN, VLANGroup
 from virtualization.models import VirtualMachine, VMInterface
 
-from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -22,8 +21,9 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans, seed_source_snapshot
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
+from netbox_librenms_plugin.tests.vlan_intent_helpers import reassess, row_tokens, seed_vlans, sync, tab_tokens
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 
 LIBRENMS_ID = 4300
@@ -168,19 +168,7 @@ def test_the_vlan_tab_finds_and_writes_a_vlan_without_a_group_only_at_its_site(
         HTTP_HX_REQUEST="true",
     )
     row = refreshed.context["vlan_sync"]["vlan_table"].data[0]
-    written = client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_selected_vlans",
-            kwargs={"object_type": "device", "object_id": device.pk},
-        ),
-        {
-            "server_key": "default",
-            "action": "create_vlans",
-            "select": ["1"],
-            "vlan_group_1": "",
-            "expected_vlan_name_1": "office",
-        },
-    )
+    written = sync(client, device, [row_tokens(refreshed.content.decode())[1]], htmx=False)
 
     assert refreshed.status_code == 200
     assert row["exists_in_netbox"] is available
@@ -191,27 +179,22 @@ def test_the_vlan_tab_finds_and_writes_a_vlan_without_a_group_only_at_its_site(
     assert [(vlan.group, vlan.site, vlan.name) for vlan in created] == ([] if available else [(None, None, "office")])
 
 
-def _verify(client, route_name, body):
-    return client.post(
-        reverse(f"plugins:netbox_librenms_plugin:{route_name}"),
-        data=json.dumps(body),
-        content_type="application/json",
-    )
+def _device_with_vlan_row(name, vlan_name):
+    """Return a device whose VLAN snapshot holds one row for VID 1."""
+    device = make_device(name, librenms_cf={"default": {"id": LIBRENMS_ID}})
+    seed_vlans(device, [{"vlan_vlan": 1, "vlan_name": vlan_name}])
+    return device
 
 
 @pytest.mark.django_db
 @SITE_CASES
 def test_the_vlan_tab_group_check_finds_a_vlan_without_a_group_only_at_its_site(client, vlan_site, available):
     """The VLAN tab's group check reads the VLANs of the device, not every VLAN without a group."""
-    device = make_device(f"groupless-tab-check-{vlan_site}")
+    device = _device_with_vlan_row(f"groupless-tab-check-{vlan_site}", "office")
     VLAN.objects.create(vid=1, name="office", site=_vlan_site(vlan_site, device))
     client.force_login(make_superuser(f"groupless-tab-check-{vlan_site}-user"))
 
-    response = _verify(
-        client,
-        "verify_vlan_sync_group",
-        {"device_id": device.pk, "vid": "1", "name": "office", "vlan_group_id": None},
-    )
+    response = reassess(client, device, "1", None)
 
     assert response.status_code == 200
     assert response.json()["exists_in_netbox"] is available
@@ -225,10 +208,11 @@ def test_the_interface_tab_group_check_finds_a_vlan_without_a_group_only_at_its_
     VLAN.objects.create(vid=1, name="default", site=_vlan_site(vlan_site, device))
     client.force_login(make_superuser(f"groupless-iface-check-{vlan_site}-user"))
 
-    response = _verify(
-        client,
-        "verify_vlan_group",
-        {"device_id": device.pk, "interface_name": "ether1", "vid": "1", "vlan_type": "U", "vlan_group_id": ""},
+    body = {"device_id": device.pk, "interface_name": "ether1", "vid": "1", "vlan_type": "U", "vlan_group_id": ""}
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:verify_vlan_group"),
+        data=json.dumps(body),
+        content_type="application/json",
     )
 
     assert response.status_code == 200
@@ -255,23 +239,14 @@ def test_the_interface_sync_prefers_the_vlan_at_the_device_site_to_a_global_vlan
 @pytest.mark.parametrize("other_site", ["global", "other"])
 def test_the_vlan_tab_renames_only_the_vlan_at_the_device_site_after_confirmation(client, other_site):
     """A second VLAN without a group, global or at another site, neither blocks nor takes the confirmed rename."""
-    device = make_device(f"groupless-rename-{other_site}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = _device_with_vlan_row(f"groupless-rename-{other_site}", "new")
     local = VLAN.objects.create(vid=1, name="old", site=device.site)
     other = VLAN.objects.create(vid=1, name="old", site=_other_site() if other_site == "other" else None)
-    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser(f"groupless-rename-{other_site}-user"))
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_vlans",
-        kwargs={"object_type": "device", "object_id": device.pk},
-    )
-    form = {"server_key": "default", "action": "create_vlans"}
 
-    disclosed = client.post(url, {**form, "select": ["1"], "vlan_group_1": "", "expected_vlan_name_1": "new"})
+    disclosed = sync(client, device, [tab_tokens(client, device)[1]])
     conflicts = disclosed.context["conflicts"]
-    confirmed = client.post(
-        url,
-        {**form, "confirm_conflicts": "1", "force_conflict": ["1"], "conflict_intent": [conflicts[0]["intent"]]},
-    )
+    confirmed = sync(client, device, [conflicts[0]["token"]], confirm=True, htmx=False)
 
     assert [(conflict["current_name"], conflict["group"]) for conflict in conflicts] == [("old", device.site.name)]
     assert confirmed.status_code == 302
@@ -301,66 +276,33 @@ def test_a_missing_vlan_grant_does_not_stop_the_vlan_write_when_only_another_sit
 
 @pytest.mark.django_db
 def test_the_vlan_tab_group_check_shows_the_vlan_at_the_device_site_before_a_global_vlan(client):
-    """The check answers with the VLAN that the writer takes, so it names the VLAN at the device's site."""
-    device = make_device("groupless-check-prefer-site")
+    """The check answers with the VLAN that the writer takes, so it compares the VLAN at the device's site."""
+    device = _device_with_vlan_row("groupless-check-prefer-site", "local")
     VLAN.objects.create(vid=1, name="global")
     VLAN.objects.create(vid=1, name="local", site=device.site)
     client.force_login(make_superuser("groupless-check-prefer-site-user"))
 
-    response = _verify(
-        client,
-        "verify_vlan_sync_group",
-        {"device_id": device.pk, "vid": "1", "name": "local", "vlan_group_id": None},
-    )
+    response = reassess(client, device, "1", None)
 
-    assert (response.json()["netbox_vlan_name"], response.json()["name_matches"]) == ("local", True)
+    assert (response.json()["exists_in_netbox"], response.json()["name_matches"]) == (True, True)
 
 
 @pytest.mark.django_db
 def test_the_vlan_tab_refuses_a_confirmed_rename_after_the_disclosed_site_of_the_vlan_changes(client):
     """The disclosure names the site of the VLAN, so a VLAN made global after it needs a new confirmation."""
-    device = make_device("groupless-rename-site-cleared", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = _device_with_vlan_row("groupless-rename-site-cleared", "new")
     local = VLAN.objects.create(vid=1, name="old", site=device.site)
-    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser("groupless-rename-site-cleared-user"))
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_vlans",
-        kwargs={"object_type": "device", "object_id": device.pk},
-    )
-    form = {"server_key": "default", "action": "create_vlans"}
 
-    disclosed = client.post(url, {**form, "select": ["1"], "vlan_group_1": "", "expected_vlan_name_1": "new"})
+    disclosed = sync(client, device, [tab_tokens(client, device)[1]])
     local.site = None
     local.save()
-    confirmed = client.post(
-        url,
-        {
-            **form,
-            "confirm_conflicts": "1",
-            "force_conflict": ["1"],
-            "conflict_intent": [disclosed.context["conflicts"][0]["intent"]],
-        },
-    )
+    confirmed = sync(client, device, [disclosed.context["conflicts"][0]["token"]], confirm=True, htmx=False)
 
     assert confirmed.status_code == 302
     local.refresh_from_db()
     assert (local.name, local.site) == ("old", None)
     assert [level for level, _text in messages_on(confirmed.wsgi_request)] == ["error", "warning"]
-
-
-@pytest.mark.django_db
-def test_the_vlan_tab_targets_fall_back_to_the_global_vlan_when_the_site_vlan_goes_away():
-    """The targets choose between the site VLANs and the global ones each time they are read, not once."""
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
-
-    device = make_device("groupless-targets-reresolve")
-    global_vlan = VLAN.objects.create(vid=1, name="global")
-    local = VLAN.objects.create(vid=1, name="local", site=device.site)
-
-    targets = SyncVLANsView._target_vlans(1, None, device)
-    local.delete()
-
-    assert list(targets) == [global_vlan]
 
 
 @pytest.mark.django_db
@@ -378,15 +320,15 @@ def test_the_name_map_keeps_the_vlan_at_the_device_site_before_a_global_vlan_wit
 @pytest.mark.django_db
 @pytest.mark.parametrize("current_name", ["old", "new"], ids=["rename", "unchanged"])
 def test_the_vlan_tab_skips_a_vlan_that_moves_to_another_site_before_the_row_lock(client, current_name):
-    """The writer finds the VLAN, then locks it, so a VLAN that leaves the device's scope between the two is skipped."""
+    """The writer locks the VLANs in the scope of the row, so a VLAN that left it after the check is skipped."""
     from django.db import connection
 
-    device = make_device(f"groupless-moved-{current_name}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = _device_with_vlan_row(f"groupless-moved-{current_name}", "new")
     global_vlan = VLAN.objects.create(vid=1, name="global")
     local = VLAN.objects.create(vid=1, name=current_name, site=device.site)
     other_site = _other_site()
-    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser(f"groupless-moved-{current_name}-user"))
+    tokens = tab_tokens(client, device)
     moved = []
 
     def move_before_the_vlan_lock(execute, sql, params, many, context):
@@ -396,19 +338,7 @@ def test_the_vlan_tab_skips_a_vlan_that_moves_to_another_site_before_the_row_loc
         return execute(sql, params, many, context)
 
     with connection.execute_wrapper(move_before_the_vlan_lock):
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_selected_vlans",
-                kwargs={"object_type": "device", "object_id": device.pk},
-            ),
-            {
-                "server_key": "default",
-                "action": "create_vlans",
-                "select": ["1"],
-                "vlan_group_1": "",
-                "expected_vlan_name_1": "new",
-            },
-        )
+        response = sync(client, device, [tokens[1]], htmx=False)
 
     assert moved
     assert response.status_code == 302

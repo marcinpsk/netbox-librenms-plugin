@@ -38,7 +38,7 @@ def _update(vid=100, group=5, current="old", proposed="new", pk=9):
     return VLANUpdate(
         VLANIdentity(vid),
         VLANChoices(group),
-        VLANAssumptions(VLANTarget(pk, vid, group, current)),
+        VLANAssumptions(VLANTarget(pk, vid, group, current, None)),
         VLANUpdateEffects(pk, proposed),
     )
 
@@ -283,7 +283,7 @@ class TestComparison:
         approved = _update()
         changed = dataclasses.replace(
             approved,
-            assumptions=VLANAssumptions(VLANTarget(9, 100, 5, "renamed")),
+            assumptions=VLANAssumptions(VLANTarget(9, 100, 5, "renamed", None)),
             effects=VLANUpdateEffects(9, "other"),
         )
         offered = intent.offer(approved, CONTEXT)
