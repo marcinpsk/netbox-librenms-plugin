@@ -683,7 +683,8 @@ class TestPrepareContextIncompleteRefresh:
         seed_cables_snapshot(device, former, ports, oob_links=[], oob_ports=[], server_key=server_key)
         view = _api_view(grant(make_user_with_perms("ctx-serialgone-user", []), "view", Device), server_key)
         assert [row["local_port"] for row in cable_rows(view.request, device, server_key)["links"]] == ["main0"]
-        seed_stored_mapping(device, {server_key: {"oob": {"id": 8803, "type": "bmc"}}}, save=True)
+        seed_unmapped(device, server_key, save=False)
+        seed_mapping(device, server_key, oob=8803, oob_type="bmc")
         port, link = {"port_id": 91, "ifName": "bmc0", "ifDescr": "bmc0"}, {"local_port_id": 91, "protocol": "lldp"}
         link |= {"remote_hostname": "leaf-1", "remote_port": "Ethernet9", "remote_port_id": 9, "remote_device_id": 0}
         librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": [link]})

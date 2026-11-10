@@ -816,8 +816,12 @@ class TestResolveLocalInterfaceCore:
 
 
 _CONTROLLER_ID = 42
-_HOST_LINK = {"id": 10, "oob": {"id": _CONTROLLER_ID, "type": "idrac"}}
+_HOST_ID = 10
 _NEIGHBOURS = ["alone", "same-name-other-site", "short-name", "chassis-sibling", "host-not-named", "vm-holds-link"]
+
+
+def _link_host_and_controller(obj):
+    return seed_mapping(obj, SERVER_KEY, own=_HOST_ID, oob=_CONTROLLER_ID, oob_type="idrac")
 
 
 def _controller_advertises_its_host(tag, neighbour):
@@ -839,12 +843,12 @@ def _controller_advertises_its_host(tag, neighbour):
     if neighbour == "chassis-sibling":
         master, _mifaces = _cable_device(f"{tag}-master", [])
         make_virtual_chassis(f"{tag}-vc", master, host)
-        seed_stored_mapping(master, {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(master)
     elif neighbour == "vm-holds-link":
-        seed_stored_mapping(make_vm(f"{tag}-vm"), {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(make_vm(f"{tag}-vm"))
         seed_mapping(host, SERVER_KEY, own=99)
     else:
-        seed_stored_mapping(host, {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(host)
     if neighbour in ("same-name-other-site", "short-name", "host-not-named"):
         other, _oifaces = _cable_device(f"{tag}-other", [("eth1", None)], name=f"{tag}-host", site="CblSiteOther")
         seed_mapping(other, SERVER_KEY, own=99)
@@ -858,7 +862,7 @@ def _controller_advertises_its_host(tag, neighbour):
         remote_port_id=200,
     )
     # The snapshot reads the port table of every remote device ID, and of the owner of the bound host port.
-    neighbour_ports = {_HOST_LINK["id"]: [], _CONTROLLER_ID: [port_row(200, "eth1", device_id=_CONTROLLER_ID)]}
+    neighbour_ports = {_HOST_ID: [], _CONTROLLER_ID: [port_row(200, "eth1", device_id=_CONTROLLER_ID)]}
     # Without the fix, acquisition resolves the unrelated device and reads its port table too.
     neighbour_ports[99] = []
     snapshot = seed_cables_snapshot(local, [link], [], neighbour_ports, server_key=SERVER_KEY)

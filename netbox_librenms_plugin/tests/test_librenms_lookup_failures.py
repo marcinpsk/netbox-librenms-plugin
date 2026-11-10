@@ -256,7 +256,7 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
     device = Device.objects.get(name=name)
     cache.set(librenms_id_cache_key(device, server_key), CONFLICTING_DEVICE_ID, timeout=300)
     before_claim(device)
-    owner = seed_stored_mapping(make_vm(f"{name}-owner"), {server_key: {"id": CONFLICTING_DEVICE_ID}}, save=True)
+    owner = seed_mapping(make_vm(f"{name}-owner"), server_key, own=CONFLICTING_DEVICE_ID)
     return made, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to VM '{owner.name}'"
 
 
