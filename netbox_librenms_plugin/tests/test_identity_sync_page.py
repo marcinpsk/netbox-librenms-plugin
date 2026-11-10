@@ -113,7 +113,7 @@ class TestARowOfAnotherControllerWritesNothing:
 
     def test_a_legacy_id_is_not_converted(self, client, stub):
         _set_oob_ip(make_device("writer-legacy-owner"))
-        device = make_device("writer-legacy", serial="FROM-LIBRENMS", librenms_cf=HOST_ID)
+        device = seed_stored_mapping(make_device("writer-legacy", serial="FROM-LIBRENMS"), HOST_ID, save=True)
         _row(stub)
 
         texts = _post(
@@ -272,7 +272,7 @@ class TestAValidRowWrites:
         assert Device.objects.get(pk=source.pk).serial == ""
 
     def test_a_valid_legacy_id_is_converted(self, client, stub):
-        device = make_device("writer-legacy-valid", serial="FROM-LIBRENMS", librenms_cf=HOST_ID)
+        device = seed_stored_mapping(make_device("writer-legacy-valid", serial="FROM-LIBRENMS"), HOST_ID, save=True)
         _row(stub)
 
         texts = _post(
