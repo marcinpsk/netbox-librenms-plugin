@@ -1,6 +1,5 @@
 import json
 from dataclasses import replace
-from functools import cached_property
 from urllib.parse import quote_plus, urlencode
 
 import django_tables2 as tables
@@ -25,12 +24,11 @@ from netbox_librenms_plugin.import_plan import (
     import_row_fields,
     import_row_hx_include,
 )
-from netbox_librenms_plugin.import_utils.disclosure import ViewerScope, scope_validation_disclosures
+from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.serial_identity import display
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
 
@@ -50,15 +48,6 @@ class DeviceStatusTable(DeviceTable):
         orderable=False,
     )
 
-    @cached_property
-    def _viewer_scope(self) -> ViewerScope:
-        """Return the scope of the viewer, which reads each sync member once for all rows of the table."""
-        return ViewerScope(self.request.user)
-
-    def _viewer_may_see(self, device) -> bool:
-        """Return whether the viewer of this table may see *device*; a table without a request names nothing."""
-        return getattr(self, "request", None) is not None and self._viewer_scope.can_see("device", device.pk)
-
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
         sync_url = reverse(
@@ -66,27 +55,23 @@ class DeviceStatusTable(DeviceTable):
             kwargs={"pk": record.pk},
         )
 
-        # Check if device is VC member and redirect to sync device if different
-        if hasattr(record, "virtual_chassis") and record.virtual_chassis:
-            sync_device = get_librenms_sync_device(record)
-            if sync_device and record.pk != sync_device.pk:
-                if not self._viewer_may_see(sync_device):
-                    # The member page names the delegation without the hidden sync member.
-                    return format_html(
-                        '<a href="{}"><span class="text-info" data-delegated-sync>'
-                        '<i class="mdi mdi-server-network"></i> See the chassis sync member</span></a>',
-                        sync_url,
-                    )
-                sync_device_url = reverse(
-                    "plugins:netbox_librenms_plugin:device_librenms_sync",
-                    kwargs={"pk": sync_device.pk},
-                )
+        # The list view annotates a chassis row whose sync member is another device; a hidden member has no name.
+        sync_device_id = getattr(record, "librenms_sync_device_id", None)
+        if sync_device_id is not None:
+            sync_device_name = getattr(record, "librenms_sync_device_name", None)
+            if sync_device_name is None:
+                # The member page names the delegation without the hidden sync member.
                 return format_html(
                     '<a href="{}"><span class="text-info" data-delegated-sync>'
-                    '<i class="mdi mdi-server-network"></i> See {}</span></a>',
-                    sync_device_url,
-                    sync_device,
+                    '<i class="mdi mdi-server-network"></i> See the chassis sync member</span></a>',
+                    sync_url,
                 )
+            return format_html(
+                '<a href="{}"><span class="text-info" data-delegated-sync>'
+                '<i class="mdi mdi-server-network"></i> See {}</span></a>',
+                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": sync_device_id}),
+                sync_device_name,
+            )
         if value:
             status = '<span class="text-success"><i class="mdi mdi-check-circle"></i> Found</span>'
         elif value is False:
