@@ -35,6 +35,7 @@ from netbox_librenms_plugin.server_mappings import (
     attach_oob,
     convert_legacy,
     link_import,
+    mark_migrated,
     merge_geometry,
     merge_links,
     promote_to_host,
@@ -181,16 +182,21 @@ def _store_port_oob(obj, server, identity, oob_type):
     _put_stored_value(obj, stored)
 
 
-def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", preferred=False, save=True):
+def seed_mapping(
+    obj, server="default", *, own=None, oob=None, oob_type="oob", migrated_to=None, preferred=False, save=True
+):
     """
     Seed the mapping of *obj* on *server* through the real builders; return *obj*.
 
-    *own* is the own LibreNMS ID, *oob* the OOB controller ID with *oob_type*, and *preferred* stores
-    *server* as the preferred server. The other servers of *obj* stay. A builder that skips the write
-    fails the setup. With *save*, save *obj*.
+    *own* is the own LibreNMS ID, *oob* the OOB controller ID with *oob_type*, *migrated_to* the winner
+    pk of a migration marker that replaces the links on *server*, and *preferred* stores *server* as the
+    preferred server. The other servers of *obj* stay. A builder that skips the write fails the setup.
+    With *save*, save *obj*.
     """
-    if own is None and oob is None and not preferred:
-        raise ValueError("seed_mapping() needs own, oob or preferred.")
+    if own is None and oob is None and migrated_to is None and not preferred:
+        raise ValueError("seed_mapping() needs own, oob, migrated_to or preferred.")
+    if migrated_to is not None and (own is not None or oob is not None):
+        raise ValueError("A migration marker replaces the own and OOB IDs on its server.")
     is_port = _space_of(type(obj)) is IdentitySpace.PORT
     if own is not None:
         assign = assign_port if is_port else _seed_own_id
@@ -199,6 +205,8 @@ def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", p
         _store_port_oob(obj, server, oob, oob_type)
     elif oob is not None:
         _seed(obj, _seed_oob(obj, server, oob, oob_type))
+    if migrated_to is not None:
+        _seed(obj, mark_migrated(obj, migrated_to, server))
     if preferred:
         # A preference with no server mapping is a state of its own.
         if _stored_value(obj) is None:
