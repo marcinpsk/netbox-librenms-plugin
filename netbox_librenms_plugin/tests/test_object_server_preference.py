@@ -132,7 +132,7 @@ def test_preference_post_records_the_mapping_change_with_its_before_state(client
     from django.contrib.contenttypes.models import ContentType
 
     mapping = {"primary": {"id": 13511}, "secondary": {"id": 13512}}
-    device = make_device("set-object-preference-log", librenms_cf=mapping)
+    device = seed_stored_mapping(make_device("set-object-preference-log"), mapping, save=True)
     old_last_updated = Device.objects.values_list("last_updated", flat=True).get(pk=device.pk)
     client.force_login(make_superuser("object-preference-log-writer"))
 
