@@ -48,6 +48,7 @@ from .device_operations import (
     effective_import_device_type,
     import_permissions,
     import_single_device,
+    preload_import_objects,
     read_chassis_models,
     validate_device_for_import,
 )
@@ -750,6 +751,7 @@ def validate_search_row(
     numbering_rules,
     chassis_models: Callable[[int], list[str] | None] | None = None,
     cached_vc_only: bool = False,
+    known_objects=None,
 ) -> dict:
     """
     Validate one row of an import search against the current NetBox state.
@@ -757,6 +759,7 @@ def validate_search_row(
     A search and the completed-job page call it for every row. The NetBox matches are read fresh; the LibreNMS
     data and the NetBox role, cluster and rack choices come from the cache. *chassis_models* gives the chassis
     model texts of a device in place of a LibreNMS read. With *cached_vc_only*, no row starts a stack detection.
+    *known_objects* is the :func:`preload_import_objects` of the batch, or None to read each match as one object.
     """
     validation = validate_device_for_import(
         device,
@@ -772,6 +775,7 @@ def validate_search_row(
         serial_discoveries=serial_discoveries,
         chassis_models=chassis_models,
         numbering_rules=numbering_rules,
+        known_objects=known_objects,
     )
     if not vc_detection_enabled:
         validation["virtual_chassis"] = empty_virtual_chassis_data()
@@ -930,6 +934,9 @@ def process_device_filters(  # noqa: C901
     else:
         logger.info(f"Validating {total} devices")
 
+    # One load serves every row: every object that a row can match.
+    known_objects = preload_import_objects(libre_devices, api.server_key)
+
     for idx, device in enumerate(libre_devices, 1):
         # Check for job termination periodically
         if (idx % 5 == 0 or idx == 1) and job and _is_job_cancelled(job):
@@ -946,6 +953,7 @@ def process_device_filters(  # noqa: C901
             serial_discoveries=serial_discoveries,
             chassis_models=chassis_models,
             numbering_rules=numbering_rules,
+            known_objects=known_objects,
         )
         if exclude_existing and validation["existing_device"]:
             continue
