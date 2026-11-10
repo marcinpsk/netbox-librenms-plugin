@@ -141,6 +141,7 @@ from netbox_librenms_plugin.server_mappings import (
     merge_links,
     persist_mapping,
     persist_merge,
+    prefetch_mappings,
     promote_to_host,
     read_mapping,
     require_merge_verdicts,
@@ -3515,7 +3516,7 @@ class MergeNetBoxDevicesView(
                 return _database_failure_response()
             if changeable_sync_pks != sync_pks:
                 return _htmx_error_response(NOT_CHANGEABLE)
-            if any(read_mapping(device).legacy.is_legacy for device in (winner_sync, donor_sync)):
+            if any(read_mapping(device).legacy.is_legacy for device in prefetch_mappings((winner_sync, donor_sync))):
                 return _htmx_error_response(CONVERT_FIRST)
             if winner_sync.pk == donor_sync.pk:
                 return _htmx_error_response(SAME_SYNC_DEVICE)

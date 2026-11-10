@@ -12,7 +12,7 @@ from netbox_librenms_plugin.forms import (
     VirtualMachineStatusFilterForm,
 )
 from netbox_librenms_plugin.identity_rule import storable_pks
-from netbox_librenms_plugin.server_mappings import merged_pks
+from netbox_librenms_plugin.server_mappings import merged_pks, prefetch_mappings
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -69,12 +69,13 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each device
-            storable, merged = storable_pks(request.user, Device, [device.pk for device in queryset]), None
-            for device in queryset:
+            devices = prefetch_mappings(queryset)
+            storable, merged = storable_pks(request.user, Device, [device.pk for device in devices]), None
+            for device in devices:
                 try:
                     # The client is built here, so a configuration error gets the answer of a failed lookup.
                     if merged is None:
-                        merged = merged_pks(queryset, self.librenms_api.server_key)
+                        merged = merged_pks(devices, self.librenms_api.server_key)
                     librenms_id, lookup_error = self.resolve_librenms_id(
                         device, store=device.pk in storable, merged=device.pk in merged
                     )
@@ -143,8 +144,9 @@ class VMStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each VM
-            storable = storable_pks(request.user, VirtualMachine, [vm.pk for vm in queryset])
-            for vm in queryset:
+            vms = prefetch_mappings(queryset)
+            storable = storable_pks(request.user, VirtualMachine, [vm.pk for vm in vms])
+            for vm in vms:
                 try:
                     librenms_id, lookup_error = self.resolve_librenms_id(vm, store=vm.pk in storable)
                     if lookup_error is not None:
