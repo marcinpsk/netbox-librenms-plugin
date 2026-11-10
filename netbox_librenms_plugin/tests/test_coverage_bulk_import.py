@@ -12,7 +12,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping
 
 
 class TestStackKey:
@@ -337,7 +337,7 @@ class TestBulkImportIntegration:
         assert len(result["success"]) == 1
         imported = Device.objects.get(name="bulk-new-device")
         assert imported.serial == "TEST-SERIAL-81"
-        assert stored_mapping_for_test(imported)["default"] == 81
+        assert mapping_summary(imported)["default"] == {"own": 81}
 
     @pytest.mark.parametrize(
         "serial", [True, ["SECOND-CARD"], "ABC\x00DEF", "ABC\ud800DEF"], ids=["boolean", "list", "nul", "surrogate"]
@@ -1596,7 +1596,7 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
         reason = f"Cannot import device {refused}: a NetBox device already has serial '{row['serial']}'. "
     elif case == "existing-vm":
         # Validation switches the row to VM mode, but the form submits the Device selection.
-        seed_stored_mapping(make_vm("confirm-existing-vm"), {"default": refused}, save=True)
+        seed_mapping(make_vm("confirm-existing-vm"), "default", own=refused)
         reason = f"Device {refused} already exists in NetBox"
     else:
         _stray_chassis_member("confirm-unavailable-serial", row["serial"])
