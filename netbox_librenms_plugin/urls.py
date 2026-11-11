@@ -26,6 +26,7 @@ from .views import (
     AssignVCSerialView,
     BulkImportConfirmView,
     BulkImportDevicesView,
+    BulkLinkView,
     CableRemotePickerView,
     CaptureDataShapeView,
     CarrierAutoInstallRuleBulkDeleteView,
@@ -549,6 +550,11 @@ urlpatterns = [
         "<str:object_type>/<int:pk>/mapping-lifecycle/",
         MappingLifecycleView.as_view(),
         name="mapping_lifecycle",
+    ),
+    path(
+        "<str:object_type>/link-selected/",
+        BulkLinkView.as_view(),
+        name="link_selected",
     ),
     path(
         "devices/<int:pk>/remove-server-mapping/",

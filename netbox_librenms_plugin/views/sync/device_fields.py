@@ -14,7 +14,7 @@ from django.views import View
 from utilities.exceptions import PermissionsViolation
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import Discovery, RowFacts, Signal, log_refusal, named_verdict, recheck
+from netbox_librenms_plugin.identity_rule import RowFacts, Signal, log_refusal, named_verdict, recheck
 from netbox_librenms_plugin.assessment.mapping_lifecycle import host_change_action
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
@@ -574,7 +574,7 @@ def _live_platform_row(view, subject, server_key):
     """
     source = mapping_owner(subject)
     if source.pk != subject.pk and not view.restricted_queryset(type(source), "change").filter(pk=source.pk).exists():
-        # Discovery stores the master's ID, and the writer needs change on every member: refuse before any lookup.
+        # The writer needs change on every member, the master included: refuse before any lookup.
         return None, None, None, CHASSIS_MEMBER_DENIED_MESSAGE
     checked = view.live_host_row(source)
     refusal = view.host_row_refusal(source, checked)
@@ -1045,9 +1045,9 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
             return LIBRENMS_SERVER_UNCONFIGURED, None
-        # The dialog reads the inventory of the mapping owner; a read check must not store a discovered ID.
+        # The dialog reads the inventory of the mapping owner.
         source = mapping_owner(device)
-        checked = self.live_host_row(source, discovery=Discovery.NONE)
+        checked = self.live_host_row(source)
         if refusal := self.host_row_refusal(source, checked):
             return refusal, None
         if checked.signal is not Signal.STORED:
@@ -1728,7 +1728,7 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
         librenms_id = mapping.legacy.readable_id
 
         # The conversion binds the ID to one server, so the row must be this object there.
-        checked = self.live_host_row(obj, discovery=Discovery.NONE)
+        checked = self.live_host_row(obj)
         if refusal := self.host_row_refusal(obj, checked):
             messages.error(request, refusal)
             return self._sync_url(object_type, pk)

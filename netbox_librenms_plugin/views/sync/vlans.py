@@ -560,10 +560,6 @@ class SyncVLANsView(
                 messages.error(request, "No VLAN changes selected.")
             return self._redirect(object_type, object_id)
 
-        # Another object can claim the ID of the snapshot after the refresh.
-        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
-            messages.error(request, refusal)
-            return self._redirect(object_type, object_id)
         # The rebuild reads the snapshot again under its locks; this read only refuses a request without one.
         if source_cache.read(obj, Resource.VLANS, self._post_server_key) is None:
             messages.error(request, "No cached VLAN data. Please refresh VLANs first.")

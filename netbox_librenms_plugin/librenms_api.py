@@ -1,27 +1,13 @@
 import logging
 import math
 import urllib.parse
-from dataclasses import dataclass, replace
-from uuid import uuid4
+from dataclasses import dataclass
 
 import requests
 from django.core.cache import cache
-from django.core.exceptions import ObjectDoesNotExist
-from django.db import transaction
 from netbox.plugins import get_plugin_config
 
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
-from netbox_librenms_plugin.mapping_owner import ensure_locked_mapping_owner, lock_owner_chassis
-from netbox_librenms_plugin.server_mappings import (
-    AmbiguousLibreNMSIdError,
-    assign_own,
-    can_store_device_mapping,
-    copy_persisted_mapping,
-    identity_owners,
-    lock_librenms_id_assignment,
-    persist_mapping,
-    read_mapping,
-)
+from netbox_librenms_plugin.librenms_ids import row_identity_matches
 
 # HTTP request timeout constants (in seconds)
 DEFAULT_API_TIMEOUT = 10
@@ -38,52 +24,6 @@ DEVICE_INFO_CACHE_TIMEOUT = 60
 HTTP_NOT_FOUND = 404
 
 logger = logging.getLogger(__name__)
-
-
-def librenms_id_cache_key(obj, server_key):
-    """
-    Return the cache key that holds the discovered LibreNMS ID of *obj* on *server_key*.
-
-    Args:
-        obj: NetBox object with model metadata and an optional primary key.
-        server_key (str): The LibreNMS server key.
-
-    Returns:
-        str: The cache key.
-
-    """
-    object_id = obj.pk
-    if object_id is None:
-        object_id = getattr(obj, "_librenms_cache_identity", None)
-        if object_id is None:
-            object_id = f"unsaved-{uuid4().hex}"
-            obj._librenms_cache_identity = object_id
-    return f"librenms_device_id_{obj._meta.model_name}_{object_id}_{server_key}"
-
-
-def bound_librenms_id(obj, server_key):
-    """Return the stored LibreNMS ID of *obj*, else its cached value as stored, whatever the identity rule says."""
-    librenms_id = read_mapping(obj).own_id(server_key)
-    return cache.get(librenms_id_cache_key(obj, server_key)) if librenms_id is None else librenms_id
-
-
-def stored_librenms_id(obj, server_key):
-    """
-    Return the stored or cached LibreNMS ID of *obj* on *server_key*, without discovery.
-
-    Args:
-        obj: NetBox object with a mapping or a cache identity.
-        server_key (str): The LibreNMS server key.
-
-    Returns:
-        int | None: The stored ID, a usable cached ID, or None. A Device or VM gets no cached ID that the
-            identity rule refuses, for example one that another object linked later.
-
-    """
-    from netbox_librenms_plugin.identity_rule import checked_cached_id
-
-    checked = checked_cached_id(obj, server_key)
-    return coerce_librenms_id(bound_librenms_id(obj, server_key)) if checked is None or checked.allowed else None
 
 
 def with_location_name(row):
@@ -114,19 +54,9 @@ LIBRENMS_ID_OWNED_MESSAGE = "This LibreNMS device is already assigned to another
 ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
-class LibreNMSIDConflictError(ValueError):
-    """The LibreNMS device that a lookup found cannot be the looked-up NetBox object."""
-
-    def __init__(self, message, *, conflict=None, named_message=None):
-        super().__init__(message)
-        # The claim searches unrestricted Device and VirtualMachine rows, so naming the owner
-        # would disclose an object the viewer may not see. The plain message stays generic and
-        # only a permission-checked caller upgrades it through named_message.
-        self.conflict = conflict
-        self.named_message = named_message or message
+dataclass(frozen=True)
 
 
-@dataclass(frozen=True)
 class LibreNMSLookupError:
     """
     Why a LibreNMS lookup failed, when the object being absent is not the reason.
@@ -137,24 +67,6 @@ class LibreNMSLookupError:
 
     message: str
     status_code: int | None = None
-    conflict: object | None = None
-    named_message: str | None = None
-
-
-def refused_row_error(obj, checked):
-    """Return the error of a row that the rule refuses; an owned ID carries its owner for a permission-checked caller."""
-    from netbox_librenms_plugin.identity_rule import Reason
-
-    verdict = checked.verdict
-    if verdict is None or verdict.reason is not Reason.IDENTITY_OWNED:
-        return LibreNMSIDConflictError(checked.message)
-    owners = identity_owners(verdict.server, verdict.device_id, exclude=[(type(obj), obj.pk)])
-    if len(owners) != 1:
-        return LibreNMSIDConflictError(checked.message)
-    [owner] = owners
-    label = "VM" if owner._meta.model_name == "virtualmachine" else "device"
-    named = f"LibreNMS ID {verdict.device_id} is already assigned to {label} '{owner.name}'"
-    return LibreNMSIDConflictError(checked.message, conflict=owner, named_message=named)
 
 
 def configured_cache_timeout(server_key):
@@ -473,186 +385,6 @@ class LibreNMSAPI:
             if cls._is_usable_server_config(legacy_config):
                 return {"default": f"Default Server ({legacy_url})"}
             return {}
-
-    def get_stored_librenms_id(self, obj, server_key=None):
-        """
-        Return the stored or cached LibreNMS ID for an object without discovery.
-
-        This helper is safe for generic NetBox objects such as interfaces,
-        where IP/hostname-based discovery would be expensive or incorrect.
-
-        Args:
-            obj: NetBox object with a librenms_id custom field or cache identity
-            server_key: LibreNMS server key to read the per-server id under; defaults
-                to this client's bound ``server_key``. A caller scoped to a specific
-                server (e.g. the module verify path, which sets ``_active_server_key``
-                but leaves the API bound to the default client) must pass its key so
-                the multi-server dict CF is read under the right server rather than the
-                client's default.
-
-        Returns:
-            int: LibreNMS ID if found in the custom field or cache, None otherwise
-
-        """
-        return stored_librenms_id(obj, server_key or self.server_key)
-
-    def get_cached_librenms_ids(self, objs, server_key=None):
-        """
-        Return the stored or cached LibreNMS ID of each of *objs* on the server, or None.
-
-        No identity rule covers an interface, so one cache read serves all of them; the caller passes only
-        interfaces (or their display records) without a stored ID. A Device or VM goes through
-        :func:`stored_librenms_id`.
-        """
-        from dcim.models import Device
-        from virtualization.models import VirtualMachine
-
-        server_key = server_key or self.server_key
-        objs = list(objs)
-        keys = {
-            index: librenms_id_cache_key(obj, server_key)
-            for index, obj in enumerate(objs)
-            if not isinstance(obj, (Device, VirtualMachine))
-        }
-        cached = cache.get_many(keys.values())
-        return [
-            cached.get(keys[index]) if index in keys else stored_librenms_id(obj, server_key)
-            for index, obj in enumerate(objs)
-        ]
-
-    def get_librenms_id(self, obj, *, store, merged=None):
-        """
-        Resolve the LibreNMS device ID of a Device or VM: the stored one, the cached one, or a discovered one.
-
-        Args:
-            obj: Device or VirtualMachine.
-            store (bool): Whether a discovered ID is stored on *obj*, or cached for an object that stores
-                no mapping. Pass True only when the user may write it (``identity_rule.can_store``).
-            merged (bool | None): Whether a merge retired *obj*, from a caller that read it for a list.
-
-        Returns:
-            int | None: LibreNMS device ID, or None when LibreNMS has no row for the object.
-
-        Raises:
-            LibreNMSIDConflictError: The identity rule refuses the cached ID, or the row that LibreNMS has, or
-                the primary IP addresses, or their DNS names, find different LibreNMS devices.
-            MappingOwnerError: The object stopped being the mapping owner of its chassis before the store.
-
-        """
-        from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host
-
-        if merged:
-            return None
-        found = checked_cached_id(obj, self.server_key)
-        if found is None:
-            librenms_id = bound_librenms_id(obj, self.server_key)
-            if librenms_id is not None:
-                return librenms_id
-            found = discover_host(self, obj, store=store, merged=merged)
-        if found.message is not None:
-            raise refused_row_error(obj, found)
-        return found.device_id
-
-    @staticmethod
-    def _normalize_librenms_id(value):
-        """
-        Coerce a raw LibreNMS ID value to int or None.
-
-        Thin wrapper around :func:`netbox_librenms_plugin.librenms_ids.coerce_librenms_id`
-        kept for back-compat with internal callers in this module.
-
-        Args:
-            value: The raw LibreNMS id value (int, digit string, or other).
-
-        Returns:
-            int | None: The coerced id, or None if it can't be coerced.
-
-        """
-        return coerce_librenms_id(value)
-
-    def _get_cache_key(self, obj, server_key=None):
-        """
-        Generate a unique cache key for an object.
-
-        Args:
-            obj: NetBox object with model metadata and an optional primary key
-            server_key: LibreNMS server key to scope the key to; defaults to this
-                client's bound ``server_key``. Pass an explicit key when reading on
-                behalf of a different (scoped) server than the client is bound to.
-
-        Returns:
-            str: Cache key
-
-        """
-        return librenms_id_cache_key(
-            obj, server_key if server_key is not None else getattr(self, "server_key", "default")
-        )
-
-    def _store_librenms_id(self, obj, checked):
-        """
-        Store the ID of a discovered row on a saved Device or VM, or cache it for another object.
-
-        Args:
-            obj: Device or VirtualMachine that the row was discovered for.
-            checked (CheckedRow): The allowed discovery.
-
-        Returns:
-            Verdict: The verdict on the locked row. Nothing is stored when it refuses.
-
-        Raises:
-            LibreNMSIDConflictError: The object was deleted, or two objects claim the ID.
-
-        """
-        from netbox_librenms_plugin.identity_rule import recheck
-
-        if not can_store_device_mapping(obj):
-            cache.set(self._get_cache_key(obj), checked.device_id, timeout=self.cache_timeout)
-            return checked.verdict
-        with transaction.atomic():
-            chassis_id = lock_owner_chassis(type(obj), obj.pk)
-            try:
-                locked_obj, _owner = lock_librenms_id_assignment(
-                    checked.device_id, self.server_key, owner_queryset=type(obj).objects.all(), owner_pk=obj.pk
-                )
-            except AmbiguousLibreNMSIdError as exc:
-                # The ambiguity text names the unrestricted owners by pk, so it stays in the log.
-                logger.warning("Ambiguous LibreNMS ID claim: %s", exc)
-                raise LibreNMSIDConflictError(LIBRENMS_ID_OWNED_MESSAGE) from None
-            except ObjectDoesNotExist:
-                # A concurrent delete removes the row that this claim locks.
-                raise LibreNMSIDConflictError("The object that was looked up in LibreNMS no longer exists.") from None
-            if read_mapping(locked_obj).own_id(self.server_key) == checked.device_id:
-                # A parallel request stored the same discovery first.
-                checked = replace(checked, expected_binding=checked.device_id)
-            verdict = recheck(checked, locked_obj)
-            if verdict.allowed:
-                ensure_locked_mapping_owner(locked_obj, chassis_id)
-                locked_obj.snapshot()
-                persist_mapping(
-                    locked_obj,
-                    assign_own(locked_obj, self.server_key, checked.device_id, verdict=verdict),
-                    write=lambda row, fields: row.save(update_fields=[*fields, "last_updated"]),
-                )
-        # locked_obj is a second read of the same row; its other custom fields must not replace unsaved edits.
-        if verdict.allowed:
-            copy_persisted_mapping(locked_obj, obj)
-        return verdict
-
-    def _device_row(self, identifier):
-        """Return the LibreNMS device row that answers to an IP address or a hostname, or None."""
-        # A "?" or "#" in a name must not cut it to another identifier.
-        try:
-            response = _session.get(
-                f"{self.librenms_url}/api/v0/devices/{urllib.parse.quote(str(identifier), safe=':')}",
-                headers=self.headers,
-                timeout=DEFAULT_API_TIMEOUT,
-                verify=self.verify_ssl,
-            )
-            response.raise_for_status()
-            row = response.json()["devices"][0]
-        except (requests.exceptions.RequestException, ValueError, IndexError, KeyError, TypeError):
-            return None
-        return with_location_name(row) if isinstance(row, dict) else None
 
     def get_device_info(self, device_id, use_cache=True):
         """

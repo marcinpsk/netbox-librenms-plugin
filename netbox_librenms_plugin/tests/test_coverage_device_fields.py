@@ -193,7 +193,8 @@ class TestUpdateDeviceNameView:
 
         device.refresh_from_db()
         assert device.name == "name-without-mapping"
-        assert any("not found in LibreNMS" in text for text in _messages(response, "error"))
+        assert any(text.startswith("Not linked to ") for text in _messages(response, "error"))
+        assert librenms_server.requests == []
 
     @pytest.mark.parametrize("cached", [6508, 6511], ids=["winner-id", "unclaimed-id"])
     def test_merged_donor_ignores_an_id_cached_before_the_merge(self, logged_in_client, librenms_server, cached):
