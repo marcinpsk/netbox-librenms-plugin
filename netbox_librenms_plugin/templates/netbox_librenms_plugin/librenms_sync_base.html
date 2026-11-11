@@ -258,6 +258,11 @@
                        aria-label="Unlink from {{ mapping.display_name }}">
                         <i class="mdi mdi-link-variant-off" aria-hidden="true"></i> Unlink
                     </a>
+                    {% elif mapping_owner_pk and mapping_owner_pk != object.pk and has_write_permission %}
+                    <span class="text-muted small" title="The mapping belongs to the chassis master {{ mapping_owner }}; unlink it there">
+                        <i class="mdi mdi-information-outline me-1" aria-hidden="true"></i>Managed on
+                        <a href="{{ mapping_owner_sync_url }}">{{ mapping_owner }}</a>
+                    </span>
                     {% endif %}
                 </td>
             </tr>
