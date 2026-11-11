@@ -487,6 +487,11 @@ class BaseLibreNMSSyncView(
             "object_type": owner._meta.model_name,
         }
 
+    def _mapping_controls(self, selection):
+        """Return the server mapping editor and whether each mapping row offers Unlink: both need the same scope."""
+        editor = self._mapping_editor(selection)
+        return {"mapping_editor": editor, "can_unlink": editor is not None}
+
     def _chassis_owner_problem(self, ownership, obj):
         """Return the card of a chassis with no mapping owner; it names only the members that the user may view."""
         from dcim.models import Device, VirtualChassis
@@ -556,7 +561,7 @@ class BaseLibreNMSSyncView(
                 "server_selection_preferred_key": selection.preferred_key,
                 "server_selection_has_usable_mapping": selection.has_usable_mapping,
                 **table_context,
-                "mapping_editor": self._mapping_editor(selection),
+                **self._mapping_controls(selection),
                 "chassis_owner_problem": chassis_owner_problem,
                 "server_selection_blocked": True,
                 "has_librenms_id": False,
@@ -759,7 +764,7 @@ class BaseLibreNMSSyncView(
                 "server_selection_active_name": selection.active_display_name if selection is not None else None,
                 "server_selection_preferred_key": selection.preferred_key if selection is not None else None,
                 **table_context,
-                "mapping_editor": self._mapping_editor(selection),
+                **self._mapping_controls(selection),
                 "librenms_id_is_legacy": librenms_id_is_legacy,
                 "librenms_id_serial_confirmed": librenms_id_serial_confirmed,
                 "librenms_id_convert_refusal": librenms_id_convert_refusal,
