@@ -65,7 +65,6 @@ PINNED = {
     "test_server_mapping_edit.py": (3, f"{LEGACY}; {SHAPE}"),
     "test_server_mapping_metadata.py": (1, SHAPE),
     "test_server_mappings.py": (72, f"{SHAPE}; {LEGACY}"),
-    "test_sync_devices.py": (13, LEGACY),
     "test_sync_page_server_key_forms.py": (1, LEGACY),
     "test_sync_view_mismatch.py": (3, f"{LEGACY}; {SHAPE}"),
     "test_utils.py": (6, f"{LEGACY}; {SHAPE}"),
