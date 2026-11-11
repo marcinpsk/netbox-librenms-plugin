@@ -1128,6 +1128,32 @@ def test_the_status_list_shows_a_host_id_that_is_the_oob_id_as_a_mapping_to_repa
 
 @pytest.mark.django_db
 @KINDS
+@pytest.mark.parametrize("lost", [("view",), ("view", "change")], ids=["view", "view-and-change"])
+def test_a_link_whose_object_left_the_view_scope_names_it_only_to_a_writer_who_may_change_it(
+    client, server, kind, lost
+):
+    """The outcome line names the object, and a change grant lets the writer see it ("may see" is view or change)."""
+    from users.models import ObjectPermission
+
+    obj = _matched(kind, f"unviewed-{kind}-{len(lost)}", server, "198.18.7.1", 9500)
+    user = make_user_with_perms(f"unviewed-writer-{kind}-{len(lost)}", PERMISSIONS)
+    client.force_login(user)
+    token = page_token(client, obj)
+    ObjectPermission.objects.filter(users=user, actions__overlap=list(lost), object_types__model=kind).delete()
+    client.force_login(user)
+    before = domain_state()
+
+    response = link(client, obj, [token])
+
+    changeable = "change" not in lost
+    assert mapping_summary(_fresh(obj)) == ({"default": {"own": 9500}} if changeable else {})
+    assert (domain_state() == before) is not changeable
+    assert message_texts(response)
+    assert any(obj.name in text for text in message_texts(response)) is changeable
+
+
+@pytest.mark.django_db
+@KINDS
 class TestLinkSelected:
     def test_two_tokens_for_one_id_both_refuse_and_an_unrelated_row_applies(self, linker, server, kind):
         cluster = make_cluster(f"bulk-{kind}")
