@@ -149,6 +149,7 @@ from netbox_librenms_plugin.server_mappings import (
     promote_to_host,
     read_mapping,
     require_merge_verdicts,
+    save_mapping_fields,
 )
 from netbox_librenms_plugin.mapping_owner import ensure_locked_mapping_owner, lock_owner_chassis, mapping_owner
 from netbox_librenms_plugin.server_selection import librenms_link_owner, parse_configured_server_key
@@ -807,11 +808,6 @@ def _save_merge_group(merge, *, verdicts, winner, donor, winner_sync, donor_sync
                 raise _MergeRefused(error)
 
     persist_merge(merge, write=save_group)
-
-
-def _save_mapping_only(row, mapping_fields):
-    """Save only the mapping: an ID-only write must not gate on the row's other fields."""
-    row.save(update_fields=[*mapping_fields, "last_updated"])
 
 
 class DeviceImportHelperMixin:
@@ -2573,7 +2569,7 @@ class DeviceConflictActionView(
             mapping_change = convert_legacy(locked, server_key, verdict=verdict)
             # An older fault in another field must not block the migration, so only the mapping is saved.
             try:
-                persist_mapping(locked, mapping_change, write=_save_mapping_only)
+                persist_mapping(locked, mapping_change, write=save_mapping_fields)
             except IntegrityError:
                 logger.exception(
                     "Failed to persist migrated LibreNMS mapping for %s pk=%s", type(locked).__name__, locked.pk
