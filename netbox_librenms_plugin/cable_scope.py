@@ -13,7 +13,7 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
     read_mappings,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.server_selection import chassis_sync_devices
 
 
 def remote_name_candidates(hostname):
@@ -115,8 +115,11 @@ def cable_port_owner_ids(*terminations, server_key):
     """Return each host, chassis or controller identity whose ports a cable write can need."""
     owner_ids = {interface.device_id for interface in cable_rule_interfaces(*terminations)}
     identities = set()
-    for owner in prefetch_mappings(Device.objects.filter(pk__in=owner_ids).order_by("pk")):
-        source_owner = get_librenms_sync_device(owner, server_key=server_key) or owner
+    owners = prefetch_mappings(Device.objects.filter(pk__in=owner_ids).order_by("pk"))
+    # One member load serves every chassis of the owners.
+    sync_by_chassis = chassis_sync_devices(owners, server_key=server_key)
+    for owner in owners:
+        source_owner = sync_by_chassis.get(owner.virtual_chassis_id) or owner
         for candidate in (owner, source_owner):
             mapping = read_mapping(candidate)
             identities.update(
