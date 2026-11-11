@@ -9,9 +9,7 @@ from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.librenms_api import stored_librenms_id
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import mapped_device_servers
+from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import librenms_link_owner
 from netbox_librenms_plugin.sync_cache import (
     SyncCacheConsistency,
@@ -188,7 +186,7 @@ class SyncTabFilterView(SyncCacheFragmentView):
         if filtered_tab != SyncTab.CABLES:
             return coordinator.applicable_tabs()
         sync_device = librenms_link_owner(obj)
-        librenms_id = coerce_librenms_id(stored_librenms_id(sync_device, server_key))
+        librenms_id = read_mapping(sync_device).own_id(server_key)
         migrated = build_migrated_context(obj, server_key)["migrated_to_marker"]
         if not migrated and shows_controller_rows_only(sync_device, server_key, librenms_id):
             return (SyncTab.CABLES,)

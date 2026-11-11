@@ -11,8 +11,10 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from netbox.views import generic
 
+from netbox_librenms_plugin.assessment.mapping_lifecycle import LinkState, read_link_assessment
+from netbox_librenms_plugin.confirmation_intent import context_for
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.identity_rule import Signal, checked_host_row, checked_oob_row, discovery_for
+from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row
 from netbox_librenms_plugin.import_utils.disclosure import visible_object_label, visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VCNumberingError,
@@ -20,8 +22,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     stack_rows_refusal,
 )
 from netbox_librenms_plugin.ip_addressing import primary_ips
-from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSLookupError
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
     assess_platform,
@@ -31,6 +32,7 @@ from netbox_librenms_plugin.platform_versions import (
     target_label,
 )
 from netbox_librenms_plugin.constants import OOB_TYPES
+from netbox_librenms_plugin.matching import CANDIDATE_LABELS
 from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.serial_identity import (
     Comparison,
@@ -295,15 +297,22 @@ class BaseLibreNMSSyncView(
             # embedded tabs each rebind and render empty for the same unresolved key.
             self.librenms_id = None
         elif self._lookup_owner_hidden:
-            # The page shows nothing of a master that the viewer may not see, and runs no discovery that writes on it.
+            # The page shows nothing of a master that the viewer may not see.
             self.librenms_id = None
         else:
-            self._host_row = self._read_host_row(librenms_lookup_device)
+            # The stored binding only: a page load never writes a mapping, and matching only proposes one.
+            self.librenms_id = self.stored_librenms_id(librenms_lookup_device)
+            self._host_row = checked_host_row(self.librenms_api, librenms_lookup_device, live=False)
             self._oob_row = checked_oob_row(self.librenms_api, librenms_lookup_device, live=False)
-            # A failed read answers nothing about the link, so the page keeps its ID and its tabs.
-            self.librenms_id = coerce_librenms_id(
-                stored_librenms_id(librenms_lookup_device, self.librenms_api.server_key)
-            )
+        self._link_assessment = None
+        if self.librenms_id is None and not unresolved and not migrated_context["migrated_to_marker"]:
+            # A VC member page shows the match only for its own binding; the sync member's page links the chassis.
+            if type(librenms_lookup_device) is type(obj) and librenms_lookup_device.pk == obj.pk:
+                self._link_assessment = read_link_assessment(
+                    obj,
+                    self.librenms_api,
+                    context_for(request.user, obj, self.librenms_api.server_key) if self._can_link(obj) else None,
+                )
 
         context = self.get_context_data(request, obj)
 
@@ -319,25 +328,11 @@ class BaseLibreNMSSyncView(
         status = 400 if invalid_filter and not request.htmx else 200
         return render(request, self.template_name, context, status=status)
 
-    def _read_host_row(self, lookup_device):
-        """Read and check the LibreNMS row of *lookup_device*; a user who may change it stores a discovered ID."""
-        return checked_host_row(
-            self.librenms_api,
-            lookup_device,
-            live=False,
-            discovery=discovery_for(self.request.user, lookup_device),
-        )
-
     @property
     def _refused_verdict(self):
         """The verdict that refuses the host row of this page, or None."""
         verdict = self._host_row.verdict if self._host_row is not None else None
         return None if verdict is None or verdict.allowed else verdict
-
-    @property
-    def _found_but_not_linked(self):
-        """Whether LibreNMS has the device of an object that this user may not link."""
-        return self.librenms_id is None and self._host_row is not None and self._host_row.host_id is not None
 
     @property
     def _controller_rows_only(self):
@@ -347,14 +342,12 @@ class BaseLibreNMSSyncView(
         )
 
     def _identity_context(self, lookup_device):
-        """Return the banner context: each refused row of the page, or that nobody linked the host row."""
+        """Return the banner context: each refused row of the page."""
         # The page reads both rows, or none.
         rows = (self._host_row, self._oob_row)
         banners = self.identity_banners(lookup_device, lambda: rows) if None not in rows else []
         return {
-            "found_but_not_linked": self._found_but_not_linked,
             "controller_rows_only": self._controller_rows_only,
-            "host_row_refused": self._refused_verdict is not None,
             "identity_banners": banners,
         }
 
@@ -397,12 +390,42 @@ class BaseLibreNMSSyncView(
             ),
         }
 
+    def _can_link(self, obj):
+        """Return whether the user may link *obj*: plugin write, and change on the object."""
+        return self.has_write_permission() and self.restricted_queryset(type(obj), "change").filter(pk=obj.pk).exists()
+
+    def _link_context(self, request, obj):
+        """Return the match that the page proposes for an object without a stored link, or None."""
+        assessment = getattr(self, "_link_assessment", None)
+        if assessment is None:
+            return None
+        server_key = assessment.server_key
+        match = assessment.match
+        owner_label = None
+        if assessment.owner is not None and (visible := visible_object_label(assessment.owner, request.user)):
+            owner_label = f"{visible[0]} '{visible[1]}'"
+        return {
+            "state": assessment.state.value,
+            "server_key": server_key,
+            "server_name": LibreNMSAPI.get_available_servers().get(server_key, server_key),
+            "librenms_id": match.librenms_id if match is not None else None,
+            "hostname": match.hostname if match is not None else None,
+            "sysname": match.sysname if match is not None else None,
+            "matched_by": CANDIDATE_LABELS[match.candidate] if match is not None else None,
+            "owner_label": owner_label,
+            "token": assessment.offer.token if assessment.offer is not None else None,
+            "action_url": reverse(
+                "plugins:netbox_librenms_plugin:mapping_lifecycle",
+                kwargs={"object_type": obj._meta.model_name, "pk": obj.pk},
+            ),
+        }
+
     def _mapping_editor(self, selection):
         """Return the editor of the mapping owner's mapping, or None when the user may not edit it on this page."""
         owner = selection.mapping_owner if selection is not None else None
         if owner is None or not self.has_write_permission():
             return None
-        # A fresh read: discovery on this request can store an own ID through another instance of the row.
+        # The change scope decides whether the editor renders at all.
         owner = self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).first()
         if owner is None:
             return None
@@ -631,11 +654,13 @@ class BaseLibreNMSSyncView(
             else (librenms_id_is_legacy, "")
         )
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
-        # A merged device has no own link on the server, also beside an OOB link: its host link went to the winner.
+        link = self._link_context(request, obj)
+        # A device that LibreNMS already has is linked, not added; an unanswered lookup proposes neither.
         show_add_device = (
             not librenms_info["found_in_librenms"]
             and not device_info_unavailable
             and not read_mapping(_lookup_device or obj).merged(render_server_key)
+            and (link is None or link["state"] == LinkState.NO_MATCH.value)
         )
         selection = getattr(self, "_server_selection", None)
         # The mapping table and its forms read one owner, which can differ from the sync member of the active server.
@@ -667,6 +692,7 @@ class BaseLibreNMSSyncView(
                 else None,
                 "v3form": AddToLIbreSNMPV3(prefix="v3", server_key=render_server_key) if show_add_device else None,
                 "librenms_device_id": self.librenms_id,
+                "link": link,
                 "show_add_device": show_add_device,
                 **self._identity_context(_lookup_device or obj),
                 "found_in_librenms": librenms_info.get("found_in_librenms"),
@@ -674,7 +700,6 @@ class BaseLibreNMSSyncView(
                 "librenms_device_details": librenms_info.get("librenms_device_details"),
                 "mismatched_device": librenms_info.get("mismatched_device"),
                 "librenms_lookup_error": librenms_info.get("librenms_lookup_error"),
-                "discovery_refused": librenms_info["discovery_refused"],
                 **librenms_info["librenms_device_details"],
                 "interface_name_field": interface_name_field,
                 "platform_info": platform_info,
@@ -996,15 +1021,8 @@ class BaseLibreNMSSyncView(
                 librenms_device_details["netbox_addresses"] = netbox_addresses
                 librenms_device_details["netbox_dns_names"] = netbox_dns_names
 
-        # A refused or read-only discovery found a row, so the page must not offer to add the device.
-        found_unlinked = self.librenms_id is None and self._host_row is not None and self._host_row.verdict is not None
-        if lookup_error is not None or found_unlinked:
-            device_info_unavailable = True
-
         if lookup_error is not None:
-            # The template renders .message directly, so scope the conflict owner's name in here
-            # rather than leaving every render site to remember it.
-            lookup_error = dataclasses.replace(lookup_error, message=self.scoped_lookup_message(lookup_error))
+            device_info_unavailable = True
 
         return {
             "found_in_librenms": found_in_librenms,
@@ -1014,10 +1032,6 @@ class BaseLibreNMSSyncView(
             "librenms_serial": librenms_serial,
             "mismatched_device": mismatched_device,
             "librenms_lookup_error": lookup_error,
-            # A failed read of a stored or cached ID is an outage, also when the page shows no ID.
-            "discovery_refused": lookup_error is not None
-            and self._host_row is not None
-            and self._host_row.signal is Signal.NEW,
         }
 
     def get_interface_context(self, request, obj):

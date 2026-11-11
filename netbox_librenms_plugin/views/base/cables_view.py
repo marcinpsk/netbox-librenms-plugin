@@ -79,7 +79,6 @@ from netbox_librenms_plugin.views.mixins import (
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
     parse_request_json,
-    NotLinkedError,
     server_unavailable_json,
 )
 
@@ -2133,8 +2132,7 @@ class BaseCableTableView(
         """Return the cable table for *data*; concrete subclasses choose the table class."""
         raise NotImplementedError
 
-    # The refusal of the host discovery and the error of the last refresh, for post() to show.
-    _host_refusal = None
+    # The error of the last refresh, for post() to show.
     _cable_refresh_error = None
 
     def _prepare_context(self, request, obj, fetch_fresh=False, server_key=None):
@@ -2153,17 +2151,9 @@ class BaseCableTableView(
             plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.CABLES])
             coordinator = SyncCacheConsistency.for_refresh(plan, request)
             owner = plan.owner(Resource.CABLES)
-            librenms_id, lookup_error = self.resolve_librenms_id(owner)
-            mapping = read_mapping(owner)
-            has_oob = mapping.has_oob(server_key)
-            # A device that links only its OOB controller has cable rows for every user.
-            if mapping.oob_id(server_key) is not None and isinstance(lookup_error, NotLinkedError):
-                lookup_error = None
-            # A refused discovery is a device without a host ID: its OOB rows stay, and post() shows the refusal.
-            self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
-            if librenms_id is None and not has_oob:
+            if self.stored_librenms_id(owner, server_key) is None and not read_mapping(owner).has_oob(server_key):
                 source_cache.delete_planned(plan)
-                self._cable_refresh_error = None if self._host_refusal else "Device not found in LibreNMS."
+                self._cable_refresh_error = self.not_linked_message(server_key)
                 coordinator.mark_refresh_failure(SyncTab.CABLES, server_key, actor_id=request_actor_id(request))
                 return None
             result = source_cache.refresh(request, plan)
@@ -2324,11 +2314,8 @@ class BaseCableTableView(
             )
         context = self._prepare_context(request, obj, fetch_fresh=True, server_key=server_key)
 
-        if self._host_refusal:
-            messages.error(request, self._host_refusal)
         if context is None:
-            if self._cable_refresh_error or not self._host_refusal:
-                messages.error(request, self._cable_refresh_error or "No cable source was obtained.")
+            messages.error(request, self._cable_refresh_error or "No cable source was obtained.")
             context = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
         elif context["snapshot_cached"]:
             messages.success(request, "Cable data refreshed successfully.")

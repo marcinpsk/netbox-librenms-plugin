@@ -11,7 +11,7 @@ from django.views import View
 from utilities.views import get_viewname
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import CheckedRow, Discovery, checked_host_row, checked_oob_row
+from netbox_librenms_plugin.identity_rule import CheckedRow, checked_host_row, checked_oob_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import (
@@ -65,5 +65,5 @@ class IdentityBannerView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObject
     def _rows(self, holder) -> Iterator[CheckedRow]:
         """Read and check the rows of the links that *holder* stores."""
         if read_mapping(holder).own_id(self.librenms_api.server_key) is not None:
-            yield checked_host_row(self.librenms_api, holder, live=False, discovery=Discovery.NONE)
+            yield checked_host_row(self.librenms_api, holder, live=False)
         yield checked_oob_row(self.librenms_api, holder, live=False)
