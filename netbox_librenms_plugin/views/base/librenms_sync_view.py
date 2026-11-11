@@ -99,6 +99,7 @@ from netbox_librenms_plugin.views.sync.device_fields import (
     vc_serials_permissions,
     vc_serials_refusal,
 )
+from netbox_librenms_plugin.views.sync.mapping_lifecycle import sync_page_url
 
 # Remembering the tab is what makes the page usable across a detour into NetBox proper:
 # an operator who leaves to fix a bay mapping comes back to the tab they were working in.
@@ -488,9 +489,15 @@ class BaseLibreNMSSyncView(
         }
 
     def _mapping_controls(self, selection):
-        """Return the server mapping editor and whether each mapping row offers Unlink: both need the same scope."""
+        """Return the mapping owner, its sync page, its mapping editor, and whether each mapping row offers Unlink."""
+        owner = selection.mapping_owner if selection is not None else None
         editor = self._mapping_editor(selection)
-        return {"mapping_editor": editor, "can_unlink": editor is not None}
+        return {
+            "mapping_owner": owner,
+            "mapping_owner_sync_url": sync_page_url(owner) if owner is not None else None,
+            "mapping_editor": editor,
+            "can_unlink": editor is not None,
+        }
 
     def _chassis_owner_problem(self, ownership, obj):
         """Return the card of a chassis with no mapping owner; it names only the members that the user may view."""
