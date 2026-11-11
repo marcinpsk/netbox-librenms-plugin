@@ -133,9 +133,13 @@ from netbox_librenms_plugin.serial_identity import (
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
+    ServerState,
     attach_oob,
     convert_legacy,
+    host_change_scope,
+    host_entry,
     link_import,
+    lock_host_change_owner,
     lock_librenms_id_assignment,
     merge_geometry,
     merge_links,
@@ -389,6 +393,31 @@ def _invalid_import_intent_response(request, device_id: int) -> HttpResponse | N
     return None
 
 
+HOST_CHANGE_ON_SYNC_PAGE = (
+    "This change removes or replaces a LibreNMS ID, and the interfaces of this object hold port IDs of that "
+    "server, or a legacy port value. Change it on the sync page: its confirmation names each interface it clears."
+)
+
+
+def _host_change_refusal(obj, server_key, *, own_id, oob_id, oob_type, lock=True):
+    """
+    Return the HTMX refusal of a host ID change with an interface cascade, which only the sync page confirms.
+
+    With *lock*, it locks the interfaces of the scope too. The caller then locked the owner rows with
+    ``lock_host_change_owner`` before its target lock, and holds the locks through its write.
+    """
+    new_entry = ServerState(server_key, own_id=own_id, oob_id=oob_id, oob_type=oob_type)
+    if host_change_scope(obj, server_key, new_entry, lock=lock).is_empty:
+        return None
+    return _htmx_error_response(HOST_CHANGE_ON_SYNC_PAGE)
+
+
+def _replacement_refusal(obj, server_key, own_id, *, lock=True):
+    """Return the refusal of :func:`_host_change_refusal` for *own_id* as the new host ID beside the stored controller."""
+    entry = host_entry(obj, server_key)
+    return _host_change_refusal(obj, server_key, own_id=own_id, oob_id=entry.oob_id, oob_type=entry.oob_type, lock=lock)
+
+
 def _render_identity_replacement_confirmation(request, obj, action, force, conflict, selections) -> HttpResponse:
     """
     Offer the signed confirmation for one blocked same-server identity replacement.
@@ -624,13 +653,6 @@ class _OobIpRefused(Exception):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
-
-
-def _hold_device_row(device_pk) -> None:
-    """Lock the Device row *device_pk* ``FOR NO KEY UPDATE`` until the transaction ends; a deleted row locks nothing."""
-    from dcim.models import Device
-
-    list(Device.objects.select_for_update(no_key=True, of=("self",)).filter(pk=device_pk).values_list("pk"))
 
 
 def _save_device(
@@ -2389,6 +2411,8 @@ class DeviceConflictActionView(
         if offer.withheld:
             return _htmx_error_response(offer.text)
         if offer.step is Step.CONFIRM:
+            if refusal := _replacement_refusal(existing_device, self.librenms_api.server_key, device_id, lock=False):
+                return refusal
             return _render_identity_replacement_confirmation(
                 request, existing_device, action, force, offer.conflict, selections
             )
@@ -2422,6 +2446,8 @@ class DeviceConflictActionView(
                 scope = lock_serials(
                     existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None
                 )
+            # The shared host change order: the chassis and its members before the target lock.
+            lock_host_change_owner(type(existing_device), existing_device.pk)
             locked, lock_error = _lock_librenms_id_assignment_target(
                 self, type(existing_device), existing_device.pk, device_id, self.librenms_api.server_key
             )
@@ -2432,6 +2458,8 @@ class DeviceConflictActionView(
             verdict = recheck(plan.checked, locked)
             if not verdict.allowed:
                 log_refusal(verdict)
+            elif refusal := _replacement_refusal(locked, self.librenms_api.server_key, device_id):
+                return refusal
             try:
                 mapping_change = link_import(
                     locked,
@@ -2928,11 +2956,8 @@ class AddAsOOBView(
             serial_rules = SerialRules.load()
             if validation.get("existing_match_type") == "serial":
                 lock_serials(existing_device, libre_device.get("serial"), rules=serial_rules, retypes=False)
-            # The chassis of the selected member comes before the member rows, as in a chassis edit.
-            lock_owner_chassis(Device, matched_pk)
-            # The matched member stays as it is too; a serial writer locks a member before its master.
-            if matched_pk != sync_device.pk:
-                _hold_device_row(matched_pk)
+            # The shared host change order: the chassis of the selected member and its members before the target lock.
+            lock_host_change_owner(Device, matched_pk)
             sync_device, lock_error = _lock_librenms_id_assignment_target(
                 self, Device, sync_device.pk, librenms_id, server_key
             )
@@ -2950,6 +2975,14 @@ class AddAsOOBView(
             # The rule compares the ID; the stored type of the same controller can still differ.
             if locked_mapping.has_oob(server_key) and (locked_mapping.server(server_key).oob_type or "") != oob_type:
                 return _htmx_error_response("OOB link was modified concurrently; refresh and retry.")
+            if refusal := _host_change_refusal(
+                sync_device,
+                server_key,
+                own_id=locked_mapping.own_id(server_key),
+                oob_id=librenms_id,
+                oob_type=oob_type,
+            ):
+                return refusal
             if matched_pk == sync_device.pk:
                 matched = sync_device
             else:
@@ -3296,6 +3329,8 @@ class PromoteToHostView(
             serial_rules = SerialRules.load()
             incoming = libre_device.get("serial")
             scope = lock_serials(existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None)
+            # The shared host change order: the chassis and its members before the target lock.
+            lock_host_change_owner(Device, existing_device.pk)
             existing_device, lock_error = _lock_librenms_id_assignment_target(
                 self,
                 Device,
@@ -3313,6 +3348,10 @@ class PromoteToHostView(
             verdicts = [recheck(row, existing_device) for row in (plan.checked, plan.checked_old)]
             if refused := next((verdict for verdict in verdicts if not verdict.allowed), None):
                 return _identity_refusal_response(refused)
+            if refusal := _host_change_refusal(
+                existing_device, server_key, own_id=new_host_id, oob_id=plan.old_host_id, oob_type=plan.oob_type
+            ):
+                return refusal
             try:
                 # The incoming LibreNMS device becomes the host; the previous one moves to the OOB slot.
                 mapping_change = promote_to_host(
