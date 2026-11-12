@@ -1595,6 +1595,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         refresh_incomplete = bool(oob_failed or txr_error or ports_error)
         # A broken rule decides first, as when no serial context can be built: the earlier snapshot and state stay.
         keeps_earlier = refresh_incomplete and policy.rule_error is not None
+        snapshot_cached = False
         if refresh_incomplete and not keeps_earlier:
             cache.delete(self.get_cache_key(sync_device, "inventory", server_key=server_key))
         elif not refresh_incomplete:
@@ -1602,6 +1603,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 self.get_cache_key(sync_device, "inventory", server_key=server_key),
                 module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id, serial_context=serial_context),
                 timeout=self.librenms_api.cache_timeout,
+            )
+            # Publish with the write: a later failure, such as the TTL read, must not leave the old state.
+            snapshot_cached = SyncCacheConsistency(obj).mark_refresh_outcome(
+                SyncTab.MODULES,
+                server_key,
+                actor_id=request_actor_id(request),
             )
 
         if refresh_incomplete:
@@ -1641,11 +1648,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 " were loaded. Refresh Modules to try again. See server logs for details.",
             )
         if not refresh_incomplete:
-            if SyncCacheConsistency(obj).mark_refresh_outcome(
-                SyncTab.MODULES,
-                server_key,
-                actor_id=request_actor_id(request),
-            ):
+            if snapshot_cached:
                 if not refused:
                     messages.success(request, "Inventory data refreshed successfully.")
             else:
