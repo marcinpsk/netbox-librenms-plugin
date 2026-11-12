@@ -17,7 +17,7 @@ from enum import StrEnum
 from types import MappingProxyType
 
 from netbox_librenms_plugin.constants import OOB_TYPES, PERM_CHANGE_PLUGIN, normalize_oob_type
-from netbox_librenms_plugin.ip_addressing import parse_host_address
+from netbox_librenms_plugin.ip_addressing import parse_host_address, primary_ips
 from netbox_librenms_plugin.librenms_api import (
     ANOTHER_DEVICE_ROW,
     LIBRENMS_ID_OWNED_MESSAGE,
@@ -811,13 +811,12 @@ def recheck(
 
 
 def _lookup_values(obj) -> list[str]:
-    """Return what LibreNMS can know *obj* by: its primary IP, the DNS name of that IP, and its name."""
-    primary_ip = getattr(obj, "primary_ip", None)
-    address = getattr(getattr(primary_ip, "address", None), "ip", None)
-    names = [getattr(primary_ip, "dns_name", None), getattr(obj, "name", None)]
+    """Return what LibreNMS can know *obj* by: each primary IP (IPv4 first), the DNS names of those IPs, and its name."""
+    addresses = primary_ips(obj)
+    names = [*(address.dns_name for address in addresses), getattr(obj, "name", None)]
     # LibreNMS reads a value of only digits as a device ID, and a URL path drops a segment of only dots.
     names = [name for name in names if name and name.strip(".") and not (name.isascii() and name.isdigit())]
-    return list(dict.fromkeys(([str(address)] if address else []) + names))
+    return list(dict.fromkeys([*(str(address.address.ip) for address in addresses), *names]))
 
 
 def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> CheckedRow:
