@@ -553,6 +553,10 @@ class LibreNMSAPI:
         Raises:
             LibreNMSIDConflictError: The identity rule refuses the cached ID, or the row that LibreNMS has.
 
+        Raises:
+            LibreNMSIDConflictError: The primary IP addresses, or their DNS names, name different
+                LibreNMS devices, or another object owns the discovered ID.
+
         """
         from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host
 
