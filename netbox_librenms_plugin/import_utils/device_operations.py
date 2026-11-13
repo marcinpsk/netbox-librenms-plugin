@@ -14,6 +14,23 @@ from redis.exceptions import RedisError
 from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
+from netbox_librenms_plugin.server_mappings import (
+    IDENTITY_BUSY_MESSAGE,
+    AmbiguousLibreNMSIdError,
+    IdentityBusy,
+    MappingRole,
+    assign_own,
+    chassis_holder_refusal,
+    chassis_links,
+    find_mapping,
+    identity_q,
+    lock_librenms_id_assignment,
+    persist_mapping,
+    prefetch_mappings,
+    read_mapping,
+)
+from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..identity_rule import (
     ANOTHER_DEVICE_ROW,
@@ -44,6 +61,17 @@ from ..ip_addressing import parse_host_address
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
+from ..platform_versions import (
+    HIDDEN_PLATFORM,
+    PlatformFacts,
+    PlatformReason,
+    PlatformState,
+    assess_platform,
+    import_platform,
+    platform_label,
+    platform_version_tracking_enabled,
+    reason_text,
+)
 from ..serial_identity import (
     UNAVAILABLE_MASTER_LINK,
     UNCERTAIN_HOLDER,
@@ -57,6 +85,7 @@ from ..serial_identity import (
     is_identity,
     is_sole_holder,
     keeps_stored_serial,
+    lookup_refusal,
     message_text,
     other_device_holder,
     resolve_device,
@@ -68,17 +97,6 @@ from ..serial_identity import (
     write_refusal,
 )
 from ..transactions import atomic_with_events, classify_conflict
-from ..platform_versions import (
-    HIDDEN_PLATFORM,
-    PlatformFacts,
-    PlatformReason,
-    PlatformState,
-    assess_platform,
-    import_platform,
-    platform_label,
-    platform_version_tracking_enabled,
-    reason_text,
-)
 from ..utils import (
     exception_text_for,
     find_matching_location,
@@ -115,22 +133,6 @@ from .virtual_chassis import (
     stack_refusal,
     unnumbered_virtual_chassis,
 )
-from netbox_librenms_plugin.server_mappings import (
-    IDENTITY_BUSY_MESSAGE,
-    AmbiguousLibreNMSIdError,
-    IdentityBusy,
-    MappingRole,
-    assign_own,
-    chassis_holder_refusal,
-    chassis_links,
-    find_mapping,
-    identity_q,
-    lock_librenms_id_assignment,
-    persist_mapping,
-    prefetch_mappings,
-    read_mapping,
-)
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 
 logger = logging.getLogger(__name__)
 
@@ -1037,8 +1039,10 @@ def preload_import_objects(
         names.update(name for name in _name_candidates(row) if name)
         names.update(variant["name"] for variant in import_name_variants(row).values() if variant["name"])
     # The validator and the cached-row refresh resolve the LibreNMS text, so the preload resolves it too.
-    # A serial that is no JSON scalar is an issue of its row in the validator, so the preload leaves it out.
-    serials = [serial for row in libre_devices if isinstance(serial := row.get("serial"), (str, int, float))]
+    # A serial that no stored row can hold is an issue of its row in the validator, so the preload leaves it out.
+    serials = [
+        row["serial"] for row in libre_devices if row.get("serial") is not None and not lookup_refusal(row["serial"])
+    ]
     try:
         serial_resolutions = resolve_devices(serials, rules=serial_rules) if serials else {}
     except RuleConfigurationError:
