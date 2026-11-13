@@ -474,22 +474,36 @@ def _authorize_module_grant(page_device, server_key, action, token):
     from dcim.models import Device
     from netbox_librenms_plugin.models import RuleConfigurationError
 
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
     try:
         page_device = Device.objects.select_related("virtual_chassis").get(pk=page_device.pk)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    # A broken rule refuses before a missing snapshot, so the writer names the rule.
-    policy = _working_policy(page_device, action)
+    snapshot = source_cache.read(sync_device, Resource.MODULES, server_key)
+    # A broken rule refuses before a missing snapshot, so the writer names the rule. One policy read: the
+    # assessment merges under its chassis serial context, and the grant checks against it.
     try:
-        assessed = read_module_assessment(sync_device, server_key)
+        policy = load_inventory_policy(page_device.pk)
     except Device.DoesNotExist as exc:
-        raise GrantRefused(GrantRefusal.SNAPSHOT) from exc
+        # A deleted source owner makes the source unusable, whatever else changed.
+        owner_gone = snapshot is not None and not (
+            Device.objects.filter(pk=snapshot.resources[Resource.MODULES].owner.pk).exists()
+        )
+        raise GrantRefused(GrantRefusal.SNAPSHOT if owner_gone else GrantRefusal.DESTINATION) from exc
     except RuleConfigurationError as exc:
         logger.error("Module action %s on %s refused: %s", action, page_device, exc)
         raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
-    if assessed is None:
+    if snapshot is None:
         raise GrantRefused(GrantRefusal.CACHE_MISSING)
+    try:
+        assessed = read_module_assessment(
+            sync_device, server_key, snapshot, serial_context=policy.chassis_serial_context()
+        )
+    except Device.DoesNotExist as exc:
+        raise GrantRefused(GrantRefusal.SNAPSHOT) from exc
     if "host" in assessed["blocked"]:
         raise GrantRefused(GrantRefusal.SNAPSHOT)
     inventory = assessed["inventory"]
