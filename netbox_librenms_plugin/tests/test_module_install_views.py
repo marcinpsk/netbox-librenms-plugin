@@ -2,6 +2,9 @@
 
 import re
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
+
 from netbox_librenms_plugin.tests.source_snapshot_helpers import transceiver_row
 
 import pytest
@@ -1148,7 +1151,9 @@ class TestUpdateModuleSerialView:
             device_id=device.pk,
             server_key="default",
             action=ACTION_UPDATE_SERIAL,
-            inventory_digest=module_inventory_snapshot_digest(inventory),
+            inventory_digest=module_inventory_snapshot_digest(
+                inventory, source=source_cache.read(device, Resource.MODULES, "default")
+            ),
             policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
             render_mode=RENDER_ATTRIBUTED,
             ent_index=11,
