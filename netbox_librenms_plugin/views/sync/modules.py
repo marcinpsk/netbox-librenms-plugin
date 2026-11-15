@@ -380,6 +380,7 @@ class _GrantedInventory:
     policy: object
     # The rows that can hold another row, as the table's parent walks read them.
     parents: dict
+    source: object
 
     def row(self, index):
         """Return the cached main-inventory row of a granted index."""
@@ -469,10 +470,9 @@ def _working_policy(page_device, action):
         raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
 
 
-def _authorize_module_grant(page_device, server_key, action, token):
+def _authorize_module_grant(page_device, server_key, action, token, *, user):
     """Read the granted source and policy before a module write."""
     from dcim.models import Device
-    from netbox_librenms_plugin.models import RuleConfigurationError
 
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
@@ -483,7 +483,9 @@ def _authorize_module_grant(page_device, server_key, action, token):
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    snapshot = source_cache.read(sync_device, Resource.MODULES, server_key)
+    if not Device.objects.filter(pk=sync_device.pk).exists():
+        raise GrantRefused(GrantRefusal.SNAPSHOT)
+    snapshot = source_cache.read(sync_device, Resource.MODULES, server_key, user=user)
     # An unusable source refuses before the policy: no ready host, or a deleted source owner.
     if snapshot is not None:
         owner_pk = snapshot.resources[Resource.MODULES].owner.pk
@@ -491,13 +493,7 @@ def _authorize_module_grant(page_device, server_key, action, token):
             raise GrantRefused(GrantRefusal.SNAPSHOT)
     # A broken rule refuses before a missing snapshot, so the writer names the rule. One policy read: the
     # assessment merges under its chassis serial context, and the grant checks against it.
-    try:
-        policy = load_inventory_policy(page_device.pk)
-    except Device.DoesNotExist as exc:
-        raise GrantRefused(GrantRefusal.DESTINATION) from exc
-    except RuleConfigurationError as exc:
-        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
-        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
+    policy = _working_policy(page_device, action)
     if snapshot is None:
         raise GrantRefused(GrantRefusal.CACHE_MISSING)
     try:
@@ -508,8 +504,10 @@ def _authorize_module_grant(page_device, server_key, action, token):
         raise GrantRefused(GrantRefusal.SNAPSHOT) from exc
     inventory = assessed["inventory"]
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
-    grant.check_state(inventory, policy)
-    return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory))
+    grant.check_state(inventory, policy, source=snapshot)
+    return _GrantedInventory(
+        grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory), snapshot
+    )
 
 
 # The refusals of Replace; the mismatch dialog shows the same text in place of the Replace button.
@@ -1304,7 +1302,11 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 serial_rules = None
                 if indexed:
                     granted = _authorize_module_grant(
-                        page_device, server_key, ACTION_INSTALL_MODULE, request.POST.get("inventory_binding")
+                        page_device,
+                        server_key,
+                        ACTION_INSTALL_MODULE,
+                        request.POST.get("inventory_binding"),
+                        user=self.request.user,
                     )
                     granted.grant.require(
                         device_id=target_device.pk,
@@ -1327,7 +1329,11 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 scope = scope.lock_module_types([module_type.pk])
                 if indexed:
                     granted = _authorize_module_grant(
-                        page_device, server_key, ACTION_INSTALL_MODULE, request.POST.get("inventory_binding")
+                        page_device,
+                        server_key,
+                        ACTION_INSTALL_MODULE,
+                        request.POST.get("inventory_binding"),
+                        user=request.user,
                     )
                 else:
                     # A carrier signs no row, but a broken rule still stops it.
@@ -1482,7 +1488,11 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         page_device = self.restrict_object_or_404(Device, pk=page_device.pk)
         try:
             granted = _authorize_module_grant(
-                page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding")
+                page_device,
+                server_key,
+                ACTION_INSTALL_BRANCH,
+                request.POST.get("inventory_binding"),
+                user=self.request.user,
             )
             grant = granted.grant.require(
                 device_id=request.POST.get("selected_device_id", ""),
@@ -1542,7 +1552,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
         # The final check comes after the mapping and rule reads, so it covers the placement inputs.
         granted = _authorize_module_grant(
-            page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding")
+            page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding"), user=request.user
         )
 
         # Install top-down: each install may create new child bays
@@ -2010,7 +2020,11 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         try:
             with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_INSTALL_SELECTED,
+                    request.POST.get("inventory_binding"),
+                    user=self.request.user,
                 )
                 granted.grant.require(device_id=page_device.pk)
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
@@ -2032,7 +2046,11 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 norm_rules_bay = _preload_bay_rules(scope.devices.values())
                 # The final check comes after the type and bay rule reads, so it covers the placement inputs.
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_INSTALL_SELECTED,
+                    request.POST.get("inventory_binding"),
+                    user=request.user,
                 )
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
                 scope.require_devices([row.target.pk for row in plan])
@@ -2148,7 +2166,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     override.require(device_id=target_id, ent_index=index)
                     if override.render_mode != RENDER_PINNED:
                         raise GrantRefused(GrantRefusal.STALE)
-                    override.check_state(granted.inventory, granted.policy)
+                    override.check_state(granted.inventory, granted.policy, source=granted.source)
                 except GrantRefused:
                     refused.append(index)
                     continue
@@ -2229,7 +2247,11 @@ class UpdateModuleSerialView(
         try:
             with atomic_with_events():
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_UPDATE_SERIAL, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_UPDATE_SERIAL,
+                    request.POST.get("inventory_binding"),
+                    user=self.request.user,
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 librenms_item = granted.row(granted.grant.ent_index)
@@ -2257,7 +2279,11 @@ class UpdateModuleSerialView(
                     rules=serial_rules,
                 )
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_UPDATE_SERIAL, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_UPDATE_SERIAL,
+                    request.POST.get("inventory_binding"),
+                    user=request.user,
                 )
                 target_device = scope.devices[target_device.pk]
                 module = (
@@ -2355,7 +2381,11 @@ class UpdateModuleInterfaceView(
             # One transaction: a lock conflict or a final scope refusal rolls back the bind and the adoption.
             with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_UPDATE_INTERFACE,
+                    request.POST.get("inventory_binding"),
+                    user=self.request.user,
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 scope = lock_module_write(
@@ -2363,7 +2393,11 @@ class UpdateModuleInterfaceView(
                     rules=granted.policy.serial_identity_rules,
                 )
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_UPDATE_INTERFACE,
+                    request.POST.get("inventory_binding"),
+                    user=request.user,
                 )
                 target_device = scope.devices[target_device.pk]
                 # The checks and the bind read the module under its row lock, so its bay and serial stay as checked.
@@ -2937,7 +2971,11 @@ class ModuleMismatchPreviewView(
         action_target = installed_module_target(installed_module.pk, installed_module.module_bay_id, holder_index)
         try:
             granted = _authorize_module_grant(
-                page_device, server_key, ACTION_MISMATCH_PREVIEW, request.GET.get("inventory_binding")
+                page_device,
+                server_key,
+                ACTION_MISMATCH_PREVIEW,
+                request.GET.get("inventory_binding"),
+                user=self.request.user,
             )
             grant = granted.grant.require(
                 device_id=target_device.pk, ent_index=ent_index_int, action_target=action_target
@@ -3275,7 +3313,11 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             vc_adjustments = {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 0}
             with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_REPLACE_MODULE,
+                    request.POST.get("inventory_binding"),
+                    user=self.request.user,
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 librenms_item = granted.row(granted.grant.ent_index)
@@ -3326,7 +3368,11 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 fit_refusal = stored_form_refusal(incoming, Module)
                 scope = scope.lock_module_types([matched_type.pk] if type_usable else [])
                 granted = _authorize_module_grant(
-                    page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
+                    page_device,
+                    server_key,
+                    ACTION_REPLACE_MODULE,
+                    request.POST.get("inventory_binding"),
+                    user=request.user,
                 )
                 # Re-fetch with row lock to prevent concurrent modifications
                 installed_module = (
@@ -3516,7 +3562,7 @@ class MoveModuleView(
     def _authorize_move(self, request, page_device, server_key, target_device, placement):
         """Return the posted Move grant and the serial of its row, checked against the current snapshot and policy."""
         granted = _authorize_module_grant(
-            page_device, server_key, ACTION_MOVE_MODULE, request.POST.get("inventory_binding")
+            page_device, server_key, ACTION_MOVE_MODULE, request.POST.get("inventory_binding"), user=request.user
         )
         granted.grant.require(
             device_id=target_device.pk,
@@ -4367,7 +4413,9 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             acquire_advisory_transaction_lock(
                 f"netbox-librenms-plugin:built-in-rule:{target.device_type.manufacturer_id}"
             )
-        granted = _authorize_module_grant(page_device, server_key, ACTION_MARK_BUILT_IN, data.get("inventory_binding"))
+        granted = _authorize_module_grant(
+            page_device, server_key, ACTION_MARK_BUILT_IN, data.get("inventory_binding"), user=self.request.user
+        )
         grant = granted.grant.require(device_id=target.pk, ent_index=data.get("ent_index", ""))
         member = granted.policy.member(target.pk)
         device_type = member.device_type
