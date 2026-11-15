@@ -23,7 +23,6 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_
 
 from netbox_librenms_plugin.tests.conftest import configured_server_key
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
-from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
 from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
