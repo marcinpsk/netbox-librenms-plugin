@@ -309,9 +309,11 @@
 
 {% if not server_selection_blocked %}
 <!-- Only show Device Status and Sync Cards if NOT a VC member OR if this device IS the sync device.
+     A member page shows the status card only for the master's Link proposal.
      Hidden entirely for a migrated donor: its update/sync actions (name, type, serial,
      platform, location, Add to LibreNMS) must not write back onto the merged-away device. -->
-{% if not migrated_to_marker and not chassis_member_refusal %}
+{% if not migrated_to_marker %}
+{% if not chassis_member_refusal or link %}
 <!-- Device Status and Sync Cards Side by Side -->
 <div class="row mb-3">
     <!-- Left: Device Status Card; wider for a proposed match, which has no sync card beside it -->
@@ -766,12 +768,14 @@
     {% endwith %}
     {% endif %}
 </div> <!-- End Device Status and Sync Cards Row -->
-{% elif not migrated_to_marker and not sync_device_migrated %}
-<!-- The field writers refuse this member with the same text; the merge banner replaces it when the master was merged. -->
+{% endif %}
+{% if chassis_member_refusal %}
+<!-- The field writers refuse this member with the same text, so the page states it whatever the chassis banner shows. -->
 <p class="text-muted mb-3" data-chassis-member-refusal>
     <i class="mdi mdi-information-outline"></i> {{ chassis_member_refusal }}
     {% if viewable_sync_device %}<a href="{{ viewable_sync_device.get_absolute_url }}">{{ viewable_sync_device }}</a>{% endif %}
 </p>
+{% endif %}
 {% endif %} <!-- End conditional for showing cards -->
 
 <!-- Last Updated Information and Cache Countdown -->
