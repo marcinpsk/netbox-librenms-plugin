@@ -12,6 +12,7 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.librenms_api import stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
+from netbox_librenms_plugin.server_selection import librenms_link_owner
 from netbox_librenms_plugin.sync_cache import (
     SyncCacheConsistency,
     SyncTab,
@@ -22,7 +23,6 @@ from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.utils import build_migrated_context, get_interface_name_field
 from netbox_librenms_plugin.views.base.librenms_sync_view import shows_controller_rows_only
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
-from netbox_librenms_plugin.views.sync.device_fields import field_sync_device
 
 
 # The tabs whose table has a server-side filter.
@@ -187,7 +187,7 @@ class SyncTabFilterView(SyncCacheFragmentView):
         # Only the cables tab shows without a host link. A page that filters another tab opened with every tab.
         if filtered_tab != SyncTab.CABLES:
             return coordinator.applicable_tabs()
-        sync_device = field_sync_device(obj, server_key=server_key)
+        sync_device = librenms_link_owner(obj)
         librenms_id = coerce_librenms_id(stored_librenms_id(sync_device, server_key))
         migrated = build_migrated_context(obj, server_key)["migrated_to_marker"]
         if not migrated and shows_controller_rows_only(sync_device, server_key, librenms_id):

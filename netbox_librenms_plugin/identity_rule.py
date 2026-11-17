@@ -26,6 +26,7 @@ from netbox_librenms_plugin.librenms_api import (
     bound_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
+from netbox_librenms_plugin.mapping_owner import mapping_ownership
 from netbox_librenms_plugin.server_mappings import (
     CHASSIS_LINK_HELD_ELSEWHERE,
     MappingRole,
@@ -37,7 +38,6 @@ from netbox_librenms_plugin.server_mappings import (
     require_server_key,
     retired_donor_pks,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 
 logger = logging.getLogger(__name__)
 
@@ -171,6 +171,7 @@ class Reason(StrEnum):
     MERGED = "merged"
     CHASSIS_SPLIT = "chassis_split"
     LINK_HELD_ELSEWHERE = "link_held_elsewhere"
+    NOT_MAPPING_OWNER = "not_mapping_owner"
     IDENTITY_OWNED = "identity_owned"
     OWN_CONTROLLER_ID = "own_controller_id"
     OWN_HOST_ID = "own_host_id"
@@ -190,6 +191,7 @@ PRECEDENCE = (
     Reason.MERGED,
     Reason.CHASSIS_SPLIT,
     Reason.LINK_HELD_ELSEWHERE,
+    Reason.NOT_MAPPING_OWNER,
     Reason.IDENTITY_OWNED,
     Reason.OWN_CONTROLLER_ID,
     Reason.OWN_HOST_ID,
@@ -212,6 +214,10 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
             "extra link in the LibreNMS custom field of that member."
         ),
         Reason.LINK_HELD_ELSEWHERE: CHASSIS_LINK_HELD_ELSEWHERE,
+        Reason.NOT_MAPPING_OWNER: (
+            "The master of a virtual chassis holds the LibreNMS links of the chassis. Use the master, and move the "
+            "LibreNMS data of the other members to it first."
+        ),
         Reason.IDENTITY_OWNED: LIBRENMS_ID_OWNED_MESSAGE,
         Reason.OWN_CONTROLLER_ID: (
             "This LibreNMS device is the out-of-band controller of this object, so it is not the object itself."
@@ -475,7 +481,7 @@ def host_verdict(
     mapping = read_mapping(obj)
     slots_after = slots_after or replace(slots_of(mapping, server), host=facts.device_id)
     links = chassis_links(obj, server)
-    owner = get_librenms_sync_device(obj, server) or obj
+    ownership = mapping_ownership(obj)
 
     reasons, evidence = set(), set()
     if links.is_merged:
@@ -484,9 +490,11 @@ def host_verdict(
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, obj.pk) and mapping.own_id(server) != facts.device_id:
         reasons.add(Reason.LINK_HELD_ELSEWHERE)
+    if ownership.owner is None or ownership.owner.pk != obj.pk:
+        reasons.add(Reason.NOT_MAPPING_OWNER)
     if _owned_elsewhere(obj, server, facts.device_id, transfer):
         reasons.add(Reason.IDENTITY_OWNED)
-    if facts.device_id in (slots_after.oob, read_mapping(owner).oob_id(server)):
+    if facts.device_id in (slots_after.oob, read_mapping(ownership.owner or obj).oob_id(server)):
         evidence.add(Reason.OWN_CONTROLLER_ID)
 
     # A confirmed link needs no address: a missing one contradicts nothing.
@@ -542,7 +550,7 @@ def oob_verdict(
     """
     Decide whether the LibreNMS device of *facts* may be the OOB controller of *owner* on *server*.
 
-    *owner* is the member that holds the links of its chassis. The arguments are those of :func:`host_verdict`.
+    *owner* is the mapping owner: the master of a chassis. The arguments are those of :func:`host_verdict`.
     The verdict does not say that the row is a controller: an attach needs its own evidence for that.
     """
     _require_device_or_vm(owner)
@@ -560,6 +568,8 @@ def oob_verdict(
         reasons.add(Reason.CHASSIS_SPLIT)
     if chassis_holder_refusal(links, owner.pk) and mapping.oob_id(server) != facts.device_id:
         reasons.add(Reason.LINK_HELD_ELSEWHERE)
+    if not _holds_own_mappings(owner):
+        reasons.add(Reason.NOT_MAPPING_OWNER)
     if mapping.has_oob(server) and mapping.oob_id(server) != facts.device_id:
         reasons.add(Reason.OOB_SLOT_TAKEN)
     if facts.device_id == slots_after.host:
@@ -611,6 +621,8 @@ def merge_trigger_verdict(
         reasons.add(Reason.MERGED)
     if any(side.is_split for side in links):
         reasons.add(Reason.CHASSIS_SPLIT)
+    if any(mapping_ownership(candidate).owner is None for candidate in candidates):
+        reasons.add(Reason.NOT_MAPPING_OWNER)
     if not facts.addresses and declared is None:
         reasons.add(Reason.ADDRESS_UNKNOWN)
     if holders := _oob_ip_holders(facts.addresses):
@@ -751,6 +763,12 @@ def checked_cached_id(obj, server: str) -> CheckedRow | None:
     return check_row(obj, server, {"device_id": device_id}, signal=Signal.CACHED, kind=Kind.RESOLVE)
 
 
+def _holds_own_mappings(obj) -> bool:
+    """Return whether *obj* holds its own mappings: it is outside a virtual chassis, or it is the chassis owner."""
+    owner = mapping_ownership(obj).owner
+    return owner is not None and owner.pk == obj.pk
+
+
 def _in_scope_of(source, destination, server: str) -> bool:
     """Return whether a row of *source* may write *destination*: itself, or a member of the chassis it links."""
     if (type(destination), destination.pk) == (type(source), source.pk):
@@ -758,8 +776,7 @@ def _in_scope_of(source, destination, server: str) -> bool:
     chassis = getattr(source, "virtual_chassis_id", None)
     if type(destination) is not type(source) or chassis is None or destination.virtual_chassis_id != chassis:
         return False
-    owner = get_librenms_sync_device(source, server)
-    return owner is not None and owner.pk == source.pk
+    return _holds_own_mappings(source)
 
 
 # The fields that decide modelled_as_controller().
@@ -832,12 +849,15 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
     The evidence for one device ID adds up over the lookups, and a refused ID stays refused. Two values of one
     source (the two primary IPs, or their DNS names) that find different devices prove no host, except that a
     controller contradicts nothing. When LibreNMS has only refused rows, the result has no ID and carries the
-    first refusal. An object that a merge retired has no row, so LibreNMS gets no request for it. *merged* is
+    first refusal. An object that a merge retired has no row, and a chassis member that does not hold
+    the mappings gets none, so LibreNMS gets no request for either. *merged* is
     that fact from a caller that read it for a list (``merged_pks``).
     """
     server = api.server_key
     if chassis_links(obj, server).is_merged if merged is None else merged:
         return _not_found(obj, server, Signal.NEW)
+    if not _holds_own_mappings(obj):
+        return _not_found(obj, server, Signal.NEW, message=REFUSALS[Reason.NOT_MAPPING_OWNER])
     evidence: dict[int, RowFacts] = {}
     first_refusal, refused, answers = None, set(), {}
     for source, values in _lookup_sources(obj):

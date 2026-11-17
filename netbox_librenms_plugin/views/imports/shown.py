@@ -10,7 +10,7 @@ from netbox_librenms_plugin.import_plan import ImportRowIntent, import_row_field
 from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, merge_candidate_pks
 from netbox_librenms_plugin.platform_versions import platform_version_tracking_enabled
 from netbox_librenms_plugin.serial_identity import SerialRules
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.server_selection import librenms_link_owner
 from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
 from netbox_librenms_plugin.views.imports.serials import serial_contexts, serial_state
 
@@ -28,7 +28,7 @@ def _shown_states(validation, server_key) -> list:
     return [
         [shown._meta.model_name, shown.pk, str(shown.last_updated)]
         for obj in (*matched, *candidates)
-        for shown in (obj, get_librenms_sync_device(obj, server_key) or obj)
+        for shown in (obj, librenms_link_owner(obj))
     ]
 
 
@@ -37,7 +37,7 @@ def _shown_oob_ip(request, row, validation, server_key) -> list | None:
     device = validation["existing_device"]
     if not isinstance(device, Device) or validation["existing_match_type"] in LINKED_MATCHES:
         return None
-    owner = get_librenms_sync_device(device, server_key) or device
+    owner = librenms_link_owner(device)
     decision = decide_oob_ip(request, owner, row.get("ip"))
     return [decision.reason, decision.text]
 
