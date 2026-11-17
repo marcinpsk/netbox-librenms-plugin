@@ -332,17 +332,13 @@ def test_cable_cache_fragment_does_not_rewrite_the_snapshot(client, settings, pr
 
 @pytest.mark.django_db
 def test_module_cache_status_keeps_the_module_snapshot_when_an_applicable_serial_rule_is_broken(client, settings):
-    """The tab names a broken serial rule over the snapshot of LibreNMS facts, so the status keeps that snapshot."""
+    """The tab names a broken serial rule over the source snapshot of LibreNMS facts, so the status keeps it."""
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialRules
 
     _configure_servers(settings)
     device = make_device("cache-status-module-broken-rule", librenms_cf={"primary": {"id": 6409}})
-    cache.set(
-        _cache_key("inventory", device, "primary"),
-        module_inventory_cache_payload([], 6409, None, serial_context=SerialRules.load().for_device(device)),
-        timeout=300,
-    )
+    seed_modules_snapshot(device, [], server_key="primary")
     seed_interfaces_snapshot(device, [], server_key="primary")
     rule = NormalizationRule.objects.create(
         scope="serial",
