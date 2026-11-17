@@ -74,6 +74,7 @@ rules:
       - pattern: find_mapping(...)
       - pattern: mapping_owner(...)
       - pattern: librenms_link_owner(...)
+      - pattern: mapping_ownership(...)
       # a match an unrestricted search already bound into the validation dict
       - pattern: $V["existing_device"]
     pattern-sanitizers:
