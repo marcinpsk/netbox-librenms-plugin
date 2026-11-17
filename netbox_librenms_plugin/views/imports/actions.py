@@ -146,7 +146,8 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
     require_merge_verdicts,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device, parse_configured_server_key
+from netbox_librenms_plugin.mapping_owner import mapping_owner
+from netbox_librenms_plugin.server_selection import librenms_link_owner, parse_configured_server_key
 from netbox_librenms_plugin.tables.device_status import DeviceImportTable
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
@@ -2135,7 +2136,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         link = _describe_existing_librenms_link(obj, server_key)
         if not link["held_elsewhere"]:
             return link
-        holder = get_librenms_sync_device(obj, server_key=server_key)
+        holder = librenms_link_owner(obj)
         held = _describe_existing_librenms_link(holder, server_key)
         if (held["host_id"] or held["oob_id"]) and visible_object_label(holder, self.request.user):
             return held | {"through": holder}
@@ -2956,7 +2957,7 @@ class AddAsOOBView(
                 matched, libre_device, validation, server_key, selections.declared, serial_rules=serial_rules
             ):
                 return _htmx_error_response(ATTACH_BASIS_LOST)
-            owner = get_librenms_sync_device(matched, server_key=server_key) or matched
+            owner = librenms_link_owner(matched)
             if owner.pk != sync_device.pk:
                 return _htmx_error_response(_IDENTITY_CHANGED)
 
@@ -3444,23 +3445,16 @@ class MergeNetBoxDevicesView(
             transaction.set_rollback(True)
             return _htmx_error_response("Cannot merge because the database operation failed. Please retry.")
 
-        # LibreNMS treats a Virtual Chassis as one logical device, so the host/OOB link lives on the
-        # single sync member (get_librenms_sync_device) — which may differ from the winner/donor the
-        # user selected when a candidate matched a NON-sync VC member by serial/hostname. Merge the
-        # link state on the sync devices: writing it to a non-sync member would either split-brain a
-        # VC that already has a linked member, or leave the donor's real link (on its sync sibling)
-        # uncleared where every reader still resolves and finds it. For non-VC devices these resolve
-        # back to the same rows, so the common path is unchanged. The oob_ip transfer and the
-        # candidate-match check deliberately stay on the user-selected winner/donor: oob_ip is a
-        # per-device FK on those rows, not a VC link.
+        # The host/OOB link of a virtual chassis lives on its master, which can differ from the
+        # winner/donor the user selected. Merge the link state on the mapping owners. For non-VC
+        # devices these are the same rows. The oob_ip transfer and the candidate-match check stay
+        # on the user-selected winner/donor: oob_ip is a per-device FK on those rows, not a VC link.
         # A refused winner save rolls back the donor save, and its event.
         with atomic_with_events():
             # Lock the selected winner/donor AND every current member of their virtual chassis, in
-            # deterministic pk order to avoid deadlocks, BEFORE resolving the sync device:
-            # get_librenms_sync_device scans every VC member's librenms_id custom field, so resolving
-            # it from unlocked rows would let a concurrent VC edit (a member joining/leaving, or the
-            # id moving between members) shift the sync member to a row we never locked — splitting
-            # the link across the VC. Non-VC merges add no members, so they lock the same two rows.
+            # deterministic pk order to avoid deadlocks, BEFORE resolving the mapping owners: the
+            # owner rule reads every member's librenms_id custom field, so a read from unlocked rows
+            # could see a mapping that a concurrent edit moves. Non-VC merges lock the same two rows.
             serial_rules = SerialRules.load()
             assignment_lock([libre_device.get("serial")], model=Device, rules=serial_rules)
             try:
@@ -3489,10 +3483,10 @@ class MergeNetBoxDevicesView(
             ):
                 return _htmx_error_response(SERIAL_MATCH_LOST)
 
-            # Resolve the sync devices from the now-locked, current state.
+            # Resolve the mapping owners from the now-locked, current state.
             try:
-                winner_sync = get_librenms_sync_device(winner, server_key=server_key) or winner
-                donor_sync = get_librenms_sync_device(donor, server_key=server_key) or donor
+                winner_sync = mapping_owner(winner)
+                donor_sync = mapping_owner(donor)
             except DatabaseError as exc:
                 if classify_conflict(exc):
                     raise

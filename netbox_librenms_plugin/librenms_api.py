@@ -535,6 +535,8 @@ class LibreNMSAPI:
         Raises:
             LibreNMSIDConflictError: The identity rule refuses the cached ID, or the row that LibreNMS has, or
                 the primary IP addresses, or their DNS names, find different LibreNMS devices.
+            MappingOwnerError: Discovery found an ID for a virtual chassis member that does not hold
+                the chassis mappings, so the ID is not stored.
 
         """
         from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host

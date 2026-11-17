@@ -2,13 +2,11 @@
 Server-key scoping for the device-field update views, driven by real plugin settings.
 
 ``UpdateDeviceNameView.post`` rebinds the LibreNMS client to the POSTed ``server_key``
-before resolving the Virtual-Chassis sync device. The sync-device resolution must be
-scoped to that same server, otherwise a multi-server VC whose viewed member has no own
-``librenms_id`` is renamed from the WRONG LibreNMS device (the server-agnostic
-"any member with any id" fallback picks a sibling linked to a different server).
+before it reads the ID of the Virtual-Chassis master. The ID must come from that same
+server, otherwise a multi-server VC member is renamed from the WRONG LibreNMS device.
 
-These tests drive the real ``get_librenms_sync_device`` against a real DB Virtual Chassis,
-the real ``settings.PLUGINS_CONFIG`` path, and a loopback LibreNMS server.
+These tests drive the real owner rule against a real DB Virtual Chassis, the real
+``settings.PLUGINS_CONFIG`` path, and a loopback LibreNMS server.
 """
 
 import copy
@@ -48,40 +46,31 @@ def _plugins_config_with_servers(servers):
 
 @pytest.mark.django_db
 class TestUpdateDeviceNameServerScoping:
-    def test_vc_sync_device_resolved_for_posted_server(self, librenms_server):
+    def test_vc_master_mapping_resolved_for_posted_server(self, librenms_server):
         """
-        A POST scoped to ``siteB`` resolves the siteB-linked sibling as the chassis sync member, not the default one.
+        A POST scoped to ``siteB`` must read the siteB ID of the chassis master, not its default ID.
 
-        VC layout (viewed member has no own librenms_id):
-          * sib_default -> {"default": {"id": 10}}  (host id only on the default server)
-          * sib_siteB   -> {"siteB": {"id": 20}}    (host id only on siteB)
+        VC layout (the viewed member has no own librenms_id):
+          * master -> {"default": 10, "siteB": 20}
 
-        Scoped to siteB the sync member is ``sib_siteB``, so its name sync reads device 20. The page shows the
-        field rows only for the sync member, so the name sync of another member refuses and reads nothing.
+        The page shows the field rows only for the master, so the name sync of another member refuses and reads nothing.
         """
         from dcim.models import VirtualChassis
 
         from netbox_librenms_plugin.views.sync.device_fields import (
             CHASSIS_MEMBER_FIELDS_REFUSAL,
             UpdateDeviceNameView,
-            field_sync_device,
         )
 
         vc = VirtualChassis.objects.create(name="vcscope")
-
-        # Names/positions chosen so the default-linked sibling iterates first — that is the
-        # member a server-agnostic resolution would wrongly pick.
-        sib_default = make_device("vcscope-a-default")
-        sib_default.virtual_chassis = vc
-        sib_default.vc_position = 1
-        sib_default.save()
-        map_device_to_librenms(sib_default, 10, server_key="default")
-
-        sib_siteB = make_device("vcscope-b-siteb")
-        sib_siteB.virtual_chassis = vc
-        sib_siteB.vc_position = 2
-        sib_siteB.save()
-        map_device_to_librenms(sib_siteB, 20, server_key="siteB")
+        master = make_device("vcscope-a-master")
+        master.virtual_chassis = vc
+        master.vc_position = 1
+        master.save()
+        map_device_to_librenms(master, 10, server_key="default")
+        map_device_to_librenms(master, 20, server_key="siteB")
+        vc.master = master
+        vc.save()
 
         viewed = make_device("vcscope-c-viewed")
         viewed.virtual_chassis = vc
@@ -93,17 +82,14 @@ class TestUpdateDeviceNameServerScoping:
 
         refused_request = make_request("post", {"server_key": "siteB"})
         with override_settings(PLUGINS_CONFIG=_plugins_config_with_servers(servers)):
-            # Before the rename: the new name of the siteB member would sort it first in every member scan.
-            resolved = field_sync_device(viewed, server_key="siteB")
             refused = _post(UpdateDeviceNameView(), refused_request, pk=viewed.pk)
-            synced = _post(UpdateDeviceNameView(), make_request("post", {"server_key": "siteB"}), pk=sib_siteB.pk)
+            synced = _post(UpdateDeviceNameView(), make_request("post", {"server_key": "siteB"}), pk=master.pk)
 
         assert refused.status_code == synced.status_code == 302
-        # The viewed member resolves a sync member that is not itself, so its own rename refuses before any read.
+        # The viewed member is not the master, so its own rename refuses before any read.
         assert messages_on(refused_request) == [("error", CHASSIS_MEMBER_FIELDS_REFUSAL)]
         assert [entry["path"] for entry in librenms_server.requests] == ["/api/v0/devices/20"]
-        assert resolved == sib_siteB
         viewed.refresh_from_db()
-        sib_siteB.refresh_from_db()
+        master.refresh_from_db()
         assert viewed.name == "vcscope-c-viewed"
-        assert sib_siteB.name == "siteb-source-M2"
+        assert master.name == "siteb-source-M1"
