@@ -2883,7 +2883,7 @@ class AddAsOOBView(
         if error := _invalid_import_intent_response(request, device_id):
             return error
 
-        from dcim.models import Device, VirtualChassis
+        from dcim.models import Device
 
         existing_device_id = request.POST.get("existing_device_id")
         if not existing_device_id:
@@ -2919,7 +2919,7 @@ class AddAsOOBView(
 
         server_key = self.librenms_api.server_key
         librenms_id = device_id
-        # The link of a chassis lives on one member, which can be another one than the matched Device.
+        # The link of a chassis lives on its master, which can be another member than the matched Device.
         sync_device, checked, oob_type = offer.plan.owner, offer.plan.checked, offer.plan.oob_type
         oob_ip_str = libre_device.get("ip") or None
 
@@ -2928,19 +2928,16 @@ class AddAsOOBView(
             serial_rules = SerialRules.load()
             if validation.get("existing_match_type") == "serial":
                 lock_serials(existing_device, libre_device.get("serial"), rules=serial_rules, retypes=False)
+            # The chassis of the selected member comes before the member rows, as in a chassis edit.
+            lock_owner_chassis(Device, matched_pk)
             # The matched member stays as it is too; a serial writer locks a member before its master.
-            hold_matched = matched_pk != sync_device.pk
-            matched_is_master = hold_matched and VirtualChassis.objects.filter(master_id=matched_pk).exists()
-            if hold_matched and not matched_is_master:
+            if matched_pk != sync_device.pk:
                 _hold_device_row(matched_pk)
             sync_device, lock_error = _lock_librenms_id_assignment_target(
                 self, Device, sync_device.pk, librenms_id, server_key
             )
             if lock_error is not None:
                 return lock_error
-
-            if matched_is_master:
-                _hold_device_row(matched_pk)
 
             # A legacy ID that another request wrote before the lock is valid on every server, so it converts first.
             locked_mapping = read_mapping(sync_device)
