@@ -777,16 +777,16 @@ def test_an_oob_link_refuses_a_master_that_lost_the_chassis_before_the_lock(clie
         device_id=7131, hostname="owner-oob-controller", hardware="Test chassis", serial=member.serial, ip="198.18.79.1"
     )
     servers.primary.vc_inventory_callable(7131, [], {})
-    lock = actions.lock_owner_chassis
+    lock = actions.lock_host_change_owner
 
-    def move_the_master_then_lock(model, pk):
+    def move_the_master_then_lock(model, pk, **options):
         # A concurrent chassis edit commits after the owner read and before the write locks.
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
-        return lock(model, pk)
+        return lock(model, pk, **options)
 
     client.force_login(make_superuser("owner-import-oob"))
     shown = with_shown(client, 7131, {"server_key": PRIMARY, "existing_device_id": member.pk})
-    monkeypatch.setattr(actions, "lock_owner_chassis", move_the_master_then_lock)
+    monkeypatch.setattr(actions, "lock_host_change_owner", move_the_master_then_lock)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7131]),
@@ -821,18 +821,18 @@ def test_an_oob_link_refuses_a_master_that_left_the_chassis_before_the_lock(
         ip="198.18.79.2",
     )
     servers.primary.vc_inventory_callable(7133, [], {})
-    lock = actions.lock_owner_chassis
+    lock = actions.lock_host_change_owner
     leavers = [master.pk, member.pk] if selected_leaves else [master.pk]
 
-    def detach_the_master_then_lock(model, pk):
+    def detach_the_master_then_lock(model, pk, **options):
         # A concurrent chassis edit detaches the master and makes another member the master.
         Device.objects.filter(pk__in=leavers).update(virtual_chassis=None, vc_position=None)
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
-        return lock(model, pk)
+        return lock(model, pk, **options)
 
     client.force_login(make_superuser(f"owner-oob-left-{selected_leaves}"))
     shown = with_shown(client, 7133, {"server_key": PRIMARY, "existing_device_id": member.pk})
-    monkeypatch.setattr(actions, "lock_owner_chassis", detach_the_master_then_lock)
+    monkeypatch.setattr(actions, "lock_host_change_owner", detach_the_master_then_lock)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7133]),
@@ -862,17 +862,17 @@ def test_an_oob_link_refuses_a_member_that_left_the_chassis_after_the_chassis_lo
         ip="198.18.79.3",
     )
     servers.primary.vc_inventory_callable(7135, [], {})
-    lock = actions.lock_owner_chassis
+    lock = actions.lock_host_change_owner
 
-    def lock_then_move_the_member(model, pk):
-        chassis_id = lock(model, pk)
-        # The member leaves the chassis after its chassis is read and before the owner checks.
+    def lock_then_move_the_member(model, pk, **options):
+        locked = lock(model, pk, **options)
+        # The member leaves the chassis after its host scope is read and before the owner checks.
         Device.objects.filter(pk=member.pk).update(virtual_chassis=None, vc_position=None)
-        return chassis_id
+        return locked
 
     client.force_login(make_superuser("owner-oob-member-left"))
     shown = with_shown(client, 7135, {"server_key": PRIMARY, "existing_device_id": member.pk})
-    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_move_the_member)
+    monkeypatch.setattr(actions, "lock_host_change_owner", lock_then_move_the_member)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7135]),
