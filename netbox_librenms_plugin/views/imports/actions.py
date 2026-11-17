@@ -2545,6 +2545,9 @@ class DeviceConflictActionView(
                     "Failed to persist migrated LibreNMS mapping for %s pk=%s", type(locked).__name__, locked.pk
                 )
                 return _htmx_error_response("Unable to migrate the LibreNMS mapping. Please try again.")
+            if not saved_in_scope(locked, self.request.user, "change"):
+                transaction.set_rollback(True)
+                return _htmx_error_response(str(outside_change_scope(locked)))
         return None
 
     _writers = {
