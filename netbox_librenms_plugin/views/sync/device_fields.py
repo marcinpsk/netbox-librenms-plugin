@@ -69,7 +69,12 @@ from netbox_librenms_plugin.serial_identity import (
     stored_form_refusal,
     written_device_conflict,
 )
-from netbox_librenms_plugin.mapping_owner import ensure_mapping_owner, mapping_owner
+from netbox_librenms_plugin.mapping_owner import (
+    ensure_locked_mapping_owner,
+    ensure_mapping_owner,
+    lock_owner_chassis,
+    mapping_owner,
+)
 from netbox_librenms_plugin.server_selection import build_server_mappings
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.transactions import (
@@ -505,7 +510,8 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
     Write the LibreNMS serial *incoming* to the locked standalone device.
 
     *incoming* comes from *checked*, the LibreNMS row of the device. The identity rule decides it again under the lock.
-    The serial identity locks come before the row lock, then the conflict check reads the locked row.
+    The serial identity locks and the chassis share lock come before the row lock. The owner rule
+    and the conflict check then read the locked row.
 
     Returns:
         tuple: ``(old serial, None)`` after the write, or ``(None, redirect)`` when nothing was written.
@@ -516,6 +522,7 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
 
     def apply(row):
         _require_host_row(checked, row, [row])
+        ensure_locked_mapping_owner(row, chassis_id)
         # The Sync page read the same decision; the locked row decides it again.
         refusal, assignment = device_serial_sync(
             row,
@@ -535,6 +542,7 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
         with atomic_with_events():
             serial_rules = SerialRules.load()
             assignment_lock([incoming], model=Device, rules=serial_rules)
+            chassis_id = lock_owner_chassis(Device, pk)
             update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
     except Device.DoesNotExist:
         messages.error(request, DEVICE_GONE)
@@ -755,6 +763,7 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         scope = retype_scope(device)
 
         def no_new_holder(row):
+            ensure_locked_mapping_owner(row, chassis_id)
             try:
                 held = retype_conflict(row, device_type, rules=serial_rules, scope=scope)
             except DeviceType.DoesNotExist:
@@ -770,7 +779,7 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
 
         with atomic_with_events():
             retype_lock(scope, rules=serial_rules)
-            lock_chassis_of(pk)
+            chassis_id = lock_owner_chassis(Device, pk)
             old_device_type, failed = _write_device_field(
                 self,
                 request,
