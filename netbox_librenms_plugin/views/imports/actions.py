@@ -3449,7 +3449,8 @@ class MergeNetBoxDevicesView(
         # back to the same rows, so the common path is unchanged. The oob_ip transfer and the
         # candidate-match check deliberately stay on the user-selected winner/donor: oob_ip is a
         # per-device FK on those rows, not a VC link.
-        with transaction.atomic():
+        # A refused winner save rolls back the donor save, and its event.
+        with atomic_with_events():
             # Lock the selected winner/donor AND every current member of their virtual chassis, in
             # deterministic pk order to avoid deadlocks, BEFORE resolving the sync device:
             # get_librenms_sync_device scans every VC member's librenms_id custom field, so resolving
