@@ -17,6 +17,7 @@ from django.urls import reverse
 from django.utils.html import escape, format_html
 from django.utils.safestring import mark_safe
 from django.views import View
+from utilities.exceptions import PermissionsViolation
 
 from netbox_librenms_plugin.constants import OOB_TYPES
 from netbox_librenms_plugin.identity_replacement import (
@@ -501,6 +502,8 @@ def _write_mapping_in_scope(view, model, lookup, duplicate_message, *, field, ta
             raise
         logger.exception("%s: failed to save mapping: %s", type(view).__name__, exc)
         return _htmx_error_response("Error saving mapping. Please try again.")
+    except PermissionsViolation:
+        return _htmx_error_response("The changed mapping is outside your change permission constraints.")
 
 
 def _write_mapping_rows(view, model, lookup, duplicate_message, *, field, target, existing_mapping, create):
@@ -3167,8 +3170,8 @@ class AddAsOOBView(
                     ),
                     None,
                 )
-            except IPAddress.DoesNotExist:
-                # Another request deleted the row, or moved it out of the caller's change grant.
+            except (IPAddress.DoesNotExist, PermissionsViolation):
+                # Another request deleted the row, or the row is out of the caller's change grant before or after the move.
                 return None, OobIpReason.CHANGE_ADDRESS
             except _OobIpRefused as refused:
                 return None, refused.reason
