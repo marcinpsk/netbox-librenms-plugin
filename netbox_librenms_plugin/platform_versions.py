@@ -18,6 +18,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, IntegrityError, transaction
 from django.db.models import Q
 from django.utils.text import slugify
+from utilities.exceptions import PermissionsViolation
 
 from netbox_librenms_plugin.identity_rule import log_refusal, recheck
 from netbox_librenms_plugin.models import LibreNMSSettings, PlatformMapping
@@ -678,7 +679,7 @@ def apply_platform(model, pk, facts, *, checked, tracking, actor, new_os_platfor
         return stop.outcome
     except model.DoesNotExist:
         return PlatformOutcome(OutcomeStatus.BLOCKED, PlatformReason.SUBJECT_UNAVAILABLE)
-    except (ValidationError, IntegrityError) as exc:
+    except (ValidationError, IntegrityError, PermissionsViolation) as exc:
         # A lock conflict leaves the runner as TransactionConflict; the adapter describes this error.
         # nosemgrep: caught-error-text  # noqa: ERA001
         return _failed_outcome(exc, seen, model)
@@ -692,7 +693,8 @@ def _apply_once(seen, model, pk, facts, *, checked, tracking, actor, new_os_plat
 
     Raises:
         _Stop: An outcome other than APPLIED or UNCHANGED.
-        Model.DoesNotExist | ValidationError | IntegrityError: The subject is gone, or a write was refused.
+        Model.DoesNotExist | ValidationError | IntegrityError | PermissionsViolation: The subject is
+            gone, or a write was refused.
 
     """
     seen.clear()
