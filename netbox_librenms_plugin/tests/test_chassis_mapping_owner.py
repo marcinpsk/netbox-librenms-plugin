@@ -1187,7 +1187,6 @@ def _paths(server):
 
 
 _WAITING_WRITERS = {
-    "remove": ("remove_server_mapping", {"server_key": RETIRED, "object_type": "device"}),
     "preferred": ("set_preferred_server", {"server_key": SECONDARY, "object_type": "device"}),
     "edit": (
         "edit_server_mapping",
