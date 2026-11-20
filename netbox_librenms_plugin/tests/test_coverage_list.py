@@ -14,8 +14,8 @@ from django.utils.html import escape
 
 from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
-
 
 SERVER_KEY = "test-server"
 
@@ -455,7 +455,7 @@ class TestCompletedJobResults:
         )
         store_filter_job_rows(job.pk, [_device(4201)], {}, fetch_time(), 600)
         # Mapped after the job stored the row: the loader validates the row again.
-        mapped = make_device("completed-job-mapped", librenms_cf={SERVER_KEY: {"id": 4201}})
+        mapped = seed_mapping(make_device("completed-job-mapped"), SERVER_KEY, own=4201)
 
         view = LibreNMSImportView()
         result = view._load_job_results(job.pk, user)
@@ -873,7 +873,7 @@ class TestImportListRequest:
         user = _create_user(django_user_model, "results-exclude-existing")
         client.force_login(user)
         job = _completed_filter_job(user, exclude_existing=True)
-        make_device("results-exclude-existing-mapped", librenms_cf={SERVER_KEY: {"id": 4801}})
+        seed_mapping(make_device("results-exclude-existing-mapped"), SERVER_KEY, own=4801)
 
         # The background search opens this URL: the form parameters and the job ID.
         params = _search_params(exclude_existing="on", clear_cache="on", use_background_job="on")
@@ -933,7 +933,7 @@ class TestImportListRequest:
         DeviceType.objects.create(manufacturer=manufacturer, model="Test Router", slug="test-router")
         Site.objects.create(name="Test Lab", slug="test-lab")
         _register_devices(librenms_server, [_device(4113)])
-        twins = [make_device(f"warm-ambiguous-{n}", librenms_cf={SERVER_KEY: {"id": 4113}}) for n in (1, 2)]
+        twins = [seed_mapping(make_device(f"warm-ambiguous-{n}"), SERVER_KEY, own=4113) for n in (1, 2)]
         client.force_login(_create_user(django_user_model, "warm-ambiguous-id"))
 
         def validation():
@@ -967,7 +967,7 @@ class TestImportListRequest:
         DeviceType.objects.create(manufacturer=manufacturer, model="Test Router", slug="test-router")
         Site.objects.create(name="Test Lab", slug="test-lab")
         _register_devices(librenms_server, [_device(4114)])
-        twins = [make_device(f"results-ambiguous-{n}", librenms_cf={SERVER_KEY: {"id": 4114}}) for n in (1, 2)]
+        twins = [seed_mapping(make_device(f"results-ambiguous-{n}"), SERVER_KEY, own=4114) for n in (1, 2)]
         user = _create_user(django_user_model, "results-ambiguous-id")
         client.force_login(user)
         (blocked,) = client.get(_import_url(), _search_params()).context["table"].data
@@ -1028,7 +1028,7 @@ class TestImportListRequest:
         both = _completed_filter_job(user, exclude_existing=True)
         _register_devices(librenms_server, [_device(4116)])
         one = _completed_filter_job(user, exclude_existing=True)
-        make_device("results-job-exclude-mapped", librenms_cf={SERVER_KEY: {"id": 4116}})
+        seed_mapping(make_device("results-job-exclude-mapped"), SERVER_KEY, own=4116)
 
         results = client.get(_import_url(), {"job_id": both.pk})
         all_matched = client.get(_import_url(), {"job_id": one.pk})
