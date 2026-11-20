@@ -1683,7 +1683,9 @@ class TestValidateDeviceForImport:
 
         from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
 
-        device = make_device("validation-legacy-type-drift", serial="LEGACY-TYPE-SN", librenms_cf=5438)
+        device = seed_stored_mapping(
+            make_device("validation-legacy-type-drift", serial="LEGACY-TYPE-SN"), 5438, save=True
+        )
         _broken_serial_rule("legacy-type-drift")
         manufacturer = Manufacturer.objects.create(name="Legacy drift maker", slug="legacy-drift-maker")
         reported_type = DeviceType.objects.create(

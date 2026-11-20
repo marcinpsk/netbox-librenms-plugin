@@ -454,7 +454,7 @@ def test_a_type_change_reads_the_new_type_again_under_its_lock(librenms_server, 
     from netbox_librenms_plugin.tests.view_test_helpers import post as post_view
     from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
-    target = make_device(f"type-lock-{surface}-target", serial="XABC", librenms_cf={SERVER_KEY: 9815})
+    target = seed_mapping(make_device(f"type-lock-{surface}-target", serial="XABC"), SERVER_KEY, own=9815)
     make_device(f"type-lock-{surface}-holder", serial="ABC")
     plain_maker = Manufacturer.objects.create(name=f"Type lock plain {surface}", slug=f"type-lock-plain-{surface}")
     strip_maker = Manufacturer.objects.create(name=f"Type lock strip {surface}", slug=f"type-lock-strip-{surface}")
