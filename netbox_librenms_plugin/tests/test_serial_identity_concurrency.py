@@ -1306,7 +1306,7 @@ def test_module_serial_writes_wait_for_a_type_change_of_their_device(librenms_se
     first.refresh_from_db()
     second.refresh_from_db()
     assert (first.serial, second.serial) == ("OLD111", "OLD222")
-    # The snapshot was merged under the old type's serial context, so a refresh stores it again under the new one.
+    # A refresh stores the source again. The read assesses it under the new type's context.
     device.refresh_from_db()
 
     def render_after_refresh():
