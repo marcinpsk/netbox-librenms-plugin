@@ -18,10 +18,7 @@ from ..models import RuleConfigurationError
 from ..serial_identity import (
     SerialRules,
     assignment_lock,
-    display,
     fingerprint,
-    is_serial_value,
-    resolve_devices,
 )
 from ..transactions import atomic_with_events
 from ..utils import (
@@ -726,19 +723,6 @@ def bulk_import_devices(
     )
 
 
-def search_serial_discoveries(devices, serial_rules):
-    """Build a lazy serial lookup that the rows of one search share."""
-
-    @functools.cache
-    def discover():
-        # A value that is not text or a number gets the single lookup, which finds no holder.
-        return resolve_devices(
-            (display(row.get("serial")) for row in devices if is_serial_value(row.get("serial"))), rules=serial_rules
-        )
-
-    return discover
-
-
 def validate_search_row(
     api: LibreNMSAPI,
     device: dict,
@@ -747,7 +731,6 @@ def validate_search_row(
     use_sysname,
     strip_domain,
     serial_rules,
-    serial_discoveries,
     numbering_rules,
     chassis_models: Callable[[int], list[str] | None] | None = None,
     cached_vc_only: bool = False,
@@ -772,7 +755,6 @@ def validate_search_row(
         use_sysname=use_sysname,
         strip_domain=strip_domain,
         serial_rules=serial_rules,
-        serial_discoveries=serial_discoveries,
         chassis_models=chassis_models,
         numbering_rules=numbering_rules,
         known_objects=known_objects,
@@ -918,7 +900,6 @@ def process_device_filters(  # noqa: C901
     validated_devices = []
     total = len(libre_devices)
     numbering_rules = load_numbering_rules()
-    serial_discoveries = search_serial_discoveries(libre_devices, serial_rules)
     if chassis_models is None:
         # A search reads the cached chassis inventory; Clear Cache reads it again, as the VC prefetch does.
         chassis_models = functools.partial(read_chassis_models, api, use_cache=not clear_cache)
@@ -950,7 +931,6 @@ def process_device_filters(  # noqa: C901
             use_sysname=use_sysname,
             strip_domain=strip_domain,
             serial_rules=serial_rules,
-            serial_discoveries=serial_discoveries,
             chassis_models=chassis_models,
             numbering_rules=numbering_rules,
             known_objects=known_objects,
