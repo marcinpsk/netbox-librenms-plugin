@@ -272,11 +272,11 @@ def _ip_resolves_to_an_object(primary_ip) -> bool:
     return ambiguous or matched is not None
 
 
-def _discover_serial(incoming_serial, serial_discoveries, serial_rules):
-    """Return the serial lookup of one row: from the batch lookup of its search when there is one."""
+def _discover_serial(incoming_serial, serial_rules, known_objects=None):
+    """Return the serial lookup of one row: from the import preload when it holds the serial."""
     serial = display(incoming_serial)
-    if serial and serial_discoveries is not None:
-        return serial_discoveries()[serial]
+    if known_objects is not None and (preloaded := known_objects.serial_resolutions.get(serial)) is not None:
+        return preloaded
     return resolve_device(incoming_serial, rules=serial_rules)
 
 
@@ -1025,6 +1025,7 @@ class _ImportObjects(NamedTuple):
     server_key: str
     by_pk: dict[tuple[type, int], Device | VirtualMachine]
     by_identity: dict[tuple[type, int, MappingRole], list[Device | VirtualMachine]]
+    serial_resolutions: dict[str, Resolution]
 
     def find_identity(self, model, identity):
         normalized_id = coerce_librenms_id(identity)
@@ -1037,7 +1038,7 @@ class _ImportObjects(NamedTuple):
         )
 
 
-def _index_import_objects(objects, server_key) -> _ImportObjects:
+def _index_import_objects(objects, server_key, serial_resolutions) -> _ImportObjects:
     objects = prefetch_mappings(objects)
     by_pk = {(type(obj), obj.pk): obj for obj in objects}
     matches = {}
@@ -1054,7 +1055,7 @@ def _index_import_objects(objects, server_key) -> _ImportObjects:
                 matches.setdefault((type(obj), own_id, MappingRole.OWN), []).append(obj)
             if oob_id is not None:
                 matches.setdefault((type(obj), oob_id, MappingRole.OOB), []).append(obj)
-    return _ImportObjects(server_key, by_pk, matches)
+    return _ImportObjects(server_key, by_pk, matches, serial_resolutions)
 
 
 def preload_import_objects(
@@ -1076,7 +1077,7 @@ def preload_import_objects(
             serials with; None reads them when a row has a serial.
 
     Returns:
-        _ImportObjects: The loaded objects by primary key and the mapping matches by identity.
+        _ImportObjects: The loaded objects, mapping matches by identity, and serial resolutions.
 
     """
     from django.contrib.contenttypes.models import ContentType
@@ -1135,7 +1136,7 @@ def preload_import_objects(
                 roles=(MappingRole.OWN, MappingRole.OOB),
             )
         objects.extend(queryset.filter(match))
-    return _index_import_objects(objects, server_key)
+    return _index_import_objects(objects, server_key, serial_resolutions)
 
 
 def validate_device_for_import(  # noqa: C901
@@ -1152,7 +1153,6 @@ def validate_device_for_import(  # noqa: C901
     strip_domain: bool = False,
     preloaded_device_type_rules: dict | None = None,
     serial_rules: SerialRules | None = None,
-    serial_discoveries: Callable[[], dict[str, Resolution]] | None = None,
     chassis_models: Callable[[int], list[str] | None] | None = None,
     declared: Declared | None = None,
     numbering_rules: tuple | None = None,
@@ -1183,7 +1183,6 @@ def validate_device_for_import(  # noqa: C901
         strip_domain: If True, strip domain suffix from device name.
         preloaded_device_type_rules: Optional device-type normalization rules keyed for lookup.
         serial_rules: The batch's :class:`SerialRules`; None reads them once for this device.
-        serial_discoveries: Optional lazy batch of serial lookup results for search fallback.
         chassis_models: Optional function that gives the chassis model texts of a device in place of a LibreNMS read.
         declared: What the user says a row without an address is. None withholds the import of such a row.
         numbering_rules: The batch's VC member numbering rules; None reads them for a stack.
@@ -1569,7 +1568,7 @@ def validate_device_for_import(  # noqa: C901
         serial = display(incoming_serial)
         # The raw name check and the serial match below share one lookup.
         serial_discovery = functools.cache(
-            functools.partial(_discover_serial, incoming_serial, serial_discoveries, serial_rules)
+            functools.partial(_discover_serial, incoming_serial, serial_rules, known_objects)
         )
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:

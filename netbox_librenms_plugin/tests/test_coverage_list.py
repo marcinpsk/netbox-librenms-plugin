@@ -322,11 +322,12 @@ class TestCompletedJobResults:
             )
             for _ids in range(2)
         ]
-        for job, rows in zip(jobs, (devices[:2], devices), strict=True):
+        for job, rows in zip(jobs, (devices[:3], devices), strict=True):
             store_filter_job_rows(job.pk, rows, {}, fetch_time(), 600)
         mapped = seed_mapping(make_device("completed-job-late-link"), SERVER_KEY, own=device_ids[0])
         host = seed_mapping(make_device("completed-job-host-link"), SERVER_KEY, own=device_ids[1])
         oob = seed_mapping(make_device("completed-job-oob-link"), SERVER_KEY, oob=device_ids[1])
+        serial_match = make_device("completed-job-serial-match", serial=devices[2]["serial"])
 
         identity_tables = tuple(f'FROM "{model._meta.db_table}"' for model in (Device, VirtualMachine))
         counts = []
@@ -336,11 +337,19 @@ class TestCompletedJobResults:
 
             assert response.status_code == 200
             rows = {row["device_id"]: row["_validation"] for row in response.context["table"].data}
-            assert len(rows) in (2, len(devices))
+            assert len(rows) in (3, len(devices))
             assert rows[device_ids[0]]["existing_device"] == mapped
             assert rows[device_ids[0]]["existing_match_type"] == "librenms_id"
             assert rows[device_ids[1]]["existing_device"] is None
             assert rows[device_ids[1]]["ambiguous_librenms_id"] is True
+            assert rows[device_ids[2]]["existing_device"] == serial_match
+            assert rows[device_ids[2]]["existing_match_type"] == "serial"
+            serial_queries = [
+                query["sql"]
+                for query in queries.captured_queries
+                if 'BTRIM("dcim_device"."serial"' in query["sql"] and "LIKE ANY" in query["sql"]
+            ]
+            assert len(serial_queries) == 1
             counts.append(
                 sum(
                     "librenms_id" in query["sql"] and any(table in query["sql"] for table in identity_tables)

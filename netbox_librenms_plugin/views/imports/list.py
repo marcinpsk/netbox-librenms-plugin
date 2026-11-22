@@ -152,7 +152,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             logger.warning(f"Job {job_id} status is {job.status}, not completed")
             return []
 
-        from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
+        from netbox_librenms_plugin.import_utils.bulk_import import validate_search_row
         from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.import_utils.device_operations import preload_import_objects, read_chassis_models
         from netbox_librenms_plugin.import_utils.virtual_chassis import load_numbering_rules
@@ -211,7 +211,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         serial_rules = SerialRules.load()
         numbering_rules = load_numbering_rules()
         known_objects = preload_import_objects(devices, self._active_server_key, serial_rules=serial_rules)
-        serial_discoveries = search_serial_discoveries(devices, serial_rules)
         validated_devices = []
         for device in devices:
             validation = validate_search_row(
@@ -221,7 +220,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 serial_rules=serial_rules,
-                serial_discoveries=serial_discoveries,
                 chassis_models=job_chassis_models,
                 numbering_rules=numbering_rules,
                 known_objects=known_objects,
