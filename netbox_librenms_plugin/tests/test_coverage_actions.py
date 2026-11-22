@@ -2214,7 +2214,6 @@ class TestDeviceValidationDetailsView:
         from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests._html_helpers import open_tags
         from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
         from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
         if match == "serial":
@@ -5487,7 +5486,7 @@ class TestDeviceConflictActionBranches:
         target.refresh_from_db()
         assert target.name == name
         assert target.serial == "STORED-SERIAL"
-        assert stored_mapping_for_test(target) == {self.server_key: 42}
+        assert mapping_summary(target) == {self.server_key: {"own": 42}}
 
     def test_update_by_primary_ip_stores_no_json_boolean_serial(self):
         """LibreNMS sends `serial: true`; the value names no hardware, so Update & Link keeps the stored serial."""
