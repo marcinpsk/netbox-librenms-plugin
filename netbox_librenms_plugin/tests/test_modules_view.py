@@ -7802,9 +7802,10 @@ def test_a_refresh_shows_one_optic_when_two_records_report_the_serial_of_a_match
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_device, make_superuser
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
     bind_librenms_server(settings, librenms_server, server_key="default")
-    device = make_device("optic-serial-matched-port", librenms_cf={"default": 9360})
+    device = seed_mapping(make_device("optic-serial-matched-port"), "default", own=9360)
     librenms_server.inventory_response(
         9360,
         [
