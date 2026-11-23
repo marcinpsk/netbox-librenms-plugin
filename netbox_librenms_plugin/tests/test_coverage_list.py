@@ -14,7 +14,7 @@ from django.utils.html import escape
 
 from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 
 SERVER_KEY = "test-server"
@@ -714,7 +714,7 @@ class TestImportListRequest:
     ):
         """The cached row confirms the migration on the serial, so a Device that takes the serial later must show."""
         payload = _device(4121)
-        make_device(payload["sysName"], serial=payload["serial"], librenms_cf=payload["device_id"])
+        seed_stored_mapping(make_device(payload["sysName"], serial=payload["serial"]), payload["device_id"], save=True)
         _register_devices(librenms_server, [payload])
         client.force_login(_create_user(django_user_model, "warm-legacy-serial"))
 
@@ -753,7 +753,9 @@ class TestImportListRequest:
         from dcim.models import Device
 
         payload = _device(4122)
-        device = make_device(payload["sysName"], serial=payload["serial"], librenms_cf=payload["device_id"])
+        device = seed_stored_mapping(
+            make_device(payload["sysName"], serial=payload["serial"]), payload["device_id"], save=True
+        )
         _register_devices(librenms_server, [payload])
         client.force_login(_create_user(django_user_model, "warm-legacy-changed-serial"))
 
