@@ -2401,7 +2401,7 @@ class TestDeviceValidationDetailsView:
         NormalizationRule.objects.get_or_create(
             scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
         )
-        existing = make_device(f"details-fit-{len(stored)}", serial=stored, librenms_cf={"default": {"id": 1}})
+        existing = seed_mapping(make_device(f"details-fit-{len(stored)}", serial=stored), "default", own=1)
         self.primary_server.device_info_response(
             device_id=1,
             hostname=existing.name,
@@ -2802,7 +2802,7 @@ class TestDeviceValidationDetailsView:
 
         assert response.status_code == 200
         assert escape("Serial 'ABC\ufffdDEF' cannot be matched.") in response.content.decode()
-        assert stored_mapping_for_test(member) is None
+        assert mapping_summary(member) == {}
 
     @staticmethod
     def _link_forms(response):
@@ -5101,10 +5101,10 @@ class TestDeviceConflictActionBranches:
         assert target.serial == stored
         if not offers_link:
             self._assert_htmx_error(response, "Serial conflict: 'LINK-SN-1' is already assigned to device")
-            assert stored_mapping_for_test(target) is None
+            assert mapping_summary(target) == {}
         else:
             self._assert_success(response)
-            assert stored_mapping_for_test(target) == {self.server_key: 42}
+            assert mapping_summary(target) == {self.server_key: {"own": 42}}
 
     def test_a_hostname_action_refuses_a_peer_that_holds_the_incoming_serial_under_its_own_rule(self):
         """The peer's ``ZXABC123`` keys to the incoming ``XABC123``, but not to the target's stored ``ABC123``."""
@@ -5134,7 +5134,7 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(response, f"Serial conflict: 'XABC123' is already assigned to device '{peer.name}'")
         reloaded = Device.objects.get(pk=target.pk)
-        assert (reloaded.serial, stored_mapping_for_test(reloaded)) == ("ABC123", None)
+        assert (reloaded.serial, mapping_summary(reloaded)) == ("ABC123", {})
 
     def test_a_serial_match_action_ignores_a_row_whose_own_rules_give_it_no_identity(self, client):
         """The rejected row stores the incoming text, but its own rule gives it no identity; validation binds the match."""
@@ -5171,7 +5171,7 @@ class TestDeviceConflictActionBranches:
 
         assert response.headers.get("HX-Trigger") == "closeModal"
         target.refresh_from_db()
-        assert stored_mapping_for_test(target) == {self.server_key: 42}
+        assert mapping_summary(target) == {self.server_key: {"own": 42}}
 
     @pytest.mark.parametrize("with_peer", [True, False], ids=["peer", "no-peer"])
     def test_a_serial_match_offers_update_and_link_only_when_the_serial_write_has_no_peer(self, client, with_peer):
@@ -5215,7 +5215,7 @@ class TestDeviceConflictActionBranches:
             )
             assert response.headers.get("HX-Trigger") == "closeModal"
             target.refresh_from_db()
-            assert (target.serial, stored_mapping_for_test(target)) == ("ABC123", {self.server_key: 42})
+            assert (target.serial, mapping_summary(target)) == ("ABC123", {self.server_key: {"own": 42}})
 
     @pytest.mark.parametrize("shape", ["write-peer", "duplicate"])
     def test_a_refused_serial_match_binds_no_vm_by_management_ip(self, client, shape):
@@ -5304,7 +5304,7 @@ class TestDeviceConflictActionBranches:
         assert logged
         assert not [message for message in logged if "assigned to another device" in message]
         target.refresh_from_db()
-        assert stored_mapping_for_test(target) is None
+        assert mapping_summary(target) == {}
 
     def test_a_hostname_link_without_an_incoming_serial_reads_no_serial_rule(self, client):
         from django.urls import reverse
@@ -5350,7 +5350,7 @@ class TestDeviceConflictActionBranches:
 
         assert response.headers.get("HX-Trigger") == "closeModal"
         target.refresh_from_db()
-        assert (target.serial, stored_mapping_for_test(target)) == ("STORED-SN-1", {self.server_key: 42})
+        assert (target.serial, mapping_summary(target)) == ("STORED-SN-1", {self.server_key: {"own": 42}})
         # Each validation reads what the control read, and the action branch adds no read.
         assert (once, reads) == (1, validations * validation_reads)
 
@@ -5390,7 +5390,7 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(response, NOT_OFFERED)
         reloaded = Device.objects.get(pk=target.pk)
-        assert (reloaded.serial, stored_mapping_for_test(reloaded)) == ("STORED-SN-2", None)
+        assert (reloaded.serial, mapping_summary(reloaded)) == ("STORED-SN-2", {})
         # Each validation reads what the control read, and the action branch adds no read.
         assert (once, reads) == (1, validations * validation_reads)
 
@@ -5509,7 +5509,7 @@ class TestDeviceConflictActionBranches:
         target.refresh_from_db()
         assert target.name == hostname
         assert target.serial == "STORED-SERIAL"
-        assert stored_mapping_for_test(target) == {self.server_key: 42}
+        assert mapping_summary(target) == {self.server_key: {"own": 42}}
 
     @pytest.mark.parametrize(
         ("outcome", "action"), [("absent", "update_serial"), ("exact", "link"), ("new", "update_serial")]
@@ -9089,7 +9089,7 @@ class TestPromoteToHostViewPost:
 
         tag = f"promote-retype-{'same' if keeps_match else 'other'}"
         view = self._make_view()
-        existing_device = make_device(tag, serial="X-ABC123", librenms_cf={self.server_key: {"id": 10}})
+        existing_device = seed_mapping(make_device(tag, serial="X-ABC123"), self.server_key, own=10)
         maker = existing_device.device_type.manufacturer
         NormalizationRule.objects.create(
             scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=maker
@@ -9120,12 +9120,12 @@ class TestPromoteToHostViewPost:
         if keeps_match:
             assert "validationRefresh" in response.get("HX-Trigger", "")
             assert reloaded.device_type_id == new_type.pk
-            assert stored_mapping_for_test(reloaded)[self.server_key] == {"id": 17, "oob": {"id": 10, "type": "oob"}}
+            assert mapping_summary(reloaded)[self.server_key] == {"own": 17, "oob": 10, "oob_type": "oob"}
         else:
             assert response["HX-Reswap"] == "none"
             assert SERIAL_MATCH_LOST.encode() in response.content
             assert reloaded.device_type_id == old_type_id
-            assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+            assert mapping_summary(reloaded) == {self.server_key: {"own": 10}}
 
     def test_a_type_override_decides_the_serial_match_with_the_maker_its_locked_row_holds(self):
         from dcim.models import Device, DeviceType, Manufacturer
