@@ -1085,7 +1085,7 @@ class TestImportListRequest:
         assert site_issue in searched["_validation"]["issues"]
         job = _completed_filter_job(user)
         if linked:
-            holder = make_device("results-quoted-location-linked", librenms_cf={SERVER_KEY: {"id": device_id}})
+            holder = seed_mapping(make_device("results-quoted-location-linked"), SERVER_KEY, own=device_id)
 
         results = client.get(_import_url(), {"job_id": job.pk})
 
