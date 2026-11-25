@@ -1192,6 +1192,7 @@ def test_a_serial_with_a_nul_byte_installs_no_module_and_keeps_the_other_rows(se
 
 @transactional_db_with_all_apps()
 def test_a_page_observes_its_complete_chassis_and_external_module_owners_before_claims():
+    from django.db import connection, transaction
     from django.test.utils import CaptureQueriesContext
 
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
@@ -1217,6 +1218,7 @@ def test_a_page_observes_its_complete_chassis_and_external_module_owners_before_
 @pytest.mark.parametrize("moved", ["page", "member"])
 def test_membership_validation_refuses_a_preobserved_member_that_left_without_expanding_locks(moved):
     from dcim.models import Device
+    from django.db import connection, transaction
     from django.test.utils import CaptureQueriesContext
 
     from netbox_librenms_plugin.module_grants import GrantRefused
