@@ -458,10 +458,7 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    snapshot = _get_cached_module_snapshot(sync_device, server_key, view.get_cache_key)
-    if snapshot is None:
-        raise GrantRefused(GrantRefusal.CACHE_MISSING)
-    inventory = cached_module_inventory(snapshot)
+    # A refresh that met a broken rule keeps no snapshot, so the rule is checked first and named.
     try:
         policy = load_inventory_policy(page_device.pk)
         serial_context = module_snapshot_serial_context(policy, sync_device)
@@ -470,6 +467,10 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     except RuleConfigurationError as exc:
         logger.error("Module action %s on %s refused: %s", action, page_device, exc)
         raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
+    snapshot = _get_cached_module_snapshot(sync_device, server_key, view.get_cache_key)
+    if snapshot is None:
+        raise GrantRefused(GrantRefusal.CACHE_MISSING)
+    inventory = cached_module_inventory(snapshot)
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy)
     # The grant signs the rows and the policy; the merge of those rows must have used the policy's context.

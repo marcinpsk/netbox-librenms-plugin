@@ -1492,18 +1492,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Get context from cache (used on initial page load and by the module actions' in-place re-render)."""
         scoped_server, sync_device, payload, empty = self._read_render_inventory(request, obj, server_key)
         if empty is not None:
-            # A refresh that met a broken rule keeps no snapshot, so the empty tab still names the rule.
-            from dcim.models import Device
-
-            from netbox_librenms_plugin.models import RuleConfigurationError
-
-            try:
-                load_inventory_policy(obj.pk)
-            except RuleConfigurationError as exc:
-                return {**empty, "inventory_rule_error": exc.shown_to(request.user)}
-            except Device.DoesNotExist:
-                return empty
-            return empty
+            return self._empty_context(request, obj, empty)
         # Pass the resolved server explicitly (like post() does) so _active_server_key keys on it
         # rather than falling back to self.librenms_api.server_key.
         return self._build_context(
@@ -1514,6 +1503,21 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sync_device=sync_device,
             snapshot_serial_context=payload.get("serial_context", ""),
         )
+
+    @staticmethod
+    def _empty_context(request, obj, empty):
+        """Return the context of a tab without a snapshot; a refresh that met a broken rule keeps none, so name it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.models import RuleConfigurationError
+
+        try:
+            load_inventory_policy(obj.pk)
+        except RuleConfigurationError as exc:
+            return {**empty, "inventory_rule_error": exc.shown_to(request.user)}
+        except Device.DoesNotExist:
+            return empty
+        return empty
 
     def get_verify_context_data(self, request, page_device, member, server_key=None):
         """
@@ -1527,7 +1531,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         scoped_server, sync_device, payload, empty = self._read_render_inventory(request, page_device, server_key)
         if empty is not None:
-            return empty
+            return self._empty_context(request, page_device, empty)
         try:
             policy = load_inventory_policy(page_device.pk)
         except Device.DoesNotExist:

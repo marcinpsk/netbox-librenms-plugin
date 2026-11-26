@@ -5943,3 +5943,31 @@ def test_a_mapping_to_one_bay_that_refuses_the_module_places_the_row_nowhere_els
     (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
     assert 'data-status="No Bay"' in row
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+def test_an_open_form_after_a_refresh_refused_by_a_rule_names_the_rule(client, settings):
+    """The refused refresh kept no snapshot, but the open form tells the user to fix the rule, not to refresh."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, "rule-after-refresh")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
+    )
+    # A refresh that meets the rule drops the snapshot.
+    cache.delete(key)
+    client.force_login(make_superuser("rule-after-refresh-user"))
+
+    response = client.post(action, fields)
+
+    assert not Module.objects.filter(device=device).exists()
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert texts == [GrantRefusal.RULE_ERROR.message]
