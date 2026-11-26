@@ -4887,3 +4887,122 @@ def test_a_module_write_for_an_inventory_that_is_not_a_stack_is_refused(client, 
 
     assert not Module.objects.filter(device__in=[page, member]).exists()
     assert GrantRefusal.SNAPSHOT.message in [str(message.message) for message in get_messages(response.wsgi_request)]
+
+
+def _install_tab(settings, tag, *, held_optic=False):
+    """Return ``(device, rows)``: an empty "Slot 1" for a card whose "Cage 1" holds an optic, and an empty "Slot 3"."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2", "Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    if held_optic:
+        # Another module on the device stores the optic's serial.
+        install_module(device, "Slot 2", f"{tag}-OTHER", serial=f"{tag.upper()}-OPTIC-SN", manufacturer=manufacturer)
+
+    def row(index, parent, name, model, serial):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalModelName": model,
+            "entPhysicalSerialNum": serial,
+        }
+
+    rows = [
+        row(1, 0, "Slot 1", f"{tag}-CARD", f"{tag.upper()}-CARD-SN"),
+        row(2, 1, "Cage 1", f"{tag}-OPTIC", f"{tag.upper()}-OPTIC-SN"),
+        row(3, 0, "Slot 3", f"{tag}-CARD", f"{tag.upper()}-THIRD-SN"),
+    ]
+    return device, rows
+
+
+def _install_user(name, *, missing=None, type_scope=None):
+    """Create a user with the install permissions but *missing*, an ``(action, model)`` pair; *type_scope* limits types."""
+    from dcim.models import ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    user = make_user_with_perms(name, [])
+    for action, model in install_permissions():
+        if (action, model) != missing:
+            constraints = type_scope if model is ModuleType else None
+            user = grant(user, action, model, constraints=constraints)
+    return user
+
+
+def _rendered_tab(device, rows, user):
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        return render_module_tab(device, user=user)
+    finally:
+        cache.delete(key)
+
+
+def _checkbox(html, index):
+    (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{index}"[^>]*>', html)
+    return checkbox
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("missing", [None, ("change", "Interface"), ("view", "ModuleBay")], ids=str)
+def test_the_table_offers_an_install_only_with_every_permission_of_its_writers(settings, missing):
+    """The install writers also change interfaces, so the table offers no Install, Branch or selection without that."""
+    from dcim.models import Interface, ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    models = {"Interface": Interface, "ModuleBay": ModuleBay}
+    device, rows = _install_tab(settings, f"install-perm-{missing[0] if missing else 'all'}")
+    user = _install_user(
+        f"install-perm-user-{missing[1] if missing else 'all'}",
+        missing=(missing[0], models[missing[1]]) if missing else None,
+    )
+
+    html = _rendered_tab(device, rows, user)
+
+    actions = {form["action"].rstrip("/").rsplit("/", 1)[-1] for form in module_tab_forms(html).forms}
+    offered = missing is None
+    assert ("install-module" in actions, "install-branch" in actions) == (offered, offered)
+    assert ('name="select"' in html) is offered
+
+
+@pytest.mark.django_db
+def test_the_table_offers_no_install_of_a_type_outside_the_users_view(settings):
+    """The install writers install only a type that the user may view, so the table offers none of the others."""
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    device, rows = _install_tab(settings, "install-type-scope")
+    # The user may view the optic type only, so the card of Slot 1 and Slot 3 is outside the scope.
+    user = _install_user("install-type-scope-user", type_scope={"model": "install-type-scope-OPTIC"})
+
+    html = _rendered_tab(device, rows, user)
+
+    installs = [form for form in module_tab_forms(html).forms if "install-module" in form["action"]]
+    assert installs == []
+    assert " disabled" in _checkbox(html, 1)
+    assert " disabled" in _checkbox(html, 3)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("held", [False, True], ids=["free", "held"])
+def test_a_branch_row_whose_serial_the_device_holds_is_not_selectable(settings, held):
+    """The optic's bay comes with the card, and another module on the device stores the optic's serial."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
+
+    device, rows = _install_tab(settings, f"install-branch-{held}", held_optic=held)
+
+    html = _rendered_tab(device, rows, make_superuser())
+
+    assert (" disabled" in _checkbox(html, 2)) is held
+    _action, fields = rendered_module_form(html, "install-branch", 1)
+    assert fields["parent_index"] == "1"

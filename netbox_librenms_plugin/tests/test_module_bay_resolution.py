@@ -911,8 +911,11 @@ class TestInstallSingleResolutionPaths:
         assert result["reason"] == "a matching interface is not available for module adoption"
         assert not Module.objects.filter(device=device).exists()
 
-    def test_an_invalid_serial_fails_without_installing(self):
+    def test_a_serial_that_does_not_fit_is_refused_without_installing(self):
+        """The table offers no install of such a row, and the writer refuses it with the same decision."""
         from dcim.models import Module
+
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
 
         device = make_device_with_module_bays("install-bad-serial", ["Slot 1"])
         module_type = make_module_type("INSTALL-BAD-SERIAL-CARD")
@@ -920,6 +923,5 @@ class TestInstallSingleResolutionPaths:
 
         result = self._install(device, item, module_types=[module_type], exact_mappings=[], regex_mappings=[])
 
-        assert result["status"] == "failed"
-        assert "serial" in result["reason"].lower()
+        assert (result["status"], result["reason"]) == ("skipped", stored_form_refusal("x" * 500, Module))
         assert not Module.objects.filter(device=device).exists()

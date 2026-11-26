@@ -215,16 +215,52 @@ def _is_holder(item) -> bool:
     )
 
 
-def _withdraw_held_install(row) -> None:
-    """Withdraw the Install of a row whose serial another Module on its device holds."""
-    # A batch install refuses the row too, so the grant marking reads the withheld install.
-    row["install_withheld"] = bool(row.get("can_install"))
-    row["can_install"] = False
-
-
 UNLINKED_OPTIC_REFUSAL = (
     "This serial has no hardware identity, so the plugin cannot tell if another row already shows this optic."
 )
+# The refusals of an install; the table offers no Install, Install Branch or selection that one refuses.
+INSTALL_NO_TYPE = "no matching type"
+INSTALL_NO_BAY = "no matching bay"
+INSTALL_HELD = "Serial '{serial}' is already installed on this device. Nothing was installed."
+
+
+def install_permissions():
+    """Return the object permissions of Install, Install Branch and Install Selected; the table offers them by them."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    return [
+        ("view", Device),
+        ("view", ModuleBay),
+        ("view", ModuleType),
+        ("add", Module),
+        ("add", Interface),
+        ("change", Interface),
+        ("delete", Interface),
+    ]
+
+
+def install_refusal(*, never_installable, unlinked_optic, type_usable, bay_found, fit_refusal, held, serial) -> str:
+    """
+    Return why an install of one inventory row writes nothing, else "".
+
+    The table and ``InstallModuleView`` and ``InstallBranchView._install_single`` call it; Install Branch and Install
+    Selected install each row through ``_install_single``. *never_installable* is why the row can never install, or
+    "". *type_usable* and *bay_found* say that the row resolves to a module type that the user may use and to a
+    bay. *held* says that another Module on the device can be the same part as the incoming *serial*.
+    """
+    if never_installable:
+        return never_installable
+    if unlinked_optic:
+        return UNLINKED_OPTIC_REFUSAL
+    if not type_usable:
+        return INSTALL_NO_TYPE
+    if not bay_found:
+        return INSTALL_NO_BAY
+    if fit_refusal:
+        return fit_refusal
+    if held:
+        return INSTALL_HELD.format(serial=serial)
+    return ""
 
 
 def _unlinked_optic_refusal(item, serial, context) -> str:
@@ -236,9 +272,23 @@ def _unlinked_optic_refusal(item, serial, context) -> str:
 
 
 def _install_refused(row) -> bool:
-    """Return whether an install of the row refuses: its serial does not fit or names no part, or a Module holds it."""
-    fit_refused = bool(row.get("serial_fit_refusal")) and not row.get("installed_module_id")
-    return fit_refused or bool(row.get("install_withheld")) or bool(row.get("unlinked_optic"))
+    """
+    Return whether a selected or branch install refuses the row by ``install_refusal``.
+
+    Such an install can create the row's bay with its parent first, and it resolves the type again, so only a
+    resolved type that the user may not use refuses. Before the holders are read, the row reads as not held.
+    """
+    facts = row.get("_install")
+    if facts is None:
+        return False
+    return bool(
+        install_refusal(
+            **facts,
+            type_usable=row.get("_install_type_usable", True),
+            bay_found=True,
+            held=row.get("install_held", False),
+        )
+    )
 
 
 def _has_skipped_ancestor(item, index_map, action_of) -> bool:
@@ -1606,6 +1656,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Bulk-detect serial conflicts for rows that can be replaced/installed
         self._detect_serial_conflicts(table_data, index_map, serial_rules=policy.serial_identity_rules)
+        self._decide_installs(table_data)
         self._mark_grant_rows(table_data, grants_enabled=not index_ambiguous)
         if pin_to is None:
             self._mark_verify_rows(table_data)
@@ -1656,6 +1707,27 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             for device, rules in policies.values()
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
+
+    def _decide_installs(self, table_data):
+        """Offer the Install of each row that ``install_refusal`` allows, with the type scope and the holders read."""
+        from dcim.models import ModuleType
+
+        type_ids = {row["module_type_id"] for row in table_data if row.get("_install") and row.get("module_type_id")}
+        # The writers install only a type that the user may view.
+        usable = set(self.restricted_queryset(ModuleType).filter(pk__in=type_ids).values_list("pk", flat=True))
+        for row in table_data:
+            facts = row.get("_install")
+            if facts is None:
+                continue
+            # A missing type can come before the install, so only a resolved type outside the scope refuses.
+            row["_install_type_usable"] = row.get("module_type_id") is None or row["module_type_id"] in usable
+            if row.get("can_install") and install_refusal(
+                **facts,
+                type_usable=row["_install_type_usable"],
+                bay_found=True,
+                held=row.get("install_held", False),
+            ):
+                row["can_install"] = False
 
     @staticmethod
     def _mark_grant_rows(table_data, *, grants_enabled):
@@ -4063,13 +4135,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         unlinked_optic_refusal = _unlinked_optic_refusal(item, serial, serial_context)
         # A type or a free bay can come after the render, so such a row is never selectable.
         row["unlinked_optic"] = bool(unlinked_optic_refusal)
-        if matched_type and not row.get("installed_module_id"):
-            from dcim.models import Module
+        from dcim.models import Module
 
-            # An install creates the module with the LibreNMS serial, and the writer refuses one that does not fit.
-            row["serial_fit_refusal"] = stored_form_refusal(serial, Module) or unlinked_optic_refusal
-            if row["serial_fit_refusal"]:
-                row["can_install"] = False
+        # An install creates the module with the LibreNMS serial, and the writer refuses one that does not fit.
+        creates = matched_type and not row.get("installed_module_id")
+        # The type scope and the holder on the device are read for every row at once, after the rows are built.
+        row["_install"] = {
+            "never_installable": "",
+            "unlinked_optic": bool(unlinked_optic_refusal),
+            "fit_refusal": stored_form_refusal(serial, Module) if creates else "",
+            "serial": display(serial),
+        }
+        row["can_install"] = row["can_install"] and not install_refusal(
+            **row["_install"], type_usable=True, bay_found=True, held=False
+        )
+        if creates:
+            row["serial_fit_refusal"] = row["_install"]["fit_refusal"] or unlinked_optic_refusal
         elif unlinked_optic_refusal:
             # A Replace or an interface adoption writes to the occupant, so it refuses as the install does.
             row["serial_fit_refusal"] = unlinked_optic_refusal
@@ -4978,7 +5059,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         writes = [
             row
             for row in rows
-            if row.get("selected_device_id") is not None and (row.get("can_install") or row.get("can_update_serial"))
+            if row.get("selected_device_id") is not None
+            and ((row.get("_install") and not row.get("installed_module_id")) or row.get("can_update_serial"))
         ]
         queries = [
             HolderQuery(
@@ -4990,7 +5072,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             for row in writes
         ]
         for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
-            if held is not None:
-                _withdraw_held_install(row)
+            if row.get("_install") and not row.get("installed_module_id"):
+                row["install_held"] = held is not None
+                # The bays below an empty bay come with its module, so a branch below a held install has none.
+                row["install_withheld"] = held is not None and bool(row.get("can_install"))
             if row.get("_serial_update"):
                 row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=held is not None)

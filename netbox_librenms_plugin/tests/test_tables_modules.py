@@ -19,11 +19,9 @@ def _table(device=None, **overrides):
 
     permissions = {
         "has_write_permission": True,
-        "can_add_module": True,
-        "can_change_module": True,
+        "can_install_module": True,
         "can_change_interface": True,
         "can_review_interface_types": True,
-        "can_delete_module": True,
         "can_replace_module": True,
         "can_move_module": True,
         "can_update_module_serial": True,
@@ -514,7 +512,7 @@ class TestActionRendering:
         }
 
         add_only = str(_table(device, can_update_module_serial=False).render_actions(None, record))
-        change_only = str(_table(device, can_add_module=False).render_actions(None, record))
+        change_only = str(_table(device, can_install_module=False).render_actions(None, record))
 
         assert _actions(add_only) == ["install"]
         assert _actions(change_only) == ["update-serial"]
@@ -680,7 +678,7 @@ class TestTableLifecycle:
     def test_real_constructor_sets_table_state_and_selection_visibility(self):
         device = make_device("table-lifecycle")
         table = _table(device)
-        read_only = _table(device, has_write_permission=False, can_add_module=False)
+        read_only = _table(device, has_write_permission=False, can_install_module=False)
 
         assert table.device == device
         assert table.tab == "modules"
