@@ -147,11 +147,9 @@ class LibreNMSModuleTable(tables.Table):
         device=None,
         server_key="",
         has_write_permission=False,
-        can_add_module=False,
-        can_change_module=False,
+        can_install_module=False,
         can_change_interface=False,
         can_review_interface_types=False,
-        can_delete_module=False,
         can_replace_module=False,
         can_move_module=False,
         can_update_module_serial=False,
@@ -174,11 +172,9 @@ class LibreNMSModuleTable(tables.Table):
         self.policy_fingerprint = ""
         self.render_mode = RENDER_ATTRIBUTED
         self.has_write_permission = has_write_permission
-        self.can_add_module = can_add_module
-        self.can_change_module = can_change_module
+        self.can_install_module = can_install_module
         self.can_change_interface = can_change_interface
         self.can_review_interface_types = can_review_interface_types
-        self.can_delete_module = can_delete_module
         # Each action flag holds every object permission that the action's writer requires.
         self.can_replace_module = can_replace_module
         self.can_move_module = can_move_module
@@ -227,7 +223,7 @@ class LibreNMSModuleTable(tables.Table):
                     # RuntimeError: pytest "Database access not allowed" in unit-test contexts
                     # whose self.device is a MagicMock with a real-looking virtual_chassis_id.
                     self._installed_modules_by_id = {}
-        if not (has_write_permission and can_add_module) and hasattr(self, "columns"):
+        if not (has_write_permission and can_install_module) and hasattr(self, "columns"):
             self.columns["selection"].column.visible = False
         self.tab = "modules"
         self.htmx_url = None
@@ -236,7 +232,7 @@ class LibreNMSModuleTable(tables.Table):
     @property
     def selection_allowed(self) -> bool:
         """Return whether the viewer may select rows for a selected install."""
-        return bool(self.has_write_permission and self.can_add_module)
+        return bool(self.has_write_permission and self.can_install_module)
 
     @property
     def grants_enabled(self) -> bool:
@@ -786,7 +782,7 @@ class LibreNMSModuleTable(tables.Table):
         # Single install button (requires add permission). The view resolves the row by index, so a
         # row without one can only submit a form the view refuses; the carrier action below has no
         # inventory row of its own and stays indexless.
-        if offered("install") and self.can_add_module and record.get("can_install") and self.grant_index(record):
+        if offered("install") and self.can_install_module and record.get("can_install") and self.grant_index(record):
             url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": self.device.pk})
             inventory_binding = self.grant(
                 ACTION_INSTALL_MODULE,
@@ -835,7 +831,7 @@ class LibreNMSModuleTable(tables.Table):
         # Install branch button for parents with installable children (requires add)
         if (
             offered("install-branch")
-            and self.can_add_module
+            and self.can_install_module
             and record.get("has_installable_children")
             and record.get("branch_rows")
             and self.grant_index(record)
@@ -1100,7 +1096,7 @@ class LibreNMSModuleTable(tables.Table):
         # CarrierAutoInstallRule rows match. One button per (rule, empty bay)
         # candidate. Suggest-only — the user clicks to install.
         # The carrier form posts no inventory row, so the rule is the only gate of a flagged row.
-        if self.can_add_module and record.get("carrier_install_options") and offered("install-carrier"):
+        if self.can_install_module and record.get("carrier_install_options") and offered("install-carrier"):
             install_url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": self.device.pk})
             for opt in record["carrier_install_options"]:
                 buttons.append(

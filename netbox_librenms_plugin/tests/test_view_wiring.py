@@ -1948,6 +1948,7 @@ class TestInstallRefusesADuplicateSerial:
             render_module_tab,
             rendered_module_form,
         )
+        from netbox_librenms_plugin.views.base.modules_view import INSTALL_HELD
         from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
 
         device = make_device("bulkdup", librenms_cf={"default": 77})
@@ -1981,7 +1982,7 @@ class TestInstallRefusesADuplicateSerial:
             cache.delete(key)
 
         assert Module.objects.filter(device=device).count() == 1, "the bulk path created a duplicate serial"
-        assert any("serial already installed on this device" in text for text in message_texts(request))
+        assert any(INSTALL_HELD.format(serial="BULK-DUP") in text for text in message_texts(request))
 
     def test_a_blank_inventory_serial_still_installs(self):
         """Blank and placeholder serials carry no identity, so they must not collide with each other."""

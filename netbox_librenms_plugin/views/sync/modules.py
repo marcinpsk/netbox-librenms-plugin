@@ -124,6 +124,8 @@ from netbox_librenms_plugin.views.base.modules_view import (
     subtree_owns_bay,
     tree_holds,
     holds_permissions,
+    install_permissions,
+    install_refusal,
     keyed_token,
     move_offer_token,
     move_permissions,
@@ -488,6 +490,9 @@ REPLACE_SERIAL_UNAVAILABLE = "Serial '{serial}' cannot be matched: " + UNAVAILAB
 # "It changed, refresh": the Replace refusals that only the writer meets, under its locks.
 MODULE_GONE = "Module no longer exists."
 MODULE_BAY_GONE = "Module bay no longer exists."
+MODULE_BAY_OCCUPIED = "Module bay '{bay}' already has a module installed."
+# A branch or selected install binds the module that the bay already holds.
+BAY_ALREADY_OCCUPIED = "bay already occupied"
 REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
@@ -1003,7 +1008,7 @@ def _should_attempt_bind_for_result(result):
     if result.get("status") == "installed":
         return bool(result.get("module_pk"))
     if result.get("status") == "skipped" and result.get("module_pk"):
-        return result.get("reason") == "bay already occupied"
+        return result.get("reason") == BAY_ALREADY_OCCUPIED
     return False
 
 
@@ -1074,20 +1079,26 @@ class _ModuleActionRefused(Exception):
 class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a NetBox Module into a ModuleBay from LibreNMS inventory data."""
 
+    @staticmethod
+    def _refusal(item, context, *, held):
+        """Return the ``install_refusal`` of the granted row *item* into the posted bay and type, under *context*."""
+        from dcim.models import Module
+
+        incoming = item.get("entPhysicalSerialNum")
+        return install_refusal(
+            never_installable=_never_installable_reason(item) or "",
+            unlinked_optic=bool(_unlinked_optic_refusal(item, incoming, context)),
+            type_usable=True,
+            bay_found=True,
+            fit_refusal=stored_form_refusal(incoming, Module),
+            held=held,
+            serial=display(incoming),
+        )
+
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -1137,8 +1148,11 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     )
                     bind_item = granted.row(granted.grant.ent_index)
                     incoming = bind_item.get("entPhysicalSerialNum")
-                    serial = stored_form(incoming, Module)
                     serial_rules = granted.policy.serial_identity_rules
+                    # The posted bay and type are in the user's view scope; the holder is read under the locks.
+                    if refusal := self._refusal(bind_item, serial_rules.for_module_target(target_device), held=False):
+                        raise _ModuleActionRefused(refusal)
+                    serial = stored_form(incoming, Module)
                 scope = lock_module_write(
                     observe_module_write(device_ids=[target_device.pk]), incoming=[incoming], rules=serial_rules
                 )
@@ -1156,17 +1170,19 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .first()
                 )
                 if not locked_bay:
-                    raise _ModuleActionRefused("Module bay no longer exists.")
+                    raise _ModuleActionRefused(MODULE_BAY_GONE)
                 if hasattr(locked_bay, "installed_module") and locked_bay.installed_module:
-                    raise _ModuleActionRefused(
-                        f"Module bay '{locked_bay.name}' already has a module installed.", messages.WARNING
+                    raise _ModuleActionRefused(MODULE_BAY_OCCUPIED.format(bay=locked_bay.name), messages.WARNING)
+                # The bay is deliberately not named: the conflicting module may be outside
+                # this operator's scope, and its existence is what blocks the install.
+                if indexed and (
+                    refusal := self._refusal(
+                        bind_item,
+                        locked_type_context(target_device, rules=serial_rules),
+                        held=_module_already_on_device(target_device, incoming, serial_rules),
                     )
-                if serial_rules is not None and _module_already_on_device(target_device, incoming, serial_rules):
-                    # The bay is deliberately not named: the conflicting module may be outside
-                    # this operator's scope, and its existence is what blocks the install.
-                    raise _ModuleActionRefused(
-                        f"Serial '{serial}' is already installed on this device. Nothing was installed."
-                    )
+                ):
+                    raise _ModuleActionRefused(refusal)
                 module = Module(
                     device=target_device,
                     module_bay=locked_bay,
@@ -1263,19 +1279,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
     """Install a module and all its installable descendants from LibreNMS inventory."""
 
     def post(self, request, pk):
-        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+        from dcim.models import Device, Module
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -1557,44 +1563,56 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         incoming = item.get("entPhysicalSerialNum")
         name = item.get("entPhysicalName", "") or model_name
 
-        # Reject at this shared chokepoint so both the branch and selected install paths are covered.
-        if refusal := _never_installable_reason(item):
-            return {"status": "skipped", "name": name, "reason": refusal}
-        # A NetBox change after the render can give the row a type or a free bay, so the writer refuses it too.
-        if _unlinked_optic_refusal(item, incoming, locked_type_context(device, rules=serial_rules)):
-            return {"status": "skipped", "name": name, "reason": UNLINKED_OPTIC_REFUSAL}
+        # The shared chokepoint of the branch and selected installs; a NetBox change after the render can give the row
+        # a type or a free bay, so the writer decides again what the table decided.
+        never_installable = _never_installable_reason(item) or ""
+        unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, locked_type_context(device, rules=serial_rules)))
+        matched_type = matched_bay = None
+        if not never_installable and not unlinked_optic:
+            matched_type = _resolve_install_module_type(device, item, module_types, allowed_module_type_ids)
+        if matched_type is not None:
+            write_scope.require_module_types([matched_type.pk])
 
-        matched_type = _resolve_install_module_type(device, item, module_types, allowed_module_type_ids)
-        if matched_type is None:
-            return {"status": "skipped", "name": name, "reason": "no matching type"}
-        write_scope.require_module_types([matched_type.pk])
+            # Re-fetch module bays (parent install creates new child bays)
+            bays = prefetch_module_bay_types(
+                module_bays.filter(device=device).select_related("installed_module__module_type")
+            )
 
-        # Re-fetch module bays (parent install creates new child bays)
-        bays = prefetch_module_bay_types(
-            module_bays.filter(device=device).select_related("installed_module__module_type")
-        )
+            # Use preloaded mappings if provided, otherwise load from DB
+            if exact_mappings is None or regex_mappings is None:
+                from netbox_librenms_plugin.utils import load_bay_mappings
 
-        # Use preloaded mappings if provided, otherwise load from DB
-        if exact_mappings is None or regex_mappings is None:
-            from netbox_librenms_plugin.utils import load_bay_mappings
+                exact_mappings, regex_mappings = load_bay_mappings()
 
-            exact_mappings, regex_mappings = load_bay_mappings()
+            matched_bay = InstallBranchView._resolve_bay_for_item(
+                device,
+                item,
+                bays,
+                exact_mappings,
+                regex_mappings,
+                manufacturer_id,
+                norm_rules_bay,
+                naming_map=naming_map,
+                ancestry_map=ancestry_map,
+                holder_of=holder_of,
+                accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
+            )
 
-        matched_bay = InstallBranchView._resolve_bay_for_item(
-            device,
-            item,
-            bays,
-            exact_mappings,
-            regex_mappings,
-            manufacturer_id,
-            norm_rules_bay,
-            naming_map=naming_map,
-            ancestry_map=ancestry_map,
-            holder_of=holder_of,
-            accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
-        )
-        if not matched_bay:
-            return {"status": "skipped", "name": name, "reason": "no matching bay"}
+        def refusal(*, creates):
+            # Only a creation stores the serial and meets a holder; an occupied bay binds its module instead.
+            return install_refusal(
+                never_installable=never_installable,
+                unlinked_optic=unlinked_optic,
+                type_usable=matched_type is not None,
+                bay_found=matched_bay is not None,
+                fit_refusal=stored_form_refusal(incoming, Module) if creates else "",
+                held=creates and _module_already_on_device(device, incoming, serial_rules),
+                serial=display(incoming),
+            )
+
+        # The bay is read under its lock below.
+        if reason := refusal(creates=False):
+            return {"status": "skipped", "name": name, "reason": reason}
 
         # Install (lock bay to prevent concurrent installs)
         try:
@@ -1609,15 +1627,11 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     return {
                         "status": "skipped",
                         "name": name,
-                        "reason": "bay already occupied",
+                        "reason": BAY_ALREADY_OCCUPIED,
                         "module_pk": locked_bay.installed_module.pk,
                     }
-                if _module_already_on_device(device, incoming, serial_rules):
-                    return {
-                        "status": "skipped",
-                        "name": name,
-                        "reason": "serial already installed on this device",
-                    }
+                if reason := refusal(creates=True):
+                    return {"status": "skipped", "name": name, "reason": reason}
 
                 module = Module(
                     device=device,
@@ -2023,17 +2037,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
     def post(self, request, pk):
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("view", ModuleType),
-                ("add", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": install_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 

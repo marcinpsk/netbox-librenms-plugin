@@ -2574,7 +2574,7 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
 
     With the row's serial, the member's module is also a serial conflict of the row, which must not name it either.
     """
-    from dcim.models import Device, Module, ModuleBay, ModuleType
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
@@ -2591,6 +2591,9 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
         user = grant(user, action, model)
     for action in ("change", "delete"):
         user = grant(user, action, Module)
+    # The install writers also change the module's interfaces, so the table offers an install only with these.
+    for action in ("add", "change", "delete"):
+        user = grant(user, action, Interface)
     client.force_login(user)
 
     content = render(client, page)
@@ -2851,11 +2854,9 @@ def _rendered_actions(page, records, **flags):
             name: True
             for name in (
                 "has_write_permission",
-                "can_add_module",
-                "can_change_module",
+                "can_install_module",
                 "can_change_interface",
                 "can_review_interface_types",
-                "can_delete_module",
                 "can_replace_module",
                 "can_move_module",
                 "can_update_module_serial",

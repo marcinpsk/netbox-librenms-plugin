@@ -4288,21 +4288,23 @@ class TestDetectSerialConflicts:
         page = make_device_with_module_bays("serial-conflict-scope-page", ["Slot 1", "Slot 2"])
         install_module(page, "Slot 1", "SERIAL-CONFLICT-scope-page", serial="SCOPE-SN1")
         context = view._row_serial_context()
-        row = {"can_install": True, "serial": "SCOPE-SN1", "selected_device_id": page.pk, "_serial_context": context}
-        unassigned = {
-            "can_install": True,
-            "serial": "SCOPE-SN2",
-            "selected_device_id": page.pk,
-            "_serial_context": context,
-        }
+        row, unassigned = (
+            {
+                "can_install": True,
+                "serial": serial,
+                "selected_device_id": page.pk,
+                "_serial_context": context,
+                "_install": {"never_installable": "", "unlinked_optic": False, "fit_refusal": "", "serial": serial},
+            }
+            for serial in ("SCOPE-SN1", "SCOPE-SN2")
+        )
 
         # Each row gets its own call: a second open serial would keep the global read going past three holders.
         view._detect_serial_conflicts([row])
         view._detect_serial_conflicts([unassigned])
 
         assert row.get("serial_conflict_ambiguous") is True
-        assert row["can_install"] is False
-        assert unassigned["can_install"] is True
+        assert (row["install_held"], unassigned["install_held"]) == (True, False)
 
     def test_can_install_no_serial_not_flagged(self, django_assert_num_queries):
         """A can_install row with no serial is not checked for conflicts."""
@@ -7808,9 +7810,7 @@ class TestRenderActionsPortIdentityFields:
         table.policy_fingerprint = "render-actions-policy-fingerprint"
         table.render_mode = "attributed"
         table.has_write_permission = True
-        table.can_add_module = True
-        table.can_change_module = False
-        table.can_delete_module = False
+        table.can_install_module = True
         table.can_replace_module = False
         table.can_move_module = False
         table.can_update_module_serial = False
@@ -7848,9 +7848,7 @@ class TestRenderActionsPortIdentityFields:
         table.csrf_token = "csrf123"
         table.server_key = "default"
         table.has_write_permission = True
-        table.can_add_module = True
-        table.can_change_module = False
-        table.can_delete_module = False
+        table.can_install_module = True
         table.can_replace_module = False
         table.can_move_module = False
         table.can_update_module_serial = False
