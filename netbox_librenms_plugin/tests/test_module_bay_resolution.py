@@ -85,11 +85,11 @@ def _placed_in(device, name):
     return Placement(ModuleBay.objects.get(device=device, name=name).pk)
 
 
-def _provided_by(index):
-    """Return the placement of a row whose bay comes with the module of the row *index*."""
+def _provided_by(index, parent=None):
+    """Return the placement of a row whose bay comes with the module of the row *index*, through its *parent* row."""
     from netbox_librenms_plugin.module_grants import Placement
 
-    return Placement(provider_index=index)
+    return Placement(provider_index=index, parent_index=parent or index)
 
 
 def _mapping(**kwargs):
@@ -98,54 +98,8 @@ def _mapping(**kwargs):
     return ModuleBayMapping.objects.create(**kwargs)
 
 
-class TestSubtreeBays:
-    """A row whose bay comes with a provider's module takes only a bay of that module or of a module below it."""
-
-    def test_the_subtree_offers_no_device_bay_and_no_bay_of_a_module_outside_it(self):
-        """The two cards carry distinct child bay names, so only the subtree rule keeps the sibling's bay out."""
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
-
-        device = make_device_with_module_bays("subtree-sibling", ["Slot 1", "Slot 2"])
-        first = install_module(device, "Slot 1", "SUBTREE-SIB-A", child_bays=("Transceiver A",))
-        install_module(device, "Slot 2", "SUBTREE-SIB-B", child_bays=("Transceiver B",))
-
-        subtree = InstallBranchView._subtree_bays(device, _bays(device), first.pk)
-
-        assert set(subtree) == {"Transceiver A"}
-
-    def test_a_name_that_two_bays_of_the_subtree_carry_is_dropped_rather_than_guessed(self):
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
-
-        device = make_device_with_module_bays("subtree-ambiguous", ["Slot 1"])
-        card = install_module(device, "Slot 1", "SUBTREE-AMBIGUOUS-CARD", child_bays=("A", "B"))
-        install_module(device, "A", "SUBTREE-AMBIGUOUS-MDA", child_bays=("Port 1",), parent_module=card)
-        install_module(device, "B", "SUBTREE-AMBIGUOUS-MDA", child_bays=("Port 1",), parent_module=card)
-
-        subtree = InstallBranchView._subtree_bays(device, _bays(device), card.pk)
-
-        assert set(subtree) == {"A", "B"}
-
-    def test_the_subtree_reuses_the_preloaded_module_ancestry(self):
-        from dcim.models import Module
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
-
-        device = make_device_with_module_bays("subtree-cached-ancestry", ["Slot 1"])
-        parent = install_module(device, "Slot 1", "SUBTREE-CACHED-PARENT", child_bays=("Child Bay",))
-        holder_of = dict(Module.objects.filter(device=device).values_list("pk", "module_bay__module_id"))
-        bays = _bays(device)
-
-        with CaptureQueriesContext(connection) as queries:
-            subtree = InstallBranchView._subtree_bays(device, bays, parent.pk, holder_of=holder_of)
-
-        assert "Child Bay" in subtree
-        assert not any('FROM "dcim_module"' in query["sql"] for query in queries)
-
-
-class TestBayEligibilityPredicates:
-    """The subtree rule, asked one bay at a time."""
+class TestModuleIsWithin:
+    """A parent row's module must sit in the provider's module, so the two renders cannot place it elsewhere."""
 
     @staticmethod
     def _holder_of(device):
@@ -154,50 +108,27 @@ class TestBayEligibilityPredicates:
 
         return dict(Module.objects.filter(device=device).values_list("pk", "module_bay__module_id"))
 
-    def _nokia_chain(self, tag):
-        """IOM in a device bay, XIOM inside it, MDA inside that, each with one child bay."""
-        device = make_device_with_module_bays(tag, ["Slot 2"])
-        iom = install_module(device, "Slot 2", f"{tag}-IOM", child_bays=("2/x1",))
-        xiom = install_module(device, "2/x1", f"{tag}-XIOM", child_bays=("x1/1",), parent_module=iom)
-        mda = install_module(device, "x1/1", f"{tag}-MDA", child_bays=("1/c2",), parent_module=xiom)
-        return device, iom, xiom, mda
-
-    def _bay_named(self, device, name):
-        from dcim.models import ModuleBay
-
-        return ModuleBay.objects.select_related("installed_module").get(device=device, name=name)
-
-    def test_the_subtree_test_reaches_a_bay_owned_two_levels_down(self):
-        """The walk must not stop at the parent's direct children."""
+    def test_a_module_two_levels_down_is_within(self):
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
-        device, _iom, xiom, _mda = self._nokia_chain("pred-subtree-deep")
-        holder_of = self._holder_of(device)
+        device = make_device_with_module_bays("within-deep", ["Slot 2"])
+        iom = install_module(device, "Slot 2", "WITHIN-DEEP-IOM", child_bays=("2/x1",))
+        xiom = install_module(device, "2/x1", "WITHIN-DEEP-XIOM", child_bays=("x1/1",), parent_module=iom)
+        mda = install_module(device, "x1/1", "WITHIN-DEEP-MDA", parent_module=xiom)
 
-        assert InstallBranchView._bay_is_owned_within_subtree(self._bay_named(device, "1/c2"), xiom.pk, holder_of), (
-            "the MDA's bay is below the XIOM"
-        )
+        assert InstallBranchView._module_is_within(mda.pk, iom.pk, self._holder_of(device))
 
-    def test_the_subtree_test_rejects_a_bay_owned_by_a_sibling(self):
+    def test_a_sibling_and_a_holder_are_not_within(self):
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
-        device = make_device_with_module_bays("pred-subtree-sibling", ["Slot 1", "Slot 2"])
-        first = install_module(device, "Slot 1", "PRED-SIB-A", child_bays=("Transceiver A",))
-        install_module(device, "Slot 2", "PRED-SIB-B", child_bays=("Transceiver B",))
+        device = make_device_with_module_bays("within-sibling", ["Slot 1", "Slot 2"])
+        first = install_module(device, "Slot 1", "WITHIN-SIB-A", child_bays=("Port A",))
+        second = install_module(device, "Slot 2", "WITHIN-SIB-B")
+        child = install_module(device, "Port A", "WITHIN-SIB-CHILD", parent_module=first)
         holder_of = self._holder_of(device)
 
-        assert not InstallBranchView._bay_is_owned_within_subtree(
-            self._bay_named(device, "Transceiver B"), first.pk, holder_of
-        )
-
-    def test_the_subtree_test_rejects_the_bay_that_holds_the_parent(self):
-        """It is above the parent, not below."""
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
-
-        device, _iom, xiom, _mda = self._nokia_chain("pred-subtree-holder")
-        holder_of = self._holder_of(device)
-
-        assert not InstallBranchView._bay_is_owned_within_subtree(self._bay_named(device, "2/x1"), xiom.pk, holder_of)
+        assert not InstallBranchView._module_is_within(second.pk, first.pk, holder_of)
+        assert not InstallBranchView._module_is_within(first.pk, child.pk, holder_of)
 
 
 class TestMatchBay:
@@ -429,57 +360,15 @@ class TestInstallSingleResolutionPaths:
         }
         assert _should_attempt_bind_for_result(result), "the bind path must still run for this row"
 
-    def test_a_bay_under_a_descendant_module_of_the_provider_is_still_reachable(self):
-        """LibreNMS can omit an intermediate module, so the row's bay belongs to a module below the provider's.
-
-        A Nokia connector reports as ``2/x1/1/c2`` and nests under the XIOM when the MDA is missing (see
-        _nest_synthetic_transceivers). The provider's module is then the XIOM, while the target bay ``1/c2``
-        belongs to the MDA below it.
-        """
+    def test_a_bay_below_the_parent_rows_module_is_not_searched(self):
+        """The row goes only into a bay of its parent row's own module, never into one of a module below it."""
         from dcim.models import Module
 
-        device = make_device_with_module_bays("descendant-bay", ["Slot 2"])
-        iom = install_module(device, "Slot 2", "DESCENDANT-IOM", child_bays=("2/x1",))
-        xiom = install_module(device, "2/x1", "DESCENDANT-XIOM", child_bays=("x1/1",), parent_module=iom)
-        install_module(device, "x1/1", "DESCENDANT-MDA", child_bays=("1/c2",), parent_module=xiom)
-        module_type = make_module_type("DESCENDANT-OPTIC")
-        _mapping(librenms_name="2/x1/1/c2", librenms_class="", netbox_bay_name="1/c2")
-        index_map = {
-            10: _item(10, xiom.module_type.model, "XIOM 2/x1"),
-            30: _item(30, module_type.model, "2/x1/1/c2", parent=10),
-        }
-
-        holder_of = dict(Module.objects.filter(device=device).values_list("pk", "module_bay__module_id"))
-        result = self._install(
-            device,
-            index_map[30],
-            index_map,
-            placement=_provided_by(10),
-            installed_for={10: xiom.pk},
-            module_types=[module_type],
-            holder_of=holder_of,
-        )
-
-        assert result["status"] == "installed", result
-        installed = Module.objects.get(device=device, module_type=module_type)
-        assert installed.module_bay.name == "1/c2"
-        assert installed.module_bay.module.module_type.model == "DESCENDANT-MDA"
-        assert holder_of[installed.pk] == installed.module_bay.module_id
-
-    def test_a_descendant_bay_survives_a_bay_the_caller_cannot_change(self):
-        """Ancestry must not be read from the permission-filtered bay queryset.
-
-        The caller passes only the bays the user may change. If the bay that HOLDS an intermediate module is
-        filtered out, deriving the subtree from that same queryset cuts the chain and drops the descendant bay
-        the user CAN change. Ancestry is read from the device's modules instead.
-        """
-        from dcim.models import Module, ModuleBay
-
-        device = make_device_with_module_bays("descendant-hidden-link", ["Slot 2"])
-        iom = install_module(device, "Slot 2", "HIDDEN-IOM", child_bays=("2/x1",))
-        xiom = install_module(device, "2/x1", "HIDDEN-XIOM", child_bays=("x1/1",), parent_module=iom)
-        install_module(device, "x1/1", "HIDDEN-MDA", child_bays=("1/c2",), parent_module=xiom)
-        module_type = make_module_type("HIDDEN-OPTIC")
+        device = make_device_with_module_bays("below-parent-bay", ["Slot 2"])
+        iom = install_module(device, "Slot 2", "BELOW-PARENT-IOM", child_bays=("2/x1",))
+        xiom = install_module(device, "2/x1", "BELOW-PARENT-XIOM", child_bays=("x1/1",), parent_module=iom)
+        install_module(device, "x1/1", "BELOW-PARENT-MDA", child_bays=("1/c2",), parent_module=xiom)
+        module_type = make_module_type("BELOW-PARENT-OPTIC")
         _mapping(librenms_name="2/x1/1/c2", librenms_class="", netbox_bay_name="1/c2")
         index_map = {
             10: _item(10, xiom.module_type.model, "XIOM 2/x1"),
@@ -493,11 +382,36 @@ class TestInstallSingleResolutionPaths:
             placement=_provided_by(10),
             installed_for={10: xiom.pk},
             module_types=[module_type],
-            module_bays=ModuleBay.objects.exclude(name="x1/1"),
         )
 
-        assert result["status"] == "installed", result
-        assert Module.objects.get(device=device, module_type=module_type).module_bay.name == "1/c2"
+        assert result == {"status": "skipped", "name": "2/x1/1/c2", "reason": "no matching bay"}
+        assert not Module.objects.filter(module_type=module_type).exists()
+
+    def test_a_parent_rows_module_outside_the_providers_is_not_used(self):
+        """A parent row placed somewhere else than in the provider's module cannot bring the row's bay."""
+        from dcim.models import Module
+
+        device = make_device_with_module_bays("parent-outside-provider", ["Slot 1", "Slot 2"])
+        provider = install_module(device, "Slot 1", "PARENT-OUTSIDE-OUTER")
+        parent = install_module(device, "Slot 2", "PARENT-OUTSIDE-DAUGHTER", child_bays=("Cage 1",))
+        module_type = make_module_type("PARENT-OUTSIDE-OPTIC")
+        index_map = {
+            10: _item(10, provider.module_type.model, "Slot 1"),
+            20: _item(20, parent.module_type.model, "Slot 2", parent=10),
+            30: _item(30, module_type.model, "Cage 1", parent=20),
+        }
+
+        result = self._install(
+            device,
+            index_map[30],
+            index_map,
+            placement=_provided_by(10, parent=20),
+            installed_for={10: provider.pk, 20: parent.pk},
+            module_types=[module_type],
+        )
+
+        assert result == {"status": "skipped", "name": "Cage 1", "reason": "no matching bay"}
+        assert not Module.objects.filter(module_type=module_type).exists()
 
     @requires_module_bay_types
     def test_the_install_skips_a_placed_bay_whose_bay_types_refuse_the_module(self):

@@ -1784,7 +1784,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         selectable_by_index = {}
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
-            provider = row.get("_bay_provider")
+            placement = Placement.of(row)
             row["selectable"] = bool(
                 grants_enabled
                 and index is not None
@@ -1794,8 +1794,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and not row.get("member_withheld")
                 and not row.get("member_unattributed")
                 and not _install_refused(row)
-                # The row's bay comes with the module of an ancestor row, so a withheld ancestor withholds it too.
-                and (provider is None or selectable_by_index.get(provider, False))
+                # The row's bay comes with the modules of the provider and the parent row, so a withheld one withholds it.
+                and all(
+                    selectable_by_index.get(index, False)
+                    for index in (placement.provider_index, placement.parent_index)
+                    if index is not None
+                )
             )
             selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
             if row.get("depth", 0) == 0:
@@ -2463,6 +2467,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # The row whose module brings the bays of a scope: the nearest ancestor with a matched, empty bay.
         provider_init = row.get("ent_physical_index") if parent_bay_matched_but_uninstalled else None
         provider_by_depth = {0: provider_init}
+        # The nearest row above whose module holds the bay; an Integrated row is part of the card above it.
+        parent_row_init = row.get("ent_physical_index")
+        parent_row_by_depth = {0: parent_row_init}
         parent_ent_idx = item.get("entPhysicalIndex")
         if parent_ent_idx is None:
             return
@@ -2501,12 +2508,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     depth, scope_empty_installed_bays_init
                 )
                 provider = provider_by_depth.get(depth, provider_init)
+                parent_row = parent_row_by_depth.get(depth, parent_row_init)
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
-                provider = None
+                provider = parent_row = None
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2526,10 +2534,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sub_row["member_unattributed"] = sub_resolution_source == UNATTRIBUTED_SOURCE
             sub_row["member_withheld"] = sub_target_context["withheld"]
             sub_row["_bay_provider"] = provider
+            sub_row["_parent_row"] = parent_row
             self._describe_type_fixes_without_page_device(sub_row, sub_item)
             self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
             table_data.append(sub_row)
+            integrated = sub_row.get("status") == "Integrated"
+            parent_row_by_depth[depth + 1] = parent_row if integrated else sub_row.get("ent_physical_index")
 
             # Update bay scope for children of this sub-item.
             if sub_row.get("module_bay_id"):

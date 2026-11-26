@@ -19,7 +19,7 @@ from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
 # Change this when the payload or the attribution that signs it changes: a token of another version refuses as stale.
-GRANT_VERSION = 3
+GRANT_VERSION = 4
 
 RENDER_ATTRIBUTED = "attributed"
 RENDER_PINNED = "pinned"
@@ -38,8 +38,8 @@ ACTION_MARK_BUILT_IN = "mark_built_in"
 
 # A row column that holds a pk or None.
 _OPTIONAL_PK = "optional pk"
-_PLACEMENT_COLUMNS = (("bay", _OPTIONAL_PK), ("provider", _OPTIONAL_PK))
-# The batch rows each action signs: a branch entry is [index, target, bay, provider]; a manifest entry adds
+_PLACEMENT_COLUMNS = (("bay", _OPTIONAL_PK), ("provider", _OPTIONAL_PK), ("parent", _OPTIONAL_PK))
+# The batch rows each action signs: a branch entry is [index, target, bay, provider, parent]; a manifest entry adds
 # "selectable" after the target. A verify entry is [index] of a row the page table shows in the verified row's subtree.
 _ROW_SHAPES = {
     ACTION_INSTALL_BRANCH: (("index", int), ("target", int), *_PLACEMENT_COLUMNS),
@@ -129,24 +129,33 @@ def duplicate_inventory_indices(inventory) -> frozenset:
 @dataclass(frozen=True)
 class Placement:
     """
-    Where the table places an install row: the module bay that it matched, or the row whose module brings the bay.
+    Where the table places an install row: the module bay that it matched, or the rows whose modules bring the bay.
 
-    The table decides it once; a selected, branch or verified install writes the row only there.
+    A row without a matched bay names the provider, the row whose matched empty bay starts the chain, and the
+    parent, the nearest row above it whose module holds its bay. The table decides it once; a selected, branch or
+    verified install writes the row only there.
     """
 
     bay_id: int | None = None
     provider_index: int | None = None
+    parent_index: int | None = None
 
     @classmethod
     def of(cls, row) -> "Placement":
-        """Return the placement of the table *row*; a matched bay wins over the row that would bring one."""
+        """Return the placement of the table *row*; a matched bay wins over the rows that would bring one."""
         bay_id = coerce_positive_int(row.get("module_bay_id"))
-        return cls(bay_id, None if bay_id else coerce_positive_int(row.get("_bay_provider")))
+        provider = coerce_positive_int(row.get("_bay_provider"))
+        parent = coerce_positive_int(row.get("_parent_row"))
+        if bay_id or not (provider and parent):
+            return cls(bay_id)
+        return cls(None, provider, parent)
 
     @classmethod
     def from_target(cls, action_target) -> "Placement":
         """Return the placement that a verified row's action target signs."""
-        return cls(action_target.get("module_bay_id"), action_target.get("provider_index"))
+        return cls(
+            action_target.get("module_bay_id"), action_target.get("provider_index"), action_target.get("parent_index")
+        )
 
     def __bool__(self) -> bool:
         return bool(self.bay_id or self.provider_index)
@@ -154,14 +163,16 @@ class Placement:
     @property
     def columns(self) -> list:
         """Return the placement columns of a signed batch row."""
-        return [self.bay_id, self.provider_index]
+        return [self.bay_id, self.provider_index, self.parent_index]
 
     @property
     def action_target(self) -> dict:
         """Return the placement as the action target of a verified row."""
         if self.bay_id:
             return {"module_bay_id": self.bay_id}
-        return {"provider_index": self.provider_index} if self.provider_index else {}
+        if self.provider_index:
+            return {"provider_index": self.provider_index, "parent_index": self.parent_index}
+        return {}
 
 
 @dataclass(frozen=True)
@@ -195,7 +206,10 @@ class ModuleGrant:
         columns = [name for name, _kind in _ROW_SHAPES.get(self.action, ())]
         if "bay" not in columns:
             return {}
-        return {row[0]: Placement(row[columns.index("bay")], row[columns.index("provider")]) for row in self.rows or ()}
+        return {
+            row[0]: Placement(row[columns.index("bay")], row[columns.index("provider")], row[columns.index("parent")])
+            for row in self.rows or ()
+        }
 
     @property
     def row_targets(self) -> tuple:
@@ -298,8 +312,11 @@ def _valid_row(row, shape) -> bool:
         elif not _is_pk(value):
             return False
     columns = [name for name, _kind in shape]
-    # A row has a matched bay or a providing row, never both.
-    return not ("bay" in columns and row[columns.index("bay")] and row[columns.index("provider")])
+    if "bay" not in columns:
+        return True
+    bay, provider, parent = (row[columns.index(name)] for name in ("bay", "provider", "parent"))
+    # A row has a matched bay, or a provider with its parent row, never both.
+    return not (bay and provider) and (provider is None) == (parent is None)
 
 
 def _payload_shape_error(payload):

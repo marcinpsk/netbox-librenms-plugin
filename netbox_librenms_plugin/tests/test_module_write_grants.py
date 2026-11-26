@@ -3002,7 +3002,7 @@ def _flag_guard_records():
             "module_type_id": 10,
             "has_installable_children": True,
             "ent_physical_index": 42,
-            "branch_rows": [[42, 1, 7, None]],
+            "branch_rows": [[42, 1, 7, None, None]],
         },
         {
             "status": "Installed",

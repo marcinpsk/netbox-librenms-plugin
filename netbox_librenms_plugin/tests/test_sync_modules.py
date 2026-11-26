@@ -5417,3 +5417,89 @@ def test_two_nested_cards_that_share_a_serial_without_an_identity_are_two_rows(c
     outer = Module.objects.get(device=device, module_bay__name="Slot 1")
     inner = Module.objects.get(device=device, module_bay__module=outer, module_bay__name="Slot 2")
     assert Module.objects.get(module_type=optic).module_bay.module_id == inner.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("selected", [(1, 3), (1, 2, 3)], ids=["card-and-optic", "card-daughter-and-optic"])
+def test_an_optic_goes_only_into_the_module_of_its_parent_row(client, settings, selected):
+    """The optic's bay comes with the daughtercard; without it the optic takes no other bay of the outer card."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"parent-row-{len(selected)}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    outer = make_module_type_with_bays(f"{tag}-OUTER", manufacturer=manufacturer, bay_names=["Daughter 1", "Cage 9"])
+    daughter = make_module_type_with_bays(f"{tag}-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", outer.model, f"{tag.upper()}-OUTER-SN"),
+        _placement_row(2, 1, "Daughter 1", daughter.model, f"{tag.upper()}-DAUGHTER-SN"),
+        _placement_row(3, 2, "Cage 1", optic.model, f"{tag.upper()}-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser(f"{tag}-user"), selected)
+
+    new_outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    if selected == (1, 3):
+        assert not Module.objects.filter(module_type=optic).exists()
+        assert not Module.objects.filter(module_bay__module=new_outer).exists()
+    else:
+        new_daughter = Module.objects.get(module_bay__module=new_outer, module_bay__name="Daughter 1")
+        assert Module.objects.get(module_type=optic).module_bay.module_id == new_daughter.pk
+
+
+@pytest.mark.django_db
+def test_a_verified_optic_whose_provider_is_not_installed_takes_no_bay_of_a_selected_daughtercard(client, settings):
+    """The verified render signs the outer card as provider; a daughtercard that the page placed cannot stand in."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays("provider-stand-in-page", ["Slot 1"], serial="STAND-IN-PAGE-SN")
+    member = make_device_with_module_bays("provider-stand-in-member", ["Slot 1", "Slot 2"], serial="STAND-IN-MEMBER-SN")
+    make_virtual_chassis("provider-stand-in-vc", page, member)
+    manufacturer = page.device_type.manufacturer
+    outer = make_module_type_with_bays("STAND-IN-OUTER", manufacturer=manufacturer, bay_names=["Slot 2"])
+    daughter = make_module_type_with_bays("STAND-IN-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("STAND-IN-OPTIC", manufacturer=manufacturer)
+    InventoryIgnoreRule.objects.all().delete()
+    InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")
+    rows = stack_inventory(
+        [
+            _placement_row(1, 0, "Slot 1", outer.model, "STAND-IN-OUTER-SN"),
+            # The member's serial gives the daughtercard and its optic to the member on the page.
+            _placement_row(2, 1, "Slot 2", daughter.model, member.serial),
+            _placement_row(3, 2, "Cage 1", optic.model, "STAND-IN-OPTIC-SN"),
+        ],
+        [page, member],
+        on_member={1: page.vc_position},
+    )
+    user = make_superuser("provider-stand-in-user")
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(page, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(page, user=user)
+        assert " disabled" not in _checkbox(html, 2)
+        action, fields = rendered_module_form(html, "install-selected")
+        grant = _verified_selection_grant(client, html, page, member, 3)
+        client.post(
+            action,
+            {**fields, "select": ["2", "3"], "device_selection_3": str(member.pk), "selection_grant_3": grant},
+        )
+    finally:
+        cache.delete(key)
+
+    new_daughter = Module.objects.get(device=member, module_type=daughter)
+    assert new_daughter.module_bay.name == "Slot 2"
+    assert not Module.objects.filter(module_type=optic).exists()
