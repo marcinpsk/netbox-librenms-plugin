@@ -2338,7 +2338,7 @@ def test_the_name_row_shows_the_writer_refusal_when_librenms_reports_no_name(log
 
     from netbox_librenms_plugin.views.sync.device_fields import _NO_LIBRENMS_NAME
 
-    device = make_device("sync-no-librenms-name", librenms_cf={SERVER_KEY: 6681})
+    device = seed_mapping(make_device("sync-no-librenms-name"), SERVER_KEY, own=6681)
     _register_device(librenms_server, 6681, "", sysName="", hostname="")
 
     page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
@@ -2369,8 +2369,8 @@ def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, 
     from netbox_librenms_plugin.views.sync.device_fields import FIELD_CHANGE_REFUSAL, FIELD_WRITE_REFUSAL
 
     device_id = 6682 + ["plugin-view-only", "device-view-only"].index(grant_set)
-    device = make_device(
-        f"sync-field-grants-{grant_set}", serial="OLD-GRANT-SERIAL", librenms_cf={SERVER_KEY: device_id}
+    device = seed_mapping(
+        make_device(f"sync-field-grants-{grant_set}", serial="OLD-GRANT-SERIAL"), SERVER_KEY, own=device_id
     )
     # LibreNMS reports another type, so each of the three rows has a write to refuse.
     reported_type = DeviceType.objects.create(
@@ -2468,7 +2468,7 @@ def test_the_serial_row_shows_the_conflict_that_the_writer_refuses(logged_in_cli
 
     from django.contrib.messages import get_messages
 
-    device = make_device("sync-serial-conflict", serial="OLD-CONFLICT", librenms_cf={SERVER_KEY: 6684})
+    device = seed_mapping(make_device("sync-serial-conflict", serial="OLD-CONFLICT"), SERVER_KEY, own=6684)
     holder = make_device("sync-serial-conflict-holder", serial="HELD-CONFLICT")
     _register_device(librenms_server, 6684, device.name, serial="HELD-CONFLICT")
 
@@ -2497,7 +2497,7 @@ def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_cl
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import RETYPE_HELD
 
-    device = make_device("sync-retype-target", serial="XABC", librenms_cf={SERVER_KEY: 6685})
+    device = seed_mapping(make_device("sync-retype-target", serial="XABC"), SERVER_KEY, own=6685)
     NormalizationRule.objects.create(
         scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=device.device_type.manufacturer
     )
@@ -2654,7 +2654,7 @@ def test_a_broken_serial_rule_of_another_manufacturer_refuses_only_the_serial_ro
 
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
 
-    device = make_device("sync-broken-rule", serial="OLD-BROKEN-RULE", librenms_cf={SERVER_KEY: 6686})
+    device = seed_mapping(make_device("sync-broken-rule", serial="OLD-BROKEN-RULE"), SERVER_KEY, own=6686)
     _register_device(librenms_server, 6686, device.name, serial="NEW-BROKEN-RULE")
     rule = _broken_serial_rule("sync-page")
 
@@ -2689,7 +2689,7 @@ def _form_data(content, action):
 @pytest.mark.django_db
 def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_client, librenms_server):
     """The page previews the short hostname under use_sysname=false and strip_domain=true; its form writes that name."""
-    device = make_device("rename-preview-old", librenms_cf={SERVER_KEY: 6693})
+    device = seed_mapping(make_device("rename-preview-old"), SERVER_KEY, own=6693)
     _register_device(
         librenms_server, 6693, "unused", hostname="host-name-preview.example.net", sysName="sys-name-preview"
     )

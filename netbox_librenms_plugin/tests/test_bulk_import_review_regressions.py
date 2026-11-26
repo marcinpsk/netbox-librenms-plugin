@@ -2135,11 +2135,13 @@ def test_an_existing_stack_device_is_skipped_as_the_bulk_form_says_without_the_c
     """The import creates no chassis for a row that NetBox has, so it needs no chassis permission for it."""
     from dcim.models import Device, DeviceRole
 
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+
     device_id = 96416
     prerequisites, row = _importable_row(
         live_librenms, device_id, "decision-existing-stack", members=_stack_members(f"DE{device_id}")
     )
-    make_device("decision-existing-stack-holder", librenms_cf={"default": device_id})
+    seed_mapping(make_device("decision-existing-stack-holder"), "default", own=device_id)
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     user = make_user_with_perms("decision-existing-user", [("add", Device), ("change", Device), ("view", DeviceRole)])
 

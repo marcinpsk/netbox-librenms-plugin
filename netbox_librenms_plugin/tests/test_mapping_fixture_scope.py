@@ -53,7 +53,7 @@ PINNED = {
     "test_coverage_interfaces_view_refresh.py": (3, f"{PENDING}; {SHAPE}"),
     "test_coverage_list.py": (2, LEGACY),
     "test_coverage_sync_interfaces.py": (7, SHAPE),
-    "test_coverage_sync_view.py": (10, f"{LEGACY}; {SHAPE}"),
+    "test_coverage_sync_view.py": (12, f"{LEGACY}; {SHAPE}"),
     "test_coverage_utils.py": (8, f"{LEGACY}; {SHAPE}"),
     "test_data_shapes_capture.py": (1, SHAPE),
     "test_data_shapes_view.py": (1, SHAPE),
