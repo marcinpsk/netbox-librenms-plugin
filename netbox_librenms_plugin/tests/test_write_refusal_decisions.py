@@ -144,43 +144,62 @@ def _function(tree, qualname):
     )
 
 
+# The binding of a parameter, a name that unpacks a result or a loop target: a field of another result.
+_PROPAGATED = object()
+
+
+def _position(node):
+    return (node.lineno, node.col_offset)
+
+
 class _Scope:
-    """The bindings, parameters and except handlers of one function, nested functions included."""
+    """The bindings and except handlers of one function, nested functions included, in source order."""
 
     def __init__(self, function):
         self.handlers = {}
         self.bindings = {}
-        self.params = set()
         self._walk(function, ())
+
+    def _bind(self, name, position, value, handlers):
+        self.bindings.setdefault(name, []).append((position, value, handlers))
+
+    def _bind_names(self, target, position, handlers):
+        for name in ast.walk(target):
+            if isinstance(name, ast.Name):
+                self._bind(name.id, position, _PROPAGATED, handlers)
 
     def _walk(self, node, handlers):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
             arguments = node.args
-            for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
-                self.params.add(arg.arg)
-            for arg in (arguments.vararg, arguments.kwarg):
+            for arg in [
+                *arguments.posonlyargs,
+                *arguments.args,
+                *arguments.kwonlyargs,
+                arguments.vararg,
+                arguments.kwarg,
+            ]:
                 if arg is not None:
-                    self.params.add(arg.arg)
+                    self._bind(arg.arg, _position(node), _PROPAGATED, handlers)
         if isinstance(node, ast.ExceptHandler) and node.name:
             handlers = (*handlers, node.name)
         self.handlers[id(node)] = handlers
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
+            for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
-                    self.bindings.setdefault(target.id, []).append((node.value, handlers))
+                    self._bind(target.id, _position(node), node.value, handlers)
                 else:
-                    # A name that unpacks a result is that result's field, not own text.
-                    for name in ast.walk(target):
-                        if isinstance(name, ast.Name):
-                            self.params.add(name.id)
-        if isinstance(node, (ast.For, ast.comprehension, ast.withitem)):
-            target = node.target if not isinstance(node, ast.withitem) else node.optional_vars
-            for name in ast.walk(target) if target is not None else ():
-                if isinstance(name, ast.Name):
-                    self.params.add(name.id)
+                    self._bind_names(target, _position(node), handlers)
+        if isinstance(node, (ast.For, ast.comprehension)):
+            self._bind_names(node.target, _position(node.iter), handlers)
+        if isinstance(node, ast.withitem) and node.optional_vars is not None:
+            self._bind_names(node.optional_vars, _position(node.context_expr), handlers)
         for child in ast.iter_child_nodes(node):
             self._walk(child, handlers)
+
+    def latest(self, name, position):
+        """Return the ``(value, handlers)`` of the last binding of *name* before *position*, or None."""
+        earlier = [binding for binding in self.bindings.get(name, ()) if binding[0] < position]
+        return max(earlier, key=lambda binding: binding[0])[1:] if earlier else None
 
 
 def _own_text(expr, scope, handlers, seen=frozenset()):
@@ -198,14 +217,14 @@ def _own_text(expr, scope, handlers, seen=frozenset()):
             return None if expr.func.value.id in ALLOWED_NAMES else ast.unparse(expr)
         return ast.unparse(expr)
     if isinstance(expr, ast.Name):
-        if expr.id in ALLOWED_NAMES or expr.id in scope.params or expr.id in seen:
+        if expr.id in ALLOWED_NAMES or expr.id in seen:
             return None
-        if expr.id not in scope.bindings:
+        # The last assignment before this use decides the text.
+        binding = scope.latest(expr.id, _position(expr))
+        if binding is None:
             return expr.id
-        for value, binding_handlers in scope.bindings[expr.id]:
-            if (text := _own_text(value, scope, binding_handlers, seen | {expr.id})) is not None:
-                return text
-        return None
+        value, binding_handlers = binding
+        return None if value is _PROPAGATED else _own_text(value, scope, binding_handlers, seen | {expr.id})
     if isinstance(expr, (ast.Subscript, ast.Attribute, ast.Starred)):
         # A field of another result: the callee decided its text.
         return None
@@ -369,6 +388,15 @@ OWN_TEXT_CASES = {
             if vc_data.get("detection_failed"):
                 error_msg = f"Cannot import device {device_id}: virtual chassis detection failed"
                 failed_list.append({"device_id": device_id, "error": error_msg})
+        """,
+        True,
+    ),
+    "a decision text that the writer overwrites": (
+        """
+        def write(row):
+            refusal, assignment = device_serial_sync(row)
+            refusal = "different message"
+            raise _WriteRefused(refusal)
         """,
         True,
     ),
