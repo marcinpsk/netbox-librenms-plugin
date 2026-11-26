@@ -2730,13 +2730,13 @@ def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_clien
 
 
 @pytest.mark.django_db
-def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_is_the_sync_member(
+def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_the_misplaced_mapping(
     logged_in_client, librenms_server
 ):
-    """A legacy ID on the member does not shadow the scoped ID of its sibling, so the member is not the sync member."""
+    """A legacy ID on a member that is not the master is misplaced: the page blocks it and the rename writes nothing."""
     from django.contrib.messages import get_messages
 
-    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
 
     _chassis, (master, member) = make_virtual_chassis_members("rename-lookup")
     seed_stored_mapping(member, 6691, save=True)
@@ -2749,10 +2749,8 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
         reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
     )
 
-    assert page.context["viewable_sync_device"] == master
-    # The member's own recorded mapping hides the chassis banner, so the page shows the reason itself.
-    assert CHASSIS_MEMBER_FIELDS_REFUSAL in page.content.decode()
-    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
+    assert page.context["chassis_owner_problem"]["problem"] == "misplaced"
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [MISPLACED_MESSAGE]
     member.refresh_from_db()
     assert member.name == "rename-lookup-m2"
 
@@ -2769,9 +2767,7 @@ def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
     from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
 
     _chassis, (master, member) = make_virtual_chassis_members(f"reason-scope-{may_view_sync_member}")
-    seed_stored_mapping(member, 6694, save=True)
     seed_mapping(master, SERVER_KEY, own=6695)
-    _register_device(librenms_server, 6694, "reason-scope-legacy")
     _register_device(librenms_server, 6695, "reason-scope-scoped")
     viewable = [member.pk, master.pk] if may_view_sync_member else [member.pk]
     client.force_login(

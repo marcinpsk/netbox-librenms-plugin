@@ -629,7 +629,7 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
     servers.primary.vc_inventory_callable(7202, [], {})
     url = reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", kwargs={"device_id": 7202})
 
-    status, sqlstates = _write_during_a_chassis_change(
+    status, sqlstates, _posted = _write_during_a_chassis_change(
         make_superuser("owner-merge-user"),
         url,
         {"server_key": PRIMARY, "winner_pk": str(winner.pk)},
@@ -839,7 +839,7 @@ def test_a_mapping_writer_that_waits_for_a_master_change_writes_nothing_on_the_o
     url = reverse(f"plugins:netbox_librenms_plugin:{view_name}", args=[master.pk])
 
     # The holder makes the successor the master; the old master then holds misplaced data.
-    status, sqlstates = _write_during_a_chassis_change(
+    status, sqlstates, _posted = _write_during_a_chassis_change(
         make_superuser(f"owner-wait-{writer}"), url, data, [_set_master(chassis, successor)]
     )
 
@@ -866,7 +866,7 @@ def test_a_confirmed_host_change_that_waits_for_a_master_change_writes_nothing_o
     assert confirmation.status_code == 200, message_texts(confirmation)
     context = confirmation.context
 
-    status, sqlstates = _write_during_a_chassis_change(
+    status, sqlstates, _posted = _write_during_a_chassis_change(
         user,
         context["action_url"],
         {"server_key": context["server_key"], FIELD: [context["token"]]},
