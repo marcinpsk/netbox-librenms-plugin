@@ -5388,3 +5388,32 @@ def test_an_install_form_signed_before_a_module_rule_edit_is_refused(client, set
     assert installed.exists() is (edit == "none")
     texts = [str(message.message) for message in get_messages(response.wsgi_request)]
     assert (GrantRefusal.POLICY.message in texts) is (edit != "none")
+
+
+@pytest.mark.django_db
+def test_two_nested_cards_that_share_a_serial_without_an_identity_are_two_rows(client, settings):
+    """Equal text "AB-12" names no shared hardware, so the inner card is a row and its optic goes into its cage."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("nested-short-serial", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("NESTED-SHORT-CARD", manufacturer=manufacturer, bay_names=["Slot 2", "Cage 1"])
+    optic = make_module_type_with_bays("NESTED-SHORT-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "AB-12"),
+        _placement_row(2, 1, "Slot 2", card.model, "AB-12"),
+        _placement_row(3, 2, "Cage 1", optic.model, "NESTED-SHORT-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("nested-short-serial-user"), (1, 2, 3))
+
+    (inner_row,) = re.findall(r'<tr[^>]*data-ent-index="2"[^>]*>', html)
+    assert 'data-status="Integrated"' not in inner_row
+    outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    inner = Module.objects.get(device=device, module_bay__module=outer, module_bay__name="Slot 2")
+    assert Module.objects.get(module_type=optic).module_bay.module_id == inner.pk

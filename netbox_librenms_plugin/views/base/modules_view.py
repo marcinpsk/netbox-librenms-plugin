@@ -846,11 +846,8 @@ def _serial_matches_an_ancestor(item: dict, parent_item: dict | None, index_map:
         ancestor_serial = current.get("entPhysicalSerialNum")
         # A reported serial without an identity still stops the walk; only a blank ancestor is passed.
         if display(ancestor_serial):
-            # Equal text matches also when the serial rules give it no identity.
-            return (
-                display(ancestor_serial) == display(item_serial)
-                or compare(ancestor_serial, item_serial, context) is Comparison.SAME
-            )
+            # Serials fail closed: equal text without an identity names no shared hardware.
+            return compare(ancestor_serial, item_serial, context) is Comparison.SAME
         if index_map is None:
             return False
         next_idx = current.get("entPhysicalContainedIn")
@@ -4956,11 +4953,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if anc_class == "chassis":
                 return None
             if anc_class in _INTEGRATED_MODULE_CLASSES:
-                # A serial without an identity still names one card when both rows report the same text.
-                anc_serial = ancestor.get("entPhysicalSerialNum")
+                # Serials fail closed: equal text without an identity names two cards, not one.
                 same_serial = (
-                    _clean_librenms_value(anc_serial) == item_serial_text
-                    or compare(anc_serial, item_serial, serial_context) is Comparison.SAME
+                    compare(ancestor.get("entPhysicalSerialNum"), item_serial, serial_context) is Comparison.SAME
                 )
                 anc_model = _clean_librenms_value(ancestor.get("entPhysicalModelName")).lower()
                 if same_serial and anc_model and anc_model == item_model:

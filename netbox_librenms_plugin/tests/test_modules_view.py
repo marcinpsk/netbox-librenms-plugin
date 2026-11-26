@@ -4642,14 +4642,14 @@ class TestCheckIgnoreRules:
         index_map = {1: grandparent, 30: parent, 7: item}
         assert self._check(item, parent, [self._rule()], index_map=index_map) == action
 
-    def test_a_child_that_reports_the_short_serial_text_of_its_parent_is_skipped(self):
-        """The guard matches equal serial text, also when the serial rules give that text no identity."""
+    def test_a_child_that_reports_the_short_serial_text_of_its_parent_is_not_skipped(self):
+        """Serials fail closed: equal serial text without an identity does not satisfy the serial guard."""
         from netbox_librenms_plugin.serial_identity import is_identity, plain_context
 
         item = {"entPhysicalName": "Optics0/0/0/0-IDPROM", "entPhysicalSerialNum": "AB-12"}
         parent = {"entPhysicalName": "Optics0/0/0/0", "entPhysicalSerialNum": "AB-12"}
         assert is_identity("AB-12", plain_context()) is False
-        assert self._check(item, parent, [self._rule()]) == "skip"
+        assert self._check(item, parent, [self._rule()]) is None
 
     @pytest.mark.parametrize("parent_serial", ["AB-12", ""])
     def test_the_ancestor_walk_stops_at_the_same_parent_after_anonymization(self, parent_serial):
@@ -7224,7 +7224,7 @@ class TestBuildRowIntegratedDedupe:
 
 @pytest.mark.django_db
 class TestIntegratedChildWithAShortSerial:
-    """A serial without an identity still marks a child whose model and serial text repeat its parent's."""
+    """Serials fail closed: a serial without an identity never marks a child as Integrated, whatever text it repeats."""
 
     CHILD = 200
 
@@ -7274,17 +7274,12 @@ class TestIntegratedChildWithAShortSerial:
         ]
         return row, installs
 
-    def test_a_child_that_repeats_the_short_serial_is_integrated(self):
-        row, installs = self._render("integrated-short-serial", "AB-12")
-
-        assert row["status"] == "Integrated"
-        assert row["integrated_in_index"] == 100
-        assert installs == []
-
-    def test_a_child_with_another_short_serial_stays_independent(self):
-        row, installs = self._render("independent-short-serial", "CD-34")
+    @pytest.mark.parametrize("child_serial", ["AB-12", "CD-34"], ids=["same-text", "other-text"])
+    def test_a_child_with_a_short_serial_stays_its_own_row(self, child_serial):
+        row, installs = self._render(f"short-serial-{child_serial}", child_serial)
 
         assert row["status"] != "Integrated"
+        assert "integrated_in_index" not in row
         assert len(installs) == 1
 
 
