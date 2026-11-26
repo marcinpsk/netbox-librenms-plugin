@@ -5006,3 +5006,26 @@ def test_a_branch_row_whose_serial_the_device_holds_is_not_selectable(settings, 
     assert (" disabled" in _checkbox(html, 2)) is held
     _action, fields = rendered_module_form(html, "install-branch", 1)
     assert fields["parent_index"] == "1"
+
+
+@pytest.mark.django_db
+def test_an_install_form_signed_by_the_member_guessing_release_is_refused(client, settings, monkeypatch):
+    """Version 1 signed rows that the member guesses attributed, so a form of that version writes nothing."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin import module_grants
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    page, _member, row = _chassis_card_tab(settings, "old-grant-version", in_chassis=False)
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(page, [row]))
+    with monkeypatch.context() as patched:
+        patched.setattr(module_grants, "GRANT_VERSION", 1)
+        action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
+    client.force_login(make_superuser("old-grant-version-user"))
+
+    response = client.post(action, fields)
+
+    assert not Module.objects.filter(device=page).exists()
+    assert GrantRefusal.STALE.message in [str(message.message) for message in get_messages(response.wsgi_request)]
