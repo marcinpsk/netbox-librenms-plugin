@@ -5546,19 +5546,32 @@ def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, se
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["module-type-rule", "carrier-rule"])
 @pytest.mark.parametrize("stored", ["before-render", "after-render"])
-def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(client, settings, stored):
-    """The table resolves the type by its exact name, so only the policy load meets the broken rule."""
+def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(client, settings, stored, kind):
+    """The rows resolve their type by its exact name and match no carrier rule, so only the policy load meets it."""
     from dcim.models import Module, ModuleType
     from django.contrib.messages import get_messages
 
-    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, NormalizationRule
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     device, rows = _install_tab(settings, f"broken-type-rule-{stored}")
 
     def store_the_rule():
         # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        if kind == "carrier-rule":
+            carrier = make_module_type(f"BROKEN-CARRIER-{stored}")
+            return CarrierAutoInstallRule.objects.bulk_create(
+                [
+                    CarrierAutoInstallRule(
+                        librenms_child_class="port",
+                        librenms_child_name_pattern="(",
+                        netbox_bay_name_pattern="Carrier Bay",
+                        carrier_module_type=carrier,
+                    )
+                ]
+            )[0]
         return NormalizationRule.objects.bulk_create(
             [NormalizationRule(scope="module_type", match_pattern="(", replacement="x")]
         )[0]
