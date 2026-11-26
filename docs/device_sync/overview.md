@@ -4,6 +4,8 @@ The **LibreNMS Sync** page is available from a NetBox Device or Virtual Machine.
 
 The page shows whether the object was found in LibreNMS and which LibreNMS server is active. For Devices, it can also compare the name, device type, serial number, platform, and location. For Virtual Machines, it compares the platform. If the object is not found, the page can add it to LibreNMS.
 
+The name, device type and serial rows show **Sync to NetBox** only when the sync can write the value. Otherwise the row shows the reason that the sync would give: for example LibreNMS reports no name, another device holds the serial, or the new device type would give one serial to two devices. A check mark shows that NetBox already has the LibreNMS value.
+
 The available sync tabs depend on the NetBox object:
 
 | Tab | Device | Virtual Machine |

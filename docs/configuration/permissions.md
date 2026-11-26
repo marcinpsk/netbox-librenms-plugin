@@ -114,6 +114,8 @@ When the plugin lists, reads, creates, or modifies NetBox objects (including dev
 | Sync device fields | `dcim.change_device` |
 | Create platform | `dcim.add_platform` |
 
+The import confirmation and the LibreNMS Sync page check the same permissions as the action. The import confirmation leaves out a row that you may not import and tells you which permissions are missing. On the LibreNMS Sync page, the name, device type and serial rows and the **VC Serials** dialog show why you cannot sync, in place of the sync button, when you do not have the plugin write permission or the change permission on the device.
+
 
 ### Why LibreNMS Settings Permissions?
 
