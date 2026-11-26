@@ -1763,18 +1763,20 @@ def _form_data(content, action):
 
 @pytest.mark.django_db
 def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_client, librenms_server):
-    """The page previews the hostname under use_sysname=false; its form writes that name, not the saved default."""
+    """The page previews the hostname under use_sysname=false; its form writes that name, and the next page agrees."""
     device = make_device("rename-preview-old", librenms_cf={SERVER_KEY: 6693})
     _register_device(librenms_server, 6693, "unused", hostname="host-name-preview", sysName="sys-name-preview")
     action = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk])
 
     page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY, "use_sysname": "false"})
-    response = logged_in_client.post(action, _form_data(page.content.decode(), action))
+    response = logged_in_client.post(action, _form_data(page.content.decode(), action), follow=True)
 
     assert page.context["resolved_name"] == "host-name-preview"
-    assert response.status_code == 302
+    assert response.redirect_chain[-1][1] == 302
     device.refresh_from_db()
     assert device.name == "host-name-preview"
+    # The page after the rename names the device as the form did, so it offers no rename back to the sysName.
+    assert (response.context["resolved_name"], response.context["name_synced"]) == ("host-name-preview", True)
 
 
 @pytest.mark.django_db

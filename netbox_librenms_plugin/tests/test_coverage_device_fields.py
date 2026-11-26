@@ -150,7 +150,7 @@ class TestUpdateDeviceNameView:
 
         device.refresh_from_db()
         assert response.status_code == 302
-        assert response.url.endswith(f"?server_key={SERVER_KEY}")
+        assert response.url.endswith(f"?use_sysname=true&strip_domain=true&server_key={SERVER_KEY}")
         assert device.name == "fresh-name"
         assert any("Device name updated" in text for text in _messages(response, "success"))
         assert_update_logged(device, "name", "old-live-name", "fresh-name")

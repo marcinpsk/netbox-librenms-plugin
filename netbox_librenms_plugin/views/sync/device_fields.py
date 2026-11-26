@@ -354,6 +354,14 @@ def _device_sync_redirect(request, pk, server_key):
     return redirect_with_server_key(request, url, server_key)
 
 
+def _name_sync_redirect(request, pk, server_key):
+    """Redirect to the device sync tab with the naming options of the POST, so the tab names the device as the form did."""
+    use_sysname, strip_domain = resolve_naming_preferences(request)
+    naming = urlencode({"use_sysname": str(use_sysname).lower(), "strip_domain": str(strip_domain).lower()})
+    url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": pk})
+    return redirect_with_server_key(request, f"{url}?{naming}", server_key)
+
+
 class _WriteRefused(Exception):
     """A check of the locked row refused the write; the message and its level are for the user."""
 
@@ -497,28 +505,28 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
 
         # The LibreNMS device that the Sync page read, scoped to the POST-rebound server.
         sync_device = field_sync_device(device, server_key=server_key)
         if refusal := chassis_member_refusal(is_sync_device=sync_device.pk == device.pk):
             messages.error(request, refusal)
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
         self.librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
 
         if not self.librenms_id:
             messages.error(request, DEVICE_NOT_IN_LIBRENMS)
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
 
         success, device_info = self.get_live_device_info(self.librenms_id)
 
         if not success or not device_info:
             messages.error(request, LIBRENMS_DEVICE_INFO_UNREADABLE)
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
         serial_rules = SerialRules.load()
@@ -532,7 +540,7 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         )
         if refusal:
             _report_refusal(request, refusal, messages.WARNING)
-            return _device_sync_redirect(request, pk, server_key)
+            return _name_sync_redirect(request, pk, server_key)
 
         old_name, failed = _write_device_field(
             self, request, pk, server_key, "name", resolved_name, f"update device name to '{resolved_name}'"
@@ -542,7 +550,7 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
 
         messages.success(request, f"Device name updated from '{old_name}' to '{resolved_name}'")
 
-        return _device_sync_redirect(request, pk, server_key)
+        return _name_sync_redirect(request, pk, server_key)
 
 
 class UpdateDeviceSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, View):
