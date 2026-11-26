@@ -1,0 +1,462 @@
+"""
+Each write action has one refusal decision that its writers and its page call, and a writer refusal has no own text.
+
+Limits: the scanner reads only the functions that ``ACTIONS`` and ``SCANNED_HELPERS`` name. It cannot prove that a
+page renders the text that it gets, and it does not see drift in the facts that the two sides read. It does not
+follow a refusal that a callee raises. It accepts any re-report of a caught exception, of a parameter and of a field
+of another result, and it reads the bindings of a local name only in the same function. The ``STALE_REFUSALS`` and
+``TRANSPORT_REFUSALS`` lists need a review whenever a name is added. Templates are not scanned.
+"""
+
+import ast
+import inspect
+import textwrap
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import pytest
+
+PACKAGE = Path(__file__).resolve().parents[1]
+DEVICE_FIELDS = "views/sync/device_fields.py"
+SYNC_PAGE = "views/base/librenms_sync_view.py"
+STACK = "import_utils/virtual_chassis.py"
+DEVICE_IMPORT = "import_utils/device_operations.py"
+BULK_IMPORT = "import_utils/bulk_import.py"
+IMPORT_VIEWS = "views/imports/actions.py"
+
+
+@dataclass(frozen=True)
+class Action:
+    """One write action: its decision, the functions that write it and the functions that offer it."""
+
+    decision: str
+    writers: tuple
+    pages: tuple
+    # Functions that read the facts of both sides and call the decision; a call to one counts as a call to it.
+    readers: tuple = field(default=())
+
+
+ACTIONS = {
+    "sync device name": Action(
+        "device_name_refusal",
+        writers=((DEVICE_FIELDS, "UpdateDeviceNameView.post"),),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_librenms_device_info"),),
+        readers=((DEVICE_FIELDS, "device_name_sync"),),
+    ),
+    "sync device type": Action(
+        "device_type_refusal",
+        writers=((DEVICE_FIELDS, "UpdateDeviceTypeView.post"),),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_librenms_device_info"),),
+    ),
+    "sync device serial": Action(
+        "device_serial_refusal",
+        writers=(
+            (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
+            (DEVICE_FIELDS, "_write_device_serial"),
+            (DEVICE_FIELDS, "AssignVCSerialView._assign_member_serial"),
+        ),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_librenms_device_info"),),
+        readers=((DEVICE_FIELDS, "device_serial_sync"),),
+    ),
+    "assign VC serials": Action(
+        "vc_serials_refusal",
+        writers=((DEVICE_FIELDS, "AssignVCSerialView.post"),),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView._get_vc_inventory_serials"),),
+    ),
+    "import a stack": Action(
+        "stack_refusal",
+        writers=((STACK, "create_virtual_chassis_with_members"),),
+        pages=((DEVICE_IMPORT, "_stack_import"),),
+    ),
+    "import a device": Action(
+        "import_refusal",
+        writers=((DEVICE_IMPORT, "import_single_device"), (BULK_IMPORT, "bulk_import_devices_shared")),
+        pages=((IMPORT_VIEWS, "BulkImportConfirmView.post"),),
+    ),
+    "import a batch": Action(
+        "import_permission_refusal",
+        writers=((IMPORT_VIEWS, "BulkImportDevicesView.post"),),
+        pages=((IMPORT_VIEWS, "BulkImportConfirmView.post"),),
+        readers=((DEVICE_IMPORT, "import_refusal"),),
+    ),
+}
+
+# Writer helpers whose refusal sites rule 1 reads too.
+SCANNED_HELPERS = (
+    (DEVICE_FIELDS, "_write_device_field"),
+    (DEVICE_FIELDS, "AssignVCSerialView._write_serials"),
+    (STACK, "_create_member_devices"),
+    (STACK, "members_to_create"),
+)
+
+# "It changed, refresh": the checks that only the writer can make, under its locks.
+STALE_REFUSALS = frozenset(
+    {
+        "DEVICE_GONE",
+        "STACK_MASTER_CHANGED",
+        "VC_MEMBER_LEFT",
+        "VC_SERIALS_DIALOG_STALE",
+        "IDENTITY_BUSY_MESSAGE",
+        "_serial_taken_message",
+        "librenms_id_owned_message",
+    }
+)
+# A post that no page offers, or a LibreNMS read that failed.
+TRANSPORT_REFUSALS = frozenset(
+    {
+        "LIBRENMS_SERVER_UNCONFIGURED",
+        "DEVICE_NOT_IN_LIBRENMS",
+        "LIBRENMS_DEVICE_INFO_UNREADABLE",
+        "LIBRENMS_DEVICE_UNREADABLE",
+        "scoped_lookup_message",
+        "RACK_UNAVAILABLE",
+        "ROLE_UNAVAILABLE",
+        "VC_MEMBER_NOT_FOUND",
+        "VC_SERIALS_MEMBER_TWICE",
+        "NO_DEVICES_SELECTED",
+        "NO_DEVICES_SELECTED_MESSAGE",
+        "INVALID_DEVICE_IDENTIFIER",
+        "INVALID_DEVICE_IDENTIFIER_MESSAGE",
+        "INVALID_IMPORT_SELECTION",
+        "IMPORT_FAILED",
+        "BULK_IMPORT_FAILED",
+    }
+)
+ALLOWED_NAMES = STALE_REFUSALS | TRANSPORT_REFUSALS
+REFUSAL_EXCEPTIONS = frozenset({"_WriteRefused", "StackRefused", "_SerialsRefused"})
+# Callables that show a refusal: the index of the argument that carries the text.
+REPORTERS = {"error": 1, "warning": 1, "add_message": 2, "_report_refusal": 1, "_htmx_error_response": 0}
+
+
+def _callee(node):
+    func = node.func
+    return func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+
+
+def _function(tree, qualname):
+    """Return the function *qualname* (``Class.method`` or ``function``) of *tree*."""
+    scope = tree.body
+    *classes, name = qualname.split(".")
+    for class_name in classes:
+        scope = next(node for node in scope if isinstance(node, ast.ClassDef) and node.name == class_name).body
+    return next(
+        node for node in scope if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+
+
+class _Scope:
+    """The bindings, parameters and except handlers of one function, nested functions included."""
+
+    def __init__(self, function):
+        self.handlers = {}
+        self.bindings = {}
+        self.params = set()
+        self._walk(function, ())
+
+    def _walk(self, node, handlers):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = node.args
+            for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]:
+                self.params.add(arg.arg)
+            for arg in (arguments.vararg, arguments.kwarg):
+                if arg is not None:
+                    self.params.add(arg.arg)
+        if isinstance(node, ast.ExceptHandler) and node.name:
+            handlers = (*handlers, node.name)
+        self.handlers[id(node)] = handlers
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    self.bindings.setdefault(target.id, []).append((node.value, handlers))
+                else:
+                    # A name that unpacks a result is that result's field, not own text.
+                    for name in ast.walk(target):
+                        if isinstance(name, ast.Name):
+                            self.params.add(name.id)
+        if isinstance(node, (ast.For, ast.comprehension, ast.withitem)):
+            target = node.target if not isinstance(node, ast.withitem) else node.optional_vars
+            for name in ast.walk(target) if target is not None else ():
+                if isinstance(name, ast.Name):
+                    self.params.add(name.id)
+        for child in ast.iter_child_nodes(node):
+            self._walk(child, handlers)
+
+
+def _own_text(expr, scope, handlers, seen=frozenset()):
+    """Return the own text in the refusal message *expr*, or None when it carries none."""
+    if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
+        return None
+    if any(isinstance(node, ast.Name) and node.id in handlers for node in ast.walk(expr)):
+        # A re-report of the caught exception.
+        return None
+    if isinstance(expr, ast.Call):
+        callee = _callee(expr)
+        if callee.endswith("_refusal") or callee in ALLOWED_NAMES:
+            return None
+        if callee == "format" and isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name):
+            return None if expr.func.value.id in ALLOWED_NAMES else ast.unparse(expr)
+        return ast.unparse(expr)
+    if isinstance(expr, ast.Name):
+        if expr.id in ALLOWED_NAMES or expr.id in scope.params or expr.id in seen:
+            return None
+        if expr.id not in scope.bindings:
+            return expr.id
+        for value, binding_handlers in scope.bindings[expr.id]:
+            if (text := _own_text(value, scope, binding_handlers, seen | {expr.id})) is not None:
+                return text
+        return None
+    if isinstance(expr, (ast.Subscript, ast.Attribute, ast.Starred)):
+        # A field of another result: the callee decided its text.
+        return None
+    if isinstance(expr, ast.IfExp):
+        return _own_text(expr.body, scope, handlers, seen) or _own_text(expr.orelse, scope, handlers, seen)
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        return next((text for item in expr.elts if (text := _own_text(item, scope, handlers, seen))), None)
+    return ast.unparse(expr)
+
+
+def _refusal_messages(function):
+    """Yield ``(line, message)`` for each refusal site of *function*."""
+    for node in ast.walk(function):
+        if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and _callee(node.exc) in REFUSAL_EXCEPTIONS:
+            yield node.lineno, node.exc.args[0] if node.exc.args else None
+        elif isinstance(node, ast.Call):
+            callee = _callee(node)
+            index = REPORTERS.get(callee)
+            if callee in ("error", "warning", "add_message") and not (
+                isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "messages"
+            ):
+                index = None
+            if index is not None and len(node.args) > index:
+                yield node.lineno, node.args[index]
+            elif callee == "HttpResponse" and node.args:
+                status = next((kw.value for kw in node.keywords if kw.arg == "status"), None)
+                if isinstance(status, ast.Constant) and status.value >= 400:
+                    yield node.lineno, node.args[0]
+            elif (
+                callee == "append" and isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "errors"
+            ):
+                yield node.lineno, node.args[0]
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value in ("error", "reason"):
+                    yield node.lineno, value
+
+
+def own_texts(function):
+    """Return ``(line, text)`` for each refusal site of *function* that carries own text."""
+    scope = _Scope(function)
+    found = []
+    for line, message in _refusal_messages(function):
+        if (text := _own_text(message, scope, scope.handlers.get(id(message), ()))) is not None:
+            found.append((line, text))
+    return found
+
+
+def calls(function, names):
+    """Return whether *function* calls one of *names*."""
+    return any(isinstance(node, ast.Call) and _callee(node) in names for node in ast.walk(function))
+
+
+def literal_permissions(tree, qualname):
+    """Return the methods of the writer class of *qualname* whose ``required_object_permissions`` is a literal."""
+    if "." not in qualname:
+        return []
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == qualname.split(".")[0])
+    found = []
+    for node in cls.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "required_object_permissions" for t in node.targets
+        ):
+            if not isinstance(node.value, ast.Dict):
+                found.append(ast.unparse(node.value))
+                continue
+            found += [ast.unparse(value) for value in node.value.values if not isinstance(value, ast.Call)]
+    return found
+
+
+def _tree(path):
+    return ast.parse((PACKAGE / path).read_text())
+
+
+def _decision_names(action):
+    """Return the names whose call counts as a call to the decision of *action*."""
+    return {action.decision, *(qualname.rsplit(".", 1)[-1] for _path, qualname in action.readers)}
+
+
+@pytest.mark.parametrize("name", sorted(ACTIONS))
+def test_each_writer_and_page_calls_the_decision_of_its_action(name):
+    action = ACTIONS[name]
+    deciders = _decision_names(action)
+    # A writer can hand the row to another writer of the same action, which decides.
+    writers = {qualname.rsplit(".", 1)[-1] for _path, qualname in action.writers}
+    missing = []
+    for path, qualname in action.writers:
+        if not calls(_function(_tree(path), qualname), deciders | writers - {qualname.rsplit(".", 1)[-1]}):
+            missing.append(f"writer {path}:{qualname}")
+    for path, qualname in (*action.pages, *action.readers):
+        if not calls(_function(_tree(path), qualname), deciders - {qualname.rsplit(".", 1)[-1]} or {action.decision}):
+            missing.append(f"page {path}:{qualname}")
+    assert missing == [], f"{name}: these functions do not call {sorted(deciders)}"
+
+
+@pytest.mark.parametrize(
+    "path, qualname",
+    sorted(
+        {(path, qualname) for action in ACTIONS.values() for path, qualname in action.writers} | set(SCANNED_HELPERS)
+    ),
+)
+def test_a_writer_refusal_carries_no_own_text(path, qualname):
+    assert own_texts(_function(_tree(path), qualname)) == []
+
+
+@pytest.mark.parametrize(
+    "path, qualname",
+    sorted({(path, qualname) for action in ACTIONS.values() for path, qualname in action.writers if "." in qualname}),
+)
+def test_a_writer_reads_its_permissions_from_a_call(path, qualname):
+    assert literal_permissions(_tree(path), qualname) == []
+
+
+def test_every_registered_function_exists():
+    """A renamed writer or page must fail the registry, not drop out of the scan."""
+    for action in ACTIONS.values():
+        for path, qualname in (*action.writers, *action.pages, *action.readers):
+            _function(_tree(path), qualname)
+    for path, qualname in SCANNED_HELPERS:
+        _function(_tree(path), qualname)
+
+
+def _parse(source):
+    return ast.parse(textwrap.dedent(source)).body[0]
+
+
+# Bad cases from the history of the serial identity work, and the valid shapes next to them.
+OWN_TEXT_CASES = {
+    "stack master literal": (
+        """
+        def create(members, master):
+            if identify(members) is not master:
+                raise StackRefused("The stack master does not match under the current device type; no chassis was created.")
+        """,
+        True,
+    ),
+    "unnamed members joined in the writer": (
+        """
+        def create(members, pattern):
+            if unnamed := unnamed_members(members, pattern):
+                refusals = [unnamed_member_refusal(position, member, pattern) for member, position in unnamed]
+                raise StackRefused(" ".join([*refusals, "No chassis was created."]))
+        """,
+        True,
+    ),
+    "serial writer with its own texts": (
+        """
+        def write(request, incoming):
+            def apply(row):
+                assignment = device_assignment(row, incoming)
+                if assignment.conflict is not None:
+                    raise _WriteRefused(serial_conflict_text(assignment.conflict, incoming, request.user))
+                if assignment.absent:
+                    raise _WriteRefused("No serial number available in LibreNMS", messages.WARNING)
+        """,
+        True,
+    ),
+    "a local name that holds an f-string": (
+        """
+        def bulk(device_id, vc_data, failed_list):
+            if vc_data.get("detection_failed"):
+                error_msg = f"Cannot import device {device_id}: virtual chassis detection failed"
+                failed_list.append({"device_id": device_id, "error": error_msg})
+        """,
+        True,
+    ),
+    "a decision result": (
+        """
+        def write(row, incoming):
+            if refusal := device_serial_refusal(incoming=incoming):
+                raise _WriteRefused(refusal)
+        """,
+        False,
+    ),
+    "a staleness constant, a format and a field of a result": (
+        """
+        def bulk(request, device_id, result, failed_list):
+            messages.error(request, DEVICE_GONE)
+            failed_list.append({"device_id": device_id, "error": LIBRENMS_DEVICE_UNREADABLE.format(device_id=device_id)})
+            failed_list.append({"device_id": device_id, "error": result["error"]})
+        """,
+        False,
+    ),
+    "a re-report of the caught exception": (
+        """
+        def bulk(device_id, failed_list):
+            try:
+                create()
+            except Exception as vc_error:
+                error_msg = f"Cannot import stack device {device_id}: {exception_text_for(vc_error)}"
+                failed_list.append({"device_id": device_id, "error": error_msg})
+        """,
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(OWN_TEXT_CASES))
+def test_the_own_text_scan_on_its_controls(case):
+    source, bad = OWN_TEXT_CASES[case]
+    assert bool(own_texts(_parse(source))) is bad
+
+
+DECISION_CASES = {
+    "bulk form that decides by its own condition": (
+        """
+        def post(self, request):
+            if validation["write_refusals"]:
+                errors.append("Device ID cannot be imported")
+        """,
+        "import_refusal",
+        False,
+    ),
+    "VC Serials dialog that decides its own permission texts": (
+        """
+        def serials(self, obj):
+            if not self.has_write_permission():
+                assign_refusal = VC_SERIALS_WRITE_REFUSAL
+            elif obj.pk not in changeable:
+                assign_refusal = VC_SERIALS_PAGE_REFUSAL
+        """,
+        "vc_serials_refusal",
+        False,
+    ),
+    "a page that calls the decision": (
+        """
+        def serials(self, obj):
+            assign_refusal = vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+        """,
+        "vc_serials_refusal",
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DECISION_CASES))
+def test_the_decision_scan_on_its_controls(case):
+    source, decision, calls_it = DECISION_CASES[case]
+    assert calls(_parse(source), {decision}) is calls_it
+
+
+def test_the_permission_scan_on_its_controls():
+    literal = ast.parse('class View:\n    required_object_permissions = {"POST": [("change", Device)]}\n')
+    called = ast.parse('class View:\n    required_object_permissions = {"POST": device_field_permissions()}\n')
+
+    assert literal_permissions(literal, "View.post") == ["[('change', Device)]"]
+    assert literal_permissions(called, "View.post") == []
+
+
+def test_the_registry_reads_the_installed_sources():
+    """The scanner reads the files of this package, the ones that the tests import."""
+    from netbox_librenms_plugin.views.sync import device_fields
+
+    assert Path(inspect.getsourcefile(device_fields)).resolve() == (PACKAGE / DEVICE_FIELDS).resolve()
