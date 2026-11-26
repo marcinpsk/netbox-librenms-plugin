@@ -83,7 +83,7 @@ class TestInstallSerialRulePreloading:
         ).lock_module_types([module_type.pk])
         results = []
         with (
-            patch.object(InstallBranchView, "_find_parent_module_id", return_value=None),
+            patch.object(InstallBranchView, "_find_parent_module_id", return_value=(None, False)),
             patch.object(BaseModuleTableView, "_match_bay_for_item", side_effect=lambda *a, **kw: remaining.pop(0)),
         ):
             for item in items:
@@ -94,6 +94,7 @@ class TestInstallSerialRulePreloading:
                     write_scope=scope,
                     naming_map=index_map,
                     ancestry_map=index_map,
+                    rendered_rows=frozenset(index_map),
                     module_bays=ModuleBay.objects.all(),
                     allowed_module_type_ids={module_type.pk},
                     changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
@@ -270,6 +271,7 @@ def _run_install_single(device, item, index_map, module_types):
         write_scope=scope,
         naming_map=index_map,
         ancestry_map=index_map,
+        rendered_rows=frozenset(index_map),
         module_bays=ModuleBay.objects.all(),
         allowed_module_type_ids={module_type.pk for module_type in module_types.values()},
         changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
@@ -5029,3 +5031,43 @@ def test_an_install_form_signed_by_the_member_guessing_release_is_refused(client
 
     assert not Module.objects.filter(device=page).exists()
     assert GrantRefusal.STALE.message in [str(message.message) for message in get_messages(response.wsgi_request)]
+
+
+@pytest.mark.django_db
+def test_a_row_whose_bay_comes_with_a_withheld_parent_is_withheld(settings):
+    """The optic's bay comes with the card, whose type the user may not view, so the optic is withheld too."""
+    device, rows = _install_tab(settings, "install-provider-withheld")
+    user = _install_user("install-provider-withheld-user", type_scope={"model": "install-provider-withheld-OPTIC"})
+
+    html = _rendered_tab(device, rows, user)
+
+    assert " disabled" in _checkbox(html, 1)
+    assert " disabled" in _checkbox(html, 2)
+
+
+@pytest.mark.django_db
+def test_a_selected_row_whose_parent_is_not_installed_goes_into_no_other_module(client, settings):
+    """Only the optic is selected; its card is not installed, so the optic must not take another card's cage."""
+    from dcim.models import Module
+
+    device, rows = _install_tab(settings, "install-provider-missing")
+    # Another card on the device already brings the one "Cage 1" bay.
+    other = install_module(
+        device,
+        "Slot 2",
+        "install-provider-missing-CARD",
+        serial="OTHER-CARD-SN",
+        manufacturer=device.device_type.manufacturer,
+    )
+    user = make_superuser("install-provider-missing-user")
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    action, fields = rendered_module_form(render_module_tab(device, user=user), "install-selected")
+    client.force_login(user)
+
+    client.post(action, {**fields, "select": ["2"]})
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert list(Module.objects.filter(device=device).values_list("pk", flat=True)) == [other.pk]
