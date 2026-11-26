@@ -1368,6 +1368,7 @@ def test_a_module_move_reads_its_subtree_again_after_its_device_locks(client, mo
             "conflict_module_id": str(parent.pk),
             "target_bay_id": str(target_bay.pk),
             "selected_device_id": str(target.pk),
+            **move_offer_fields(None, parent, target_bay.pk),
         },
     )
 

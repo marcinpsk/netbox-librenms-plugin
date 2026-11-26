@@ -45,6 +45,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change, 
 from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
 from netbox_librenms_plugin.server_mappings import mark_migrated
 from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 
 def test_browser_contract_serializes_states_from_the_domain_enum():
@@ -1796,7 +1797,14 @@ def test_module_move_succeeds_without_a_configured_librenms_server(client, setti
 
     # Relocation exists from NetBox 4.7; CI also gates 4.4/4.6, where the view refuses.
     with patch("netbox_librenms_plugin.views.sync.modules.netbox_relocates_module_subtree", return_value=True):
-        response = client.post(url, {"conflict_module_id": str(module.pk), "target_bay_id": str(target_bay.pk)})
+        response = client.post(
+            url,
+            {
+                "conflict_module_id": str(module.pk),
+                "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, module, target_bay.pk),
+            },
+        )
 
     assert response.status_code == 302
     module.refresh_from_db()

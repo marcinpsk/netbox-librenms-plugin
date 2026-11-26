@@ -3127,7 +3127,9 @@ class ModuleMismatchPreviewView(
                         )
                     ),
                 ),
-                "move_token": move_offer_token(serial_conflict, installed_module.module_bay_id, installed_tree)
+                "move_token": move_offer_token(
+                    serial_conflict, installed_module.module_bay_id, installed_tree, incoming
+                )
                 if serial_conflict is not None
                 else "",
                 "move_removal": move_removal,
@@ -3525,6 +3527,7 @@ class MoveModuleView(
             messages.error(request, MOVE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
         conflict_module_id, target_bay_id, module_id = move_ids
+        incoming = request.POST.get("incoming_serial", "")
 
         self.restrict_object_or_404(ModuleBay, pk=target_bay_id, device=target_device)
 
@@ -3540,10 +3543,9 @@ class MoveModuleView(
                 same_device_empty_bay and Module.objects.filter(module_bay=target_bay).exists()
             ):
                 raise _ModuleActionRefused(MOVE_STALE)
-            # The offer signed the module it moves, the bay it fills and the occupant tree it deletes.
-            # A form that names an occupant must carry it; a scripted Move into an empty bay may leave it out.
-            token = request.POST.get("move_token")
-            if (module_id or token is not None) and token != str(move_offer_token(module, target_bay.pk, removing)):
+            # The offer signed the module it moves, the bay it fills, the occupant tree it deletes and the serial
+            # that it compared; a post without the offer's token moves nothing.
+            if request.POST.get("move_token") != str(move_offer_token(module, target_bay.pk, removing, incoming)):
                 raise _ModuleActionRefused(MOVE_STALE)
             moved_tree = module_subtree_serials(module.pk)
             # Remove whatever is currently in the target bay (if provided and different).
@@ -3561,11 +3563,11 @@ class MoveModuleView(
                 if occupant is None:
                     raise _ModuleActionRefused(MOVE_STALE)
                 _require_unchanged_module_subtrees({occupant.pk: removing})
-            # The Move has no inventory row: the serial that the offer signed stands in for the LibreNMS one.
+            # The destination's current rules decide whether the stored serial is still the signed LibreNMS one.
             destination = serial_rules.for_module_target(target_device)
             if refusal := move_refusal(
                 relocates=True,
-                identity_admitted=module_move_serials_admitted(module.serial, module.serial, destination),
+                identity_admitted=module_move_serials_admitted(incoming, module.serial, destination),
                 into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
                 tree_movable=all_trees_in_scope(movable_modules(self), [moved_tree]),
                 occupant_holds_module=occupant is not None and tree_holds(removing, module.pk),

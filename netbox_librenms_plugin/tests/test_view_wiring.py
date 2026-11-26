@@ -16,6 +16,7 @@ import pytest
 from netbox_librenms_plugin.tests.conftest import configured_server_key
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 
 class TestSlashlessRouteAliases:
@@ -1745,6 +1746,7 @@ class TestModuleMoveRequiresNetBoxRelocation:
                 "server_key": "default",
                 "conflict_module_id": str(module.pk),
                 "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, module, target_bay.pk),
             },
             user=make_superuser(f"move-gate-{module.pk}"),
             path="/x/",
@@ -2457,6 +2459,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 "server_key": "default",
                 "conflict_module_id": str(foreign_module.pk),
                 "target_bay_id": str(target_bay.pk),
+                **move_offer_fields(None, foreign_module, target_bay.pk),
             },
         )
         view.setup(request)
@@ -3193,6 +3196,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 "conflict_module_id": str(conflict_module.pk),
                 "target_bay_id": str(target_bay.pk),
                 "module_id": str(occupant.pk),
+                **move_offer_fields(occupant, conflict_module),
             },
         )
         view.setup(request)

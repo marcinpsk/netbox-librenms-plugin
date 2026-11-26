@@ -1347,17 +1347,79 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
 
         fields = {"server_key": SERVER_KEY, "selected_device_id": str(device.pk), "conflict_module_id": str(holder.pk)}
         if installed is None:
-            fields["target_bay_id"] = str(ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM)).pk)
+            target_bay_id = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM)).pk
+            fields.update(
+                target_bay_id=str(target_bay_id),
+                **move_offer_fields(None, holder, target_bay_id, incoming="S/N S/N ABC123"),
+            )
         else:
             fields.update(
                 target_bay_id=str(installed.module_bay_id),
                 module_id=str(installed.pk),
-                **move_offer_fields(installed, holder),
+                **move_offer_fields(installed, holder, incoming="S/N S/N ABC123"),
             )
         before = written_state(device)
         response = post(ui, reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]), fields)
         assert messages_of(response) == [RELOCATION_HELD]
         assert written_state(device) == before
+
+
+def test_an_open_move_form_refuses_when_the_destination_rules_no_longer_match_the_serial(ui, c8300):
+    """The dialog compared the LibreNMS serial with "TAG <serial>" under a rule that is gone when the form posts."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_NO_IDENTITY
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder = _tagged_holder(device, entities, owns_destination=False)
+    holder_bay_id = holder.module_bay_id
+    installed = install_module(
+        device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD"
+    )
+    (form,) = _move_forms(_preview_html(ui, device))
+    NormalizationRule.objects.filter(match_pattern=r"^TAG (.+)$").delete()
+
+    response = post(ui, form["action"], form["fields"])
+
+    assert MOVE_NO_IDENTITY in messages_of(response)
+    assert Module.objects.filter(pk=installed.pk).exists()
+    holder.refresh_from_db()
+    assert holder.module_bay_id == holder_bay_id
+
+
+def test_a_move_without_the_offer_token_moves_nothing(ui):
+    """Only the token ties the Move to the LibreNMS serial that the offer compared, so a post without it is refused."""
+    from dcim.models import ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device = make_device_with_module_bays("move-without-token", ["Slot 1", "Slot 2"])
+    module = install_in_bay(device, "Slot 1", "MOVE-WITHOUT-TOKEN-CARD", serial="CARD54321")
+    source_bay_id = module.module_bay_id
+
+    response = post(
+        ui,
+        reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]),
+        {
+            "selected_device_id": str(device.pk),
+            "conflict_module_id": str(module.pk),
+            "target_bay_id": str(ModuleBay.objects.get(device=device, name="Slot 2").pk),
+            "incoming_serial": "CARD54321",
+        },
+    )
+
+    module.refresh_from_db()
+    assert module.module_bay_id == source_bay_id
+    assert MOVE_STALE in messages_of(response)
 
 
 @pytest.mark.parametrize("serial", ["12", "CARD12345"], ids=["short", "identity"])
@@ -1367,6 +1429,7 @@ def test_a_move_on_one_device_requires_a_serial_with_an_identity(ui, serial):
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.base.modules_view import MOVE_NO_IDENTITY
 
@@ -1376,7 +1439,7 @@ def test_a_move_on_one_device_requires_a_serial_with_an_identity(ui, serial):
     module = install_in_bay(device, "Slot 1", "MOVE-ONE-DEVICE-CARD", serial=serial)
     target_bay = ModuleBay.objects.get(device=device, name="Slot 2")
 
-    # A scripted Move into an empty bay carries no offer token.
+    # The scripted Move signs the stored serial as the compared one.
     response = post(
         ui,
         reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]),
@@ -1384,6 +1447,7 @@ def test_a_move_on_one_device_requires_a_serial_with_an_identity(ui, serial):
             "selected_device_id": str(device.pk),
             "conflict_module_id": str(module.pk),
             "target_bay_id": str(target_bay.pk),
+            **move_offer_fields(None, module, target_bay.pk),
         },
     )
 
@@ -1403,6 +1467,7 @@ def test_move_requires_a_serial_the_destination_admits(ui, settings, librenms_se
         install_module as install_in_bay,
         make_device_with_module_bays,
     )
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
     if not netbox_relocates_module_subtree():
@@ -1427,11 +1492,13 @@ def test_move_requires_a_serial_the_destination_admits(ui, settings, librenms_se
     target_bay = ModuleBay.objects.get(device=device, name=bay_name)
     url = reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk])
     forms = [form["fields"] for form in module_tab_forms(render(ui, device)).forms if form["action"] == url]
+    # A scripted Move carries the offer's token, which signs the LibreNMS serial that it compared.
     fields = {
         "server_key": SERVER_KEY,
         "selected_device_id": str(device.pk),
         "conflict_module_id": str(holder.pk),
         "target_bay_id": str(target_bay.pk),
+        **move_offer_fields(None, holder, target_bay.pk, incoming=reported_serial),
     }
 
     response = post(ui, url, forms[0] if admitted else fields)

@@ -400,10 +400,15 @@ def keyed_token(value):
     return int.from_bytes(digest[:7], "big") + 1
 
 
-def move_offer_token(source, target_bay_id, occupant_tree) -> int:
-    """Return the token of one Move offer: the *source* module's row, place and serial, the bay and the occupant tree."""
+def move_offer_token(source, target_bay_id, occupant_tree, incoming) -> int:
+    """
+    Return the token of one Move offer.
+
+    It signs the *source* module's row, place and serial, the bay, the occupant tree and the *incoming* LibreNMS serial
+    that the offer compared with the source's serial.
+    """
     place = [source.pk, source.device_id, source.module_bay_id, source.serial]
-    return keyed_token(["move-offer", *place, target_bay_id, [pk for pk, _serial in occupant_tree]])
+    return keyed_token(["move-offer", *place, target_bay_id, [pk for pk, _serial in occupant_tree], display(incoming)])
 
 
 def viewable_modules(view):
@@ -5004,7 +5009,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             if not refusal:
                 row["can_move_from"] = True
-                row["move_token"] = move_offer_token(holder, row.get("module_bay_id"), ())
+                row["move_token"] = move_offer_token(holder, row.get("module_bay_id"), (), row["serial"])
 
     def _detect_serial_conflicts(self, table_data, index_map=None, *, serial_rules=None):
         """

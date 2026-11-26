@@ -667,6 +667,7 @@ class TestMoveModuleView:
                     "conflict_module_id": str(moving.pk),
                     "target_bay_id": str(target_bay.pk),
                     "selected_device_id": str(target_device.pk),
+                    **move_offer_fields(None, moving, target_bay.pk),
                 },
             )
 
@@ -700,6 +701,7 @@ class TestMoveModuleView:
                     "conflict_module_id": str(moving.pk),
                     "target_bay_id": str(target_bay.pk),
                     "selected_device_id": str(target_device.pk),
+                    **move_offer_fields(None, moving, target_bay.pk),
                 },
             )
 
@@ -744,6 +746,7 @@ class TestMoveModuleView:
             "conflict_module_id": str(parent.pk),
             "target_bay_id": str(target_bay.pk),
             "selected_device_id": str(target_device.pk),
+            **move_offer_fields(None, parent, target_bay.pk),
         }
         occupant = None
         if holder == "destination-module":
@@ -791,6 +794,7 @@ class TestMoveModuleView:
                 "conflict_module_id": str(moving.pk),
                 "target_bay_id": str(target_bay.pk),
                 "selected_device_id": str(target_device.pk),
+                **move_offer_fields(None, moving, target_bay.pk),
             },
         )
 
