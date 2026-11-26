@@ -393,9 +393,9 @@ class TestCompletedJobResults:
         assert outcomes == [("ambiguous_librenms_id", None)] * 2
 
     @pytest.mark.django_db
-    @pytest.mark.parametrize("use_sysname", [True, False], ids=["selected-name", "unused-name"])
+    @pytest.mark.parametrize("matched", [True, False], ids=["selected-name", "unused-name"])
     def test_completed_job_keeps_validating_rows_when_a_name_candidate_has_malformed_custom_fields(
-        self, client, django_user_model, librenms_server, use_sysname
+        self, client, django_user_model, librenms_server, matched
     ):
         from core.models import Job
         from dcim.models import Device
@@ -406,16 +406,18 @@ class TestCompletedJobResults:
         user = _create_user(django_user_model, "completed-job-malformed-candidate")
         client.force_login(user)
         valid, candidate = _device(4634), _device(4635)
+        candidate["sysName"] = "edge-4635.lab.test"
         _register_devices(librenms_server, [valid, candidate])
         mapped = seed_mapping(make_device("valid-identity-holder"), SERVER_KEY, own=valid["device_id"])
-        malformed = make_device(candidate["sysName"])
+        # The validator matches the raw names; the preload also loads the stripped name, which no row uses here.
+        malformed = make_device(candidate["sysName"] if matched else "edge-4635")
         Device.objects.filter(pk=malformed.pk).update(custom_field_data=[])
         job = Job.objects.create(
             name="Completed import search",
             user=user,
             job_id=uuid4(),
             status="completed",
-            data=_job_data(use_sysname=use_sysname),
+            data=_job_data(),
         )
         store_filter_job_rows(job.pk, [valid, candidate], {}, fetch_time(), 600)
 
@@ -424,7 +426,7 @@ class TestCompletedJobResults:
         assert response.status_code == 200
         rows = {row["device_id"]: row["_validation"] for row in response.context["table"].data}
         assert rows[valid["device_id"]]["existing_device"] == mapped
-        assert rows[candidate["device_id"]]["match_verified"] is (not use_sysname)
+        assert rows[candidate["device_id"]]["match_verified"] is (not matched)
 
     @pytest.mark.django_db
     def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
