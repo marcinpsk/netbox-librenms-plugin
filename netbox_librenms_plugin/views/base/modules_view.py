@@ -453,6 +453,11 @@ def movable_modules(view):
 # The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
 MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
 MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
+# A row whose matched bay name two bays carry gets this warning and no bay.
+AMBIGUOUS_BAY_WARNING = (
+    "Two module bays carry the bay name that this row matches, and nothing in the row tells them apart, "
+    "so no install places it. Add a Module Bay Mapping, or rename one of the bays."
+)
 MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
 MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
 MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
@@ -2067,40 +2072,29 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return top_items
 
     @staticmethod
-    def _compute_all_bays(device_bays: dict, module_scoped_bays: dict) -> dict:
+    def _compute_all_bays(device_bays: dict, module_scoped_bays: dict) -> tuple:
         """
-        Build a deterministic flat bay lookup from module-scoped and device bays.
+        Return the bays that a row without a parent module matches, and the names that no such row can place.
 
-        Module IDs are sorted so the first-match-wins behaviour is stable across
-        runs (lower PK wins on collision).  Device-level bays are merged last so
-        they always take precedence over module-scoped bays.
-
-        Logs a DEBUG message when the same bay name appears in more than one
-        module scope.
+        A device-level bay wins over a module bay of its name. A name that two installed modules carry and the
+        device does not is ambiguous: the row has nothing that tells the bays apart, so the name places no row.
 
         Args:
             device_bays (dict): Device-level bays keyed by name.
             module_scoped_bays (dict): Bay lookups keyed by module ID.
 
         Returns:
-            dict: A flat bay lookup with device-level bays taking precedence.
+            tuple: ``(bays keyed by a name that one bay alone carries, one bay of each ambiguous name)``.
 
         """
-        module_bay_flat: dict = {}
-        collision_names: set = set()
-        for mid in sorted(module_scoped_bays):
-            for name, bay in module_scoped_bays[mid].items():
-                if name in module_bay_flat:
-                    collision_names.add(name)
-                else:
-                    module_bay_flat[name] = bay
-        all_bays = {**module_bay_flat, **device_bays}
-        if collision_names:
-            logger.debug(
-                "Module-scoped bay name collisions (first-match by module PK kept): %s",
-                sorted(collision_names),
-            )
-        return all_bays
+        scopes = [module_scoped_bays[mid] for mid in sorted(module_scoped_bays)]
+        counts = Counter(name for bays in scopes for name in bays)
+        unique, ambiguous = {}, {}
+        for bays in scopes:
+            for name, bay in bays.items():
+                if name not in device_bays:
+                    (unique if counts[name] == 1 else ambiguous).setdefault(name, bay)
+        return {**unique, **device_bays}, ambiguous
 
     def _build_table_rows(
         self,
@@ -2203,12 +2197,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             interfaces_by_pk, interfaces_by_name, interfaces_by_module = (
                 ({}, {}, {}) if withheld else self._build_interface_indexes(member)
             )
+            all_bays, ambiguous_bays = self._compute_all_bays(device_bays, module_scoped_bays)
             member_contexts[member.id] = {
                 "device": member,
                 "withheld": withheld,
                 "device_bays": device_bays,
                 "module_scoped_bays": module_scoped_bays,
-                "all_bays": self._compute_all_bays(device_bays, module_scoped_bays),
+                "all_bays": all_bays,
+                "ambiguous_bays": ambiguous_bays,
                 "sibling_counts": {mid: len(bays) for mid, bays in module_scoped_bays.items()},
                 "interfaces_by_pk": interfaces_by_pk,
                 "interfaces_by_name": interfaces_by_name,
@@ -2348,7 +2344,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     @staticmethod
     def _mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device):
         """Give a top-level row the facts of its "Mark built-in" action when its unit is a candidate."""
-        candidate = built_in_candidate(item, index_map, device_identity, has_bay=bool(row.get("module_bay_id")))
+        # A bay name that two modules carry places no install, but it names a bay, so the row is no built-in unit.
+        has_bay = bool(row.get("module_bay_id")) or row.get("no_bay_reason") == "ambiguous_bay"
+        candidate = built_in_candidate(item, index_map, device_identity, has_bay=has_bay)
         if candidate is None:
             return
         device_type = selected_device.device_type
@@ -2397,6 +2395,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             depth=0,
             manufacturer=manufacturer,
             sibling_counts=target_context["sibling_counts"],
+            ambiguous_bays=target_context["ambiguous_bays"],
         )
         row["selected_device_id"] = selected_device.id
         row["selected_device_name"] = selected_device.name
@@ -2509,12 +2508,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 )
                 provider = provider_by_depth.get(depth, provider_init)
                 parent_row = parent_row_by_depth.get(depth, parent_row_init)
+                # A row below a row of the same device matches no merged scope.
+                ambiguous_bays = None
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
                 provider = parent_row = None
+                ambiguous_bays = sub_target_context["ambiguous_bays"]
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2527,6 +2529,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled=scope_uninstalled,
                 scope_preserved=scope_preserved,
                 scope_empty_installed_bays=scope_empty_installed_bays,
+                ambiguous_bays=ambiguous_bays,
             )
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
@@ -3917,6 +3920,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scope_uninstalled=False,
         scope_preserved=False,
         scope_empty_installed_bays=False,
+        ambiguous_bays=None,
     ):
         """
         Build a single table row from a LibreNMS inventory item.
@@ -3951,6 +3955,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_preserved (bool): Whether the bay scope came from an unmatched ancestor.
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
+            ambiguous_bays (dict | None): One bay of each name that two bays of the row's scope carry.
 
         Returns:
             dict: The table row for the inventory item.
@@ -4131,9 +4136,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
+            # Two bays carry the name that the row matches, and nothing in the row tells them apart.
+            if ambiguous_bays and self._match_module_bay(
+                item, index_map, ambiguous_bays, self._accepted_bay_types(matched_type)
+            ):
+                row["no_bay_reason"] = "ambiguous_bay"
+                row["model_warning"] = AMBIGUOUS_BAY_WARNING
             # Tag the root cause so the table can render a more specific status
             # badge: installed parent module has no bay templates at all.
-            if scope_empty_installed_bays and not scope_uninstalled:
+            elif scope_empty_installed_bays and not scope_uninstalled:
                 phys_class_lc = (phys_class or "").strip().lower()
                 if phys_class_lc == "port":
                     row["no_bay_reason"] = "interface_child"
