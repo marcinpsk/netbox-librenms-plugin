@@ -6098,3 +6098,39 @@ def test_map_existing_bay_offers_no_bay_name_that_a_module_bay_also_carries(clie
     assert dialog.context["available_bay_names"] == (["Spare 3"] if spare else [])
     assert saved.status_code == 400
     assert not ModuleBayMapping.objects.filter(librenms_name="0/7").exists()
+
+
+@pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
+@pytest.mark.django_db
+@pytest.mark.parametrize("bay_type", ["sfp-plus", "psu"])
+def test_add_mapping_suggests_no_bay_that_refuses_the_row_module_type(settings, bay_type):
+    """A mapping to "Port 7" that refuses the optic's bay type would leave the row without a bay."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import (
+        make_device_with_module_bays,
+        make_module_bay_type,
+        make_module_type_with_bays,
+    )
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"suggest-fit-{bay_type}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"SUGGEST-FIT-{bay_type}-CARD", manufacturer=manufacturer, bay_names=["Port 7"])
+    optic = make_module_type_with_bays(f"SUGGEST-FIT-{bay_type}-OPTIC", manufacturer=manufacturer)
+    optic.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    install_module(device, "Slot 1", card.model, serial=f"SUGGEST-FIT-{bay_type}-CARD-SN", manufacturer=manufacturer)
+    ModuleBay.objects.get(device=device, name="Port 7").module_bay_types.set([make_module_bay_type(bay_type)])
+    rows = [_placement_row(3, 0, "0/7", optic.model, f"SUGGEST-FIT-{bay_type}-OPTIC-SN", phys_class="port")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="add-bay-mapping"' in row) is (bay_type == "sfp-plus")

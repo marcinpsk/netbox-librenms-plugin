@@ -4141,7 +4141,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
             )
             row["mapping_source_name"] = name if name in candidates else next(iter(candidates), "")
-            suggestion = self._suggest_bay_mapping(item, module_bays, scope_preserved=scope_preserved)
+            suggestion = self._suggest_bay_mapping(
+                item,
+                module_bays,
+                scope_preserved=scope_preserved,
+                accepted_bay_types=self._accepted_bay_types(matched_type),
+            )
             holder_hint = None
             if suggestion is None:
                 holder_hint = self._build_holder_install_hint(
@@ -4550,7 +4555,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
     @staticmethod
-    def _suggest_bay_mapping(item, module_bays, scope_preserved=False):
+    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset()):
         r"""
         Suggest a ModuleBayMapping that would resolve a No Bay row.
 
@@ -4582,8 +4587,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         item_name = (item.get("entPhysicalName") or "").strip()
         if not item_name or not module_bays:
             return None
-        # A name that more than one bay of the scope carries makes the row ambiguous, so no mapping targets it.
-        unique_names = [name for name in module_bays if len(_bays_named(module_bays, name)) == 1]
+        # A mapping targets only a name that one bay of the scope carries and whose bay fits the module, as decide_bay.
+        unique_names = [
+            name
+            for name in module_bays
+            if len(bays := _bays_named(module_bays, name)) == 1 and module_bay_fits(bays[0], accepted_bay_types)
+        ]
 
         # Match either trailing digits (e.g. "Slot 1", "0/0") or a trailing
         # alphabetic token (e.g. "Slot A", "CMA-A") so chassis that label
