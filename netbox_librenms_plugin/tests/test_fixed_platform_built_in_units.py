@@ -522,6 +522,7 @@ class TestMarkBuiltIn:
         from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_POSITION_WARNING
 
         unit = 91
         rows = [
@@ -550,7 +551,8 @@ class TestMarkBuiltIn:
 
         assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
         assert written(device) == before
-        assert tab_rows(device)[unit]["status"] == "Ambiguous Bay"
+        row = tab_rows(device)[unit]
+        assert (row["status"], row["model_warning"]) == ("Ambiguous Bay", AMBIGUOUS_BAY_POSITION_WARNING)
 
     def test_a_part_number_set_elsewhere_is_never_overwritten(self):
         """A grant signed for a device type that already has a part number still writes nothing."""

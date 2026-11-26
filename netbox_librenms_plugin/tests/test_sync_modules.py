@@ -5538,7 +5538,7 @@ def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, se
 
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
     from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
-    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_WARNING
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_NAME_WARNING
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     configure_librenms_servers(
@@ -5564,7 +5564,7 @@ def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, se
 
     (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
     # The row says why, as the table does for its other rows without a bay.
-    assert AMBIGUOUS_BAY_WARNING in row
+    assert AMBIGUOUS_BAY_NAME_WARNING in row
     assert " disabled" in _checkbox(html, 3)
     assert not [form for form in module_tab_forms(row).forms if "install-module" in form["action"]]
     assert not Module.objects.filter(module_type=optic).exists()

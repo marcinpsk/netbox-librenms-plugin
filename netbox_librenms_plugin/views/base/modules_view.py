@@ -453,23 +453,34 @@ def movable_modules(view):
 # The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
 MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
 MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
-# A row whose matched bay name two bays carry gets this warning and no bay.
-AMBIGUOUS_BAY_WARNING = (
-    "Two module bays carry the bay name that this row matches, and nothing in the row tells them apart, "
-    "so no install places it. Add a Module Bay Mapping, or rename one of the bays."
+# A row whose matched bay name, or bay position, more than one bay carries gets one of these warnings and no bay.
+AMBIGUOUS_BAY_NAME_WARNING = (
+    "More than one module bay carries the bay name that this row matches, and nothing in the row tells them "
+    "apart, so no install places it. Add a Module Bay Mapping, or rename one of the bays."
+)
+AMBIGUOUS_BAY_POSITION_WARNING = (
+    "More than one module bay has the position that this row matches, and nothing in the row tells them apart, "
+    "so no install places it. Add a Module Bay Mapping, or change the position of one of the bays."
 )
 
 
 @dataclass(frozen=True)
 class BayDecision:
-    """The bay decision of one inventory row: the bay it goes into, or that the bay it matched is ambiguous."""
+    """The bay decision of one inventory row: the bay it goes into, or what the bays it matched share."""
 
     bay: object = None
-    ambiguous: bool = False
+    # "name" or "position" when more than one bay carries what the row matched.
+    shared: str = ""
+
+    @property
+    def ambiguous(self) -> bool:
+        """Return whether more than one bay carries what the row matched."""
+        return bool(self.shared)
 
 
 _NO_BAY = BayDecision()
-_AMBIGUOUS_BAY = BayDecision(ambiguous=True)
+_SHARED_NAME = BayDecision(shared="name")
+_SHARED_POSITION = BayDecision(shared="position")
 
 
 def _bays_named(scope, name):
@@ -3154,7 +3165,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for name in names:
             bays = _bays_named(scope, name)
             if len(bays) > 1:
-                return _AMBIGUOUS_BAY
+                return _SHARED_NAME
             if bays and module_bay_fits(bays[0], accepted_bay_types):
                 return BayDecision(bays[0])
         return None
@@ -3590,7 +3601,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for name, target in targets:
             bays = _bays_named(scope, target)
             if len(bays) > 1:
-                return _AMBIGUOUS_BAY
+                return _SHARED_NAME
             if bays:
                 if BaseModuleTableView._fpc_slot_matches(name, bays[0]) and module_bay_fits(
                     bays[0], accepted_bay_types
@@ -3602,7 +3613,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for name in candidates:
             bays = _bays_named(scope, name)
             if len(bays) > 1:
-                return _AMBIGUOUS_BAY
+                return _SHARED_NAME
             if (
                 bays
                 and BaseModuleTableView._fpc_slot_matches(name, bays[0])
@@ -3878,7 +3889,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     matches.append(bay)
 
         if len(matches) > 1:
-            return _AMBIGUOUS_BAY
+            return _SHARED_POSITION
         return BayDecision(matches[0]) if matches else None
 
     def _row_serial_context(self, manufacturer=None) -> SerialContext:
@@ -4085,7 +4096,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Surface NetBox-model gaps that produced No Bay / No Type so the user
         # can fix the model rather than wonder why nothing matched.
         if status == "Ambiguous Bay":
-            row["model_warning"] = AMBIGUOUS_BAY_WARNING
+            row["model_warning"] = (
+                AMBIGUOUS_BAY_POSITION_WARNING if decision.shared == "position" else AMBIGUOUS_BAY_NAME_WARNING
+            )
         elif status == "No Bay":
             candidates = self._build_bay_candidate_names(
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
