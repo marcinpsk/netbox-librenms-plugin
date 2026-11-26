@@ -23,7 +23,6 @@ from netbox_librenms_plugin.module_grants import (
 from netbox_librenms_plugin.utils import (
     SYNC_TABLE_HEADER_ATTRS,
     coerce_positive_int,
-    netbox_relocates_module_subtree,
     note_icon,
     oob_badge_html,
     paginate_sync_table,
@@ -154,6 +153,7 @@ class LibreNMSModuleTable(tables.Table):
         can_review_interface_types=False,
         can_delete_module=False,
         can_replace_module=False,
+        can_move_module=False,
         can_add_module_bay_template=False,
         can_add_module_type=False,
         can_add_carrier_rule=False,
@@ -180,6 +180,7 @@ class LibreNMSModuleTable(tables.Table):
         self.can_delete_module = can_delete_module
         # Each action flag holds every object permission that the action's writer requires.
         self.can_replace_module = can_replace_module
+        self.can_move_module = can_move_module
         self.can_add_module_bay_template = can_add_module_bay_template
         self.can_add_module_type = can_add_module_type
         self.can_add_carrier_rule = can_add_carrier_rule
@@ -1054,12 +1055,9 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        # Move button for can_install rows where a single serial conflict exists (requires change+delete).
-        # Below NetBox 4.7 a move strands the module's components and nested modules, so it is not offered.
+        # Move button for an empty bay whose serial one other module holds; ``move_refusal`` set can_move_from.
         if (
-            netbox_relocates_module_subtree()
-            and self.can_change_module
-            and self.can_delete_module
+            self.can_move_module
             and record.get("can_move_from")
             and offered("move")
             and record.get("serial_conflict_module")

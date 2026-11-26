@@ -1775,27 +1775,26 @@ class TestModuleMoveRequiresNetBoxRelocation:
 
     @staticmethod
     def _render_move_actions(device, conflict_module, version):
-        """Render the action column for a row that otherwise qualifies for the Move control."""
-        from netbox_librenms_plugin.tables.modules import LibreNMSModuleTable
+        """Render the Modules tab of *device* for a row whose serial *conflict_module* holds on another device."""
+        from django.core.cache import cache
 
-        table = LibreNMSModuleTable(
-            [],
-            device=device,
-            server_key="default",
-            has_write_permission=True,
-            can_add_module=True,
-            can_change_module=True,
-            can_delete_module=True,
-        )
-        record = {
-            "can_move_from": True,
-            "serial_conflict_module": conflict_module,
-            "serial_conflict_visible": True,
-            "module_bay_id": conflict_module.module_bay_id,
-            "ent_physical_index": 100,
+        from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, trusted_module_inventory_payload
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        row = {
+            "entPhysicalIndex": 100,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Slot 1",
+            "entPhysicalModelName": conflict_module.module_type.model,
+            "entPhysicalSerialNum": conflict_module.serial,
         }
-        with patch("netbox_librenms_plugin.utils._get_netbox_version_tuple", return_value=version):
-            return str(table.render_actions(None, record))
+        key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+        cache.set(key, trusted_module_inventory_payload(device, [row]), 300)
+        try:
+            with patch("netbox_librenms_plugin.utils._get_netbox_version_tuple", return_value=version):
+                return render_module_tab(device)
+        finally:
+            cache.delete(key)
 
     def test_move_control_is_hidden_below_netbox_4_7(self):
         """A control the POST refuses must not be offered."""

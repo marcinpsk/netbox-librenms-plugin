@@ -35,6 +35,7 @@ from netbox_librenms_plugin.module_grants import (
     sign_module_grant,
 )
 from netbox_librenms_plugin.serial_identity import (
+    RELOCATION_HELD,
     Comparison,
     ResolutionKind,
     SerialContext,
@@ -81,6 +82,7 @@ from netbox_librenms_plugin.utils import (
     module_bay_fits,
     module_bay_type_fit,
     module_type_bay_type_ids,
+    netbox_relocates_module_subtree,
     prefetch_module_bay_types,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -390,6 +392,66 @@ def movable_modules(view):
     from dcim.models import Device, Module
 
     return view.restricted_queryset(Module, "change").filter(device__in=view.restricted_queryset(Device))
+
+
+# The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
+MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
+MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
+MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
+MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
+MOVE_OCCUPANT_HOLDS_MODULE = "The module in the destination bay contains the module to move. Nothing was moved."
+MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
+    "A module that Move would delete from the destination bay is outside your delete permission. Nothing was moved."
+)
+
+
+def holds_permissions(user, permissions) -> bool:
+    """Return whether *user* holds every ``(action, model)`` object permission of *permissions*."""
+    from utilities.permissions import get_permission_for_model
+
+    return all(user.has_perm(get_permission_for_model(model, action)) for action, model in permissions)
+
+
+def move_permissions():
+    """Return the object permissions of Move; the table and the mismatch dialog offer Move by them."""
+    from dcim.models import Device, Module, ModuleBay
+
+    return [("view", Device), ("view", ModuleBay), ("change", Module), ("delete", Module)]
+
+
+def move_refusal(
+    *,
+    relocates,
+    identity_admitted,
+    into_own_subtree,
+    tree_movable,
+    occupant_holds_module,
+    occupant_deletable,
+    relocation_held,
+) -> str:
+    """
+    Return why Move writes nothing, else ""; the table, the mismatch dialog and ``MoveModuleView`` call it.
+
+    *relocates* says that NetBox moves a module's subtree. *identity_admitted* is ``module_move_serials_admitted``
+    under the destination rules, *into_own_subtree* that the destination bay belongs to the moved tree, and
+    *tree_movable* that the user may change every module of it. The occupant facts describe the module that Move
+    deletes from the destination bay first, and *relocation_held* that the destination holds a moved identity.
+    """
+    if not relocates:
+        return MODULE_MOVE_REQUIRES_NETBOX_MESSAGE
+    if not identity_admitted:
+        return MOVE_NO_IDENTITY
+    if into_own_subtree:
+        return MOVE_INTO_OWN_SUBTREE
+    if not tree_movable:
+        return MOVE_OUTSIDE_CHANGE_SCOPE
+    if occupant_holds_module:
+        return MOVE_OCCUPANT_HOLDS_MODULE
+    if not occupant_deletable:
+        return MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
+    if relocation_held:
+        return RELOCATION_HELD
+    return ""
 
 
 class _StaleInventorySnapshot(Exception):
@@ -4769,7 +4831,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return rows
 
     def _offer_moves(self, move_candidates, serial_rules):
-        """Set ``can_move_from`` on each ``(row, holder, bay owner)`` candidate whose Move the Move POST would run."""
+        """Set ``can_move_from`` on each ``(row, holder, bay owner)`` candidate that ``move_refusal`` allows."""
         # A Move changes every module of the holder's tree and refuses a bay of that tree; one walk serves all rows.
         trees = module_subtrees({holder.pk for _row, holder, _owner in move_candidates})
         movable = trees_in_scope(movable_modules(self), trees) if trees else set()
@@ -4788,14 +4850,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 rules=serial_rules,
             )
             held |= {(target_id, holder_pk) for holder_pk in refused}
+        relocates = netbox_relocates_module_subtree()
         for row, holder, owner in move_candidates:
-            if (
-                holder.pk in movable
-                and (row.get("selected_device_id"), holder.pk) not in held
-                and not subtree_owns_bay(trees[holder.pk], owner)
-            ):
+            # The table Move fills an empty bay, so it deletes no occupant.
+            refusal = move_refusal(
+                relocates=relocates,
+                identity_admitted=module_move_serials_admitted(row["serial"], holder.serial, row["_serial_context"]),
+                into_own_subtree=subtree_owns_bay(trees[holder.pk], owner),
+                tree_movable=holder.pk in movable,
+                occupant_holds_module=False,
+                occupant_deletable=True,
+                relocation_held=(row.get("selected_device_id"), holder.pk) in held,
+            )
+            if not refusal:
                 row["can_move_from"] = True
-                # The table Move fills an empty bay, so its offer deletes no occupant tree.
                 row["move_token"] = move_offer_token(holder, row.get("module_bay_id"), ())
 
     def _detect_serial_conflicts(self, table_data, index_map=None, *, serial_rules=None):
@@ -4809,7 +4877,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         When a single conflict is found the row gets:
 
           serial_conflict_module: the conflicting Module object (with device/module_bay loaded)
-          can_move_from: True if the bay is empty and the target rules give the stored serial the reported identity
+          can_move_from: True if the bay is empty and ``move_refusal`` allows the Move of that module into it
 
         More than one match sets ``serial_conflict_ambiguous`` and picks nothing.
         A holder on the row's target Device clears ``can_install``.
@@ -4852,9 +4920,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 conflict = found.object
                 row["serial_conflict_module"] = conflict
                 row["serial_conflict_visible"] = conflict.pk in visible_conflict_pks
-                context = row["_serial_context"]
-                # The table Move removes no occupant.
-                if not installed_id and module_move_serials_admitted(serial, conflict.serial, context):
+                # The table Move fills an empty bay.
+                if not installed_id:
                     move_candidates.append((row, conflict, bay_owners.get(row.get("module_bay_id"))))
             elif found.kind is ResolutionKind.AMBIGUOUS:
                 row["serial_conflict_ambiguous"] = True

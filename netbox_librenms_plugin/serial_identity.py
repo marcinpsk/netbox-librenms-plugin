@@ -1199,11 +1199,12 @@ def module_subtrees(module_pks) -> dict:
     return {pk: tuple(sorted(tree)) for pk, tree in found.items()}
 
 
-def relocation_conflict(module, target_device, moving, *, rules: SerialRules, scope) -> bool:
+def relocation_conflict(module, target_device, moving, *, rules: SerialRules, scope, exclude_pks=()) -> bool:
     """Check a move after the shared writer locked both Devices before any Module.
 
     The caller holds the complete owner set. This helper never expands that set.
     Compare the moved identities again before native relocation and counter saves.
+    *exclude_pks* are rows that the move deletes first.
     """
     from dcim.models import Module
 
@@ -1217,7 +1218,7 @@ def relocation_conflict(module, target_device, moving, *, rules: SerialRules, sc
     target = locked_type_context(target_device, rules=rules)
     if module_subtree_serials(module.pk) != moving:
         return True
-    return bool(relocations_held({module.pk: moving}, target, target_device.pk, rules=rules))
+    return bool(relocations_held({module.pk: moving}, target, target_device.pk, rules=rules, exclude_pks=exclude_pks))
 
 
 def relocations_held(trees, target: SerialContext, target_device_id, *, rules: SerialRules, exclude_pks=()) -> set:

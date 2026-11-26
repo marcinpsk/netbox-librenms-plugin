@@ -758,7 +758,7 @@ class TestMoveModuleView:
 
         assert response.status_code == 302
         # Another refusal also redirects and keeps the parent, so the refusal must be the identity conflict.
-        assert message_texts(response.wsgi_request) == [f"Move failed: {RELOCATION_HELD}"]
+        assert message_texts(response.wsgi_request) == [RELOCATION_HELD]
         parent.refresh_from_db()
         assert parent.device == source_device
         if occupant is not None:
@@ -797,7 +797,7 @@ class TestMoveModuleView:
         assert response.status_code == 302
         moving.refresh_from_db()
         if refused:
-            assert message_texts(response.wsgi_request) == [f"Move failed: {RELOCATION_HELD}"]
+            assert message_texts(response.wsgi_request) == [RELOCATION_HELD]
             assert moving.device == source_device
         else:
             assert (moving.device, moving.module_bay) == (target_device, target_bay)
