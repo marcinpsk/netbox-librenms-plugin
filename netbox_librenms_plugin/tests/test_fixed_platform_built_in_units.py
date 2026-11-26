@@ -493,7 +493,7 @@ class TestMarkBuiltIn:
         assert tab_rows(device)[SLOT_1]["module_bay"] == "System Board"
 
     def test_a_bay_that_two_modules_add_after_render_refuses_the_mark(self):
-        """The table matches a chassis-level row against every bay, a name that two modules define included."""
+        """A name that two modules define places no install, but the table and the mark still count it as a bay."""
         from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
@@ -513,7 +513,7 @@ class TestMarkBuiltIn:
 
         assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
         assert written(device) == before
-        assert tab_rows(device)[SLOT_1]["module_bay"] == "Slot 1"
+        assert tab_rows(device)[SLOT_1]["no_bay_reason"] == "ambiguous_bay"
 
     def test_a_part_number_set_elsewhere_is_never_overwritten(self):
         """A grant signed for a device type that already has a part number still writes nothing."""

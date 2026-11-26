@@ -7327,9 +7327,11 @@ class TestScopePreservedAcrossIntegratedContainer:
         view._module_type_ambiguities = view._get_module_type_ambiguities()
         view._carrier_install_rules = view._get_carrier_install_rules(selected_device.device_type.manufacturer)
 
+        all_bays, ambiguous_bays = view._compute_all_bays(device_bays, module_scoped_bays)
         target_context = {
             "device_bays": device_bays,
-            "all_bays": view._compute_all_bays(device_bays, module_scoped_bays),
+            "all_bays": all_bays,
+            "ambiguous_bays": ambiguous_bays,
             "module_scoped_bays": module_scoped_bays,
             "sibling_counts": {module_id: len(bays) for module_id, bays in module_scoped_bays.items()},
             "interfaces_by_pk": {},

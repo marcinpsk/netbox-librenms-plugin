@@ -5503,3 +5503,42 @@ def test_a_verified_optic_whose_provider_is_not_installed_takes_no_bay_of_a_sele
     new_daughter = Module.objects.get(device=member, module_type=daughter)
     assert new_daughter.module_bay.name == "Slot 2"
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, settings):
+    """Two installed cards carry "Cage 1", and the top-level optic has no parent that tells them apart."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_WARNING
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-cage", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("AMBIGUOUS-CAGE-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("AMBIGUOUS-CAGE-OPTIC", manufacturer=manufacturer)
+    for slot, serial in (("Slot 1", "AMBIGUOUS-CARD-A"), ("Slot 2", "AMBIGUOUS-CARD-B")):
+        install_module(device, slot, card.model, serial=serial, manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "Cage 1", optic.model, "AMBIGUOUS-OPTIC-SN")]
+    user = make_superuser("ambiguous-cage-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    # The row says why, as the table does for its other rows without a bay.
+    assert AMBIGUOUS_BAY_WARNING in row
+    assert " disabled" in _checkbox(html, 3)
+    assert not [form for form in module_tab_forms(row).forms if "install-module" in form["action"]]
+    assert not Module.objects.filter(module_type=optic).exists()

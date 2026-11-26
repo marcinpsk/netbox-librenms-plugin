@@ -4154,11 +4154,12 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
                 module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
             else:
                 device_bays[bay.name] = bay
-        # The install resolver drops a bay name that two modules define; the table keeps it, so a match hides the mark.
+        # A bay name that two modules carry places no install, but it names a bay, so a match hides the mark.
+        all_bays, ambiguous_bays = BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays)
         matched_bay = BaseModuleTableView._match_bay_for_item(
             item,
             index_map,
-            BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays),
+            {**ambiguous_bays, **all_bays},
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
             manufacturer_id=manufacturer.pk,
