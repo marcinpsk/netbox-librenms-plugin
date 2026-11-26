@@ -1718,3 +1718,33 @@ def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_cl
     assert f"data-device-type-refusal>{RETYPE_HELD}<" in content
     assert [str(message) for message in get_messages(response.wsgi_request)] == [RETYPE_HELD]
     assert Device.objects.get(pk=device.pk).device_type_id == old_type_id
+
+
+@pytest.mark.django_db
+def test_a_broken_serial_rule_of_another_manufacturer_refuses_only_the_serial_row(logged_in_client, librenms_server):
+    """The holder lookup reads every manufacturer's rules; the page stays up and names the rule in the serial row."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device = make_device("sync-broken-rule", serial="OLD-BROKEN-RULE", librenms_cf={SERVER_KEY: 6686})
+    _register_device(librenms_server, 6686, device.name, serial="NEW-BROKEN-RULE")
+    rule = _broken_serial_rule("sync-page")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.status_code == 200
+    content = unescape(page.content.decode())
+    refusal = re.search(r"data-serial-refusal>(.*?)<", content).group(1)
+    assert f"(ID {rule.pk})" in refusal
+    assert not _offered(content, "update_device_serial", device)
+    # The other rows still decide, as the writers of the other fields read no serial rule.
+    assert page.context["name_synced"] is True
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [refusal]
+    device.refresh_from_db()
+    assert device.serial == "OLD-BROKEN-RULE"

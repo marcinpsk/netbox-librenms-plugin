@@ -15,6 +15,7 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
+from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.import_utils.virtual_chassis import _existing_member_name, existing_member_name_refusal
 from netbox_librenms_plugin.platform_versions import (
     FactsSource,
@@ -243,11 +244,15 @@ def device_serial_sync(device, incoming, *, rules, user, context, permission_ref
     """
     admitted = is_serial_value(incoming)
     fit = assignment_fit_refusal(incoming, Device, context) if admitted else ""
-    assignment = (
-        device_assignment(device, incoming, rules=rules, write_set_pks=write_set_pks, context=context)
-        if admitted and not fit
-        else None
-    )
+    try:
+        assignment = (
+            device_assignment(device, incoming, rules=rules, write_set_pks=write_set_pks, context=context)
+            if admitted and not fit
+            else None
+        )
+    except RuleConfigurationError as exc:
+        # The holder lookup reads the rules of every manufacturer; a broken one stops only this serial write.
+        return exc.shown_to(user).public_message, None
     conflict = assignment.conflict if assignment is not None else None
     refusal = device_serial_refusal(
         permission_refusal=permission_refusal,
