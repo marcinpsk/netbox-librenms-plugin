@@ -2481,6 +2481,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # The nearest row above whose module holds the bay; an Integrated row is part of the card above it.
         parent_row_init = row.get("ent_physical_index")
         parent_row_by_depth = {0: parent_row_init}
+        # The scope that each row gives its children, so the children of an Integrated row take its card's scope.
+        child_scopes = {
+            row.get("ent_physical_index"): (
+                target_context,
+                child_bays,
+                scope_uninstalled_init,
+                scope_preserved_init,
+                scope_empty_installed_bays_init,
+                provider_init,
+                parent_row_init,
+            )
+        }
         parent_ent_idx = item.get("entPhysicalIndex")
         if parent_ent_idx is None:
             return
@@ -2554,8 +2566,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
             table_data.append(sub_row)
-            integrated = sub_row.get("status") == "Integrated"
-            parent_row_by_depth[depth + 1] = parent_row if integrated else sub_row.get("ent_physical_index")
+            parent_row_by_depth[depth + 1] = sub_row.get("ent_physical_index")
 
             # Update bay scope for children of this sub-item.
             if sub_row.get("module_bay_id"):
@@ -2593,6 +2604,27 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 else:
                     scope_preserved_by_depth[depth + 1] = True
                 scope_empty_installed_bays_by_depth[depth + 1] = scope_empty_installed_bays
+            integrating = child_scopes.get(sub_row.get("integrated_in_index"))
+            if integrating is not None and integrating[0] is sub_target_context:
+                # The Integrated row is part of the card of its integrating row, so its children take that scope.
+                (
+                    _context,
+                    bays_by_depth[depth + 1],
+                    scope_uninstalled_by_depth[depth + 1],
+                    scope_preserved_by_depth[depth + 1],
+                    scope_empty_installed_bays_by_depth[depth + 1],
+                    provider_by_depth[depth + 1],
+                    parent_row_by_depth[depth + 1],
+                ) = integrating
+            child_scopes[sub_row.get("ent_physical_index")] = (
+                sub_target_context,
+                bays_by_depth[depth + 1],
+                scope_uninstalled_by_depth[depth + 1],
+                scope_preserved_by_depth[depth + 1],
+                scope_empty_installed_bays_by_depth[depth + 1],
+                provider_by_depth[depth + 1],
+                parent_row_by_depth[depth + 1],
+            )
 
             # A child that no member reported can sit on any member, so it installs with no branch.
             installs_here = sub_selected_device == selected_device and not sub_row["member_unattributed"]

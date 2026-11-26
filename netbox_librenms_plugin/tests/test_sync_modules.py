@@ -5595,3 +5595,36 @@ def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(cl
     assert response.status_code == 302
     assert GrantRefusal.RULE_ERROR.message in [str(message.message) for message in get_messages(response.wsgi_request)]
     assert not Module.objects.filter(device=device).exists()
+
+
+@pytest.mark.django_db
+def test_the_children_of_an_integrated_row_take_the_parent_of_its_integrating_card(client, settings):
+    """The row under the daughtercard repeats the outer card's serial and model, so its optic belongs to the outer card."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("integrated-parent-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    outer = make_module_type_with_bays(
+        "INTEGRATED-PARENT-OUTER", manufacturer=manufacturer, bay_names=["Daughter 1", "Cage 1"]
+    )
+    daughter = make_module_type_with_bays("INTEGRATED-PARENT-DAUGHTER", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("INTEGRATED-PARENT-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", outer.model, "INTEGRATED-OUTER-SN"),
+        _placement_row(2, 1, "Daughter 1", daughter.model, "INTEGRATED-DAUGHTER-SN"),
+        # The same model and serial as the outer card make this row a part of it.
+        _placement_row(3, 2, "Outer part", outer.model, "INTEGRATED-OUTER-SN"),
+        _placement_row(4, 3, "Cage 1", optic.model, "INTEGRATED-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("integrated-parent-user"), (1, 2, 4))
+
+    (part,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Integrated"' in part
+    new_outer = Module.objects.get(device=device, module_bay__name="Slot 1")
+    assert Module.objects.get(module_type=optic).module_bay.module_id == new_outer.pk
