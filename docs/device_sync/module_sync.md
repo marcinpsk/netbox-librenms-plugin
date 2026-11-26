@@ -24,7 +24,7 @@ Each row in the table shows:
 |--------|---------|
 | **Matched** | LibreNMS component matches an installed NetBox module (same bay, same or mapped type) |
 | **No Bay** | A bay mapping was found but no matching module bay exists on this device |
-| **Ambiguous Bay** | Two installed modules have a bay with the name that the row matches, and the row does not tell them apart, so no install places it |
+| **Ambiguous Bay** | More than one bay in the row's scope has the bay name that the row matches, for example two installed modules, or the device and a module, so no install places it and no carrier or device type fix is offered. A bay mapping whose target names a bay decides the name, and the row takes no other name |
 | **No Type** | The bay was found but no ModuleTypeMapping exists for the LibreNMS model |
 | **Name Conflict** | The resolved bay name conflicts with an existing module in another bay |
 | **Not Installed** | A matching bay exists but no module is installed yet |

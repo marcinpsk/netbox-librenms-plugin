@@ -63,7 +63,7 @@ def _match_bay(item, index_map, module_bays, *, exact=(), regex=(), module_type=
     from netbox_librenms_plugin.utils import module_type_bay_type_ids
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-    return BaseModuleTableView._match_bay_for_item(
+    return BaseModuleTableView.decide_bay(
         item,
         index_map,
         module_bays,
@@ -73,7 +73,7 @@ def _match_bay(item, index_map, module_bays, *, exact=(), regex=(), module_type=
         norm_rules_bay={},
         foreign_indices=frozenset(),
         accepted_bay_types=module_type_bay_type_ids(module_type),
-    )
+    ).bay
 
 
 def _placed_in(device, name):
