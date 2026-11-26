@@ -60,7 +60,7 @@ The table and the comparison dialog offer an action only when you hold every obj
 - **Replace**: view devices and module types, add, change and delete modules, and add, change and delete interfaces
 - **Move**: view devices and module bays, and change and delete modules
 
-The table also offers an install only of a module type that you can view. The comparison dialog shows why it offers no **Replace** or no **Update Serial Only**. Serial identity is device-scoped: a module on another device that holds the serial does not block an install or a serial update, and the dialog can then also offer **Move**. A module on the same device that can be the same part refuses both.
+The table also offers an install only of a module type that you can view. The **Replace** button opens the comparison dialog when you may run one of its actions (**Replace**, **Move** or **Update Serial Only**), and the dialog shows why it offers no **Replace** or no **Update Serial Only**. Serial identity is device-scoped: a module on another device that holds the serial does not block an install or a serial update, and the dialog can then also offer **Move**. A module on the same device that can be the same part refuses both.
 
 **Install Selected** installs nothing when one of the selected rows has no valid action: for example, a row that the table no longer shows. Otherwise it installs each selected row and reports each row that it skips or that fails. Each row installs on the member that the table shows for it. To install a row on another member, select that member in the row: the plugin checks the row for that member, and the row actions and **Install Selected** wait until the check is complete. **Install Branch** installs the rows that the table shows below the module.
 

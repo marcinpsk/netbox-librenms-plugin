@@ -536,15 +536,9 @@ def _user_with_permissions(name, permissions):
     return user
 
 
-def _offers(html, action, ent_index):
-    """Return whether the rendered Modules tab offers the control *action* on the row *ent_index*."""
-    row = re.search(rf'<tr[^>]*data-ent-index="{ent_index}".*?</tr>', html, flags=re.S)
-    return row is not None and f'data-action="{action}"' in row.group(0)
-
-
 @pytest.mark.parametrize("missing", [None, 6, 1], ids=["every-grant", "no-interface-change", "no-type-view"])
-def test_the_table_offers_replace_only_with_every_permission_of_its_writer(client, c8300, missing):
-    """The Replace writer needs the Interface grants and the type view, so the table needs them for its control."""
+def test_the_dialog_offers_replace_only_with_every_permission_of_its_writer(client, c8300, missing):
+    """The Replace writer needs the Interface grants and the type view, so the dialog offers Replace only with them."""
     from netbox_librenms_plugin.views.sync.modules import replace_permissions
 
     device, entities = c8300
@@ -552,7 +546,8 @@ def test_the_table_offers_replace_only_with_every_permission_of_its_writer(clien
     permissions = [grant for position, grant in enumerate(replace_permissions()) if position != missing]
     client.force_login(_user_with_permissions(f"replace-grants-{missing}", permissions))
 
-    assert _offers(render(client, device), "replace", REAL_NIM) is (missing is None)
+    # The user still may update the serial, so the table opens the dialog for each of them.
+    assert bool(_replace_forms(_preview_html(client, device))) is (missing is None)
 
 
 @pytest.mark.parametrize("viewer", ["all-types", "installed-type-only"])
@@ -1362,6 +1357,26 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
         response = post(ui, reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]), fields)
         assert messages_of(response) == [RELOCATION_HELD]
         assert written_state(device) == before
+
+
+def test_a_user_who_may_only_move_gets_the_dialog_and_its_move(client, c8300):
+    """The comparison dialog is the only Move into an occupied bay, so the Move permissions alone open it."""
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import MODULE_ACTION_NOT_PERMITTED, move_permissions
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder = _tagged_holder(device, entities, owns_destination=False)
+    install_module(device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD")
+    client.force_login(_user_with_permissions("move-only-dialog", move_permissions()))
+
+    html = _preview_html(client, device)
+
+    assert [form["fields"].get("conflict_module_id") for form in _move_forms(html)] == [str(holder.pk)]
+    assert _replace_forms(html) == []
+    assert [form for form in module_tab_forms(html).forms if "update-module-serial" in form["action"]] == []
+    assert MODULE_ACTION_NOT_PERMITTED in html
 
 
 def test_an_open_move_form_refuses_when_the_destination_rules_no_longer_match_the_serial(ui, c8300):

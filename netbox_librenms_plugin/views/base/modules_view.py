@@ -474,7 +474,9 @@ def module_serial_permissions():
     return [("view", Device), ("change", Module)]
 
 
-def module_serial_refusal(*, serial, type_matches, incoming_identity, fit_refusal, changes, held) -> str:
+def module_serial_refusal(
+    *, permission_refusal, serial, type_matches, incoming_identity, fit_refusal, changes, held
+) -> str:
     """
     Return why the module serial update writes nothing, else "".
 
@@ -483,6 +485,8 @@ def module_serial_refusal(*, serial, type_matches, incoming_identity, fit_refusa
     under the device's rules, *changes* that the module stores another text, and *held* that another Module on the
     device can be the same part. :data:`MODULE_SERIAL_UNCHANGED` is a state, not an error.
     """
+    if permission_refusal:
+        return permission_refusal
     if not type_matches:
         return MODULE_SERIAL_TYPE_DIFFERS
     if not incoming_identity:
@@ -503,6 +507,15 @@ def holds_permissions(user, permissions) -> bool:
     return all(user.has_perm(get_permission_for_model(model, action)) for action, model in permissions)
 
 
+# The writers refuse a user without these permissions before any decision; the comparison dialog shows this text.
+MODULE_ACTION_NOT_PERMITTED = "You do not have every object permission that this action needs."
+
+
+def permission_refusal(user, permissions) -> str:
+    """Return :data:`MODULE_ACTION_NOT_PERMITTED` when *user* lacks one of *permissions*, else ""."""
+    return "" if holds_permissions(user, permissions) else MODULE_ACTION_NOT_PERMITTED
+
+
 def move_permissions():
     """Return the object permissions of Move; the table and the mismatch dialog offer Move by them."""
     from dcim.models import Device, Module, ModuleBay
@@ -512,6 +525,7 @@ def move_permissions():
 
 def move_refusal(
     *,
+    permission_refusal,
     relocates,
     identity_admitted,
     into_own_subtree,
@@ -528,6 +542,8 @@ def move_refusal(
     *tree_movable* that the user may change every module of it. The occupant facts describe the module that Move
     deletes from the destination bay first, and *relocation_held* that the destination holds a moved identity.
     """
+    if permission_refusal:
+        return permission_refusal
     if not relocates:
         return MODULE_MOVE_REQUIRES_NETBOX_MESSAGE
     if not identity_admitted:
@@ -4218,7 +4234,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # The writer refuses a serial that does not fit the field, so the row shows why instead of the action.
                 row["serial_fit_refusal"] = fit_refusal
             # The holder on the device is read for every row at once, after the rows are built.
+            # The table flag gives the control only to a user who holds the update's permissions.
             row["_serial_update"] = {
+                "permission_refusal": "",
                 "serial": display(serial),
                 "type_matches": True,
                 "incoming_identity": is_identity(serial, serial_context),
@@ -4998,7 +5016,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         relocates = netbox_relocates_module_subtree()
         for row, holder, owner in move_candidates:
             # The table Move fills an empty bay, so it deletes no occupant.
+            # The table flag gives the control only to a user who holds the Move permissions.
             refusal = move_refusal(
+                permission_refusal="",
                 relocates=relocates,
                 identity_admitted=module_move_serials_admitted(row["serial"], holder.serial, row["_serial_context"]),
                 into_own_subtree=subtree_owns_bay(trees[holder.pk], owner),
