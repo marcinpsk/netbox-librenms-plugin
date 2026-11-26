@@ -1,5 +1,6 @@
 """Behavior tests for the LibreNMS device import list."""
 
+import re
 from copy import deepcopy
 from uuid import uuid4
 
@@ -1171,6 +1172,18 @@ class TestImportListRequest:
             assert page.context["filter_warning"]
         if case == "unreachable":
             assert any(text.startswith("Could not reach LibreNMS") for text in message_texts(page.wsgi_request))
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("count", [1, 2])
+    def test_the_results_header_counts_the_rows_of_the_search(self, client, django_user_model, librenms_server, count):
+        client.force_login(_create_user(django_user_model, f"result-count-{count}"))
+        _register_devices(librenms_server, [_device(4170 + index) for index in range(count)])
+
+        page = client.get(_import_url(), _search_params())
+
+        assert len(page.context["table"].rows) == count
+        noun = "device" if count == 1 else "devices"
+        assert re.search(rf">\s*{count} {noun} from LibreNMS\s*<", page.content.decode())
 
     @pytest.mark.django_db
     def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
