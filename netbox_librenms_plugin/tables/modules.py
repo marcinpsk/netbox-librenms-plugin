@@ -559,6 +559,8 @@ class LibreNMSModuleTable(tables.Table):
             display_text = "No Bay on Parent"
         elif no_bay_reason == "interface_child":
             display_text = "Missing Child Bay"
+        elif no_bay_reason == "ambiguous_parent":
+            display_text = "Ambiguous Parent"
         else:
             display_text = value
 

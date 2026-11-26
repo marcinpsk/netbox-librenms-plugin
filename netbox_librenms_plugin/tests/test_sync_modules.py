@@ -5971,3 +5971,43 @@ def test_an_open_form_after_a_refresh_refused_by_a_rule_names_the_rule(client, s
     assert not Module.objects.filter(device=device).exists()
     texts = [str(message.message) for message in get_messages(response.wsgi_request)]
     assert texts == [GrantRefusal.RULE_ERROR.message]
+
+
+@pytest.mark.django_db
+def test_the_child_of_a_row_with_an_ambiguous_bay_says_why_and_offers_no_carrier(settings):
+    """A carrier rule matches the optic and an empty bay, but no carrier resolves the ambiguous card above it."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_PARENT_WARNING
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-parent-carrier", ["Card", "Carrier", "Spare"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("AMBIGUOUS-CARRIER-HOLDER", manufacturer=manufacturer, bay_names=["Card"])
+    card = make_module_type_with_bays("AMBIGUOUS-CARRIER-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    optic = make_module_type_with_bays("AMBIGUOUS-CARRIER-OPTIC", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="AMBIGUOUS-CARRIER-HOLDER-SN", manufacturer=manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=make_module_type_with_bays("AMBIGUOUS-CARRIER-SPARE", manufacturer=manufacturer),
+    )
+    rows = [
+        _placement_row(1, 0, "Card", card.model, "AMBIGUOUS-CARRIER-CARD-SN"),
+        _placement_row(2, 1, "Cage", optic.model, "AMBIGUOUS-CARRIER-OPTIC-SN"),
+    ]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', html, flags=re.S)
+    assert AMBIGUOUS_PARENT_WARNING in row
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
