@@ -6014,19 +6014,29 @@ def test_the_child_of_a_row_with_an_ambiguous_bay_says_why_and_offers_no_carrier
 
 
 @pytest.mark.django_db
-def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, settings):
+@pytest.mark.parametrize("riser", [False, True], ids=["optic-in-the-card", "optic-in-an-unplaced-riser"])
+def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, settings, riser):
     """The card in the installed outer module shares a bay position; its optic takes no other bay of that module."""
     from dcim.models import Module, ModuleBay
 
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
     from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_PARENT_WARNING
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     configure_librenms_servers(
         settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
     )
-    device = make_device_with_module_bays("nested-ambiguous-device", ["Slot 1"])
+    device = make_device_with_module_bays("nested-ambiguous-device", ["Slot 1", "Spare"])
     manufacturer = device.device_type.manufacturer
+    # The rule matches the optic and the empty "Spare", but no carrier resolves the ambiguous card above the optic.
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage 7",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=make_module_type_with_bays("NESTED-AMBIGUOUS-SPARE", manufacturer=manufacturer),
+    )
     outer = make_module_type_with_bays(
         "NESTED-AMBIGUOUS-OUTER", manufacturer=manufacturer, bay_names=["Sub A", "Sub B", "Cage 7"]
     )
@@ -6038,8 +6048,12 @@ def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, set
         _placement_row(1, 0, "Slot 1", outer.model, "NESTED-OUTER-SN"),
         {**_placement_row(5, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 1},
         _placement_row(6, 5, "Daughter", card.model, "NESTED-CARD-SN"),
-        _placement_row(7, 6, "Cage 7", optic.model, "NESTED-OPTIC-SN"),
     ]
+    if riser:
+        # A row without a bay between the card and the optic passes the ambiguous scope on.
+        riser_type = make_module_type_with_bays("NESTED-AMBIGUOUS-RISER", manufacturer=manufacturer)
+        rows.append(_placement_row(8, 6, "Riser", riser_type.model, "NESTED-RISER-SN"))
+    rows.append(_placement_row(7, 8 if riser else 6, "Cage 7", optic.model, "NESTED-OPTIC-SN"))
     user = make_superuser("nested-ambiguous-user")
     key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
     cache.set(key, trusted_module_inventory_payload(device, rows), 300)
@@ -6054,6 +6068,9 @@ def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, set
     (card_row,) = re.findall(r'<tr[^>]*data-ent-index="6"[^>]*>', html)
     (row,) = re.findall(r'<tr[^>]*data-ent-index="7".*?</tr>', html, flags=re.S)
     assert 'data-status="Ambiguous Bay"' in card_row
+    assert "Ambiguous Parent" in row
+    assert AMBIGUOUS_PARENT_WARNING in row
+    assert 'data-action="install-carrier"' not in row
     assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
     assert " disabled" in _checkbox(html, 7)
     assert not Module.objects.filter(module_type=optic).exists()
