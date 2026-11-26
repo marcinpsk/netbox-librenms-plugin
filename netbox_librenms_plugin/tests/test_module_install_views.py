@@ -626,9 +626,9 @@ class TestUpdateModuleSerialView:
         assert message_texts(request, "error") == [GrantRefusal.DESTINATION.message]
         assert message_texts(request, "warning") == []
 
-    @pytest.mark.parametrize("placeholder", ["N/A", "BUILTIN", "null"])
-    def test_a_placeholder_serial_keeps_the_stored_serial(self, live_librenms, placeholder):
-        """An update never clears a stored serial because LibreNMS reports none."""
+    @pytest.mark.parametrize("placeholder", ["N/A", "BUILTIN", "null", "12"])
+    def test_a_serial_without_an_identity_keeps_the_stored_serial(self, live_librenms, placeholder):
+        """An update never clears a stored serial, and a reported serial without an identity is not a missing one."""
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy
         from netbox_librenms_plugin.module_grants import (
             ACTION_UPDATE_SERIAL,
@@ -638,7 +638,7 @@ class TestUpdateModuleSerialView:
             sign_module_grant,
         )
         from netbox_librenms_plugin.sync_cache import cached_module_inventory
-        from netbox_librenms_plugin.views.base.modules_view import NO_INCOMING_SERIAL_MESSAGE
+        from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_NO_IDENTITY, NO_INCOMING_SERIAL_MESSAGE
         from netbox_librenms_plugin.views.sync.modules import (
             UpdateModuleSerialView,
             _get_cached_module_snapshot,
@@ -669,8 +669,9 @@ class TestUpdateModuleSerialView:
         response = view_post(view, request, pk=device.pk)
 
         assert response.status_code == 302
-        # A stale grant also redirects and keeps the serial, so the refusal must be the missing serial.
-        assert message_texts(request, "error") == [NO_INCOMING_SERIAL_MESSAGE]
+        # A stale grant also redirects and keeps the serial, so the refusal must name the serial's identity.
+        expected = MODULE_SERIAL_NO_IDENTITY.format(serial="12") if placeholder == "12" else NO_INCOMING_SERIAL_MESSAGE
+        assert message_texts(request, "error") == [expected]
         module.refresh_from_db()
         assert module.serial == "OLD"
 
@@ -812,7 +813,7 @@ class TestUpdateModuleSerialView:
         other.refresh_from_db()
         if refused:
             assert message_texts(request, "error") == [
-                "Serial 'S/N S/N LEGACY-SN1' is already installed on this device. Nothing was changed."
+                "Serial 'S/N S/N LEGACY-SN1' is already installed on this device."
             ]
             assert module.serial == "OLD-SN1"
         else:
