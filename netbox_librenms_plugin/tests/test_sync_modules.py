@@ -5316,3 +5316,47 @@ def test_a_verified_optic_whose_card_shows_only_on_the_verified_member_goes_into
 
     assert not Module.objects.filter(module_bay__module=other).exists()
     assert list(Module.objects.filter(device=member).values_list("pk", flat=True)) == [other.pk]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("edit", ["none", "type-mapping", "carrier-rule"])
+def test_an_install_form_signed_before_a_module_rule_edit_is_refused(client, settings, edit):
+    """The table reads the type mappings and the carrier rules, so an edit to either refuses an open Install form."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, ModuleTypeMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"module-rule-edit-{edit}", ["Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    first = make_module_type(f"MODULE-RULE-EDIT-{edit}-A", manufacturer=manufacturer)
+    second = make_module_type(f"MODULE-RULE-EDIT-{edit}-B", manufacturer=manufacturer)
+    mapping = ModuleTypeMapping.objects.create(librenms_model=f"REPORTED-{edit}", netbox_module_type=first)
+    rows = [_placement_row(3, 0, "Slot 3", f"REPORTED-{edit}", f"MODULE-RULE-EDIT-{edit.upper()}-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    assert fields["module_type_id"] == str(first.pk)
+    if edit == "type-mapping":
+        mapping.netbox_module_type = second
+        mapping.save()
+    elif edit == "carrier-rule":
+        CarrierAutoInstallRule.objects.create(
+            librenms_child_class="port",
+            librenms_child_name_pattern=r"Transceiver \d+",
+            netbox_bay_name_pattern="Carrier Bay",
+            carrier_module_type=second,
+        )
+    client.force_login(make_superuser(f"module-rule-edit-user-{edit}"))
+
+    response = client.post(action, fields)
+
+    installed = Module.objects.filter(device=device, module_bay__name="Slot 3")
+    assert installed.exists() is (edit == "none")
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert (GrantRefusal.POLICY.message in texts) is (edit != "none")

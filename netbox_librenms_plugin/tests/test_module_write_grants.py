@@ -356,7 +356,9 @@ def test_replace_refuses_a_module_changed_after_its_preview(ui, c8300, change):
 
     response = post(ui, *form)
 
-    assert GrantRefusal.STALE.message in messages_of(response)
+    # The policy fingerprint signs the type mappings, so a new mapping refuses as a policy change.
+    refusal = GrantRefusal.POLICY if change == "replacement-type-mapping" else GrantRefusal.STALE
+    assert refusal.message in messages_of(response)
     assert written_state(device) == before
 
 
