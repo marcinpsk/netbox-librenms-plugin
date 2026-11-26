@@ -5038,10 +5038,10 @@ class TestHolderEntitiesAreNotRows:
         return shape
 
     @staticmethod
-    def _mapped_device(name, shape, server_key):
+    def _mapped_device(name, shape, server_key, bay_names=()):
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, map_device_to_librenms
 
-        device = make_device_with_module_bays(name, [])
+        device = make_device_with_module_bays(name, list(bay_names))
         device.device_type.model = shape.pid
         device.device_type.save()
         map_device_to_librenms(device, shape.recording["device_id"], server_key=server_key)
@@ -5131,13 +5131,15 @@ class TestHolderEntitiesAreNotRows:
         transceiver["entity_physical_index"] = cage["entPhysicalIndex"]
         transceiver["serial"] = None
         librenms_server.load_recording(recording)
-        device = self._mapped_device("nxos-holders-api-optic", shape, server_key)
+        # The line card's bay places the card, and the cage's bay comes with the card.
+        (line_card,) = [e["entPhysicalName"] for e in inventory if e["entPhysicalIndex"] == shape.line_card]
+        device = self._mapped_device("nxos-holders-api-optic", shape, server_key, [line_card])
 
         rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
 
         assert rows[cage["entPhysicalIndex"]]["model"] == transceiver["model"]
         # The line card's branch list is what Install Branch runs.
-        assert cage["entPhysicalIndex"] in {index for index, _target in rows[shape.line_card]["branch_rows"]}
+        assert cage["entPhysicalIndex"] in {index for index, *_columns in rows[shape.line_card]["branch_rows"]}
 
     def test_a_snapshot_cached_before_the_schema_version_is_refetched(self, librenms_server, server_key):
         """An older writer cached the API-confirmed cage without its marker; the tab must not serve it."""

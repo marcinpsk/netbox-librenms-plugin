@@ -227,7 +227,7 @@ class TestActionRendering:
             "serial": "TEST-SERIAL",
             "has_installable_children": True,
             "ent_physical_index": 42,
-            "branch_rows": [[42, device.pk], [43, device.pk]],
+            "branch_rows": [[42, device.pk, 7, None], [43, device.pk, None, 42]],
         }
 
         rendered = str(table.render_actions(None, record))
@@ -249,7 +249,10 @@ class TestActionRendering:
             42,
             {"module_bay_id": 5, "module_type_id": 10},
         )
-        assert (branch.action_target, branch.rows) == ({"parent_index": 42}, ((42, device.pk), (43, device.pk)))
+        assert (branch.action_target, branch.rows) == (
+            {"parent_index": 42},
+            ((42, device.pk, 7, None), (43, device.pk, None, 42)),
+        )
         for grant in (install, branch):
             assert (grant.inventory_digest, grant.policy_fingerprint, grant.render_mode) == (
                 "table-snapshot-digest",
@@ -465,7 +468,7 @@ class TestActionRendering:
             "module_type_id": 2,
             "ent_physical_index": 32,
         },
-        "install_branch": {"has_installable_children": True, "ent_physical_index": 5, "branch_rows": [[5, 1]]},
+        "install_branch": {"has_installable_children": True, "ent_physical_index": 5, "branch_rows": [[5, 1, 7, None]]},
         "update_serial": {
             "can_update_serial": True,
             "installed_module_id": 42,
@@ -591,7 +594,7 @@ class TestActionRendering:
                     "module_type_id": 10,
                     "has_installable_children": True,
                     "ent_physical_index": 42,
-                    "branch_rows": [[42, 1]],
+                    "branch_rows": [[42, 1, 7, None]],
                 },
             ),
             (

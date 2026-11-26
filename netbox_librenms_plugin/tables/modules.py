@@ -17,6 +17,7 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_VERIFY_MODULE,
     RENDER_ATTRIBUTED,
     RENDER_PINNED,
+    Placement,
     installed_module_target,
     sign_module_grant,
 )
@@ -259,8 +260,8 @@ class LibreNMSModuleTable(tables.Table):
         )
 
     def selection_override(self, record):
-        """Sign the selected install of *record* onto its target, for a row a verify render made selectable."""
-        return self.grant(ACTION_INSTALL_SELECTED_ROW, record)
+        """Sign the selected install of *record* onto its target and where the verify render placed it."""
+        return self.grant(ACTION_INSTALL_SELECTED_ROW, record, action_target=Placement.of(record).action_target)
 
     def render_selection(self, value, record):
         """Render the row checkbox; a row a selected install can not act on gets a disabled one."""
