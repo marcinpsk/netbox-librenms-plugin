@@ -1459,6 +1459,36 @@ def test_a_move_form_whose_compared_serial_is_changed_moves_nothing(ui, c8300):
     assert holder.module_bay_id == holder_bay_id
 
 
+def test_an_open_move_form_refuses_with_the_rule_error_when_a_rule_breaks(ui, c8300):
+    """A bay mapping that stops working after the dialog rendered names a rule to fix, not a change to refresh."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder = _tagged_holder(device, entities, owns_destination=False)
+    holder_bay_id = holder.module_bay_id
+    installed = install_module(
+        device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD"
+    )
+    (form,) = _move_forms(_preview_html(ui, device))
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 9", is_regex=True)]
+    )
+
+    response = post(ui, form["action"], form["fields"])
+
+    assert messages_of(response) == [GrantRefusal.RULE_ERROR.message]
+    assert Module.objects.filter(pk=installed.pk).exists()
+    holder.refresh_from_db()
+    assert holder.module_bay_id == holder_bay_id
+
+
 def test_an_open_move_form_refuses_when_another_device_installs_its_serial(ui, c8300):
     """The dialog found the one holder of the serial; a second holder installed later is no policy change."""
     from dcim.models import Module

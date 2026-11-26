@@ -3228,15 +3228,17 @@ def _require_unchanged_module_subtrees(observed):
 
 
 def _move_policy_fingerprint(page_device):
-    """Return the inventory policy fingerprint of the Modules page of *page_device*; a broken rule refuses as stale."""
+    """Return the inventory policy fingerprint of the Modules page of *page_device*; a broken rule refuses."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.models import RuleConfigurationError
 
     try:
         return load_inventory_policy(page_device.pk).fingerprint
-    except (Device.DoesNotExist, RuleConfigurationError) as exc:
+    except Device.DoesNotExist as exc:
         raise _ModuleActionRefused(MOVE_STALE) from exc
+    except RuleConfigurationError as exc:
+        raise _ModuleActionRefused(GrantRefusal.RULE_ERROR.message) from exc
 
 
 def _parse_move_ids(post):
