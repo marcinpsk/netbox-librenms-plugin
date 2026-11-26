@@ -235,6 +235,9 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         self._cache_cleared = False
         self._request = request  # Store request for connection checks
         self._job_results_loaded = False
+        # True once LibreNMS answered the search; an empty filter form or an outage leaves it False.
+        self._search_read = False
+        self._job_rows_unread = 0
         self._from_cache = False
         self._cache_timestamp = None
         self._cache_timeout = 300
@@ -467,8 +470,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             "title": self.title,
             "filter_warning": filter_warning,
             "filters_submitted": filters_submitted,
-            # A search or a job result without rows shows the empty result; the page before a search does not.
-            "search_ran": filters_submitted or self._job_results_loaded,
+            # Only a result read in full can say that no device matched; an unread job row can match.
+            "no_results": (self._search_read or self._job_results_loaded)
+            and not table.rows
+            and not self._job_rows_unread,
             "show_filter_warning": bool(filter_warning),
             "settings": self._settings,
             "use_sysname": self._use_sysname,
@@ -579,6 +584,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             messages.error(self._request, f"Could not reach LibreNMS: {exc}")
             return []
 
+        self._search_read = True
         self._from_cache = from_cache
 
         # Retrieve cache metadata (timestamp) for countdown display

@@ -1142,18 +1142,35 @@ class TestImportListRequest:
         assert b"No Results Found" in page.content
 
     @pytest.mark.django_db
-    @pytest.mark.parametrize("searched", [True, False], ids=["empty-search", "no-search"])
-    def test_only_a_search_without_rows_shows_the_empty_result(
-        self, client, django_user_model, librenms_server, searched
+    @pytest.mark.parametrize("case", ["empty-search", "no-search", "empty-filter-form", "unreachable"])
+    def test_only_a_search_that_read_no_rows_shows_the_empty_result(
+        self, client, django_user_model, librenms_server, case
     ):
-        """An empty search shows the empty result alert; the page before any search shows the empty table."""
-        client.force_login(_create_user(django_user_model, f"empty-search-{searched}"))
+        """Only a search that LibreNMS answered with no rows shows the empty result alert; the others show the table."""
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        client.force_login(_create_user(django_user_model, f"empty-result-{case}"))
         _register_devices(librenms_server, [])
+        if case == "unreachable":
+            librenms_server.register(
+                "/api/v0/devices", lambda **request: (500, {"status": "error", "message": "down"}), method="GET"
+            )
+        params = {
+            "empty-search": _search_params(),
+            "no-search": {"server_key": SERVER_KEY},
+            "empty-filter-form": _search_params(librenms_hostname=""),
+            "unreachable": _search_params(),
+        }[case]
 
-        page = client.get(_import_url(), _search_params() if searched else {"server_key": SERVER_KEY})
+        page = client.get(_import_url(), params)
 
-        assert (b"No Results Found" in page.content) is searched
-        assert (b'id="device-import-results"' in page.content) is (not searched)
+        answered = case == "empty-search"
+        assert (b"No Results Found" in page.content) is answered
+        assert (b'id="device-import-results"' in page.content) is (not answered)
+        if case == "empty-filter-form":
+            assert page.context["filter_warning"]
+        if case == "unreachable":
+            assert any(text.startswith("Could not reach LibreNMS") for text in message_texts(page.wsgi_request))
 
     @pytest.mark.django_db
     def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
@@ -1189,6 +1206,44 @@ class TestImportListRequest:
         assert message_texts(page.wsgi_request, "warning") == [
             "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
         ]
+
+    @pytest.mark.django_db
+    def test_a_job_whose_readable_rows_are_all_excluded_does_not_claim_an_empty_result(
+        self, client, django_user_model, librenms_server
+    ):
+        """The unread row can match, so the cache warning answers the page, not the empty result alert."""
+        from core.choices import JobStatusChoices
+        from core.models import Job
+
+        from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        user = _create_user(django_user_model, "job-excluded-and-gone")
+        client.force_login(user)
+        _register_devices(librenms_server, [_device(4161), _device(4162)])
+        make_device("job-excluded-match-4161", librenms_cf={SERVER_KEY: {"id": 4161}})
+        job = Job.objects.create(name="Excluded and expired search", user=user, job_id=uuid4(), data={})
+        FilterDevicesJob.handle(
+            job=job,
+            filters={"hostname": "edge"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=False,
+            exclude_existing=True,
+            server_key=SERVER_KEY,
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+        cache.delete(get_import_device_cache_key(4162, SERVER_KEY))
+
+        page = client.get(_import_url(), {"job_id": job.pk})
+
+        assert list(page.context["table"].data) == []
+        assert message_texts(page.wsgi_request, "warning") == [
+            "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
+        ]
+        assert b"No Results Found" not in page.content
 
     @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(
