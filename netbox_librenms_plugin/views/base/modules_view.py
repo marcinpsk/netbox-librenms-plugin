@@ -1730,13 +1730,23 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ]
 
     def _decide_installs(self, table_data):
-        """Offer the Install of each row that ``install_refusal`` allows, with the type scope and the holders read."""
+        """Offer the Install of each row that ``install_refusal`` allows, and the carriers of types the user may view."""
         from dcim.models import ModuleType
 
         type_ids = {row["module_type_id"] for row in table_data if row.get("_install") and row.get("module_type_id")}
+        type_ids |= {
+            option["module_type_id"] for row in table_data for option in row.get("carrier_install_options", ())
+        }
         # The writers install only a type that the user may view.
         usable = set(self.restricted_queryset(ModuleType).filter(pk__in=type_ids).values_list("pk", flat=True))
         for row in table_data:
+            if "carrier_install_options" in row:
+                # A carrier type outside the view scope is neither named nor offered.
+                options = [option for option in row["carrier_install_options"] if option["module_type_id"] in usable]
+                if options:
+                    row["carrier_install_options"] = options
+                else:
+                    del row["carrier_install_options"]
             facts = row.get("_install")
             if facts is None:
                 continue
