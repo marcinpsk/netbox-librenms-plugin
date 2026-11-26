@@ -210,6 +210,15 @@ class TestKeyAdmission:
             assert resolve_device(stored, rules=rules).kind is ResolutionKind.ABSENT
         assert len(queries) == 0
 
+    def test_a_module_placeholder_binds_no_module(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_module
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        device = make_device_with_module_bays("module-placeholder", ["Slot 1"])
+        install_module(device, "Slot 1", "PLACEHOLDER-CARD", serial="BUILTIN")
+
+        assert resolve_module("BUILTIN").kind is ResolutionKind.ABSENT
+
     def test_a_rule_whose_output_is_a_placeholder_leaves_no_identity(self):
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device
@@ -375,23 +384,32 @@ class TestLookup:
             resolve_device_write,
             resolve_devices,
             resolve_devices_write,
+            resolve_module,
+            resolve_modules,
         )
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device, make_device_with_module_bays
 
         _rules_only()
-        device = make_device("lookup-numeric-context")
+        device = make_device_with_module_bays("lookup-numeric-bays", ["Slot 1", "Slot 2"])
         devices = {text: make_device(f"lookup-numeric-{text}", serial=text) for text in ("123", "123.0")}
+        modules = {
+            "123": install_module(device, "Slot 1", "NUMERIC-CARD", serial="123"),
+            "123.0": install_module(device, "Slot 2", "NUMERIC-CARD", serial="123.0"),
+        }
         rules = SerialRules.load()
         context = rules.for_device(device)
 
         reads = resolve_devices(serials, rules=rules)
         writes = resolve_devices_write(serials, context, rules=rules)
+        module_reads = resolve_modules(serials, rules=rules)
         assert {key: result.object for key, result in reads.items()} == devices
         assert {key: result.object for key, result in writes.items()} == devices
+        assert {key: result.object for key, result in module_reads.items()} == modules
 
         for value, key in [(123, "123"), (123.0, "123.0"), (" 123 ", "123")]:
             assert resolve_device(value, rules=rules) == reads[key]
             assert resolve_device_write(value, context, rules=rules) == writes[key]
+            assert resolve_module(value, rules=rules) == module_reads[key]
 
     @pytest.mark.parametrize("lock", [False, True], ids=["read", "locked"])
     def test_a_large_batch_confirms_each_row_only_against_the_values_of_its_key(self, monkeypatch, lock):
@@ -430,6 +448,19 @@ class TestLookup:
             serial: device.pk for serial, device in zip(serials, devices, strict=True)
         }
         assert len(compared) <= 2 * len(serials), len(compared)
+
+    def test_a_module_lookup_counts_only_the_devices_it_names(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_module
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        first = make_device_with_module_bays("module-scope-a", ["Slot 1"])
+        second = make_device_with_module_bays("module-scope-b", ["Slot 1"])
+        on_first = install_module(first, "Slot 1", "SCOPE-CARD", serial="SCOPE-SN1")
+        install_module(second, "Slot 1", "SCOPE-CARD", serial="S/N SCOPE-SN1")
+        _rules_only((SEEDED, r"\1", None))
+
+        assert resolve_module("SCOPE-SN1", device_ids=[first.pk]).object == on_first
+        assert resolve_module("SCOPE-SN1").kind is ResolutionKind.AMBIGUOUS
 
     def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
         """The ORM sends the expression that the indexes store; the catalog is read, never a query plan."""
@@ -514,6 +545,22 @@ class TestAmbiguity:
 
         assert resolve_device("EXCL-SN1", exclude_pks=[first.pk]).object == second
 
+    def test_a_read_that_stops_at_two_refuses_an_exclusion_it_cannot_count(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_modules
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        holders = [
+            install_module(
+                make_device_with_module_bays(f"spare-{tag}", ["Slot 1"]), "Slot 1", "SPARE-CARD", serial="SPARE-SN1"
+            )
+            for tag in "abc"
+        ]
+
+        with pytest.raises(RuntimeError):
+            resolve_modules(["SPARE-SN1"])["SPARE-SN1"].excluding([holders[0].pk])
+        found = resolve_modules(["SPARE-SN1"], spare=1)["SPARE-SN1"].excluding([holders[0].pk])
+        assert found.kind is ResolutionKind.AMBIGUOUS
+
     def test_import_validation_blocks_a_duplicate_that_the_user_cannot_see(self):
         from dcim.models import Device
 
@@ -575,23 +622,45 @@ class TestGroupingAndPresentation:
         assert display(" S/N LEGACY-SN1 ") == "S/N LEGACY-SN1"
 
     def test_padding_around_a_matching_stored_serial_is_another_form_that_the_writers_heal(self):
-        from dcim.models import Device
+        from dcim.models import Device, Module
 
-        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment, stored_form_differs
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.serial_identity import (
+            SerialRules,
+            device_assignment,
+            module_assignment,
+            stored_form_differs,
+        )
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
 
         _rules_only()
         rules = SerialRules.load()
         assert stored_form_differs(" PAD12345 ", "PAD12345", rules.context(None))
         assert not stored_form_differs("PAD12345", " PAD12345 ", rules.context(None))
-        device = make_device("padded-serial")
+        device = make_device_with_module_bays("padded-serial", ["Slot 1"])
+        module = install_module(device, "Slot 1", "PADDED-CARD")
         Device.objects.filter(pk=device.pk).update(serial=" PAD12345 ")
+        Module.objects.filter(pk=module.pk).update(serial="\tCARD12345")
         device.refresh_from_db()
+        module.refresh_from_db()
 
         assert device_assignment(device, "PAD12345", rules=rules).value == "PAD12345"
+        assert module_assignment(module, "CARD12345", rules=rules).value == "CARD12345"
         Device.objects.filter(pk=device.pk).update(serial="PAD12345")
         device.refresh_from_db()
         assert device_assignment(device, " PAD12345 ", rules=rules).value is None
+
+    def test_a_rule_edit_changes_the_freshness_token(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, freshness_token
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+        before = freshness_token("S/N FRESH-SN1", SerialRules.load().context(None))
+        rule.match_pattern = r"^S/N:?\s+(.+)$"
+        rule.save()
+
+        assert freshness_token("S/N FRESH-SN1", SerialRules.load().context(None)) != before
+        assert freshness_token("S/N FRESH-SN2", SerialRules.load().context(None)) != freshness_token(
+            "S/N FRESH-SN1", SerialRules.load().context(None)
+        )
 
 
 @pytest.mark.django_db
