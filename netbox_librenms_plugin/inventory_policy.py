@@ -38,7 +38,7 @@ def _device_identity(device):
     }
 
 
-def _validate_rules(inventory_rules, serial_rules):
+def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules):
     """Raise RuleConfigurationError for the first rule whose regex or replacement does not work."""
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -47,6 +47,13 @@ def _validate_rules(inventory_rules, serial_rules):
             _ = rule._compiled_pattern, rule.compiled_filters
     # Every chain is built, so every serial rule is checked.
     SerialRules(serial_rules).candidates()
+    # The table and the writers apply these only for the names they meet, so a broken one is found here first.
+    for rule in module_rules:
+        _ = rule.compiled_match_pattern
+    for mapping in bay_mappings:
+        _ = mapping._compiled_pattern
+    for rule in carrier_rules:
+        _ = rule._compiled_device_type_pattern, rule._compiled_child_name_pattern, rule._compiled_bay_name_pattern
 
 
 @dataclass(frozen=True)
@@ -131,8 +138,9 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
 
     Raises:
         Device.DoesNotExist: When the page device no longer exists.
-        RuleConfigurationError: When an enabled InventoryIgnoreRule stores a regex that does not compile,
-            or a serial NormalizationRule stores a pattern or replacement that does not work.
+        RuleConfigurationError: When an enabled InventoryIgnoreRule, a serial, module type or module bay
+            NormalizationRule, a ModuleBayMapping or a CarrierAutoInstallRule stores a pattern or replacement that
+            does not work.
 
     """
     from dcim.models import Device
@@ -160,7 +168,10 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
     serial_rules = tuple(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).order_by("pk"))
     # The other NormalizationRule scopes that the Modules table applies: the module type and module bay lookups.
     module_scopes = (NormalizationRule.SCOPE_MODULE_TYPE, NormalizationRule.SCOPE_MODULE_BAY)
-    _validate_rules(inventory_rules, serial_rules)
+    module_rules = tuple(NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk"))
+    bay_mappings = tuple(ModuleBayMapping.objects.order_by("pk"))
+    carrier_rules = tuple(CarrierAutoInstallRule.objects.order_by("pk"))
+    _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules)
     canonical = {
         "version": INVENTORY_POLICY_VERSION,
         "page": {"id": page.pk, "virtual_chassis_id": page.virtual_chassis_id, "master_id": master_id},
@@ -168,12 +179,10 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
         "serial_rules": [_concrete_values(rule) for rule in serial_rules],
         # The table and the writers load these rule tables on their own; an edit to one refuses the earlier forms.
-        "module_rules": [
-            _concrete_values(rule) for rule in NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk")
-        ],
-        "bay_mappings": [_concrete_values(mapping) for mapping in ModuleBayMapping.objects.order_by("pk")],
+        "module_rules": [_concrete_values(rule) for rule in module_rules],
+        "bay_mappings": [_concrete_values(mapping) for mapping in bay_mappings],
         "type_mappings": [_concrete_values(mapping) for mapping in ModuleTypeMapping.objects.order_by("pk")],
-        "carrier_rules": [_concrete_values(rule) for rule in CarrierAutoInstallRule.objects.order_by("pk")],
+        "carrier_rules": [_concrete_values(rule) for rule in carrier_rules],
     }
     serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
     return InventoryPolicy(

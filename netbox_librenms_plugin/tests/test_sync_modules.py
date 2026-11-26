@@ -5141,7 +5141,8 @@ def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, s
 
     assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (not mapping_added)
     texts = [str(message.message) for message in get_messages(response.wsgi_request)]
-    assert (GrantRefusal.POLICY.message in texts) is mapping_added
+    # The policy load checks the bay mappings, so a broken one refuses before the fingerprint is compared.
+    assert (GrantRefusal.RULE_ERROR.message in texts) is mapping_added
 
 
 def test_stack_inventory_gives_a_member_to_the_row_of_its_serial_before_a_serial_less_row():
@@ -5542,3 +5543,42 @@ def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, se
     assert " disabled" in _checkbox(html, 3)
     assert not [form for form in module_tab_forms(row).forms if "install-module" in form["action"]]
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored", ["before-render", "after-render"])
+def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(client, settings, stored):
+    """The table resolves the type by its exact name, so only the policy load meets the broken rule."""
+    from dcim.models import Module, ModuleType
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, f"broken-type-rule-{stored}")
+
+    def store_the_rule():
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        return NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="module_type", match_pattern="(", replacement="x")]
+        )[0]
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    rule = store_the_rule() if stored == "before-render" else None
+    html = render_module_tab(device)
+    client.force_login(make_superuser(f"broken-type-rule-user-{stored}"))
+    if rule is not None:
+        assert f"(ID {rule.pk})" in html
+        assert 'name="select"' not in html
+        return
+    action, fields = rendered_module_form(html, "install-selected")
+    store_the_rule()
+    # A renamed type makes the writer normalize the reported model.
+    ModuleType.objects.filter(model=f"broken-type-rule-{stored}-CARD").update(model="RENAMED-CARD")
+
+    response = client.post(action, {**fields, "select": ["3"]})
+
+    assert response.status_code == 302
+    assert GrantRefusal.RULE_ERROR.message in [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert not Module.objects.filter(device=device).exists()

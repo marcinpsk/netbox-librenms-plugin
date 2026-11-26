@@ -536,7 +536,7 @@ class TestASnapshotReaderKeepsAFreshSnapshot:
 
 @pytest.mark.django_db
 class TestARefusalAfterACompleteRefresh:
-    """A refusal of the table comes after a complete read, so the refresh keeps the snapshot and the ready state."""
+    """A stack refusal comes after a complete read and keeps the snapshot; a broken rule refuses at the policy load."""
 
     @pytest.fixture(autouse=True)
     def _configure_server(self, settings):
@@ -573,7 +573,8 @@ class TestARefusalAfterACompleteRefresh:
         assert (status["state"], status["snapshot_available"]) == ("ready", True)
         assert (read["table"], read["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
 
-    def test_a_rule_error_of_the_table_build_keeps_the_snapshot(self, librenms_server):
+    def test_a_rule_that_does_not_work_refuses_the_refresh_at_the_policy_load(self, librenms_server):
+        """The policy load checks every rule that the table applies, so the refresh keeps no snapshot."""
         from django.core.cache import cache
 
         from netbox_librenms_plugin.models import ModuleBayMapping
@@ -598,5 +599,5 @@ class TestARefusalAfterACompleteRefresh:
         assert context["table"] is None
         assert context["inventory_rule_error"].rule_pk == mapping.pk
         assert "Inventory data refreshed successfully." not in message_texts(request)
-        assert status["state"] == "ready"
-        assert snapshot_kept
+        assert status["state"] == "refresh_failed"
+        assert not snapshot_kept
