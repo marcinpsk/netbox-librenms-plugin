@@ -72,10 +72,10 @@
 </div>
 {% endif %}
 
-{% if legacy_update and serial_mismatch %}
-<div class="alert alert-warning py-2 mb-3" data-legacy-holder>
+{% if serial_held_refusal %}
+<div class="alert alert-warning py-2 mb-3" data-serial-refusal>
     <i class="mdi mdi-alert me-1"></i>
-    <div>Another module on this device can be the same part. Reconcile the two modules before you write this serial.</div>
+    <div><em>Update Serial Only</em> is not available: {{ serial_held_refusal }}</div>
 </div>
 {% endif %}
 
@@ -112,7 +112,7 @@
 <div class="d-flex gap-2 justify-content-end flex-wrap mt-3">
     <button type="button" class="btn btn-secondary" onclick="closeHtmxModal()">Cancel</button>
 
-    {% if serial_mismatch and not type_mismatch and not serial_conflict and not serial_conflict_hidden and not serial_conflict_ambiguous and installed_module and not serial_fit_refusal and not legacy_update %}
+    {% if installed_module and not serial_refusal %}
     {# Quick serial-only update — no delete/recreate needed #}
     <form method="post"
           action="{% url 'plugins:netbox_librenms_plugin:update_module_serial' pk=device_pk %}"

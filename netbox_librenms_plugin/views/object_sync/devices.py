@@ -871,7 +871,7 @@ class DeviceModuleTableView(BaseModuleTableView):
 
     def get_table(self, data, obj):
         """Return the module sync table."""
-        from ..base.modules_view import holds_permissions, move_permissions
+        from ..base.modules_view import holds_permissions, module_serial_permissions, move_permissions
         from ..sync.modules import module_interface_type_preview_permissions, replace_permissions
 
         user = self.request.user
@@ -909,6 +909,7 @@ class DeviceModuleTableView(BaseModuleTableView):
             can_delete_module=has_write_permission and user.has_perm("dcim.delete_module"),
             can_replace_module=may(replace_permissions()),
             can_move_module=may(move_permissions()),
+            can_update_module_serial=may(module_serial_permissions()),
             can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(

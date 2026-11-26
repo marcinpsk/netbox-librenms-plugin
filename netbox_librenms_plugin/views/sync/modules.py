@@ -49,6 +49,7 @@ from netbox_librenms_plugin.server_mappings import (
 )
 from netbox_librenms_plugin.serial_identity import (
     UNAVAILABLE_MASTER_LINK,
+    assignment_fit_refusal,
     Comparison,
     HolderQuery,
     SerialRules,
@@ -67,6 +68,7 @@ from netbox_librenms_plugin.serial_identity import (
     relocations_held,
     resolve_module,
     stored_form,
+    stored_form_differs,
     stored_form_refusal,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -103,6 +105,8 @@ from netbox_librenms_plugin.utils import (
 )
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
+    MODULE_SERIAL_HELD,
+    MODULE_SERIAL_UNCHANGED,
     MOVE_OUTSIDE_CHANGE_SCOPE,
     UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
@@ -124,6 +128,8 @@ from netbox_librenms_plugin.views.base.modules_view import (
     move_offer_token,
     move_permissions,
     move_refusal,
+    module_serial_permissions,
+    module_serial_refusal,
     viewable_modules,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -142,7 +148,6 @@ NO_LIBRENMS_SERVER_MESSAGE = (
     "The selected LibreNMS server is not configured. Reload the page, or add the server to the plugin "
     "configuration before syncing modules."
 )
-NO_INCOMING_SERIAL_MESSAGE = "LibreNMS reports no serial for this module. Nothing was changed."
 
 # OOB-controller rows are merged into the cached snapshot for display only, and every entry point
 # that can act on an inventory row rejects them. The marker itself is shared with the readers in
@@ -381,6 +386,24 @@ class _GrantedInventory:
         if refusal := _never_installable_reason(item):
             raise _ModuleActionRefused(f"Nothing was changed: {refusal}.")
         return item
+
+
+def _module_type_matches(device, item, module) -> bool:
+    """Return whether the LibreNMS model of *item* resolves to the type of the installed *module* on *device*."""
+    from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
+
+    matched = resolve_module_type(
+        librenms_text(item.get("entPhysicalModelName")),
+        get_module_types_indexed(),
+        manufacturer=device.device_type.manufacturer,
+        fallback_names=module_type_lookup_candidates(item),
+    )
+    return module is not None and matched is not None and matched.pk == module.module_type_id
+
+
+def _serial_refusal_level(refusal):
+    """Return the message level of a module serial refusal: an unchanged serial is a state, not an error."""
+    return messages.INFO if refusal == MODULE_SERIAL_UNCHANGED else messages.ERROR
 
 
 def _require_posted_module(authorized):
@@ -2221,7 +2244,7 @@ class UpdateModuleSerialView(
     def post(self, request, pk):
         from dcim.models import Device, Module
 
-        self.required_object_permissions = {"POST": [("view", Device), ("change", Module)]}
+        self.required_object_permissions = {"POST": module_serial_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -2252,9 +2275,19 @@ class UpdateModuleSerialView(
                 librenms_item = granted.row(granted.grant.ent_index)
                 incoming = librenms_item.get("entPhysicalSerialNum")
                 serial_rules = granted.policy.serial_identity_rules
-                _require_posted_module(
-                    self.restricted_queryset(Module, "change").filter(pk=module_id, device=target_device)
-                )
+                posted = self.restricted_queryset(Module, "change").filter(pk=module_id, device=target_device)
+                _require_posted_module(posted)
+                # Before the locks the write knows the type, the identity and the fit; the change is read under them.
+                context = serial_rules.for_module_target(target_device)
+                if refusal := module_serial_refusal(
+                    serial=display(incoming),
+                    type_matches=_module_type_matches(target_device, librenms_item, posted.first()),
+                    incoming_identity=is_identity(incoming, context),
+                    fit_refusal=assignment_fit_refusal(incoming, Module, context),
+                    changes=True,
+                    held=False,
+                ):
+                    raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
                 scope = lock_module_write(
                     observe_module_write(device_ids=[target_device.pk], module_ids=[module_id]),
                     incoming=[incoming],
@@ -2275,30 +2308,31 @@ class UpdateModuleSerialView(
                     raise _ModuleActionRefused("Module no longer exists.")
                 granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
                 serial = display(incoming)
+                context = locked_type_context(target_device, rules=serial_rules)
+                fit_refusal = assignment_fit_refusal(incoming, Module, context)
                 # A stored form that names the same hardware is rewritten as the LibreNMS text.
-                assignment = module_assignment(module, incoming, rules=serial_rules)
-                if assignment.absent:
+                assignment = None if fit_refusal else module_assignment(module, incoming, rules=serial_rules)
+                if refusal := module_serial_refusal(
+                    serial=serial,
+                    type_matches=_module_type_matches(target_device, librenms_item, module),
                     # An update never clears a stored serial because LibreNMS reports none.
-                    raise _ModuleActionRefused(NO_INCOMING_SERIAL_MESSAGE)
-                if assignment.conflict is not None:
-                    raise _ModuleActionRefused(
-                        f"Serial '{serial}' is already installed on this device. Nothing was changed."
-                    )
-                changed = assignment.value is not None
-                if changed:
-                    module.snapshot()
-                    module.serial = assignment.value
-                    module.full_clean()
-                    module.save(update_fields=["serial", "last_updated"])
-            if changed:
-                messages.success(
-                    request,
-                    f"Updated serial for {module.module_type.model} in {module.module_bay.name} to '{serial}'.",
-                )
-                if server_key:
-                    _schedule_module_cache_mutation(request, page_device, server_key)
-            else:
-                messages.info(request, "The module serial already matches LibreNMS. No change was needed.")
+                    incoming_identity=is_identity(incoming, context),
+                    fit_refusal=fit_refusal,
+                    changes=assignment is not None
+                    and (assignment.value is not None or assignment.conflict is not None),
+                    held=assignment is not None and assignment.conflict is not None,
+                ):
+                    raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
+                module.snapshot()
+                module.serial = assignment.value
+                module.full_clean()
+                module.save(update_fields=["serial", "last_updated"])
+            messages.success(
+                request,
+                f"Updated serial for {module.module_type.model} in {module.module_bay.name} to '{serial}'.",
+            )
+            if server_key:
+                _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
         except _ModuleActionRefused as exc:
@@ -2944,21 +2978,17 @@ class ModuleMismatchPreviewView(
 
         # Check whether the LibreNMS serial already exists at a different location
         serial_conflict = None
-        serial_conflict_ambiguous = False
-        serial_conflict_hidden = False
         elsewhere = _resolve_replacement_holder(
             incoming, serial_context, rules=serial_rules, exclude_pk=installed_module.pk
         )
         if elsewhere.kind is ResolutionKind.UNIQUE:
+            # The dialog names only a holder that the user may view.
             serial_conflict = (
                 viewable_modules(self)
                 .filter(pk=elsewhere.object.pk)
                 .select_related("module_type", "module_bay", "device")
                 .first()
             )
-            serial_conflict_hidden = serial_conflict is None
-        elif elsewhere.kind is ResolutionKind.AMBIGUOUS:
-            serial_conflict_ambiguous = True
 
         # One read of each removal tree serves the dialog and the Replace grant, so the grant signs what the dialog shows.
         removal_trees = {installed_module.pk: module_subtree_serials(installed_module.pk)}
@@ -2983,8 +3013,14 @@ class ModuleMismatchPreviewView(
             ],
             rules=serial_rules,
         )
-        # The dialog names a holder elsewhere in its own alert, so only a legacy row on the device counts here.
-        legacy_update = held_for_update is not None and bool(held_for_update.uncertain)
+        serial_refusal = module_serial_refusal(
+            serial=librenms_serial,
+            type_matches=type_matched,
+            incoming_identity=is_identity(incoming, serial_context),
+            fit_refusal=assignment_fit_refusal(incoming, Module, serial_context),
+            changes=serial_mismatch or stored_form_differs(installed_module.serial, incoming, serial_context),
+            held=held_for_update is not None,
+        )
         return render(
             request,
             "netbox_librenms_plugin/htmx/module_mismatch_modal.html",
@@ -2999,9 +3035,13 @@ class ModuleMismatchPreviewView(
                 "type_mismatch": type_mismatch,
                 "type_matched": type_matched,
                 "serial_mismatch": serial_mismatch,
-                # The serial update stores the LibreNMS text, so a serial that does not fit offers no update.
+                # The serial update and Replace store the LibreNMS text, so a serial that does not fit offers neither.
                 "serial_fit_refusal": stored_form_refusal(incoming, Module),
-                "legacy_update": legacy_update,
+                "serial_refusal": serial_refusal,
+                # Only a holder on the device needs its own note: the alerts above name a type or a fit.
+                "serial_held_refusal": serial_refusal
+                if serial_refusal == MODULE_SERIAL_HELD.format(serial=librenms_serial)
+                else "",
                 "replace_refusal": replace_refusal(
                     serial=librenms_serial,
                     holder=elsewhere.kind,
@@ -3039,8 +3079,6 @@ class ModuleMismatchPreviewView(
                 else "",
                 "move_removal": move_removal,
                 "replace_removal": replace_removal,
-                "serial_conflict_ambiguous": serial_conflict_ambiguous,
-                "serial_conflict_hidden": serial_conflict_hidden,
                 "ent_index": ent_index_int,
                 "server_key": server_key or "",
                 "selected_device_id": target_device.pk,
