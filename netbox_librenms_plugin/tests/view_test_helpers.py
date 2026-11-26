@@ -295,14 +295,19 @@ def rendered_preview_query(device, ent_index, *, user=None, server_key="default"
     return dict(parse_qsl(urlsplit(url).query))
 
 
-def move_offer_fields(occupant, source, target_bay_id=None):
-    """Return the field that a Move offer signs: the *source* module, the target bay and the *occupant* tree."""
+def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None):
+    """
+    Return the fields that a Move offer signs: the *source* module, the target bay, the *occupant* tree, the serial.
+
+    *incoming* is the LibreNMS serial that the offer compared; None takes the source's stored serial.
+    """
     from netbox_librenms_plugin.serial_identity import module_subtree_serials
     from netbox_librenms_plugin.views.base.modules_view import move_offer_token
 
     tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
     bay_id = target_bay_id if occupant is None else occupant.module_bay_id
-    return {"move_token": str(move_offer_token(source, bay_id, tree))}
+    serial = source.serial if incoming is None else incoming
+    return {"move_token": str(move_offer_token(source, bay_id, tree, serial)), "incoming_serial": serial}
 
 
 def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="default"):

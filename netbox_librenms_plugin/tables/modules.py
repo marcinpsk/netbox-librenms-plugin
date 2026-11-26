@@ -1072,6 +1072,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="conflict_module_id" value="{}">'
                     '<input type="hidden" name="target_bay_id" value="{}">'
+                    '<input type="hidden" name="incoming_serial" value="{}">'
                     '<input type="hidden" name="move_token" value="{}">{}</form>',
                     move_url,
                     self.csrf_token,
@@ -1079,6 +1080,7 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     conflict_module.pk,
                     record["module_bay_id"],
+                    record.get("serial", ""),
                     record.get("move_token", ""),
                     module_action_control(
                         "button",

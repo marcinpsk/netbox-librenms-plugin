@@ -9,6 +9,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_module_type,
     transactional_db_with_all_apps,
 )
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 
 @transactional_db_with_all_apps()
@@ -767,6 +768,7 @@ def test_a_module_move_whose_commit_meets_a_lock_conflict_sends_no_event(client,
                     "conflict_module_id": str(module.pk),
                     "target_bay_id": str(target_bay.pk),
                     "selected_device_id": str(device.pk),
+                    **move_offer_fields(None, module, target_bay.pk),
                 },
             )
 
@@ -820,7 +822,11 @@ def test_move_claims_serials_only_when_ownership_changes_or_a_serial_is_removed(
     NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
     client.force_login(make_superuser("move-policy-user"))
 
-    data = {"conflict_module_id": moving.pk, "target_bay_id": target_bay.pk}
+    data = {
+        "conflict_module_id": moving.pk,
+        "target_bay_id": target_bay.pk,
+        **move_offer_fields(None, moving, target_bay.pk),
+    }
     if occupant:
         data.update(module_id=occupant.pk, **move_offer_fields(occupant, moving))
     response = client.post(reverse("plugins:netbox_librenms_plugin:move_module", args=[target.pk]), data)
