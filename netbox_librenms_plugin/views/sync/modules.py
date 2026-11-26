@@ -4,6 +4,7 @@ import copy
 import json
 import logging
 import re
+from collections import ChainMap
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
@@ -1409,7 +1410,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         exact_mappings, regex_mappings = load_bay_mappings()
         manufacturer_contexts = self._build_manufacturer_contexts(targets.values(), exact_mappings, regex_mappings)
 
-        # Preload module_bay normalization rules once so _match_bay_for_item considers the
+        # Preload module_bay normalization rules once so decide_bay considers the
         # same normalized candidate names as the table/UI matcher.
         from netbox_librenms_plugin.utils import preload_normalization_rules
 
@@ -1732,8 +1733,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
         A matched bay counts while it still fits the module type. A row whose bay comes with an ancestor row's
         module goes only into a bay of the module that this request installed for its parent row, and only when
-        this request also installed the provider and the parent's module sits in the provider's. The table's
-        matcher picks the bay among that module's own bays, as a fresh table does once the parent is installed.
+        this request also installed the provider and the parent's module sits in the provider's. The table's bay
+        decision runs over all bays of that module, as a fresh table does once the parent is installed, and a
+        bay outside the user's view places nothing.
 
         Args:
             device (Device): The device being installed onto.
@@ -1754,6 +1756,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             ModuleBay | None: The bay to install into.
 
         """
+        from dcim.models import ModuleBay
+
         if placement.bay_id:
             bay = next((bay for bay in bays if bay.pk == placement.bay_id), None)
             return bay if bay is not None and module_bay_fits(bay, accepted_bay_types) else None
@@ -1765,10 +1769,12 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             holder_of = _module_holder_map(device)
         if not InstallBranchView._module_is_within(parent_module, provider_module, holder_of):
             return None
-        return BaseModuleTableView._match_bay_for_item(
+        # The decision reads every bay of the new module, as a fresh table does; the user's view then narrows it.
+        module_bays = prefetch_module_bay_types(ModuleBay.objects.filter(device=device, module_id=parent_module))
+        decision = BaseModuleTableView.decide_bay(
             item,
             naming_map,
-            {bay.name: bay for bay in bays if bay.module_id == parent_module},
+            ChainMap(*({bay.name: bay} for bay in module_bays)),
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
             manufacturer_id=manufacturer_id,
@@ -1776,6 +1782,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             foreign_indices=naming_map.keys() - ancestry_map.keys(),
             accepted_bay_types=accepted_bay_types,
         )
+        if decision.bay is None:
+            return None
+        return next((bay for bay in bays if bay.pk == decision.bay.pk), None)
 
     @staticmethod
     def _module_is_within(module_id, ancestor_id, holder_of):
@@ -1858,7 +1867,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         allowed_module_type_ids = set(self.restricted_queryset(ModuleType).values_list("pk", flat=True))
         all_exact, all_regex = load_bay_mappings()
 
-        # Preload module_bay normalization rules once so _match_bay_for_item considers the
+        # Preload module_bay normalization rules once so decide_bay considers the
         # same normalized candidate names as the table/UI matcher.
         from netbox_librenms_plugin.utils import preload_normalization_rules
 
@@ -4128,10 +4137,10 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
     @staticmethod
     def _matches_a_bay(device, item, index_map, foreign_indices):
         """
-        Return whether *item* matches a bay of *device* now, as the table matches a chassis-level row.
+        Return whether *item* matches a bay of *device* now, with the table's bay decision on the table's scope.
 
         The policy fingerprint signs the bay mappings but not the module bays, and a new bay keeps the cached
-        snapshot, so the bay that the table found is matched again here.
+        snapshot, so the bay that the table found is decided again here.
         """
         from dcim.models import ModuleBay
 
@@ -4154,18 +4163,10 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         bays = prefetch_module_bay_types(
             ModuleBay.objects.filter(device=device).select_related("installed_module__module_type")
         )
-        device_bays, module_scoped_bays = {}, {}
-        for bay in bays:
-            if bay.module_id:
-                module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-            else:
-                device_bays[bay.name] = bay
-        # A bay name that two modules carry places no install, but it names a bay, so a match hides the mark.
-        all_bays, ambiguous_bays = BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays)
-        matched_bay = BaseModuleTableView._match_bay_for_item(
+        decision = BaseModuleTableView.decide_bay(
             item,
             index_map,
-            {**ambiguous_bays, **all_bays},
+            BaseModuleTableView._all_bays_scope(*BaseModuleTableView._partition_bays(bays)),
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
             manufacturer_id=manufacturer.pk,
@@ -4173,7 +4174,8 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             foreign_indices=foreign_indices,
             accepted_bay_types=module_type_bay_type_ids(matched_type, load_module_type_bay_types()),
         )
-        return matched_bay is not None
+        # An ambiguous bay places no install, but it names a bay, as the table counts it.
+        return decision.bay is not None or decision.ambiguous
 
     def get(self, request, pk):
         from dcim.models import Device

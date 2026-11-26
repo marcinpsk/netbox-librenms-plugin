@@ -1,7 +1,7 @@
 import json
 import logging
 import re
-from collections import Counter, defaultdict
+from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field
 
 from django.contrib import messages
@@ -458,6 +458,26 @@ AMBIGUOUS_BAY_WARNING = (
     "Two module bays carry the bay name that this row matches, and nothing in the row tells them apart, "
     "so no install places it. Add a Module Bay Mapping, or rename one of the bays."
 )
+
+
+@dataclass(frozen=True)
+class BayDecision:
+    """The bay decision of one inventory row: the bay it goes into, or that the bay it matched is ambiguous."""
+
+    bay: object = None
+    ambiguous: bool = False
+
+
+_NO_BAY = BayDecision()
+_AMBIGUOUS_BAY = BayDecision(ambiguous=True)
+
+
+def _bays_named(scope, name):
+    """Return every bay of *scope* named *name*; a ChainMap scope keeps the bays of each map, duplicates included."""
+    maps = scope.maps if hasattr(scope, "maps") else [scope]
+    return [scope_map[name] for scope_map in maps if name in scope_map]
+
+
 MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
 MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
 MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
@@ -2084,29 +2104,21 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return top_items
 
     @staticmethod
-    def _compute_all_bays(device_bays: dict, module_scoped_bays: dict) -> tuple:
+    def _all_bays_scope(device_bays: dict, module_scoped_bays: dict) -> ChainMap:
         """
-        Return the bays that a row without a parent module matches, and the names that no such row can place.
+        Return every bay of a device for a row without a parent module: its device bays and its modules' bays.
 
-        A device-level bay wins over a module bay of its name. A name that two installed modules carry and the
-        device does not is ambiguous: the row has nothing that tells the bays apart, so the name places no row.
+        The scope keeps two bays of one name apart, so the bay decision can see that a name is ambiguous.
 
         Args:
             device_bays (dict): Device-level bays keyed by name.
             module_scoped_bays (dict): Bay lookups keyed by module ID.
 
         Returns:
-            tuple: ``(bays keyed by a name that one bay alone carries, one bay of each ambiguous name)``.
+            ChainMap: One map of device bays, then one map per module in pk order.
 
         """
-        scopes = [module_scoped_bays[mid] for mid in sorted(module_scoped_bays)]
-        counts = Counter(name for bays in scopes for name in bays)
-        unique, ambiguous = {}, {}
-        for bays in scopes:
-            for name, bay in bays.items():
-                if name not in device_bays:
-                    (unique if counts[name] == 1 else ambiguous).setdefault(name, bay)
-        return {**unique, **device_bays}, ambiguous
+        return ChainMap(device_bays, *(module_scoped_bays[mid] for mid in sorted(module_scoped_bays)))
 
     def _build_table_rows(
         self,
@@ -2209,14 +2221,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             interfaces_by_pk, interfaces_by_name, interfaces_by_module = (
                 ({}, {}, {}) if withheld else self._build_interface_indexes(member)
             )
-            all_bays, ambiguous_bays = self._compute_all_bays(device_bays, module_scoped_bays)
             member_contexts[member.id] = {
                 "device": member,
                 "withheld": withheld,
                 "device_bays": device_bays,
                 "module_scoped_bays": module_scoped_bays,
-                "all_bays": all_bays,
-                "ambiguous_bays": ambiguous_bays,
+                "all_bays": self._all_bays_scope(device_bays, module_scoped_bays),
                 "sibling_counts": {mid: len(bays) for mid, bays in module_scoped_bays.items()},
                 "interfaces_by_pk": interfaces_by_pk,
                 "interfaces_by_name": interfaces_by_name,
@@ -2356,8 +2366,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     @staticmethod
     def _mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device):
         """Give a top-level row the facts of its "Mark built-in" action when its unit is a candidate."""
-        # A bay name that two modules carry places no install, but it names a bay, so the row is no built-in unit.
-        has_bay = bool(row.get("module_bay_id")) or row.get("no_bay_reason") == "ambiguous_bay"
+        # An ambiguous bay places no install, but it names a bay, so the row is no built-in unit.
+        has_bay = bool(row.get("module_bay_id")) or row.get("status") == "Ambiguous Bay"
         candidate = built_in_candidate(item, index_map, device_identity, has_bay=has_bay)
         if candidate is None:
             return
@@ -2407,7 +2417,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             depth=0,
             manufacturer=manufacturer,
             sibling_counts=target_context["sibling_counts"],
-            ambiguous_bays=target_context["ambiguous_bays"],
         )
         row["selected_device_id"] = selected_device.id
         row["selected_device_name"] = selected_device.name
@@ -2532,15 +2541,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 )
                 provider = provider_by_depth.get(depth, provider_init)
                 parent_row = parent_row_by_depth.get(depth, parent_row_init)
-                # A row below a row of the same device matches no merged scope.
-                ambiguous_bays = None
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
                 provider = parent_row = None
-                ambiguous_bays = sub_target_context["ambiguous_bays"]
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2553,7 +2559,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled=scope_uninstalled,
                 scope_preserved=scope_preserved,
                 scope_empty_installed_bays=scope_empty_installed_bays,
-                ambiguous_bays=ambiguous_bays,
             )
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
@@ -3129,12 +3134,24 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _match_bay_by_interface_label(item, module_bays, accepted_bay_types):
-        """Infer bay names from interface labels when positional matching is unavailable."""
-        for port_index in BaseModuleTableView._extract_interface_port_indices(item):
-            for pattern in [f"SFP {port_index}", f"Port {port_index}", f"Bay {port_index}", f"Slot {port_index}"]:
-                if pattern in module_bays and module_bay_fits(module_bays[pattern], accepted_bay_types):
-                    return module_bays[pattern]
+    def _decide_bay_by_interface_label(item, scope, accepted_bay_types):
+        """Decide the bay from the port index of an interface label when positional matching is unavailable."""
+        names = [
+            pattern
+            for port_index in BaseModuleTableView._extract_interface_port_indices(item)
+            for pattern in [f"SFP {port_index}", f"Port {port_index}", f"Bay {port_index}", f"Slot {port_index}"]
+        ]
+        return BaseModuleTableView._decide_bay_by_names(names, scope, accepted_bay_types)
+
+    @staticmethod
+    def _decide_bay_by_names(names, scope, accepted_bay_types):
+        """Return the decision of the first name of *names* that names a fitting bay, or None when none does."""
+        for name in names:
+            bays = _bays_named(scope, name)
+            if len(bays) > 1:
+                return _AMBIGUOUS_BAY
+            if bays and module_bay_fits(bays[0], accepted_bay_types):
+                return BayDecision(bays[0])
         return None
 
     def _get_sub_components(
@@ -3306,9 +3323,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "installed_module__module_type__interfacetemplates",
             )
         )
+        return BaseModuleTableView._partition_bays(prefetch_module_bay_types(bays))
+
+    @staticmethod
+    def _partition_bays(bays):
+        """Return ``(device bays keyed by name, {module id: bays keyed by name})`` of the bays of one device."""
         device_bays = {}
         module_scoped_bays = {}
-        for bay in prefetch_module_bay_types(bays):
+        for bay in bays:
             if bay.module_id:
                 module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
             else:
@@ -3511,10 +3533,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return candidate_names + normalized_extras
 
     @staticmethod
-    def _match_bay_for_item(
+    def decide_bay(
         item,
         index_map,
-        module_bays,
+        scope,
         *,
         exact_mappings,
         regex_mappings,
@@ -3522,19 +3544,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         norm_rules_bay,
         foreign_indices,
         accepted_bay_types=frozenset(),
-    ):
+    ) -> BayDecision:
         """
-        Match an inventory item to a NetBox ModuleBay; the table and the installer both use this chain.
+        Decide the bay of an inventory row; the table, Install Branch, Install Selected and Mark built-in call it.
 
-        Each method runs over the whole candidate list before the next method starts: exact
-        mappings, then regex mappings, then a bay named like a candidate, then the position.
-        Every method skips a bay whose module bay types refuse the module, so a mapping result
-        that does not fit gives way to the next mapping.
+        Each method runs over the whole candidate list before the next method starts: exact mappings, then regex
+        mappings, then a bay named like a candidate, then the position. A name that more than one bay of *scope*
+        carries makes the row ambiguous, whatever bay types the bays accept. A mapping whose target names a bay of
+        the scope decides: when that bay refuses the module, a later mapping may still place the row, but no name
+        or position does. A bay that refuses the module is never chosen.
 
         Args:
-            item (dict): The inventory item to match.
+            item (dict): The inventory item to place.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            scope (dict | ChainMap): The bays in scope keyed by name; a ChainMap keeps two bays of one name.
             exact_mappings (list): The exact ModuleBayMapping entries.
             regex_mappings (list): The regex ModuleBayMapping entries.
             manufacturer_id (int | None): The selected device manufacturer ID.
@@ -3543,7 +3566,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The matched module bay, or None if no bay matches.
+            BayDecision: The bay, or that the matched name is ambiguous, or neither.
 
         """
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass"))
@@ -3554,37 +3577,47 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             include_normalized=True,
             norm_rules_bay=norm_rules_bay,
         )
+        mapped = False
+        targets = [
+            *BaseModuleTableView._exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id),
+            *BaseModuleTableView._regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id),
+        ]
+        for name, target in targets:
+            bays = _bays_named(scope, target)
+            if len(bays) > 1:
+                return _AMBIGUOUS_BAY
+            if bays:
+                if BaseModuleTableView._fpc_slot_matches(name, bays[0]) and module_bay_fits(
+                    bays[0], accepted_bay_types
+                ):
+                    return BayDecision(bays[0])
+                mapped = True
+        if mapped:
+            return _NO_BAY
         for name in candidates:
-            bay = BaseModuleTableView._lookup_exact_bay_mapping(
-                name, phys_class, module_bays, exact_mappings, manufacturer_id, accepted_bay_types=accepted_bay_types
-            )
-            if bay:
-                return bay
-        for name in candidates:
-            bay = BaseModuleTableView._lookup_regex_bay_mapping(
-                name, phys_class, module_bays, regex_mappings, manufacturer_id, accepted_bay_types=accepted_bay_types
-            )
-            if bay:
-                return bay
-        bay = BaseModuleTableView._match_bay_by_name(candidates, module_bays, accepted_bay_types)
-        if bay:
-            return bay
-        return BaseModuleTableView._match_bay_by_position(
-            item, index_map, module_bays, foreign_indices, accepted_bay_types
-        )
+            bays = _bays_named(scope, name)
+            if len(bays) > 1:
+                return _AMBIGUOUS_BAY
+            if (
+                bays
+                and BaseModuleTableView._fpc_slot_matches(name, bays[0])
+                and module_bay_fits(bays[0], accepted_bay_types)
+            ):
+                return BayDecision(bays[0])
+        return BaseModuleTableView._decide_bay_by_position(item, index_map, scope, foreign_indices, accepted_bay_types)
 
     def _match_module_bay(self, item, index_map, module_bays, accepted_bay_types=frozenset()):
         """
-        Match an inventory item to a NetBox ModuleBay with the view's preloaded mappings and rules.
+        Return the bay decision of an inventory item with the view's preloaded mappings and rules.
 
         Args:
             item (dict): The inventory item to match.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            module_bays (dict | ChainMap): The bays in scope keyed by name.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The matched module bay, or None if no bay matches.
+            BayDecision: The decision of :meth:`decide_bay`.
 
         """
         exact_mappings = getattr(self, "_exact_bay_mappings", None)
@@ -3593,7 +3626,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             from netbox_librenms_plugin.utils import load_bay_mappings
 
             exact_mappings, regex_mappings = load_bay_mappings()
-        return BaseModuleTableView._match_bay_for_item(
+        return BaseModuleTableView.decide_bay(
             item,
             index_map,
             module_bays,
@@ -3604,32 +3637,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             foreign_indices=getattr(self, "_current_foreign_indices", frozenset()),
             accepted_bay_types=accepted_bay_types,
         )
-
-    @staticmethod
-    def _match_bay_by_name(candidate_names, module_bays, accepted_bay_types):
-        """
-        Return the first bay named like a candidate that passes the FPC-scope check and fits the module.
-
-        Args:
-            candidate_names (list[str]): Candidate bay names in matching order.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            accepted_bay_types (frozenset): The module bay types the matched module type fits.
-
-        Returns:
-            ModuleBay | None: The name-matched module bay, or None if no bay matches.
-
-        """
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
-        for name in candidate_names:
-            for scope_map in maps:
-                bay = scope_map.get(name)
-                if (
-                    bay is not None
-                    and BaseModuleTableView._fpc_slot_matches(name, bay)
-                    and module_bay_fits(bay, accepted_bay_types)
-                ):
-                    return bay
-        return None
 
     @staticmethod
     def _fpc_slot_matches(candidate_name, bay):
@@ -3695,103 +3702,39 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return scoped + global_
 
     @staticmethod
-    def _lookup_exact_bay_mapping(
-        name, phys_class, module_bays, exact_mappings, manufacturer_id, *, accepted_bay_types
-    ):
+    def _exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id):
         """
-        Try exact ModuleBayMapping entries against a candidate name.
+        Yield ``(candidate name, target bay name)`` for each exact ModuleBayMapping of a candidate, in lookup order.
 
-        Checks class-scoped mappings first, then falls back to classless mappings.
-        Within each scope, prefers manufacturer-matched mappings over global ones
-        and skips mappings scoped to a different manufacturer. A mapping whose bay is absent
-        or refuses the module gives way to the next mapping of the same name.
-        Iterates the underlying dict scopes (supports both plain dicts and legacy
-        ChainMap instances) so the returned bay is validated via _fpc_slot_matches
-        and fits the module.
-
-        Args:
-            name (str): The candidate name to match.
-            phys_class (str): The item's physical class.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            exact_mappings (list): The exact ModuleBayMapping entries to check.
-            manufacturer_id (int | None): The selected device manufacturer ID.
-            accepted_bay_types (frozenset): The module bay types the module type fits.
-
-        Returns:
-            ModuleBay | None: The matched module bay, or None if no mapping resolves.
-
+        Class-scoped mappings come before classless ones, and within each tier manufacturer-matched mappings
+        come before global ones; a mapping of another manufacturer is skipped.
         """
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
         scoped_mappings = BaseModuleTableView._filter_mappings_by_manufacturer(exact_mappings, manufacturer_id)
-        # Class-scoped mappings first, then classless; each tier keeps the manufacturer order.
-        for entity_class in (phys_class, "") if phys_class else ("",):
-            for mapping in scoped_mappings:
-                if mapping.librenms_name != name or mapping.librenms_class != entity_class:
-                    continue
-                for scope_map in maps:
-                    bay = scope_map.get(mapping.netbox_bay_name)
-                    if (
-                        bay is not None
-                        and BaseModuleTableView._fpc_slot_matches(name, bay)
-                        and module_bay_fits(bay, accepted_bay_types)
-                    ):
-                        return bay
-        return None
+        for name in candidates:
+            for entity_class in (phys_class, "") if phys_class else ("",):
+                for mapping in scoped_mappings:
+                    if mapping.librenms_name == name and mapping.librenms_class == entity_class:
+                        yield name, mapping.netbox_bay_name
 
     @staticmethod
-    def _lookup_regex_bay_mapping(
-        name, phys_class, module_bays, regex_mappings, manufacturer_id, *, accepted_bay_types
-    ):
+    def _regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id):
         """
-        Try regex ModuleBayMapping patterns against a name.
+        Yield ``(candidate name, expanded target bay name)`` for each regex ModuleBayMapping that fullmatches.
 
-        ``regex_mappings`` is a pre-filtered list of is_regex=True ModuleBayMapping
-        objects (passed in from the caller to avoid per-item DB queries).
-        Manufacturer-scoped mappings (matching the device's manufacturer) take
-        precedence over vendor-agnostic ones; mappings scoped to a different
-        manufacturer are skipped. A resolved bay that does not fit the module gives
-        way to the next mapping.
-
-        Args:
-            name (str): The candidate name to match.
-            phys_class (str): The item's physical class.
-            module_bays (dict): Available NetBox module bays keyed by name.
-            regex_mappings (list): The regex ModuleBayMapping entries to check.
-            manufacturer_id (int | None): The selected device manufacturer ID.
-            accepted_bay_types (frozenset): The module bay types the module type fits.
-
-        Returns:
-            ModuleBay | None: The matched module bay, or None if no mapping resolves.
-
+        Class-scoped mappings come before classless ones, and manufacturer-matched mappings before global ones.
         """
         scoped_mappings = BaseModuleTableView._filter_mappings_by_manufacturer(regex_mappings, manufacturer_id)
-        # Filter preloaded list by class (exact class match, then empty-class fallback)
         if phys_class:
-            exact = [m for m in scoped_mappings if m.librenms_class == phys_class]
-            fallback = [m for m in scoped_mappings if m.librenms_class == ""]
-            candidates = exact + fallback
+            ordered = [m for m in scoped_mappings if m.librenms_class == phys_class]
+            ordered += [m for m in scoped_mappings if m.librenms_class == ""]
         else:
-            candidates = [m for m in scoped_mappings if m.librenms_class == ""]
-
-        for mapping in candidates:
-            compiled = mapping._compiled_pattern
-            # An exact mapping has no pattern.
-            if compiled is None:
-                continue
-            match = compiled.fullmatch(name)
-            if not match:
-                continue
-            resolved_bay = match.expand(mapping.netbox_bay_name)
-            if resolved_bay in module_bays:
-                maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
-                for scope_map in maps:
-                    if resolved_bay in scope_map:
-                        bay = scope_map[resolved_bay]
-                        if BaseModuleTableView._fpc_slot_matches(name, bay) and module_bay_fits(
-                            bay, accepted_bay_types
-                        ):
-                            return bay
-        return None
+            ordered = [m for m in scoped_mappings if m.librenms_class == ""]
+        for name in candidates:
+            for mapping in ordered:
+                # An exact mapping has no pattern.
+                compiled = mapping._compiled_pattern
+                if compiled is not None and (match := compiled.fullmatch(name)):
+                    yield name, match.expand(mapping.netbox_bay_name)
 
     @staticmethod
     def _position_anchor(item, index_map, foreign_indices):
@@ -3831,9 +3774,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _match_bay_by_position(item, index_map, module_bays, foreign_indices, accepted_bay_types=frozenset()):
+    def _decide_bay_by_position(item, index_map, scope, foreign_indices, accepted_bay_types=frozenset()):
         """
-        Match bay by item's positional order among container siblings.
+        Decide the bay by the item's positional order among container siblings.
 
         When an item is inside a container (no model), find the nearest ancestor
         with a real hardware model, count which container slot the item occupies,
@@ -3842,17 +3785,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         Args:
             item (dict): The inventory item to match.
             index_map (dict): Inventory items keyed by physical index.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            scope (dict | ChainMap): The bays in scope keyed by name.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
 
         Returns:
-            ModuleBay | None: The position-matched module bay, or None if no bay matches.
+            BayDecision: The position-matched bay, or that more than one bay matches, or neither.
 
         """
         anchor = BaseModuleTableView._position_anchor(item, index_map, foreign_indices)
         if anchor is None:
-            return None
+            return _NO_BAY
         parent_with_model_idx, container_idx = anchor
 
         # Determine position: count siblings under the parent, filtering out
@@ -3877,7 +3820,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 break
 
         if slot_num is None:
-            return None
+            return _NO_BAY
 
         # Pick patterns appropriate for the item's hardware class.  Without this,
         # a fan or power-supply lands in a module/line-card "Slot N" bay because
@@ -3891,28 +3834,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         elif phys_class in {"module", "port", "iomodule", "cpmmodule", "mdamodule", "fabricmodule", "xiomodule"}:
             patterns = [f"SFP {slot_num}", f"Slot {slot_num}", f"Bay {slot_num}", f"Port {slot_num}"]
         else:
-            return None
+            return _NO_BAY
 
-        for pattern in patterns:
-            if pattern in module_bays and module_bay_fits(module_bays[pattern], accepted_bay_types):
-                return module_bays[pattern]
-
-        bay = BaseModuleTableView._match_bay_by_position_value(module_bays, slot_num, phys_class, accepted_bay_types)
-        if bay:
-            return bay
-
-        # Final fallback for interface-like children: infer bay index from
-        # labels such as Te1/1/1 or TenGigabitEthernet1/1/1.
-        if phys_class == "port":
-            bay = BaseModuleTableView._match_bay_by_interface_label(item, module_bays, accepted_bay_types)
-            if bay:
-                return bay
-
-        return None
+        decision = BaseModuleTableView._decide_bay_by_names(
+            patterns, scope, accepted_bay_types
+        ) or BaseModuleTableView._decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types)
+        if decision is None and phys_class == "port":
+            # Final fallback for interface-like children: infer bay index from labels such as Te1/1/1.
+            decision = BaseModuleTableView._decide_bay_by_interface_label(item, scope, accepted_bay_types)
+        return decision or _NO_BAY
 
     @staticmethod
-    def _match_bay_by_position_value(module_bays, slot_num, phys_class, accepted_bay_types):
-        """Match a bay by its NetBox ``position`` field when the name is inconsistent."""
+    def _decide_bay_by_position_value(scope, slot_num, phys_class, accepted_bay_types):
+        """Decide the bay by its NetBox ``position`` field when the name is inconsistent; None when no bay matches."""
         if not isinstance(slot_num, int) or slot_num < 1:
             return None
 
@@ -3920,7 +3854,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if slot_num <= 26:
             expected_positions.add(chr(ord("A") + slot_num - 1))
 
-        maps = module_bays.maps if hasattr(module_bays, "maps") else [module_bays]
+        maps = scope.maps if hasattr(scope, "maps") else [scope]
         matches = []
         seen = set()
         for scope_map in maps:
@@ -3938,9 +3872,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if type_fit or (type_fit is None and _reserved_bay_class(bay.name) in (None, phys_class)):
                     matches.append(bay)
 
-        if len(matches) == 1:
-            return matches[0]
-        return None
+        if len(matches) > 1:
+            return _AMBIGUOUS_BAY
+        return BayDecision(matches[0]) if matches else None
 
     def _row_serial_context(self, manufacturer=None) -> SerialContext:
         """
@@ -3964,7 +3898,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scope_uninstalled=False,
         scope_preserved=False,
         scope_empty_installed_bays=False,
-        ambiguous_bays=None,
     ):
         """
         Build a single table row from a LibreNMS inventory item.
@@ -3999,7 +3932,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_preserved (bool): Whether the bay scope came from an unmatched ancestor.
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
-            ambiguous_bays (dict | None): One bay of each name that two bays of the row's scope carry.
 
         Returns:
             dict: The table row for the inventory item.
@@ -4103,12 +4035,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
         # The type comes first because a guessed bay must fit it.
-        matched_bay = self._match_module_bay(item, index_map, module_bays, self._accepted_bay_types(matched_type))
+        decision = self._match_module_bay(item, index_map, module_bays, self._accepted_bay_types(matched_type))
+        matched_bay = decision.bay
 
         # Determine status; override to "Name Conflict" when the matched module
         # type uses {module} in interface templates and has sibling bays (which
         # would produce duplicate interface names on install).
-        status = self._determine_status(matched_bay, matched_type, serial)
+        status = "Ambiguous Bay" if decision.ambiguous else self._determine_status(matched_bay, matched_type, serial)
         name_conflict_reason = ""
         if matched_type and matched_bay:
             name_conflict_reason = has_nested_name_conflict(matched_type, matched_bay, sibling_counts)
@@ -4144,7 +4077,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Surface NetBox-model gaps that produced No Bay / No Type so the user
         # can fix the model rather than wonder why nothing matched.
-        if status == "No Bay":
+        if status == "Ambiguous Bay":
+            row["model_warning"] = AMBIGUOUS_BAY_WARNING
+        elif status == "No Bay":
             candidates = self._build_bay_candidate_names(
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
             )
@@ -4180,15 +4115,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
-            # Two bays carry the name that the row matches, and nothing in the row tells them apart.
-            if ambiguous_bays and self._match_module_bay(
-                item, index_map, ambiguous_bays, self._accepted_bay_types(matched_type)
-            ):
-                row["no_bay_reason"] = "ambiguous_bay"
-                row["model_warning"] = AMBIGUOUS_BAY_WARNING
             # Tag the root cause so the table can render a more specific status
             # badge: installed parent module has no bay templates at all.
-            elif scope_empty_installed_bays and not scope_uninstalled:
+            if scope_empty_installed_bays and not scope_uninstalled:
                 phys_class_lc = (phys_class or "").strip().lower()
                 if phys_class_lc == "port":
                     row["no_bay_reason"] = "interface_child"
@@ -4669,7 +4598,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # human-readable position — e.g. Juniper fan trays where
             # name='JNP10008-FTC2' and descr='Fan Tray Controller 0' should
             # map to bay 'Fan Tray 0'. Mapping evaluation already considers
-            # entPhysicalDescr (see _match_bay_for_item candidates), so a
+            # entPhysicalDescr (see decide_bay candidates), so a
             # descr-anchored regex resolves at lookup time.
             return BaseModuleTableView._suggest_bay_mapping_from_descr_trail(
                 item, candidate_names, item_name, item_class
@@ -4749,7 +4678,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         and the human-readable position in entPhysicalDescr (e.g. Juniper
         fan trays: name='JNP10008-FTC2', descr='Fan Tray Controller 0').
         Mapping lookup already considers entPhysicalDescr (see
-        ``_match_bay_for_item`` candidates), so a descr-anchored regex
+        ``decide_bay`` candidates), so a descr-anchored regex
         such as ``^Fan Tray Controller (\\d+)$`` will resolve correctly at
         match time.
 

@@ -623,16 +623,19 @@ class TestFpcSlotMatchesOnSlashedPositions:
             manufacturer=manufacturer,
         )
 
-        resolved = BaseModuleTableView._lookup_regex_bay_mapping(
-            "QSFP56-DD @ 0/0/0",
-            "port",
+        item = {"entPhysicalIndex": 7, "entPhysicalName": "QSFP56-DD @ 0/0/0", "entPhysicalClass": "port"}
+        resolved = BaseModuleTableView.decide_bay(
+            item,
+            {7: item},
             {bay.name: bay},
-            [mapping],
+            exact_mappings=[],
+            regex_mappings=[mapping],
             manufacturer_id=manufacturer.pk,
-            accepted_bay_types=frozenset(),
+            norm_rules_bay={},
+            foreign_indices=frozenset(),
         )
 
-        assert resolved == bay
+        assert resolved.bay == bay
 
     def test_an_unparseable_position_still_fails_closed(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
@@ -3897,7 +3900,7 @@ class TestBuildRowSerialMismatch:
 
         oob_item = self._make_item(serial="NS225161205")
         oob_item["_source"] = "oob"
-        assert view._match_module_bay(oob_item, {}, module_bays) is module_bays["Slot 1"]
+        assert view._match_module_bay(oob_item, {}, module_bays).bay is module_bays["Slot 1"]
 
         row = view._build_row(
             oob_item,
@@ -5505,7 +5508,7 @@ class TestPositionalMatchClassAware:
         }
         inventory.append(item)
         index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._match_bay_by_position(item, index_map, bays, frozenset())
+        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
 
     @staticmethod
     def _bay(name, position=None):
@@ -5549,7 +5552,7 @@ class TestPositionalMatchClassAware:
         }
         inventory.append(item)
         index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._match_bay_by_position(item, index_map, bays, frozenset())
+        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
 
     def test_fan_does_not_match_slot_bay(self):
         """A fan (class=fan) must not land in a 'Slot 1' bay even when positional says slot 1."""
@@ -7327,11 +7330,9 @@ class TestScopePreservedAcrossIntegratedContainer:
         view._module_type_ambiguities = view._get_module_type_ambiguities()
         view._carrier_install_rules = view._get_carrier_install_rules(selected_device.device_type.manufacturer)
 
-        all_bays, ambiguous_bays = view._compute_all_bays(device_bays, module_scoped_bays)
         target_context = {
             "device_bays": device_bays,
-            "all_bays": all_bays,
-            "ambiguous_bays": ambiguous_bays,
+            "all_bays": view._all_bays_scope(device_bays, module_scoped_bays),
             "module_scoped_bays": module_scoped_bays,
             "sibling_counts": {module_id: len(bays) for module_id, bays in module_scoped_bays.items()},
             "interfaces_by_pk": {},

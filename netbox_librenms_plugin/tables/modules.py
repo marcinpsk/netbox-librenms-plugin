@@ -548,6 +548,7 @@ class LibreNMSModuleTable(tables.Table):
             "Name Conflict": "bg-warning text-dark",
             "Type Mismatch": "bg-warning text-dark",
             "Integrated": "bg-body-secondary text-body border",
+            "Ambiguous Bay": "bg-warning text-dark",
         }
         badge_class = badge_classes.get(value, "bg-secondary text-white")
         warning = record.get("model_warning")
@@ -558,8 +559,6 @@ class LibreNMSModuleTable(tables.Table):
             display_text = "No Bay on Parent"
         elif no_bay_reason == "interface_child":
             display_text = "Missing Child Bay"
-        elif no_bay_reason == "ambiguous_bay":
-            display_text = "Ambiguous Bay"
         else:
             display_text = value
 

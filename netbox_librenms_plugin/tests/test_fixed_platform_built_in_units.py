@@ -513,7 +513,44 @@ class TestMarkBuiltIn:
 
         assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
         assert written(device) == before
-        assert tab_rows(device)[SLOT_1]["no_bay_reason"] == "ambiguous_bay"
+        assert tab_rows(device)[SLOT_1]["status"] == "Ambiguous Bay"
+
+    def test_a_position_that_three_bays_share_after_render_refuses_the_mark(self):
+        """The mark decides the bay with the table's function on the table's bays, so a shared position holds it."""
+        from dcim.models import ModuleBay
+
+        from netbox_librenms_plugin.module_grants import GrantRefusal
+        from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        unit = 91
+        rows = [
+            {"entPhysicalIndex": CHASSIS, "entPhysicalContainedIn": 0, "entPhysicalClass": "chassis",
+             "entPhysicalName": "Chassis", "entPhysicalModelName": PART_NUMBER, "entPhysicalSerialNum": "NS230961125"},
+            {"entPhysicalIndex": 90, "entPhysicalContainedIn": CHASSIS, "entPhysicalClass": "container",
+             "entPhysicalName": "", "entPhysicalModelName": "", "entPhysicalSerialNum": "",
+             "entPhysicalParentRelPos": 1},
+            {"entPhysicalIndex": unit, "entPhysicalContainedIn": 90, "entPhysicalClass": "ioModule",
+             "entPhysicalName": "", "entPhysicalModelName": PART_NUMBER, "entPhysicalSerialNum": "NS230961125"},
+        ]  # fmt: skip
+        device = ixr_device("ixr-shared-position-later", part_number="")
+        for carrier in ("Carrier A", "Carrier B"):
+            make_module_bay(device, carrier)
+        seed_snapshot(device, rows)
+        fields = modal_form(device, unit)
+        make_module_bay(device, "Uniq", position="1")
+        for carrier in ("Carrier A", "Carrier B"):
+            install_module(device, carrier, f"POSITION-CARRIER-{carrier[-1]}", child_bays=["Twin"])
+        ModuleBay.objects.filter(device=device, name="Twin").update(position="1")
+        # The new bays drop the cached snapshot, so cache the same inventory again.
+        seed_snapshot(device, rows)
+        before = written(device)
+
+        refused = mark(device, fields)
+
+        assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
+        assert written(device) == before
+        assert tab_rows(device)[unit]["status"] == "Ambiguous Bay"
 
     def test_a_part_number_set_elsewhere_is_never_overwritten(self):
         """A grant signed for a device type that already has a part number still writes nothing."""

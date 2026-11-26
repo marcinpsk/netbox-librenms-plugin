@@ -47,6 +47,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
 from netbox_librenms_plugin.module_grants import GrantRefusal, module_inventory_snapshot_digest
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, classify_conflict
 from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE
+from netbox_librenms_plugin.utils import netbox_constrains_module_bay_types
 
 
 @pytest.mark.django_db
@@ -2733,7 +2734,7 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
             "entPhysicalDescr": f"Routing Engine {index}",
             "entPhysicalClass": "other",
         }
-        matched = matcher._match_module_bay(item, {}, bays)
+        matched = matcher._match_module_bay(item, {}, bays).bay
         if index == 0 or mapping_kind == "regex":
             assert matched == bays[f"RE{index}"]
         else:
@@ -3702,9 +3703,8 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
     finally:
         cache.delete(key)
     assert response.status_code == 302
-    card = Module.objects.get(module_type=card_type)
-    assert card.device_id == member.pk
-    assert card.module_bay_id == member.modulebays.get(name="Card", module__isnull=True).pk
+    # The member's device-level "Card" bay and its carrier's "Card" bay leave the card without a placement.
+    assert not Module.objects.filter(module_type=card_type).exists()
     assert not Module.objects.filter(module_bay__module=unrelated).exists()
 
 
@@ -3792,7 +3792,7 @@ def _verified_selection_grant(client, content, page, device, index):
 
 @pytest.mark.django_db
 def test_table_names_no_member_bay_after_a_module_row_of_the_page():
-    """A page module above a member row does not name the member bay, so the card offers the member Card bay."""
+    """A page module above a member row names no member bay; the member's two "Card" bays leave the card ambiguous."""
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -3807,8 +3807,8 @@ def test_table_names_no_member_bay_after_a_module_row_of_the_page():
         cache.delete(key)
     (card,) = [row for row in rows if row["ent_physical_index"] == 2]
     assert card["selected_device_id"] == member.pk
-    assert card["module_bay_id"] == member.modulebays.get(name="Card", module__isnull=True).pk
-    assert card["can_install"] is True
+    # The member has a device-level "Card" bay and a carrier with a "Card" bay, and nothing tells them apart.
+    assert (card["status"], card["module_bay_id"], card["can_install"]) == ("Ambiguous Bay", None, False)
 
 
 @pytest.mark.django_db
@@ -3898,11 +3898,13 @@ def test_selected_install_walks_the_parent_chain_of_the_render_that_authorized_t
     finally:
         cache.delete(key)
     assert response.status_code == 302
+    if not override:
+        # The member's device-level "Card" bay and its carrier's "Card" bay leave the card without a placement.
+        assert not Module.objects.filter(module_type=card_type).exists()
+        return
     card = Module.objects.get(module_type=card_type)
-    assert card.device_id == member.pk
     # The pinned member render attributes the carrier row to the member too, so the card goes into its carrier.
-    expected = member.modulebays.get(name="Card", module=unrelated if override else None)
-    assert card.module_bay_id == expected.pk
+    assert card.module_bay_id == member.modulebays.get(name="Card", module=unrelated).pk
 
 
 @pytest.mark.django_db
@@ -5595,6 +5597,147 @@ def test_a_module_type_rule_that_does_not_work_refuses_the_tab_and_the_writer(cl
     assert response.status_code == 302
     assert GrantRefusal.RULE_ERROR.message in [str(message.message) for message in get_messages(response.wsgi_request)]
     assert not Module.objects.filter(device=device).exists()
+
+
+def _two_cards_with_a_cage(tag, *, extra_bays=()):
+    """Return ``(device, card type)``: two installed cards that each expose "Cage", and the device bays *extra_bays*."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2", *extra_bays])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    for slot in ("Slot 1", "Slot 2"):
+        install_module(device, slot, card.model, serial=f"{tag.upper()}-{slot[-1]}", manufacturer=manufacturer)
+    return device, card
+
+
+@pytest.mark.django_db
+def test_a_mapping_to_an_ambiguous_bay_name_falls_back_to_no_other_bay(client, settings):
+    """An exact mapping sends "Front" to "Cage", which two cards carry; the empty device bay "Front" stays empty."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("mapped-ambiguous", extra_bays=["Front"])
+    optic = make_module_type_with_bays("MAPPED-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    rows = [_placement_row(3, 0, "Front", optic.model, "MAPPED-AMBIGUOUS-OPTIC-SN")]
+    user = make_superuser("mapped-ambiguous-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["3"]})
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Ambiguous Bay"' in row
+    assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.skipif(not netbox_constrains_module_bay_types(), reason="NetBox constrains module bays by type from 4.7")
+@pytest.mark.django_db
+def test_a_bay_name_of_two_cards_is_ambiguous_whatever_bay_types_they_accept(settings):
+    """Only the second card's "Cage" accepts the optic, but two bays carry the name, so the row is ambiguous."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_module_bay_type, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("typed-ambiguous")
+    optic = make_module_type_with_bays("TYPED-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    optic.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    first, second = ModuleBay.objects.filter(device=device, name="Cage").order_by("pk")
+    first.module_bay_types.set([make_module_bay_type("psu")])
+    second.module_bay_types.set([make_module_bay_type("sfp-plus")])
+    rows = [_placement_row(3, 0, "Cage", optic.model, "TYPED-AMBIGUOUS-OPTIC-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3"[^>]*>', html)
+    assert 'data-status="Ambiguous Bay"' in row
+
+
+@pytest.mark.django_db
+def test_an_ambiguous_row_offers_no_install_carrier_and_no_device_type_fix(settings):
+    """The hardware is there twice, so a carrier rule or a missing bay template is no fix for the row."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device, _card = _two_cards_with_a_cage("carrier-ambiguous", extra_bays=["Carrier Bay"])
+    optic = make_module_type_with_bays("CARRIER-AMBIGUOUS-OPTIC", manufacturer=device.device_type.manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Carrier Bay",
+        carrier_module_type=make_module_type_with_bays("CARRIER-AMBIGUOUS-CARRIER"),
+    )
+    rows = [_placement_row(3, 0, "Cage", optic.model, "CARRIER-AMBIGUOUS-OPTIC-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert 'data-status="Ambiguous Bay"' in row
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    assert "device_type_incomplete" not in row and 'data-action="fix-device-type"' not in row
+
+
+@pytest.mark.django_db
+def test_a_provider_install_decides_the_bay_over_every_bay_of_the_new_module(client, settings):
+    """A fresh table sends "Front" to "Cage" by its mapping; the user's view of "Front" alone places nothing."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("provider-view-device", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("PROVIDER-VIEW-CARD", manufacturer=manufacturer, bay_names=["Cage", "Front"])
+    optic = make_module_type_with_bays("PROVIDER-VIEW-OPTIC", manufacturer=manufacturer)
+    ModuleBayMapping.objects.create(librenms_name="Front", librenms_class="", netbox_bay_name="Cage")
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "PROVIDER-VIEW-CARD-SN"),
+        _placement_row(2, 1, "Front", optic.model, "PROVIDER-VIEW-OPTIC-SN"),
+    ]
+    user = make_user_with_perms("provider-view-user", [])
+    for action, model in install_permissions():
+        constraints = {"name__in": ["Slot 1", "Front"]} if model is ModuleBay else None
+        user = grant(user, action, model, constraints=constraints)
+    assert {Device, Interface, Module, ModuleType} <= {model for _action, model in install_permissions()}
+
+    _post_selected(client, device, rows, user, (1, 2))
+
+    new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
+    assert not Module.objects.filter(module_bay__module=new_card).exists()
 
 
 @pytest.mark.django_db
