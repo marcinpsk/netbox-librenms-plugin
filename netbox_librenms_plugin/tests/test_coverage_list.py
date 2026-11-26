@@ -1141,6 +1141,41 @@ class TestImportListRequest:
         assert message_texts(page.wsgi_request) == []
 
     @pytest.mark.django_db
+    def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
+        self, client, django_user_model, librenms_server
+    ):
+        """The page shows the rows that it can read again and says how many it cannot."""
+        from core.choices import JobStatusChoices
+        from core.models import Job
+
+        from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        user = _create_user(django_user_model, "job-row-gone")
+        client.force_login(user)
+        _register_devices(librenms_server, [_device(4151), _device(4152)])
+        job = Job.objects.create(name="Partly expired search", user=user, job_id=uuid4(), data={})
+        FilterDevicesJob.handle(
+            job=job,
+            filters={"hostname": "edge"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=False,
+            server_key=SERVER_KEY,
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+        cache.delete(get_import_device_cache_key(4152, SERVER_KEY))
+
+        page = client.get(_import_url(), {"job_id": job.pk})
+
+        assert [row["device_id"] for row in page.context["table"].data] == [4151]
+        assert message_texts(page.wsgi_request, "warning") == [
+            "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
+        ]
+
+    @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(
         self, client, django_user_model, librenms_server
     ):

@@ -5,6 +5,7 @@ from django.contrib import messages
 from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import render
+from django.utils.translation import ngettext
 from netbox.views import generic
 from utilities.rqworker import get_workers_for_queue
 
@@ -120,6 +121,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
         # True once the job's results are read: an empty row list, or a raw row of it, so no such job is expired.
         self._job_results_read = False
+        # The rows of the job that are gone from the cache; the page shows the rest and says how many.
+        self._job_rows_unread = 0
         try:
             job = Job.objects.get(pk=job_id, user=user)
         except Job.DoesNotExist:
@@ -179,6 +182,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             devices.append(device)
 
         self._job_results_read = bool(devices)
+        self._job_rows_unread = len(device_ids) - len(devices)
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
@@ -275,6 +279,18 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 if self._job_results_read:
                     self._import_data = validated_devices
                     self._job_results_loaded = True
+                    if unread := self._job_rows_unread:
+                        messages.warning(
+                            request,
+                            ngettext(
+                                "%(count)d device of the job results is no longer in the cache. "
+                                "Re-apply your filters to see it.",
+                                "%(count)d devices of the job results are no longer in the cache. "
+                                "Re-apply your filters to see them.",
+                                unread,
+                            )
+                            % {"count": unread},
+                        )
                     # Job results are cached data, so mark as from_cache
                     self._from_cache = True
                     # Extract filter info from first device's cache or job data
