@@ -5071,3 +5071,47 @@ def test_a_selected_row_whose_parent_is_not_installed_goes_into_no_other_module(
 
     assert not Module.objects.filter(module_bay__module=other).exists()
     assert list(Module.objects.filter(device=device).values_list("pk", flat=True)) == [other.pk]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("carrier_visible", [True, False], ids=["visible", "hidden"])
+def test_install_carrier_names_and_offers_only_a_carrier_type_the_user_can_view(settings, carrier_visible):
+    """The carrier install posts the rule's carrier type, which the writer looks up in the user's view scope."""
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"carrier-scope-{carrier_visible}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Carrier Bay"])
+    carrier = make_module_type_with_bays(f"{tag}-CARRIER", manufacturer=device.device_type.manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="port",
+        librenms_child_name_pattern=r"Transceiver \d+",
+        netbox_bay_name_pattern="Carrier Bay",
+        carrier_module_type=carrier,
+    )
+    rows = [
+        {
+            "entPhysicalIndex": 7,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Transceiver 1",
+            "entPhysicalModelName": f"{tag}-OPTIC",
+            "entPhysicalSerialNum": f"{tag.upper()}-SN",
+        }
+    ]
+    scope = None if carrier_visible else {"model": "SOME-OTHER-TYPE"}
+    user = _install_user(f"{tag}-user", type_scope=scope)
+
+    html = _rendered_tab(device, rows, user)
+
+    carriers = [
+        form
+        for form in module_tab_forms(html).forms
+        if "/install-module/" in form["action"] and "ent_index" not in form["fields"]
+    ]
+    assert [form["fields"]["module_type_id"] for form in carriers] == ([str(carrier.pk)] if carrier_visible else [])
+    assert (carrier.model in html) is carrier_visible
