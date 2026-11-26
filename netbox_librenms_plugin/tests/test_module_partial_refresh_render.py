@@ -580,6 +580,7 @@ class TestARefusalAfterACompleteRefresh:
         from netbox_librenms_plugin.models import ModuleBayMapping
         from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         device = make_device("rule-error-after-refresh", librenms_cf={SERVER_KEY: 42})
         make_module_bay(device, "Bay 1")
@@ -592,6 +593,12 @@ class TestARefusalAfterACompleteRefresh:
             _response, context, request = _refresh(device, librenms_server)
             status = SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]
             snapshot_kept = cache.get(snapshot_key) is not None
+            read_request = make_request("get", {"tab": "modules", "server_key": SERVER_KEY})
+            view = DeviceModuleTableView()
+            view.setup(read_request, pk=device.pk)
+            view.cache_only = True
+            # A page load after the refused refresh has no snapshot, and it still names the rule.
+            read = view.get_context_data(read_request, device, server_key=SERVER_KEY)
         finally:
             cache.delete(snapshot_key)
             cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
@@ -601,3 +608,4 @@ class TestARefusalAfterACompleteRefresh:
         assert "Inventory data refreshed successfully." not in message_texts(request)
         assert status["state"] == "refresh_failed"
         assert not snapshot_kept
+        assert (read["table"], read["inventory_rule_error"].rule_pk) == (None, mapping.pk)
