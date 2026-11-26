@@ -18,8 +18,8 @@ from django.core import signing
 from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
-# Change this when the payload or the attribution that signs it changes: a token of another version refuses as stale.
-GRANT_VERSION = 4
+# Change this when the payload, the attribution or the bay decision behind it changes: another version refuses.
+GRANT_VERSION = 5
 
 RENDER_ATTRIBUTED = "attributed"
 RENDER_PINNED = "pinned"
