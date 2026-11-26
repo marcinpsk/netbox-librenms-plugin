@@ -1231,7 +1231,7 @@ class LibreNMSModuleTable(tables.Table):
         if (
             record.get("status") == "No Bay"
             and not record.get("model_suggestion")
-            and record.get("device_empty_bay_names")
+            and record.get("mappable_bay_names")
             and not record.get("depth")
             and not record.get("no_bay_reason")
             and record.get("item_class") != "port"

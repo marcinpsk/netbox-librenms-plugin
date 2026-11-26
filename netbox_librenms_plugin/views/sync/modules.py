@@ -4,7 +4,7 @@ import copy
 import json
 import logging
 import re
-from collections import ChainMap
+from collections import ChainMap, Counter
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
@@ -3708,12 +3708,16 @@ class AddBayTemplateView(
         if error := self.require_all_permissions(request.method):
             return error
         device = self.restrict_object_or_404(Device, pk=pk)
+        # A name that another bay of the device carries, a module's bay too, would leave the row ambiguous.
+        name_counts = Counter(ModuleBay.objects.filter(device=device).values_list("name", flat=True))
         available_bay_names = sorted(
-            set(
+            name
+            for name in set(
                 ModuleBay.objects.restrict(request.user, "view")
                 .filter(device=device, module__isnull=True, installed_module__isnull=True)
                 .values_list("name", flat=True)
             )
+            if name_counts[name] == 1
         )
         inputs = request.POST if request.method == "POST" else request.GET
         librenms_name = inputs.get("librenms_name", "").strip()
