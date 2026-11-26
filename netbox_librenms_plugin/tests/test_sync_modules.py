@@ -2001,9 +2001,17 @@ class TestModuleBindLockConflicts:
             InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="other")
         primary = make_interface(device, "Ethernet85")
         standalone_pks = {make_interface(device, name).pk for name in ("c2/1", "c2/2")}
-        item = self._bound_item(850, module.module_type, bay, primary, 8501, serial=module.serial)
+        item = _inventory_item(850, module.module_type.model, bay.name, serial=module.serial)
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 85, live_librenms, "update-module-interface", 850
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            85,
+            live_librenms,
+            "update-module-interface",
+            850,
+            ports=[{"port_id": 8501, "ifName": primary.name}],
+            transceivers=[transceiver_row(850, port_id=8501, model=module.module_type.model)],
         )
         adoptions = []
 
