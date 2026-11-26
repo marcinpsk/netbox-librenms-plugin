@@ -156,6 +156,18 @@ NO_LIBRENMS_SERVER_MESSAGE = (
 # constants.py; only the wording of the refusal belongs to this module.
 OOB_INVENTORY_READ_ONLY_REASON = "OOB controller inventory is read-only"
 
+# The refusals of a post that no page offers: ids that do not parse, an empty selection or a row that is no hardware.
+MODULE_ID_INVALID = "Missing or invalid module ID."
+MODULE_BAY_TYPE_IDS_INVALID = "Missing or invalid module bay/module type ID."
+MOVE_IDS_INVALID = "Missing or invalid conflict_module_id/target_bay_id."
+PARENT_INDEX_MISSING = "Missing parent inventory index."
+PARENT_INDEX_INVALID = "Invalid parent inventory index."
+BRANCH_EMPTY = "No installable items found in this branch."
+NO_MODULES_SELECTED = "No modules selected."
+SELECTION_INVALID = "Invalid selection."
+NEVER_INSTALLABLE = "Nothing was changed: {reason}."
+DESTINATION_UNAVAILABLE = "An inventory destination is unavailable. Refresh Modules and try again."
+
 # A selected install runs every selected row or none of them.
 SELECTED_ROWS_REFUSED_MESSAGE = (
     "Nothing was installed: the Modules table does not offer {rows} for install on the chosen member. "
@@ -386,7 +398,7 @@ class _GrantedInventory:
         if item is None:
             raise GrantRefused(GrantRefusal.STALE)
         if refusal := _never_installable_reason(item):
-            raise _ModuleActionRefused(f"Nothing was changed: {refusal}.")
+            raise _ModuleActionRefused(NEVER_INSTALLABLE.format(reason=refusal))
         return item
 
 
@@ -411,7 +423,7 @@ def _serial_refusal_level(refusal):
 def _require_posted_module(authorized):
     """Refuse a posted module outside *authorized* as a missing one, before the write observes or locks its device."""
     if not authorized.exists():
-        raise _ModuleActionRefused("Module no longer exists.")
+        raise _ModuleActionRefused(MODULE_GONE)
 
 
 def _authorize_module_grant(view, page_device, server_key, action, token):
@@ -815,6 +827,42 @@ def _normalize_module_interface_names_for_vc_member(
     return result
 
 
+def _bind_written_module(device, item, module, server_key, interfaces, verb):
+    """Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*; a failure is a note."""
+    try:
+        return _bind_interface_librenms_id(device, item, module.pk, server_key, interfaces)
+    except Exception as exc:
+        if classify_conflict(exc):
+            raise
+        return {"status": "failed", "reason": f"unexpected error while binding interface to {verb} module"}
+
+
+def _report_write_notes(request, verb, adopted_components, vc_adjustments, bind_result):
+    """Report what a successful module write also did: the components it adopted, the renames and the interface bind."""
+    if adopted_components:
+        messages.warning(
+            request,
+            "Module sync authority applied: adopted "
+            f"{adopted_components} existing standalone component(s) into the module.",
+        )
+    vc_summary = _format_vc_adjustment_summary(vc_adjustments)
+    if vc_summary:
+        messages.warning(
+            request,
+            f"VC member interface normalization applied: {vc_summary}.",
+        )
+    if bind_result and bind_result.get("status") == "bound":
+        messages.info(
+            request,
+            f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
+        )
+    elif bind_result and bind_result.get("status") != "bound":
+        messages.warning(
+            request,
+            f"{verb} module, but interface binding was skipped: {bind_result.get('reason', 'unknown reason')}",
+        )
+
+
 def _format_vc_adjustment_summary(adjustments):
     """Format VC member interface normalization summary for UI/status messages."""
     if not adjustments:
@@ -1080,7 +1128,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
     """Install a NetBox Module into a ModuleBay from LibreNMS inventory data."""
 
     @staticmethod
-    def _refusal(item, context, *, held):
+    def _row_install_refusal(item, context, *, held):
         """Return the ``install_refusal`` of the granted row *item* into the posted bay and type, under *context*."""
         from dcim.models import Module
 
@@ -1121,7 +1169,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             module_bay_id = int(request.POST.get("module_bay_id"))
             module_type_id = int(request.POST.get("module_type_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module bay/module type ID.")
+            messages.error(request, MODULE_BAY_TYPE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         self.restrict_object_or_404(
@@ -1150,7 +1198,9 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     incoming = bind_item.get("entPhysicalSerialNum")
                     serial_rules = granted.policy.serial_identity_rules
                     # The posted bay and type are in the user's view scope; the holder is read under the locks.
-                    if refusal := self._refusal(bind_item, serial_rules.for_module_target(target_device), held=False):
+                    if refusal := self._row_install_refusal(
+                        bind_item, serial_rules.for_module_target(target_device), held=False
+                    ):
                         raise _ModuleActionRefused(refusal)
                     serial = stored_form(incoming, Module)
                 scope = lock_module_write(
@@ -1176,7 +1226,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 # The bay is deliberately not named: the conflicting module may be outside
                 # this operator's scope, and its existence is what blocks the install.
                 if indexed and (
-                    refusal := self._refusal(
+                    refusal := self._row_install_refusal(
                         bind_item,
                         locked_type_context(target_device, rules=serial_rules),
                         held=_module_already_on_device(target_device, incoming, serial_rules),
@@ -1200,48 +1250,14 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 # In the install's transaction: a lock conflict in the bind rolls back the install too.
                 bind_result = None
                 if bind_item and server_key:
-                    try:
-                        bind_result = _bind_interface_librenms_id(
-                            target_device,
-                            bind_item,
-                            module.pk,
-                            server_key,
-                            changeable_interfaces,
-                        )
-                    except Exception as exc:
-                        if classify_conflict(exc):
-                            raise
-                        bind_result = {
-                            "status": "failed",
-                            "reason": "unexpected error while binding interface to installed module",
-                        }
+                    bind_result = _bind_written_module(
+                        target_device, bind_item, module, server_key, changeable_interfaces, "installed"
+                    )
 
             messages.success(
                 request, f"Installed {module_type.model} in {locked_bay.name} (serial: {serial or 'N/A'})."
             )
-            if adopted_components:
-                messages.warning(
-                    request,
-                    "Module sync authority applied: adopted "
-                    f"{adopted_components} existing standalone component(s) into the module.",
-                )
-            vc_summary = _format_vc_adjustment_summary(vc_adjustments)
-            if vc_summary:
-                messages.warning(
-                    request,
-                    f"VC member interface normalization applied: {vc_summary}.",
-                )
-            if bind_result and bind_result.get("status") == "bound":
-                messages.info(
-                    request,
-                    f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
-                )
-            elif bind_result and bind_result.get("status") != "bound":
-                messages.warning(
-                    request,
-                    "Installed module, but interface binding was skipped: "
-                    f"{bind_result.get('reason', 'unknown reason')}",
-                )
+            _report_write_notes(request, "Installed", adopted_components, vc_adjustments, bind_result)
             _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
@@ -1293,13 +1309,13 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             return _modules_action_response(request, page_device)
 
         if not parent_index:
-            messages.error(request, "Missing parent inventory index.")
+            messages.error(request, PARENT_INDEX_MISSING)
             return _modules_action_response(request, page_device, server_key)
 
         try:
             parent_index = int(parent_index)
         except ValueError:
-            messages.error(request, "Invalid parent inventory index.")
+            messages.error(request, PARENT_INDEX_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         try:
@@ -1343,7 +1359,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             exc.report(request)
             return
         if not entries:
-            messages.warning(request, "No installable items found in this branch.")
+            messages.warning(request, BRANCH_EMPTY)
             return
         targets = {
             device.pk: device
@@ -1352,7 +1368,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             .select_related("device_type__manufacturer")
         }
         if len(targets) != len({target_id for _item, target_id in entries}):
-            messages.error(request, "An inventory destination is unavailable. Refresh Modules and try again.")
+            messages.error(request, DESTINATION_UNAVAILABLE)
             return
 
         scope = lock_module_write(
@@ -1598,7 +1614,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
             )
 
-        def refusal(*, creates):
+        def row_refusal(*, creates):
             # Only a creation stores the serial and meets a holder; an occupied bay binds its module instead.
             return install_refusal(
                 never_installable=never_installable,
@@ -1611,7 +1627,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             )
 
         # The bay is read under its lock below.
-        if reason := refusal(creates=False):
+        if reason := row_refusal(creates=False):
             return {"status": "skipped", "name": name, "reason": reason}
 
         # Install (lock bay to prevent concurrent installs)
@@ -1630,7 +1646,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         "reason": BAY_ALREADY_OCCUPIED,
                         "module_pk": locked_bay.installed_module.pk,
                     }
-                if reason := refusal(creates=True):
+                if reason := row_refusal(creates=True):
                     return {"status": "skipped", "name": name, "reason": reason}
 
                 module = Module(
@@ -2053,14 +2069,14 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
         selected_indices = request.POST.getlist("select")
         if not selected_indices:
-            messages.warning(request, "No modules selected.")
+            messages.warning(request, NO_MODULES_SELECTED)
             return _modules_action_response(request, page_device, server_key)
 
         try:
             # Use dict.fromkeys to preserve order while deduplicating
             selected_list = list(dict.fromkeys(int(i) for i in selected_indices))
         except ValueError:
-            messages.error(request, "Invalid selection.")
+            messages.error(request, SELECTION_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         # Preload all ModuleBayMappings once to avoid N+1 per-item queries.
@@ -2267,7 +2283,7 @@ class UpdateModuleSerialView(
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         try:
@@ -2309,7 +2325,7 @@ class UpdateModuleSerialView(
                     .first()
                 )
                 if not module:
-                    raise _ModuleActionRefused("Module no longer exists.")
+                    raise _ModuleActionRefused(MODULE_GONE)
                 granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
                 serial = display(incoming)
                 context = locked_type_context(target_device, rules=serial_rules)
@@ -2373,7 +2389,7 @@ class UpdateModuleInterfaceView(
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         target_device = _resolve_destination(
@@ -3197,7 +3213,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
         try:
             module_id = int(request.POST.get("module_id"))
         except (TypeError, ValueError):
-            messages.error(request, "Missing or invalid module ID.")
+            messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
         installed_module = self.restrict_object_or_404(
@@ -3372,21 +3388,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 )
                 # In the replace's transaction: a lock conflict in the bind rolls back the replace too.
                 if server_key:
-                    try:
-                        bind_result = _bind_interface_librenms_id(
-                            target_device,
-                            librenms_item,
-                            new_module.pk,
-                            server_key,
-                            changeable_interfaces,
-                        )
-                    except Exception as exc:
-                        if classify_conflict(exc):
-                            raise
-                        bind_result = {
-                            "status": "failed",
-                            "reason": "unexpected error while binding interface to replaced module",
-                        }
+                    bind_result = _bind_written_module(
+                        target_device, librenms_item, new_module, server_key, changeable_interfaces, "replaced"
+                    )
 
             if conflict_removed_msg:
                 messages.info(request, conflict_removed_msg)
@@ -3396,29 +3400,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 + (f" (serial: {serial})" if serial else "")
                 + ".",
             )
-            if adopted_components:
-                messages.warning(
-                    request,
-                    "Module sync authority applied: adopted "
-                    f"{adopted_components} existing standalone component(s) into the module.",
-                )
-            vc_summary = _format_vc_adjustment_summary(vc_adjustments)
-            if vc_summary:
-                messages.warning(
-                    request,
-                    f"VC member interface normalization applied: {vc_summary}.",
-                )
-            if bind_result and bind_result.get("status") == "bound":
-                messages.info(
-                    request,
-                    f"Bound {bind_result['interface']} to LibreNMS port_id {bind_result['port_id']}.",
-                )
-            elif bind_result and bind_result.get("status") != "bound":
-                messages.warning(
-                    request,
-                    "Replaced module, but interface binding was skipped: "
-                    f"{bind_result.get('reason', 'unknown reason')}",
-                )
+            _report_write_notes(request, "Replaced", adopted_components, vc_adjustments, bind_result)
             _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
@@ -3507,7 +3489,7 @@ class MoveModuleView(
             return _modules_action_response(request, page_device, server_key)
 
         if (move_ids := _parse_move_ids(request.POST)) is None:
-            messages.error(request, "Missing or invalid conflict_module_id/target_bay_id.")
+            messages.error(request, MOVE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
         conflict_module_id, target_bay_id, module_id = move_ids
 
