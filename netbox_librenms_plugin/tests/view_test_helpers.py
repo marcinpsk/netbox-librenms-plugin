@@ -471,14 +471,20 @@ def stack_inventory(rows, members, *, on_member=None):
     chassis = [
         row for row in rows if row.get("entPhysicalContainedIn") == 0 and row.get("entPhysicalClass") == "chassis"
     ]
+    owners = {}
+    # A row that carries a member's serial takes that member first, so a serial-less row cannot take it.
     for row in chassis:
         owner = next(
             (member for member in free if member.serial and member.serial == row.get("entPhysicalSerialNum")), None
         )
-        owner = owner or next(iter(free), None)
-        assert owner is not None, "stack_inventory needs a member for each root chassis row"
-        free.remove(owner)
-        row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owner.vc_position)
+        if owner is not None:
+            free.remove(owner)
+            owners[id(row)] = owner
+    for row in chassis:
+        if id(row) not in owners:
+            assert free, "stack_inventory needs a member for each root chassis row"
+            owners[id(row)] = free.pop(0)
+        row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owners[id(row)].vc_position)
     used = {row.get("entPhysicalIndex") for row in rows}
     extra = []
     for member in free:
