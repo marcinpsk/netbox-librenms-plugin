@@ -270,41 +270,30 @@ class TestCreateAndAssignPlatformView:
         assert (device.platform.name, device.platform.manufacturer) == ("Juniper Junos", vendor)
 
 
-class TestAVirtualChassisMemberReadsTheChassisFacts:
-    """The sync page of an unmapped member shows the chassis facts, so its platform writes read them too."""
+class TestAChassisMemberThatIsNotTheSyncMember:
+    """The sync page shows the platform row only for the chassis sync member, so a post for another member refuses."""
 
-    def _unmapped_member(self, tag, server, device_id):
-        mapped = _linked(f"{tag}-m1", server, device_id)
-        unmapped = make_device(f"{tag}-m2")
-        make_virtual_chassis(f"vc-{tag}", mapped, unmapped)
-        return unmapped
-
-    def test_the_update_sets_the_chassis_version_platform_on_the_member(self, client, librenms_server):
+    @pytest.mark.parametrize("endpoint", ["update_device_platform", "create_and_assign_platform"])
+    def test_the_platform_sync_of_the_member_changes_no_member(self, client, librenms_server, endpoint):
         from dcim.models import Platform
 
+        from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
         _tracking(True)
-        os_platform = _platform("junos")
-        member = self._unmapped_member("vc-update", librenms_server, 7441)
-        client.force_login(make_superuser("vc-update-su"))
+        if endpoint == "update_device_platform":
+            _platform("junos")
+        mapped = _linked(f"vc-{endpoint[:6]}-m1", librenms_server, 7441)
+        unmapped = make_device(f"vc-{endpoint[:6]}-m2")
+        make_virtual_chassis(f"vc-{endpoint[:6]}", mapped, unmapped)
+        platforms = Platform.objects.count()
+        client.force_login(make_superuser(f"vc-{endpoint[:6]}-su"))
 
-        response = _post(client, "update_device_platform", member)
+        posted = {"platform_name": "Juniper Junos", "librenms_os": "junos", "librenms_version": VERSION}
+        response = _post(client, endpoint, unmapped, posted)
 
-        member.refresh_from_db()
-        assert member.platform == Platform.objects.get(parent=os_platform, name=f"junos {VERSION}")
-        assert message_texts(response.wsgi_request, "error") == []
-
-    def test_the_create_sets_the_named_platform_on_the_member(self, client, librenms_server):
-        _tracking(False)
-        member = self._unmapped_member("vc-create", librenms_server, 7442)
-        client.force_login(make_superuser("vc-create-su"))
-
-        response = _post(
-            client, "create_and_assign_platform", member, {"platform_name": "Juniper Junos", "librenms_os": "junos"}
-        )
-
-        member.refresh_from_db()
-        assert member.platform.name == "Juniper Junos"
-        assert message_texts(response.wsgi_request, "error") == []
+        assert _platforms([mapped, unmapped]) == [None, None]
+        assert Platform.objects.count() == platforms
+        assert message_texts(response.wsgi_request) == [CHASSIS_MEMBER_FIELDS_REFUSAL]
 
 
 def _chassis(tag, server, device_id, *platforms):
@@ -325,7 +314,7 @@ def _platforms(members):
 
 
 class TestTheSyncSetsThePlatformOnEveryChassisMember:
-    """The platform sync on a member's sync page gives every member of the chassis the platform of the chassis facts."""
+    """The platform sync on the sync member's page gives every member of the chassis the platform of the chassis facts."""
 
     def test_tracking_gives_every_member_the_version_platform(self, client, librenms_server):
         from dcim.models import Platform
@@ -335,7 +324,7 @@ class TestTheSyncSetsThePlatformOnEveryChassisMember:
         members = _chassis("vc-all-tracked", librenms_server, 7451, os_platform, os_platform, None)
         client.force_login(make_superuser("vc-all-tracked-su"))
 
-        response = _post(client, "update_device_platform", members[1])
+        response = _post(client, "update_device_platform", members[0])
 
         version_platform = Platform.objects.get(parent=os_platform)
         assert _platforms(members) == [version_platform] * 3
@@ -350,7 +339,7 @@ class TestTheSyncSetsThePlatformOnEveryChassisMember:
         members = _chassis("vc-all-os", librenms_server, 7452, None, _platform("eos"), None)
         client.force_login(make_superuser("vc-all-os-su"))
 
-        response = _post(client, "update_device_platform", members[2])
+        response = _post(client, "update_device_platform", members[0])
 
         assert _platforms(members) == [os_platform] * 3
         assert message_texts(response.wsgi_request, "success") == [
@@ -365,7 +354,7 @@ class TestTheSyncSetsThePlatformOnEveryChassisMember:
         stamp = members[1].last_updated
         client.force_login(make_superuser("vc-one-current-su"))
 
-        response = _post(client, "update_device_platform", members[1])
+        response = _post(client, "update_device_platform", members[0])
 
         assert _platforms(members) == [version_platform] * 3
         assert members[1].last_updated == stamp
@@ -393,18 +382,18 @@ class TestTheSyncSetsThePlatformOnEveryChassisMember:
         _platform("junos")
         members = _chassis("vc-scoped", librenms_server, 7455, None, None, None)
         actor = make_user_with_perms(
-            "vc-scoped-actor", [("view", Device), ("change", Device)], constraints={"pk": members[1].pk}
+            "vc-scoped-actor", [("view", Device), ("change", Device)], constraints={"pk": members[0].pk}
         )
         client.force_login(actor)
 
-        response = _post(client, "update_device_platform", members[1])
+        response = _post(client, "update_device_platform", members[0])
 
         assert _platforms(members) == [None] * 3
         texts = message_texts(response.wsgi_request)
         assert texts == [
             "You do not have permission to change every member of the virtual chassis, so no platform was changed."
         ]
-        assert not any(members[index].name in text for text in texts for index in (0, 2))
+        assert not any(members[index].name in text for text in texts for index in (1, 2))
 
     def test_create_and_sync_sets_the_named_platform_on_every_member(self, client, librenms_server):
         _tracking(False)
@@ -412,7 +401,7 @@ class TestTheSyncSetsThePlatformOnEveryChassisMember:
         client.force_login(make_superuser("vc-all-create-su"))
 
         _post(
-            client, "create_and_assign_platform", members[1], {"platform_name": "Juniper Junos", "librenms_os": "junos"}
+            client, "create_and_assign_platform", members[0], {"platform_name": "Juniper Junos", "librenms_os": "junos"}
         )
 
         assert [platform.name for platform in _platforms(members)] == ["Juniper Junos"] * 2
@@ -1362,24 +1351,22 @@ class TestAChassisChangeDuringTheLibreNMSReadChangesNothing:
     """The facts belong to the chassis that the lookup read; a membership change before the write refuses it."""
 
     @pytest.mark.parametrize("endpoint", ["update_device_platform", "create_and_assign_platform"])
-    @pytest.mark.parametrize("moved", ["subject", "source"])
-    def test_a_member_that_moves_while_librenms_answers_stops_the_sync(self, client, librenms_server, endpoint, moved):
+    def test_a_sync_member_that_moves_while_librenms_answers_stops_the_sync(self, client, librenms_server, endpoint):
         from dcim.models import Device, Platform
         from django.db import connections
 
         _tracking(False)
         if endpoint == "update_device_platform":
             _platform("junos")
-        tag = f"vc-race-{endpoint[:6]}-{moved}"
-        source, subject = _chassis(f"{tag}-a", librenms_server, 7470, None, None)
+        tag = f"vc-race-{endpoint[:6]}"
+        source, member = _chassis(f"{tag}-a", librenms_server, 7470, None, None)
         other = [make_device(f"{tag}-b{position}") for position in (1, 2)]
         target = make_virtual_chassis(f"vc-{tag}-b", *other)
-        mover = subject if moved == "subject" else source
         facts = librenms_server.routes["/api/v0/devices/7470"]
 
         def move_then_answer(**request):
             try:
-                Device.objects.filter(pk=mover.pk).update(virtual_chassis=target, vc_position=9)
+                Device.objects.filter(pk=source.pk).update(virtual_chassis=target, vc_position=9)
             finally:
                 connections.close_all()
             return facts
@@ -1387,9 +1374,9 @@ class TestAChassisChangeDuringTheLibreNMSReadChangesNothing:
         librenms_server.register("/api/v0/devices/7470", move_then_answer)
         client.force_login(make_superuser(f"{tag}-su"))
 
-        response = _post(client, endpoint, subject, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
+        response = _post(client, endpoint, source, {"platform_name": "Juniper Junos", "librenms_os": "junos"})
 
-        assert _platforms([source, subject, *other]) == [None] * 4
+        assert _platforms([source, member, *other]) == [None] * 4
         assert not Platform.objects.filter(name="Juniper Junos").exists()
         assert message_texts(response.wsgi_request) == [
             "The virtual chassis changed after LibreNMS was read. Refresh the page and try again."
