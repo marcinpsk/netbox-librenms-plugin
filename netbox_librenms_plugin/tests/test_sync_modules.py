@@ -3319,9 +3319,7 @@ def test_replace_action_requires_a_source_inventory_index(index):
         device=device,
         server_key="default",
         has_write_permission=True,
-        can_add_module=True,
-        can_change_module=True,
-        can_delete_module=True,
+        can_replace_module=True,
     )
     table.inventory_snapshot_digest = "replace-source-snapshot"
     table.policy_fingerprint = "replace-source-policy"

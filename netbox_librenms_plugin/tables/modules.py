@@ -153,6 +153,7 @@ class LibreNMSModuleTable(tables.Table):
         can_change_interface=False,
         can_review_interface_types=False,
         can_delete_module=False,
+        can_replace_module=False,
         can_add_module_bay_template=False,
         can_add_module_type=False,
         can_add_carrier_rule=False,
@@ -177,6 +178,8 @@ class LibreNMSModuleTable(tables.Table):
         self.can_change_interface = can_change_interface
         self.can_review_interface_types = can_review_interface_types
         self.can_delete_module = can_delete_module
+        # Each action flag holds every object permission that the action's writer requires.
+        self.can_replace_module = can_replace_module
         self.can_add_module_bay_template = can_add_module_bay_template
         self.can_add_module_type = can_add_module_type
         self.can_add_carrier_rule = can_add_carrier_rule
@@ -1009,11 +1012,9 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        # Replace button for type/serial mismatch rows (requires add+change+delete)
+        # Replace button for type/serial mismatch rows: it opens the mismatch dialog, which offers Replace.
         if (
-            self.can_add_module
-            and self.can_change_module
-            and self.can_delete_module
+            self.can_replace_module
             and record.get("can_replace")
             and record.get("installed_module_id")
             and offered("replace")

@@ -498,6 +498,7 @@ class TestReplaceModuleView:
     def test_replacement_refuses_a_sibling_that_stores_the_rule_output(self, held, refused):
         """An earlier release stored "S/N S/N ABC123" as its rule output "S/N ABC123", which keys again."""
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.sync.modules import REPLACE_HELD_ON_DEVICE
 
         NormalizationRule.objects.get_or_create(
             scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
@@ -517,9 +518,7 @@ class TestReplaceModuleView:
         assert response.status_code == 302
         replacement = Module.objects.get(device=device, module_bay=bay)
         if refused:
-            assert message_texts(request, "error") == [
-                "Serial 'S/N S/N ABC123' is already installed on this device. Nothing was replaced."
-            ]
+            assert message_texts(request, "error") == [REPLACE_HELD_ON_DEVICE.format(serial="S/N S/N ABC123")]
             assert replacement.pk == installed.pk
         else:
             assert (replacement.module_type, replacement.serial) == (new_type, "S/N S/N ABC123")

@@ -23,6 +23,7 @@ from netbox_librenms_plugin.tests.test_inventory_rule_filters import (
     messages_of,
     written_state,
 )
+from netbox_librenms_plugin.views.sync.modules import REPLACE_NO_TYPE
 from netbox_librenms_plugin.tests.view_test_helpers import (
     module_tab_forms,
     rendered_module_form,
@@ -520,7 +521,38 @@ def test_the_preview_offers_replace_only_for_a_model_that_resolves_to_a_module_t
     assert preview.status_code == 200, preview.content
     html = preview.content.decode()
     assert len(_replace_forms(html)) == (0 if replacement == "no-type" else 1)
-    assert ("data-replace-no-type" in html) is (replacement == "no-type")
+    assert (REPLACE_NO_TYPE in html) is (replacement == "no-type")
+
+
+def _user_with_permissions(name, permissions):
+    """Create a user who may view the Modules tab and holds the object *permissions*, ``(action, model)`` pairs."""
+    from dcim.models import Device, Module, ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    user = make_user_with_perms(name, [("view", Device)])
+    for action, model in {("view", Module), ("view", ModuleBay), *permissions}:
+        user = grant(user, action, model)
+    return user
+
+
+def _offers(html, action, ent_index):
+    """Return whether the rendered Modules tab offers the control *action* on the row *ent_index*."""
+    row = re.search(rf'<tr[^>]*data-ent-index="{ent_index}".*?</tr>', html, flags=re.S)
+    return row is not None and f'data-action="{action}"' in row.group(0)
+
+
+@pytest.mark.parametrize("missing", [None, 6, 1], ids=["every-grant", "no-interface-change", "no-type-view"])
+def test_the_table_offers_replace_only_with_every_permission_of_its_writer(client, c8300, missing):
+    """The Replace writer needs the Interface grants and the type view, so the table needs them for its control."""
+    from netbox_librenms_plugin.views.sync.modules import replace_permissions
+
+    device, entities = c8300
+    install_module(device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD")
+    permissions = [grant for position, grant in enumerate(replace_permissions()) if position != missing]
+    client.force_login(_user_with_permissions(f"replace-grants-{missing}", permissions))
+
+    assert _offers(render(client, device), "replace", REAL_NIM) is (missing is None)
 
 
 @pytest.mark.parametrize("viewer", ["all-types", "installed-type-only"])
@@ -536,7 +568,7 @@ def test_the_preview_offers_replace_only_for_a_module_type_the_user_can_view(cli
 
     hidden = viewer == "installed-type-only"
     assert len(_replace_forms(html)) == (0 if hidden else 1)
-    assert ("data-replace-no-type" in html) is hidden
+    assert (REPLACE_NO_TYPE in html) is hidden
 
 
 @pytest.mark.parametrize("owns_destination", [True, False], ids=["ancestor", "sibling"])
@@ -1032,7 +1064,7 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
     from dcim.models import Module
     from users.models import ObjectPermission
 
-    from netbox_librenms_plugin.views.sync.modules import _SerialConflictUnavailable
+    from netbox_librenms_plugin.views.sync.modules import REPLACE_HOLDER_UNAVAILABLE
 
     device, entities = c8300
     holder, installed, child = _remote_holder_with_child(device, entities, "holder")
@@ -1048,7 +1080,7 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
     response = post(client, *form)
 
     texts = messages_of(response)
-    assert _SerialConflictUnavailable.MESSAGE.format(serial=_nim(entities)[1]) in texts
+    assert REPLACE_HOLDER_UNAVAILABLE.format(serial=_nim(entities)[1]) in texts
     assert holder.device.name not in " ".join(texts)
     assert written_state(device) == before
     kept = {holder.pk, installed.pk, child.pk}
@@ -2768,6 +2800,7 @@ def _rendered_actions(page, records, **flags):
                 "can_change_interface",
                 "can_review_interface_types",
                 "can_delete_module",
+                "can_replace_module",
                 "can_add_module_bay_template",
                 "can_add_module_type",
                 "can_add_carrier_rule",

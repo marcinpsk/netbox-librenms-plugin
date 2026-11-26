@@ -24,6 +24,7 @@ def _table(device=None, **overrides):
         "can_change_interface": True,
         "can_review_interface_types": True,
         "can_delete_module": True,
+        "can_replace_module": True,
         "can_add_module_bay_template": True,
         "can_add_module_type": True,
         "can_add_carrier_rule": True,
@@ -409,12 +410,11 @@ class TestActionRendering:
         assert 'name="module_type_id" value="34"' in rendered
         assert 'hx-target="#module-sync-content"' in rendered
 
-    def test_replace_requires_add_change_and_delete_permissions(self):
+    def test_replace_requires_the_replace_permissions(self):
         device = make_device("table-replace")
         record = {"can_replace": True, "installed_module_id": 55, "module_bay_id": 7, "ent_physical_index": 200}
 
-        for denied in ("can_add_module", "can_change_module", "can_delete_module"):
-            assert "replace" not in _actions(str(_table(device, **{denied: False}).render_actions(None, record)))
+        assert "replace" not in _actions(str(_table(device, can_replace_module=False).render_actions(None, record)))
         assert _actions(str(_table(device).render_actions(None, record))) == ["replace"]
 
     def test_replace_opens_the_preview_through_an_htmx_swap(self):

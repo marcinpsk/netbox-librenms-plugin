@@ -434,25 +434,25 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy)
 
 
-class _SerialConflictAmbiguous(Exception):
-    """
-    Signal that more than one module holds the incoming serial during a replacement transaction.
-
-    ReplaceModuleView uses this exception to abort the atomic block and show a user-friendly error after the rollback.
-    """
-
-    def __init__(self, serial):
-        super().__init__(serial)
-        self.serial = serial
-
-
+# The refusals of Replace; the mismatch dialog shows the same text in place of the Replace button.
 HOLDER_OWNS_BAY = (
-    "Serial '{serial}' is assigned to a module that contains this bay. Replace would also delete the bay. "
-    "Nothing was replaced."
+    "Serial '{serial}' is assigned to a module that contains this bay, so removing that module would also remove "
+    "this bay."
 )
 # Names no module: a module below a removal root can be one that the user may not view.
-REMOVAL_OUTSIDE_DELETE_SCOPE = (
-    "A module that Replace would also delete is outside your delete permission. Nothing was replaced."
+REMOVAL_OUTSIDE_DELETE_SCOPE = "A module that Replace would also delete is outside your delete permission."
+REPLACE_SERIAL_AMBIGUOUS = (
+    "Serial '{serial}' is assigned to more than one module, so the plugin cannot tell which one to remove. "
+    "Resolve the conflict manually."
+)
+# Names no place: the holder can be a module that the user may not view.
+REPLACE_HOLDER_UNAVAILABLE = (
+    "Serial '{serial}' is assigned to a module that you cannot view or remove. "
+    "Ask an administrator to resolve the conflict."
+)
+REPLACE_NO_TYPE = "The LibreNMS model matches no NetBox module type that you can use."
+REPLACE_HELD_ON_DEVICE = (
+    "Another module on this device can be the same part as serial '{serial}'. Reconcile the two modules first."
 )
 MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
     "A module that Move would delete from the destination bay is outside your delete permission. Nothing was moved."
@@ -463,21 +463,10 @@ MOVE_STALE = "The modules or module bays changed. Refresh Modules and try again.
 MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
 
 
-REPLACE_SERIAL_UNAVAILABLE = (
-    "Serial '{serial}' cannot be matched: " + UNAVAILABLE_MASTER_LINK + " Nothing was replaced."
-)
-
-
-class _SerialConflictUnavailable(Exception):
-    """Abort replacement when a serial conflict is outside the caller's delete scope."""
-
-    MESSAGE = (
-        "Serial '{serial}' is assigned to a module you cannot remove. Ask an administrator to resolve the conflict."
-    )
-
-    def __init__(self, serial):
-        super().__init__(serial)
-        self.serial = serial
+REPLACE_SERIAL_UNAVAILABLE = "Serial '{serial}' cannot be matched: " + UNAVAILABLE_MASTER_LINK
+# "It changed, refresh": the Replace refusals that only the writer meets, under its locks.
+MODULE_GONE = "Module no longer exists."
+REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
 class _ModuleComponentAdoptionUnavailable(Exception):
@@ -2776,6 +2765,60 @@ def _replacement_type_usable(view, matched_type):
     return matched_type is not None and view.restricted_queryset(ModuleType).filter(pk=matched_type.pk).exists()
 
 
+def replace_permissions():
+    """Return the object permissions of Replace; the table offers the mismatch dialog's Replace by them."""
+    from dcim.models import Device, Interface, Module, ModuleType
+
+    return [
+        ("view", Device),
+        ("view", ModuleType),
+        ("add", Module),
+        ("change", Module),
+        ("delete", Module),
+        ("add", Interface),
+        ("change", Interface),
+        ("delete", Interface),
+    ]
+
+
+def replace_refusal(
+    *,
+    serial,
+    holder: ResolutionKind,
+    holder_removable,
+    holder_owns_bay,
+    type_usable,
+    fit_refusal,
+    trees_deletable,
+    held,
+) -> str:
+    """
+    Return why Replace writes nothing, else ""; ``ModuleMismatchPreviewView`` and ``ReplaceModuleView`` call it.
+
+    *holder* is the kind of the lookup of the incoming *serial* among the other Modules. *holder_removable* says
+    that the user may view and delete a Unique holder, and *holder_owns_bay* that it contains the bay. *trees_deletable*
+    says that the delete scope covers every module that Replace removes, and *held* that another Module on the
+    device can be the same part.
+    """
+    if holder is ResolutionKind.UNAVAILABLE:
+        return REPLACE_SERIAL_UNAVAILABLE.format(serial=serial)
+    if holder is ResolutionKind.AMBIGUOUS:
+        return REPLACE_SERIAL_AMBIGUOUS.format(serial=serial)
+    if holder is ResolutionKind.UNIQUE and not holder_removable:
+        return REPLACE_HOLDER_UNAVAILABLE.format(serial=serial)
+    if holder_owns_bay:
+        return HOLDER_OWNS_BAY.format(serial=serial)
+    if not type_usable:
+        return REPLACE_NO_TYPE
+    if fit_refusal:
+        return fit_refusal
+    if not trees_deletable:
+        return REMOVAL_OUTSIDE_DELETE_SCOPE
+    if held:
+        return REPLACE_HELD_ON_DEVICE.format(serial=serial)
+    return ""
+
+
 def _resolve_replacement_holder(incoming, serial_context, *, rules, exclude_pk):
     if not is_identity(incoming, serial_context):
         return Resolution(ResolutionKind.ABSENT)
@@ -2942,23 +2985,20 @@ class ModuleMismatchPreviewView(
             holder_trees[0], installed_module.module_bay.module_id
         )
         deletable = self.restricted_queryset(Module, "delete")
-        replace_in_delete_scope = all_trees_in_scope(deletable, [installed_tree, *holder_trees])
         # Move deletes the installed tree first; Replace deletes it and the holder's tree.
         move_removal = _removal_note(self, [installed_tree])
         replace_removal = _removal_note(self, [installed_tree, *holder_trees])
         # The serial update and Replace refuse beside a legacy row on the device; each excludes what it removes.
         replace_removes = tuple(pk for tree in [installed_tree, *holder_trees] for pk, _serial in tree)
-        # The dialog names a holder elsewhere in its own alert, so only a legacy row on the device counts here.
-        legacy_update, legacy_replace = (
-            held is not None and bool(held.uncertain)
-            for held in held_on_devices(
-                [
-                    HolderQuery(incoming, target_device.pk, serial_context, (installed_module.pk,)),
-                    HolderQuery(incoming, target_device.pk, serial_context, replace_removes),
-                ],
-                rules=serial_rules,
-            )
+        held_for_update, held_for_replace = held_on_devices(
+            [
+                HolderQuery(incoming, target_device.pk, serial_context, (installed_module.pk,)),
+                HolderQuery(incoming, target_device.pk, serial_context, replace_removes),
+            ],
+            rules=serial_rules,
         )
+        # The dialog names a holder elsewhere in its own alert, so only a legacy row on the device counts here.
+        legacy_update = held_for_update is not None and bool(held_for_update.uncertain)
         return render(
             request,
             "netbox_librenms_plugin/htmx/module_mismatch_modal.html",
@@ -2973,10 +3013,19 @@ class ModuleMismatchPreviewView(
                 "type_mismatch": type_mismatch,
                 "type_matched": type_matched,
                 "serial_mismatch": serial_mismatch,
-                # The serial update and Replace store the LibreNMS text, so a serial that does not fit offers neither.
+                # The serial update stores the LibreNMS text, so a serial that does not fit offers no update.
                 "serial_fit_refusal": stored_form_refusal(incoming, Module),
                 "legacy_update": legacy_update,
-                "legacy_replace": legacy_replace,
+                "replace_refusal": replace_refusal(
+                    serial=librenms_serial,
+                    holder=elsewhere.kind,
+                    holder_removable=serial_conflict is not None and deletable.filter(pk=serial_conflict.pk).exists(),
+                    holder_owns_bay=serial_conflict_owns_bay,
+                    type_usable=_replacement_type_usable(self, matched_type),
+                    fit_refusal=stored_form_refusal(incoming, Module),
+                    trees_deletable=all_trees_in_scope(deletable, [installed_tree, *holder_trees]),
+                    held=held_for_replace is not None,
+                ),
                 "serial_conflict": serial_conflict,
                 # The Move POST refuses every move below NetBox 4.7.
                 "can_move_from": netbox_relocates_module_subtree()
@@ -2999,10 +3048,6 @@ class ModuleMismatchPreviewView(
                     )
                 )
                 and module_move_serials_admitted(incoming, serial_conflict.serial, serial_context),
-                "serial_conflict_owns_bay": serial_conflict_owns_bay,
-                "replace_in_delete_scope": replace_in_delete_scope,
-                # The Replace POST refuses the same types.
-                "replace_type_usable": _replacement_type_usable(self, matched_type),
                 "move_token": move_offer_token(serial_conflict, installed_module.module_bay_id, installed_tree)
                 if serial_conflict is not None
                 else "",
@@ -3010,8 +3055,6 @@ class ModuleMismatchPreviewView(
                 "replace_removal": replace_removal,
                 "serial_conflict_ambiguous": serial_conflict_ambiguous,
                 "serial_conflict_hidden": serial_conflict_hidden,
-                # The Replace POST refuses a holder lookup that cannot decide.
-                "serial_conflict_unavailable": elsewhere.kind is ResolutionKind.UNAVAILABLE,
                 "ent_index": ent_index_int,
                 "server_key": server_key or "",
                 "selected_device_id": target_device.pk,
@@ -3102,20 +3145,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
     """
 
     def post(self, request, pk):  # noqa: C901
-        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType  # noqa: F401
+        from dcim.models import Device, Interface, Module
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleType),
-                ("add", Module),
-                ("change", Module),
-                ("delete", Module),
-                ("add", Interface),
-                ("change", Interface),
-                ("delete", Interface),
-            ]
-        }
+        self.required_object_permissions = {"POST": replace_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -3171,19 +3203,26 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 held = _resolve_replacement_holder(
                     incoming, serial_rules.for_module_target(target_device), rules=serial_rules, exclude_pk=module_id
                 )
-                # The write cannot tell which module holds the serial, so it fails closed before any lock or delete.
-                if held.kind is ResolutionKind.UNAVAILABLE:
-                    raise _ModuleActionRefused(REPLACE_SERIAL_UNAVAILABLE.format(serial=display(incoming)))
                 previous = held.object
-                if previous is not None:
-                    # A holder that the preview can show refuses before the write walks it or locks its Device.
-                    # A hidden holder keeps the stale-grant answer after the lock, so the refusal does not disclose it.
-                    visible = viewable_modules(self).filter(pk=previous.pk).exists()
-                    if visible and not self.restricted_queryset(Module, "delete").filter(pk=previous.pk).exists():
-                        raise _SerialConflictUnavailable(display(incoming))
+                # A holder that the dialog can show refuses before the write walks it or locks its Device.
+                # A hidden holder keeps the stale-grant answer after the lock, so the refusal does not disclose it.
+                visible = previous is not None and viewable_modules(self).filter(pk=previous.pk).exists()
+                removable = visible and self.restricted_queryset(Module, "delete").filter(pk=previous.pk).exists()
+                if previous is not None and (removable or not visible):
                     removals[previous.pk] = module_subtree_serials(previous.pk)
-                    if visible and subtree_owns_bay(removals[previous.pk], installed_module.module_bay.module_id):
-                        raise _ModuleActionRefused(HOLDER_OWNS_BAY.format(serial=display(incoming)))
+                # Before the locks the write knows only the holder; the other facts are read under the locks.
+                if refusal := replace_refusal(
+                    serial=display(incoming),
+                    holder=held.kind if held.kind is ResolutionKind.UNAVAILABLE or visible else ResolutionKind.NO_MATCH,
+                    holder_removable=removable,
+                    holder_owns_bay=removable
+                    and subtree_owns_bay(removals[previous.pk], installed_module.module_bay.module_id),
+                    type_usable=True,
+                    fit_refusal="",
+                    trees_deletable=True,
+                    held=False,
+                ):
+                    raise _ModuleActionRefused(refusal)
                 scope = lock_module_write(
                     observe_module_write(device_ids=[target_device.pk], subtree_roots=removals),
                     incoming=[incoming],
@@ -3197,10 +3236,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     manufacturer=manufacturer,
                     fallback_names=module_type_lookup_candidates(librenms_item),
                 )
-                if not _replacement_type_usable(self, matched_type):
-                    raise _ModuleActionRefused(f"No matching module type found for '{model_name}'.")
-
-                scope = scope.lock_module_types([matched_type.pk])
+                type_usable = _replacement_type_usable(self, matched_type)
+                fit_refusal = stored_form_refusal(incoming, Module)
+                scope = scope.lock_module_types([matched_type.pk] if type_usable else [])
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
                 )
@@ -3217,25 +3255,27 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     .first()
                 )
                 if not installed_module:
-                    raise _ModuleActionRefused("Module no longer exists.")
+                    raise _ModuleActionRefused(MODULE_GONE)
 
                 # Read bay/type from locked row to avoid stale snapshot
                 target_bay = installed_module.module_bay
                 old_type_name = installed_module.module_type.model
                 old_bay_name = target_bay.name
                 serial_context = locked_type_context(target_device, rules=serial_rules)
-                serial = stored_form(incoming, Module)
-                new_module = Module(
-                    device=target_device,
-                    module_bay=target_bay,
-                    module_type=matched_type,
-                    serial=serial,
-                    status="active",
-                )
-                expected_component_ids = _authorize_adoptable_module_components(
-                    new_module,
-                    changeable_components,
-                )
+                new_module = expected_component_ids = None
+                if type_usable and not fit_refusal:
+                    serial = stored_form(incoming, Module)
+                    new_module = Module(
+                        device=target_device,
+                        module_bay=target_bay,
+                        module_type=matched_type,
+                        serial=serial,
+                        status="active",
+                    )
+                    expected_component_ids = _authorize_adoptable_module_components(
+                        new_module,
+                        changeable_components,
+                    )
                 # Resolve before locking a conflict row. An unplanned owner refuses
                 # the write instead of extending the Device set after component locks.
                 conflict_module = None
@@ -3245,15 +3285,11 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 if elsewhere.kind is ResolutionKind.UNIQUE:
                     scope.require_devices([elsewhere.object.device_id])
                     if elsewhere.object.pk not in removals:
-                        raise _ModuleActionRefused("The conflicting module changed. Refresh Modules and try again.")
+                        raise _ModuleActionRefused(REPLACE_HOLDER_CHANGED)
                 # The locked module and the locked holder of the incoming serial must be the ones the preview showed.
                 granted.grant.require(
                     action_target=_replace_target(installed_module, matched_type, serial_context, elsewhere, removals)
                 )
-                if elsewhere.kind is ResolutionKind.AMBIGUOUS:
-                    # Roll back and surface a clear error: we don't want to
-                    # guess which of N conflicts to remove.
-                    raise _SerialConflictAmbiguous(serial)
                 if elsewhere.kind is ResolutionKind.UNIQUE:
                     # The success message names the holder's place, so the user must also see it.
                     conflict_module = (
@@ -3263,20 +3299,25 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                         .select_related("module_type", "module_bay", "device")
                         .first()
                     )
-                    if conflict_module is None:
-                        raise _SerialConflictUnavailable(serial)
 
                 _require_unchanged_module_subtrees(removals)
-                # The delete cascades through both trees, so the delete scope must cover every module in them.
-                if not all_trees_in_scope(self.restricted_queryset(Module, "delete"), removals.values()):
-                    raise _ModuleActionRefused(REMOVAL_OUTSIDE_DELETE_SCOPE)
                 removed = tuple(pk for subtree in removals.values() for pk, _serial in subtree)
-                if held_on_devices(
+                (held_here,) = held_on_devices(
                     [HolderQuery(incoming, target_device.pk, serial_context, removed)], rules=serial_rules
-                )[0]:
-                    raise _ModuleActionRefused(
-                        f"Serial '{serial}' is already installed on this device. Nothing was replaced."
-                    )
+                )
+                if refusal := replace_refusal(
+                    serial=display(incoming),
+                    holder=elsewhere.kind,
+                    holder_removable=conflict_module is not None,
+                    holder_owns_bay=conflict_module is not None
+                    and subtree_owns_bay(removals[conflict_module.pk], target_bay.module_id),
+                    type_usable=type_usable,
+                    fit_refusal=fit_refusal,
+                    # The delete cascades through both trees, so the delete scope must cover every module in them.
+                    trees_deletable=all_trees_in_scope(self.restricted_queryset(Module, "delete"), removals.values()),
+                    held=held_here is not None,
+                ):
+                    raise _ModuleActionRefused(refusal)
 
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
@@ -3357,14 +3398,6 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             exc.report(request)
         except _ModuleComponentAdoptionUnavailable as exc:
             messages.error(request, f"A matching {exc.component_label} is not available for module adoption.")
-        except _SerialConflictAmbiguous as exc:
-            messages.error(
-                request,
-                f"Serial '{exc.serial}' is assigned to multiple modules; cannot determine which to remove. "
-                "Please resolve the conflict manually.",
-            )
-        except _SerialConflictUnavailable as exc:
-            messages.error(request, exc.MESSAGE.format(serial=exc.serial))
         except (AbortRequest, ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise

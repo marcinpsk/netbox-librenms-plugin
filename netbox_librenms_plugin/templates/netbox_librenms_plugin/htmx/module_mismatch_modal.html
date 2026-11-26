@@ -72,7 +72,7 @@
 </div>
 {% endif %}
 
-{% if legacy_update and serial_mismatch or legacy_replace %}
+{% if legacy_update and serial_mismatch %}
 <div class="alert alert-warning py-2 mb-3" data-legacy-holder>
     <i class="mdi mdi-alert me-1"></i>
     <div>Another module on this device can be the same part. Reconcile the two modules before you write this serial.</div>
@@ -87,9 +87,7 @@
         <strong>{{ serial_conflict.device.name }}</strong> /
         Bay: <strong>{{ serial_conflict.module_bay.name }}</strong>.
         <br><small>
-            {% if serial_conflict_owns_bay %}
-            <em>Replace</em> is not available: that module contains this bay, so removing it would also remove this bay.
-            {% elif replace_type_usable and replace_in_delete_scope and not serial_fit_refusal and not legacy_replace %}
+            {% if not replace_refusal %}
             <span data-replace-also-removes><em>Replace</em> will also remove it from that location.</span>
             {% endif %}
             {% if can_move_from %}
@@ -101,47 +99,13 @@
         </small>
     </div>
 </div>
-{% elif serial_conflict_hidden %}
-<div class="alert alert-warning py-2 mb-3">
-    <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <strong>Serial conflict:</strong> This serial is assigned to a module you cannot view.
-        Ask an administrator to resolve the conflict.
-    </div>
-</div>
-{% elif serial_conflict_ambiguous %}
-<div class="alert alert-warning py-2 mb-3">
-    <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <strong>Ambiguous serial conflict:</strong> Serial <code>{{ librenms_serial }}</code> is assigned to multiple
-        modules. Please resolve the conflict manually before proceeding.
-    </div>
-</div>
-{% elif serial_conflict_unavailable %}
-<div class="alert alert-warning py-2 mb-3">
-    <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <strong>Serial conflict:</strong> Serial <code>{{ librenms_serial }}</code> cannot be matched, so
-        <em>Replace</em> is not available.
-    </div>
-</div>
 {% endif %}
 
-{% if installed_module and not replace_type_usable %}
-<div class="alert alert-warning py-2 mb-3" data-replace-no-type>
+{# The fit alert above already names a serial that does not fit. #}
+{% if installed_module and replace_refusal and replace_refusal != serial_fit_refusal %}
+<div class="alert alert-warning py-2 mb-3" data-replace-refusal>
     <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <em>Replace</em> is not available: the LibreNMS model matches no NetBox module type that you can use.
-    </div>
-</div>
-{% endif %}
-
-{% if installed_module and not replace_in_delete_scope and not serial_conflict_ambiguous and not serial_conflict_unavailable and not serial_conflict_hidden and not serial_conflict_owns_bay %}
-<div class="alert alert-warning py-2 mb-3">
-    <i class="mdi mdi-alert me-1"></i>
-    <div>
-        <em>Replace</em> is not available: you cannot delete every module that it would remove.
-    </div>
+    <div><em>Replace</em> is not available: {{ replace_refusal }}</div>
 </div>
 {% endif %}
 
@@ -194,7 +158,7 @@
     {% endif %}
 
     {# Replace: delete current + install fresh from LibreNMS data #}
-    {% if installed_module and replace_type_usable and replace_in_delete_scope and not serial_conflict_ambiguous and not serial_conflict_unavailable and not serial_conflict_hidden and not serial_conflict_owns_bay and not serial_fit_refusal and not legacy_replace %}
+    {% if installed_module and not replace_refusal %}
     <span class="small text-muted w-100 text-end order-first" data-replace-removes="{{ replace_removal.count }}">
         <em>Replace</em> deletes {{ replace_removal.count }} module{{ replace_removal.count|pluralize }}{% if replace_removal.names %}: {{ replace_removal.names|join:", " }}{% endif %}{% if replace_removal.hidden %} and {{ replace_removal.hidden }} that you cannot view{% endif %}.
     </span>
