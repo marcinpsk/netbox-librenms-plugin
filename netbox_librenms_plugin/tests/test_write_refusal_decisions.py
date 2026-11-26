@@ -169,15 +169,44 @@ class _Scope:
     def __init__(self, function):
         self.handlers = {}
         self.bindings = {}
+        self.parents = {id(child): node for node in ast.walk(function) for child in ast.iter_child_nodes(node)}
         self._walk(function, ())
 
-    def _bind(self, name, position, value, handlers):
-        self.bindings.setdefault(name, []).append((position, value, handlers))
+    def _bind(self, name, position, value, handlers, region=()):
+        # The binding runs before each use under a node of *region*, so no earlier binding reaches that use.
+        self.bindings.setdefault(name, []).append((position, value, handlers, region))
 
-    def _bind_names(self, target, position, handlers):
+    def _bind_names(self, target, position, handlers, region=()):
         for name in ast.walk(target):
             if isinstance(name, ast.Name):
-                self._bind(name.id, position, _PROPAGATED, handlers)
+                self._bind(name.id, position, _PROPAGATED, handlers, region)
+
+    def _later_statements(self, statement):
+        """Return the statements after *statement* in its block."""
+        for block in vars(self.parents[id(statement)]).values():
+            if isinstance(block, list) and any(node is statement for node in block):
+                return block[[id(node) for node in block].index(id(statement)) + 1 :]
+        return []
+
+    def _under(self, use, region):
+        node = use
+        while (node := self.parents.get(id(node))) is not None:
+            if any(node is root for root in region):
+                return True
+        return False
+
+    def reaching(self, name, use):
+        """Return the ``(value, handlers)`` of each binding of *name* that can reach *use*: a branch can skip one."""
+        reached = []
+        for position, value, handlers, region in sorted(
+            self.bindings.get(name, ()), key=lambda binding: binding[0], reverse=True
+        ):
+            if position >= _position(use):
+                continue
+            reached.append((value, handlers))
+            if self._under(use, region):
+                break
+        return reached
 
     def _walk(self, node, handlers):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
@@ -190,27 +219,28 @@ class _Scope:
                 arguments.kwarg,
             ]:
                 if arg is not None:
-                    self._bind(arg.arg, _position(node), _PROPAGATED, handlers)
+                    self._bind(arg.arg, _position(node), _PROPAGATED, handlers, [node])
         if isinstance(node, ast.ExceptHandler) and node.name:
             handlers = (*handlers, node.name)
         self.handlers[id(node)] = handlers
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+            # A walrus can sit in an operand that does not run, so it rebinds no later use.
+            region = () if isinstance(node, ast.NamedExpr) else self._later_statements(node)
             for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
                 if isinstance(target, ast.Name):
-                    self._bind(target.id, _position(node), node.value, handlers)
+                    self._bind(target.id, _position(node), node.value, handlers, region)
                 else:
-                    self._bind_names(target, _position(node), handlers)
-        if isinstance(node, (ast.For, ast.comprehension)):
-            self._bind_names(node.target, _position(node.iter), handlers)
-        if isinstance(node, ast.withitem) and node.optional_vars is not None:
-            self._bind_names(node.optional_vars, _position(node.context_expr), handlers)
+                    self._bind_names(target, _position(node), handlers, region)
+        if isinstance(node, ast.For):
+            self._bind_names(node.target, _position(node.iter), handlers, node.body)
+        if isinstance(node, ast.comprehension):
+            self._bind_names(node.target, _position(node.iter), handlers, [self.parents[id(node)]])
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if item.optional_vars is not None:
+                    self._bind_names(item.optional_vars, _position(item.context_expr), handlers, node.body)
         for child in ast.iter_child_nodes(node):
             self._walk(child, handlers)
-
-    def latest(self, name, position):
-        """Return the ``(value, handlers)`` of the last binding of *name* before *position*, or None."""
-        earlier = [binding for binding in self.bindings.get(name, ()) if binding[0] < position]
-        return max(earlier, key=lambda binding: binding[0])[1:] if earlier else None
 
 
 def _own_text(expr, scope, handlers, seen=frozenset()):
@@ -230,12 +260,15 @@ def _own_text(expr, scope, handlers, seen=frozenset()):
     if isinstance(expr, ast.Name):
         if expr.id in ALLOWED_NAMES or expr.id in seen:
             return None
-        # The last assignment before this use decides the text.
-        binding = scope.latest(expr.id, _position(expr))
-        if binding is None:
+        bindings = scope.reaching(expr.id, expr)
+        if not bindings:
             return expr.id
-        value, binding_handlers = binding
-        return None if value is _PROPAGATED else _own_text(value, scope, binding_handlers, seen | {expr.id})
+        texts = (
+            _own_text(value, scope, binding_handlers, seen | {expr.id})
+            for value, binding_handlers in bindings
+            if value is not _PROPAGATED
+        )
+        return next((text for text in texts if text is not None), None)
     if isinstance(expr, (ast.Subscript, ast.Attribute, ast.Starred)):
         # A field of another result: the callee decided its text.
         return None
@@ -410,6 +443,36 @@ OWN_TEXT_CASES = {
             raise _WriteRefused(refusal)
         """,
         True,
+    ),
+    "a decision text that a branch can skip": (
+        """
+        def write(row, locked):
+            refusal = "writer text"
+            if locked:
+                refusal = device_serial_refusal(row=row)
+            raise _WriteRefused(refusal)
+        """,
+        True,
+    ),
+    "a decision text that replaces a literal on every path": (
+        """
+        def write(row, locked):
+            refusal = "writer text"
+            refusal = device_serial_refusal(row=row)
+            if refusal:
+                raise _WriteRefused(refusal)
+        """,
+        False,
+    ),
+    "a loop target that rebinds an earlier name": (
+        """
+        def write(request, errors):
+            if error := require_all_permissions(request):
+                return error
+            for error in errors:
+                messages.error(request, error)
+        """,
+        False,
     ),
     "a decision result": (
         """
