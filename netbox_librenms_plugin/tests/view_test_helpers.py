@@ -469,7 +469,8 @@ def stack_inventory(rows, members, *, on_member=None):
         owner = next(
             (member for member in free if member.serial and member.serial == row.get("entPhysicalSerialNum")), None
         )
-        owner = owner or next(member for member in free if member.serial != row.get("entPhysicalSerialNum"))
+        owner = owner or next(iter(free), None)
+        assert owner is not None, "stack_inventory needs a member for each root chassis row"
         free.remove(owner)
         row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owner.vc_position)
     used = {row.get("entPhysicalIndex") for row in rows}
