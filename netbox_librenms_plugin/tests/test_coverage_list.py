@@ -99,6 +99,12 @@ def _import_url():
     return reverse("plugins:netbox_librenms_plugin:librenms_import")
 
 
+def _header_count(page):
+    """Return the device count of the results header, such as "2 devices", or None when the header shows none."""
+    match = re.search(r">\s*(\d+ devices?) from LibreNMS\s*<", page.content.decode())
+    return match.group(1) if match else None
+
+
 def _search_params(**overrides):
     params = {
         "server_key": SERVER_KEY,
@@ -1168,6 +1174,8 @@ class TestImportListRequest:
         answered = case == "empty-search"
         assert (b"No Results Found" in page.content) is answered
         assert (b'id="device-import-results"' in page.content) is (not answered)
+        # Without an answer from LibreNMS the count is unknown, so the results header shows none.
+        assert _header_count(page) is None
         if case == "empty-filter-form":
             assert page.context["filter_warning"]
         if case == "unreachable":
@@ -1182,8 +1190,7 @@ class TestImportListRequest:
         page = client.get(_import_url(), _search_params())
 
         assert len(page.context["table"].rows) == count
-        noun = "device" if count == 1 else "devices"
-        assert re.search(rf">\s*{count} {noun} from LibreNMS\s*<", page.content.decode())
+        assert _header_count(page) == f"{count} {'device' if count == 1 else 'devices'}"
 
     @pytest.mark.django_db
     def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
@@ -1219,6 +1226,7 @@ class TestImportListRequest:
         assert message_texts(page.wsgi_request, "warning") == [
             "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
         ]
+        assert _header_count(page) is None
 
     @pytest.mark.django_db
     def test_a_job_whose_readable_rows_are_all_excluded_does_not_claim_an_empty_result(
@@ -1257,6 +1265,7 @@ class TestImportListRequest:
             "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
         ]
         assert b"No Results Found" not in page.content
+        assert _header_count(page) is None
 
     @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(

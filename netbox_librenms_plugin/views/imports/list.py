@@ -463,6 +463,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
         server_key = self._active_server_key
         import_columns = resolve_import_context_columns(request)
+        # Only a result read in full gives the device count; an unread job row can match.
+        result_read = (self._search_read or self._job_results_loaded) and not self._job_rows_unread
         context = {
             "model": Device,
             "table": table,
@@ -470,10 +472,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             "title": self.title,
             "filter_warning": filter_warning,
             "filters_submitted": filters_submitted,
-            # Only a result read in full can say that no device matched; an unread job row can match.
-            "no_results": (self._search_read or self._job_results_loaded)
-            and not table.rows
-            and not self._job_rows_unread,
+            "result_read": result_read,
+            "no_results": result_read and not table.rows,
             "show_filter_warning": bool(filter_warning),
             "settings": self._settings,
             "use_sysname": self._use_sysname,
