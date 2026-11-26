@@ -528,7 +528,7 @@
                                 <div class="d-flex flex-wrap align-items-center column-gap-3 row-gap-1">
                                     <div>{{ object.name }}</div>
                                     <div>
-                                        {% if resolved_name and resolved_name != object.name %}
+                                        {% if not name_refusal %}
                                         <form method="post"
                                               action="{% url 'plugins:netbox_librenms_plugin:update_device_name' pk=object.pk %}"
                                               style="display: inline;">
@@ -543,12 +543,12 @@
                                                 <i class="mdi mdi-sync"></i> Sync to NetBox
                                             </button>
                                         </form>
-                                        {% elif resolved_name %}
+                                        {% elif name_synced %}
                                         <span class="text-success" title="Synced with LibreNMS">
                                             <i class="mdi mdi-check-circle"></i>
                                         </span>
-                                        {% elif member_name_refusal %}
-                                        <span class="text-muted small" data-member-name-refusal>{{ member_name_refusal }}</span>
+                                        {% else %}
+                                        <span class="text-muted small" data-name-refusal>{{ name_refusal }}</span>
                                         {% endif %}
                                     </div>
                                 </div>
@@ -569,23 +569,23 @@
                                         {% endif %}
                                     </div>
                                     <div>
-                                        {% if librenms_device_hardware_match.matched %}
-                                            {% if not object.device_type or object.device_type.pk != librenms_device_hardware_match.device_type.pk %}
-                                            <form method="post"
-                                                  action="{% url 'plugins:netbox_librenms_plugin:update_device_type' pk=object.pk %}"
-                                                  style="display: inline;">
-                                                {% csrf_token %}
-                                                {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                                                <button type="submit" class="btn btn-sm btn-outline-danger"
-                                                        title="Sync to {{ librenms_device_hardware_match.device_type }}">
-                                                    <i class="mdi mdi-sync"></i> Sync to NetBox
-                                                </button>
-                                            </form>
-                                            {% else %}
-                                            <span class="text-success" title="Synced with LibreNMS">
-                                                <i class="mdi mdi-check-circle"></i>
-                                            </span>
-                                            {% endif %}
+                                        {% if not device_type_refusal %}
+                                        <form method="post"
+                                              action="{% url 'plugins:netbox_librenms_plugin:update_device_type' pk=object.pk %}"
+                                              style="display: inline;">
+                                            {% csrf_token %}
+                                            {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+                                            <button type="submit" class="btn btn-sm btn-outline-danger"
+                                                    title="Sync to {{ librenms_device_hardware_match.device_type }}">
+                                                <i class="mdi mdi-sync"></i> Sync to NetBox
+                                            </button>
+                                        </form>
+                                        {% elif device_type_synced %}
+                                        <span class="text-success" title="Synced with LibreNMS">
+                                            <i class="mdi mdi-check-circle"></i>
+                                        </span>
+                                        {% else %}
+                                        <span class="text-muted small" data-device-type-refusal>{{ device_type_refusal }}</span>
                                         {% endif %}
                                     </div>
                                 </div>
@@ -624,27 +624,23 @@
                                                     title="View VC member serials from inventory">
                                                 <i class="mdi mdi-server-network"></i> VC Serials ({{ vc_inventory_serials|length }})
                                             </button>
+                                        {% elif not serial_refusal %}
+                                        <form method="post"
+                                              action="{% url 'plugins:netbox_librenms_plugin:update_device_serial' pk=object.pk %}"
+                                              style="display: inline;">
+                                            {% csrf_token %}
+                                            {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+                                            <button type="submit" class="btn btn-sm btn-outline-primary"
+                                                    title="Sync serial from LibreNMS: {{ librenms_device_serial }}">
+                                                <i class="mdi mdi-sync"></i> Sync to NetBox
+                                            </button>
+                                        </form>
+                                        {% elif serial_synced %}
+                                        <span class="text-success" title="Synced with LibreNMS">
+                                            <i class="mdi mdi-check-circle"></i>
+                                        </span>
                                         {% else %}
-                                            {% if serial_admitted and not serial_unavailable %}
-                                                {% if serial_fit_refusal and not serial_matches or serial_fit_refusal and serial_stored_form_differs %}
-                                                <span class="text-muted small" data-serial-fit-refusal>{{ serial_fit_refusal }}</span>
-                                                {% elif not serial_matches or serial_stored_form_differs %}
-                                                <form method="post"
-                                                      action="{% url 'plugins:netbox_librenms_plugin:update_device_serial' pk=object.pk %}"
-                                                      style="display: inline;">
-                                                    {% csrf_token %}
-                                                    {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                                                    <button type="submit" class="btn btn-sm btn-outline-primary"
-                                                            title="Sync serial from LibreNMS: {{ librenms_device_serial }}">
-                                                        <i class="mdi mdi-sync"></i> Sync to NetBox
-                                                    </button>
-                                                </form>
-                                                {% else %}
-                                                <span class="text-success" title="Synced with LibreNMS">
-                                                    <i class="mdi mdi-check-circle"></i>
-                                                </span>
-                                                {% endif %}
-                                            {% endif %}
+                                        <span class="text-muted small" data-serial-refusal>{{ serial_refusal }}</span>
                                         {% endif %}
                                     </div>
                                 </div>

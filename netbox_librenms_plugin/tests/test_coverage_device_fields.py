@@ -283,9 +283,11 @@ class TestUpdateDeviceSerialView:
 
         response = _post(logged_in_client, "update_device_serial", device)
 
+        from netbox_librenms_plugin.views.sync.device_fields import SERIAL_NO_IDENTITY
+
         device.refresh_from_db()
         assert device.serial == "KEPT-SERIAL"
-        assert any("No serial number available" in text for text in _messages(response, "warning"))
+        assert _messages(response, "warning") == [SERIAL_NO_IDENTITY]
 
     @pytest.mark.parametrize(("reported", "stored"), [(100200, "100200"), (0, "OLD-ZERO")])
     def test_a_numeric_serial_is_stored_as_text_when_it_has_an_identity(
@@ -886,7 +888,9 @@ class TestAssignVCSerialView:
         for member in (absent, kept, placeholder):
             member.refresh_from_db()
         assert (absent.serial, kept.serial, placeholder.serial) == ("", "DUP-SERIAL", "PLACEHOLDER-KEPT")
-        assert _messages(response, "error") == [f"{absent.name}: the LibreNMS serial identifies no hardware"]
+        from netbox_librenms_plugin.views.sync.device_fields import SERIAL_NO_IDENTITY
+
+        assert _messages(response, "error") == [f"{absent.name}: {SERIAL_NO_IDENTITY}"]
 
     def test_only_a_saved_serial_counts_as_an_assignment(self, logged_in_client, librenms_server):
         """A member that already holds the serial is not saved, so the success count leaves it out."""

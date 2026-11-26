@@ -11,12 +11,7 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.import_utils import _determine_device_name
-from netbox_librenms_plugin.import_utils.virtual_chassis import (
-    _existing_member_name,
-    existing_member_name_refusal,
-    extract_vc_members,
-)
+from netbox_librenms_plugin.import_utils.virtual_chassis import extract_vc_members
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
     assess_platform,
@@ -37,9 +32,9 @@ from netbox_librenms_plugin.serial_identity import (
     is_serial_value,
     is_sole_holder,
     keeps_stored_serial,
+    retype_held,
     stored_form_differs,
     stored_form_refusal,
-    assignment_fit_refusal,
 )
 from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import (
@@ -62,15 +57,24 @@ from netbox_librenms_plugin.utils import (
     save_user_pref,
 )
 from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin, LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
+from netbox_librenms_plugin.views.sync.device_fields import (
+    DEVICE_TYPE_ALREADY_MATCHES,
+    NAME_ALREADY_MATCHES,
+    SERIAL_ALREADY_MATCHES,
+    device_field_permissions,
+    device_name_sync,
+    device_serial_sync,
+    device_type_refusal,
+    field_permission_refusal,
+    vc_serials_permissions,
+    vc_serials_refusal,
+)
 
 # Remembering the tab is what makes the page usable across a detour into NetBox proper:
 # an operator who leaves to fix a bay mapping comes back to the tab they were working in.
 SYNC_TAB_PREFERENCE = "plugins.netbox_librenms_plugin.sync_tab"
 
 INTERFACE_NAME_SELECTOR_TABS = ("interfaces", "cables", "ipaddresses")
-
-VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
-VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 
 
 class BaseLibreNMSSyncView(
@@ -114,6 +118,24 @@ class BaseLibreNMSSyncView(
             return is_sole_holder(device, incoming, rules=self.serial_rules)
         except RuleConfigurationError:
             return False
+
+    def _permitted_pks(self, permissions, **lookup) -> set:
+        """Return the pks that *lookup* selects among the objects that each of a writer's *permissions* allows."""
+        pks = None
+        for action, model in permissions:
+            allowed = set(self.restricted_queryset(model, action).filter(**lookup).values_list("pk", flat=True))
+            pks = allowed if pks is None else pks & allowed
+        return pks or set()
+
+    def _retype_held(self, obj, match) -> bool:
+        """Return whether the device type writer refuses the type of *match* on *obj* for a new serial holder."""
+        if not match or not match["matched"] or obj.device_type_id == match["device_type"].pk:
+            return False
+        try:
+            return retype_held(obj, match["device_type"], rules=self.serial_rules)
+        except RuleConfigurationError:
+            # A broken rule decides no identity, so the page offers no type change.
+            return True
 
     def get_object(self, pk):
         """Retrieve the object the user may view (same seam as the base table views)."""
@@ -365,7 +387,7 @@ class BaseLibreNMSSyncView(
                 active_tab=SyncTab(active_sync_tab),
             )
 
-        librenms_info = self.get_librenms_device_info(obj, request)
+        librenms_info = self.get_librenms_device_info(obj)
 
         interface_context = self.get_interface_context(request, obj)
         cable_context = self.get_cable_context(request, obj)
@@ -559,8 +581,8 @@ class BaseLibreNMSSyncView(
         mappings = build_server_mappings(obj, active_server_key, plugin_config=plugins_cfg)
         return [asdict(mapping) for mapping in mappings] or None
 
-    def get_librenms_device_info(self, obj, request=None):
-        """Get the LibreNMS device information for the given object."""
+    def get_librenms_device_info(self, obj):
+        """Get the LibreNMS device information for the given object; the field rows read the writers' decisions."""
         found_in_librenms = False
         mismatched_device = False
         device_info_unavailable = False
@@ -572,7 +594,6 @@ class BaseLibreNMSSyncView(
             "librenms_device_serial": "-",
             "serial_matches": False,
             "serial_stored_form_differs": False,
-            "serial_fit_refusal": "",
             "librenms_device_os": "-",
             "librenms_device_version": "-",
             "librenms_device_features": "-",
@@ -600,7 +621,8 @@ class BaseLibreNMSSyncView(
                 librenms_ip = device_info.get("ip")
 
                 # Extract new fields; use `or "-"` so null/empty from LibreNMS renders as "-"
-                hardware = device_info.get("hardware") or "-"
+                raw_hardware = device_info.get("hardware")
+                hardware = raw_hardware or "-"
                 librenms_serial = device_info.get("serial")
                 serial = display(librenms_serial) or "-"
                 os_name = device_info.get("os") or "-"
@@ -608,25 +630,50 @@ class BaseLibreNMSSyncView(
                 features = device_info.get("features") or "-"
 
                 # Try to match hardware to NetBox DeviceType
-                hardware_match = match_librenms_hardware_to_device_type(hardware)
+                hardware_match = match_librenms_hardware_to_device_type(raw_hardware) if raw_hardware else None
 
-                # Compute resolved name using naming preferences
-                resolved_name = librenms_sysname
-                member_name_refusal = ""
-                if request:
-                    use_sysname, strip_domain = resolve_naming_preferences(request)
-                    resolved_name = (
-                        _determine_device_name(
-                            device_info,
-                            use_sysname=use_sysname,
-                            strip_domain=strip_domain,
-                            device_id=self.librenms_id,
-                        )
-                        or librenms_sysname
+                # The field rows offer a sync only when the writer's decision allows it.
+                is_device = obj._meta.model_name == "device"
+                permission_refusal = (
+                    field_permission_refusal(
+                        can_write=self.has_write_permission(),
+                        can_change=obj.pk in self._permitted_pks(device_field_permissions(), pk=obj.pk),
                     )
-                    resolved_name = _existing_member_name(resolved_name, obj, self.serial_rules)
-                    if resolved_name is None:
-                        member_name_refusal = existing_member_name_refusal(obj, self.serial_rules)
+                    if is_device
+                    else ""
+                )
+                use_sysname, strip_domain = resolve_naming_preferences(self.request)
+                resolved_name, name_refusal = device_name_sync(
+                    obj,
+                    device_info,
+                    use_sysname=use_sysname,
+                    strip_domain=strip_domain,
+                    rules=self.serial_rules,
+                    permission_refusal=permission_refusal,
+                )
+                type_refusal = (
+                    device_type_refusal(
+                        permission_refusal=permission_refusal,
+                        hardware=raw_hardware,
+                        match=hardware_match,
+                        current_type=obj.device_type,
+                        retype_held=self._retype_held(obj, hardware_match),
+                    )
+                    if is_device
+                    else ""
+                )
+                serial_refusal, _assignment = (
+                    device_serial_sync(
+                        obj,
+                        librenms_serial,
+                        rules=self.serial_rules,
+                        user=self.request.user,
+                        context=self._serial_context(obj),
+                        permission_refusal=permission_refusal,
+                    )
+                    if is_device
+                    else ("", None)
+                )
 
                 # Update device details regardless of match
                 librenms_device_details.update(
@@ -645,12 +692,12 @@ class BaseLibreNMSSyncView(
                         # A legacy stored form names the same hardware; the update action writes the LibreNMS text.
                         "serial_stored_form_differs": obj._meta.model_name == "device"
                         and stored_form_differs(obj.serial, librenms_serial, self._serial_context(obj)),
-                        # The writer refuses a serial that does not fit the field, so the page offers no sync for it.
-                        "serial_fit_refusal": assignment_fit_refusal(
-                            librenms_serial, type(obj), self._serial_context(obj)
-                        )
-                        if obj._meta.model_name == "device"
-                        else "",
+                        "serial_refusal": serial_refusal,
+                        "serial_synced": serial_refusal == SERIAL_ALREADY_MATCHES,
+                        "device_type_refusal": type_refusal,
+                        "device_type_synced": type_refusal == DEVICE_TYPE_ALREADY_MATCHES,
+                        "name_refusal": name_refusal,
+                        "name_synced": name_refusal == NAME_ALREADY_MATCHES,
                         "librenms_device_os": os_name,
                         "librenms_device_version": version,
                         "librenms_device_features": features,
@@ -658,7 +705,6 @@ class BaseLibreNMSSyncView(
                         "librenms_device_ip": librenms_ip,
                         "sysName": librenms_sysname,
                         "resolved_name": resolved_name,
-                        "member_name_refusal": member_name_refusal,
                         "librenms_device_hostname": device_info.get("hostname") or "-",
                         "librenms_device_hardware_match": hardware_match,
                     }
@@ -888,11 +934,7 @@ class BaseLibreNMSSyncView(
         members_by_serial = MemberSerials(vc_members, self._serial_context)
 
         # The form posts every preselected member, and the writer refuses a member outside the change scope.
-        changeable = set(
-            self.restricted_queryset(type(obj), "change")
-            .filter(virtual_chassis_id=obj.virtual_chassis_id)
-            .values_list("pk", flat=True)
-        )
+        changeable = self._permitted_pks(vc_serials_permissions(), virtual_chassis_id=obj.virtual_chassis_id)
 
         # The dialog names only the members that the user may view.
         viewable = set(
@@ -901,12 +943,11 @@ class BaseLibreNMSSyncView(
             .values_list("pk", flat=True)
         )
         # The writer checks the plugin write permission, then changes the page device, so either refusal offers no member.
-        if not self.has_write_permission():
-            assign_refusal = VC_SERIALS_WRITE_REFUSAL
-        elif obj.pk not in changeable:
-            assign_refusal = VC_SERIALS_PAGE_REFUSAL
-        else:
-            assign_refusal = ""
+        assign_refusal = vc_serials_refusal(
+            can_write=self.has_write_permission(),
+            can_change=obj.pk in changeable,
+            in_chassis=obj.virtual_chassis_id is not None,
+        )
         # The writer rolls back the whole post for a member outside the change scope, so the dialog offers none.
         assignable = (
             [member for member in vc_members if member.pk in changeable and member.pk in viewable]

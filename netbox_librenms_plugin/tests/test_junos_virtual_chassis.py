@@ -362,6 +362,7 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+    from netbox_librenms_plugin.views.sync.device_fields import NAME_ALREADY_MATCHES
 
     _libre_device, previewed, master = _import_stack(
         live_librenms,
@@ -385,8 +386,8 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
         reverse("plugins:netbox_librenms_plugin:update_device_name", kwargs={"pk": member.pk}),
         {"server_key": "default"},
     )
-    # The name sync writes the name that it computes, so a success that keeps the name proves they agree.
-    assert [level for level, _text in messages_on(synced.wsgi_request)] == ["success"]
+    # The name sync computes the stored name, so it reports that the name matches and writes nothing.
+    assert messages_on(synced.wsgi_request) == [("info", NAME_ALREADY_MATCHES)]
     assert type(member).objects.get(pk=member.pk).name == member.name
 
 

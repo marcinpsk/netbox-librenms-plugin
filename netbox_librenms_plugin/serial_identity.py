@@ -736,7 +736,7 @@ def _lock_type_row(device_pk) -> tuple:
     return chassis_id, DeviceType.objects.filter(pk=type_id).values_list("manufacturer_id", flat=True).get()
 
 
-def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=()) -> Assignment:
+def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(), context=None) -> Assignment:
     """
     Decide the serial write of a locked Device, after ``assignment_lock``.
 
@@ -744,10 +744,12 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=())
     Another Device that holds the identity, or an identity the plugin cannot read, refuses the write.
     The Devices *write_set_pks* of the same write set do not refuse it: their serials can change in the
     set, so the writer calls ``written_device_conflict`` for each written Device after the last write.
+    *context* is the serial context that the caller read; None reads :func:`locked_context`. A page
+    passes the context of the device that it shows and holds no lock.
     """
     from dcim.models import Device
 
-    context = locked_context(device, rules=rules)
+    context = locked_context(device, rules=rules) if context is None else context
     if not is_identity(incoming, context):
         if context.unavailable:
             return Assignment(None, Resolution(ResolutionKind.UNAVAILABLE, reason=context.unavailable))
@@ -874,14 +876,24 @@ def retype_conflict(device, device_type, *, rules: SerialRules, scope: RetypeSco
     The serial of *device* comes from the object, so a serial that the same write sets counts.
     The manufacturer of *device_type* is read again under a lock on its row.
     """
-    from dcim.models import Device
-
     # The caller holds the device row, so its chassis stays; this lock holds the master link until the save.
     _share_locked_master_id(device.virtual_chassis_id, wait=False)
     if retype_scope(device) != scope:
         return True
+    return _retype_refused(device, rules.for_device_type(locked_device_type(device_type)), rules=rules, scope=scope)
+
+
+def retype_held(device, device_type, *, rules: SerialRules) -> bool:
+    """Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks."""
+    return _retype_refused(device, rules.for_device_type(device_type), rules=rules, scope=retype_scope(device))
+
+
+def _retype_refused(device, new: SerialContext, *, rules: SerialRules, scope: RetypeScope) -> bool:
+    """Return whether the serial context *new* of a new DeviceType gives a serial of *scope* a new holder."""
+    from dcim.models import Device
+
     stored = Device.objects.select_related("device_type", "virtual_chassis__master__device_type").get(pk=device.pk)
-    old, new = rules.for_device(stored), rules.for_device_type(locked_device_type(device_type))
+    old = rules.for_device(stored)
     if old.unavailable:
         return True
     rows = [(pk, device.serial if pk == device.pk else serial) for pk, serial in scope.devices]

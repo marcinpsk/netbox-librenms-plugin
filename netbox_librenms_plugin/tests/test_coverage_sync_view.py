@@ -578,7 +578,7 @@ class TestLibreNMSDeviceInfo:
         view = _device_view()
         view.librenms_id = 6631
 
-        result = view.get_librenms_device_info(device, RequestFactory().get("/"))
+        result = view.get_librenms_device_info(device)
 
         assert result["found_in_librenms"] is True
         assert result["mismatched_device"] is False
@@ -1084,7 +1084,7 @@ class TestVirtualChassisInventory:
         from django.utils.html import escape
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
-        from netbox_librenms_plugin.views.base.librenms_sync_view import VC_SERIALS_PAGE_REFUSAL
+        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_PAGE_REFUSAL
 
         _vc, (page, other) = make_virtual_chassis_members("inventory-page-scope", count=2)
         seed_mapping(page, SERVER_KEY, own=6667)
@@ -1112,10 +1112,7 @@ class TestVirtualChassisInventory:
 
         from netbox_librenms_plugin.models import LibreNMSSettings
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
-        from netbox_librenms_plugin.views.base.librenms_sync_view import (
-            VC_SERIALS_PAGE_REFUSAL,
-            VC_SERIALS_WRITE_REFUSAL,
-        )
+        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_PAGE_REFUSAL, VC_SERIALS_WRITE_REFUSAL
 
         _vc, (page, other) = make_virtual_chassis_members("inventory-plugin-write", count=2)
         seed_mapping(page, SERVER_KEY, own=6668)
@@ -1396,7 +1393,7 @@ def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
     assert response.status_code == 200
     content = response.content.decode()
     assert (f'action="{action_url}"' in content) is (expected is not None)
-    assert ("data-member-name-refusal" in content) is (expected is None)
+    assert ("data-name-refusal" in content) is (expected is None)
     assert response.context["resolved_name"] == expected
 
     response = logged_in_client.post(action_url, {"server_key": SERVER_KEY})
@@ -1582,3 +1579,142 @@ class TestPlatformAndPatternHelpers:
         assert view.get_ip_context(request, device) is None
         assert view.get_vlan_context(request, device) is None
         assert view.get_module_context(request, device) is None
+
+
+def _offered(content, name, device):
+    return f'action="{reverse(f"plugins:netbox_librenms_plugin:{name}", args=[device.pk])}"' in content
+
+
+@pytest.mark.django_db
+def test_the_name_row_shows_the_writer_refusal_when_librenms_reports_no_name(logged_in_client, librenms_server):
+    """The page offered a rename to the device-<id> fallback name, and the writer refused it."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import _NO_LIBRENMS_NAME
+
+    device = make_device("sync-no-librenms-name", librenms_cf={SERVER_KEY: 6681})
+    _register_device(librenms_server, 6681, "", sysName="", hostname="")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_name", device)
+    assert f"data-name-refusal>{_NO_LIBRENMS_NAME}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [_NO_LIBRENMS_NAME]
+    device.refresh_from_db()
+    assert device.name == "sync-no-librenms-name"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("grant_set", ["plugin-view-only", "device-view-only"])
+def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, librenms_server, grant_set):
+    """The writers need the plugin write permission and the change permission on the device, so the page does too."""
+    from html import unescape
+
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import LibreNMSSettings
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.sync.device_fields import FIELD_CHANGE_REFUSAL, FIELD_WRITE_REFUSAL
+
+    device_id = 6682 + ["plugin-view-only", "device-view-only"].index(grant_set)
+    device = make_device(
+        f"sync-field-grants-{grant_set}", serial="OLD-GRANT-SERIAL", librenms_cf={SERVER_KEY: device_id}
+    )
+    _register_device(librenms_server, device_id, f"sync-field-grants-new-{grant_set}", serial="NEW-GRANT-SERIAL")
+    if grant_set == "plugin-view-only":
+        user = grant(
+            make_user_with_perms(
+                f"field-grants-{grant_set}", [("view", Device), ("change", Device)], plugin_write=False
+            ),
+            "view",
+            LibreNMSSettings,
+        )
+        refusal = FIELD_WRITE_REFUSAL
+    else:
+        user = make_user_with_perms(f"field-grants-{grant_set}", [("view", Device)])
+        refusal = FIELD_CHANGE_REFUSAL
+    client.force_login(user)
+
+    page = client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.status_code == 200
+    content = unescape(page.content.decode())
+    for name in ("update_device_name", "update_device_type", "update_device_serial"):
+        assert not _offered(content, name, device)
+    # The name, device type and serial rows each show the refusal.
+    assert content.count(refusal) == 3
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert device.serial == "OLD-GRANT-SERIAL"
+
+
+@pytest.mark.django_db
+def test_the_serial_row_shows_the_conflict_that_the_writer_refuses(logged_in_client, librenms_server):
+    """Another device holds the LibreNMS serial, so the page shows the writer's conflict in place of the button."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    device = make_device("sync-serial-conflict", serial="OLD-CONFLICT", librenms_cf={SERVER_KEY: 6684})
+    holder = make_device("sync-serial-conflict-holder", serial="HELD-CONFLICT")
+    _register_device(librenms_server, 6684, device.name, serial="HELD-CONFLICT")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    conflict = f"Serial conflict: 'HELD-CONFLICT' is already assigned to device '{holder.name}' (ID: {holder.pk})"
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_serial", device)
+    assert f"data-serial-refusal>{conflict}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+    device.refresh_from_db()
+    assert device.serial == "OLD-CONFLICT"
+
+
+@pytest.mark.django_db
+def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_client, librenms_server):
+    """Under the new type's rules another device holds the serial, so the page offers no type sync."""
+    from html import unescape
+
+    from dcim.models import Device, DeviceType, Manufacturer
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+
+    device = make_device("sync-retype-target", serial="XABC", librenms_cf={SERVER_KEY: 6685})
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=device.device_type.manufacturer
+    )
+    new_type = DeviceType.objects.create(
+        manufacturer=Manufacturer.objects.create(name="Sync retype maker", slug="sync-retype-maker"),
+        model="Sync retype model",
+        slug="sync-retype-model",
+        part_number="SYNC-RETYPE-HW",
+    )
+    holder = make_device("sync-retype-holder", serial="XABC")
+    Device.objects.filter(pk=holder.pk).update(device_type=new_type)
+    old_type_id = device.device_type_id
+    _register_device(librenms_server, 6685, device.name, serial="XABC", hardware=new_type.part_number)
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_type", device)
+    assert f"data-device-type-refusal>{RETYPE_HELD}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [RETYPE_HELD]
+    assert Device.objects.get(pk=device.pk).device_type_id == old_type_id
