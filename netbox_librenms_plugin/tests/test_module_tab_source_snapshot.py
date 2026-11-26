@@ -160,6 +160,31 @@ def test_a_refresh_that_a_broken_rule_refuses_stays_ready_without_a_success_mess
 
 
 @pytest.mark.django_db
+def test_a_chassis_inventory_that_is_not_a_stack_keeps_its_refusal(client, live_librenms):
+    """The stack refusal comes after a complete read: the snapshot and the ready state stay, and each read refuses."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members, map_device_to_librenms
+
+    _chassis, (owner, page) = make_virtual_chassis_members("module-tab-not-a-stack", count=2)
+    map_device_to_librenms(owner, HOST_ID, server_key="default")
+    # One chassis row at position 2 describes no stack, so no row can be given to a member.
+    serve(
+        live_librenms.server, inventory=[{**INVENTORY[0], "entPhysicalParentRelPos": 2}, INVENTORY[1]], transceivers=[]
+    )
+    client.force_login(make_superuser("module-tab-not-a-stack-user"))
+
+    refreshed = refresh(client, page)
+
+    module_sync = refreshed.context["module_sync"]
+    assert (module_sync["table"], module_sync["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
+    assert [message for message in refreshed.context["messages"] if message.level == messages.SUCCESS] == []
+    status = SyncCacheConsistency(page).status("default")["modules"]
+    assert (status["state"], status["snapshot_available"]) == ("ready", True)
+    # A page load reads the kept snapshot and refuses again.
+    assert fragment(client, page).context["module_sync"]["vc_numbering_error"] == VC_NUMBERING_UNRECOGNIZED
+
+
+@pytest.mark.django_db
 def test_a_rule_edit_recovers_the_table_from_the_same_ready_source(client, live_librenms):
     from netbox_librenms_plugin.models import InventoryIgnoreRule
 

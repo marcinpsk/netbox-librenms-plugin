@@ -1171,10 +1171,10 @@ class TestUpdateModuleSerialView:
             module_inventory_snapshot_digest,
             sign_module_grant,
         )
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
         from netbox_librenms_plugin.tests.conftest import make_module_type
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
         from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_TYPE_DIFFERS
-        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView, _get_cached_module_snapshot
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
 
         device = make_device_with_module_bays(f"serial-type-{model}", ["Slot 1"])
         seed_mapping(device, "default", own=69)
@@ -1182,15 +1182,17 @@ class TestUpdateModuleSerialView:
         make_module_type("OTHER-TYPE-CARD", manufacturer=device.device_type.manufacturer)
         view = UpdateModuleSerialView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, [_item(12, model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL-1")], librenms_id=69)
-        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
+        seed_inventory(device, [_item(12, model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL-1")], librenms_id=69)
+        inventory = module_inventory(device)
         # The dialog signs the update of every row it opens for; it renders the form only where the types match.
         grant = sign_module_grant(
             page_device_id=device.pk,
             device_id=device.pk,
             server_key="default",
             action=ACTION_UPDATE_SERIAL,
-            inventory_digest=module_inventory_snapshot_digest(inventory),
+            inventory_digest=module_inventory_snapshot_digest(
+                inventory, source=source_cache.read(device, Resource.MODULES, "default")
+            ),
             policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
             render_mode=RENDER_ATTRIBUTED,
             ent_index=12,
