@@ -1730,14 +1730,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         """
         Return the bay where the table placed *item*, or None when the write has no such bay.
 
-        A matched bay counts while it still fits the module type. A row whose bay comes with the module of an
-        ancestor row goes only into a bay of the module that this request installed for the nearest such
-        ancestor, up to the providing row: the bays of that module first, then the bays below it.
+        A matched bay counts while it still fits the module type. A row whose bay comes with an ancestor row's
+        module goes only into a bay of the module that this request installed for its parent row, and only when
+        this request also installed the provider and the parent's module sits in the provider's. The table's
+        matcher picks the bay among that module's own bays, as a fresh table does once the parent is installed.
 
         Args:
             device (Device): The device being installed onto.
             item (dict): The LibreNMS inventory item to place.
-            placement (Placement): The bay or the providing row that the grant signs for the item.
+            placement (Placement): The bay, or the provider and parent rows, that the grant signs for the item.
             bays: The device's module bays that the user may use, with ``installed_module`` selected.
             installed_for (dict): The pk of each module that this request installed, keyed by its row index.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
@@ -1756,94 +1757,43 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         if placement.bay_id:
             bay = next((bay for bay in bays if bay.pk == placement.bay_id), None)
             return bay if bay is not None and module_bay_fits(bay, accepted_bay_types) else None
-        module_id = InstallBranchView._provided_module(item, placement.provider_index, naming_map, installed_for)
-        if module_id is None:
+        parent_module = installed_for.get(placement.parent_index)
+        provider_module = installed_for.get(placement.provider_index)
+        if parent_module is None or provider_module is None:
             return None
-
-        def match_against(candidate_bays):
-            return BaseModuleTableView._match_bay_for_item(
-                item,
-                naming_map,
-                candidate_bays,
-                exact_mappings=exact_mappings,
-                regex_mappings=regex_mappings,
-                manufacturer_id=manufacturer_id,
-                norm_rules_bay=norm_rules_bay,
-                foreign_indices=naming_map.keys() - ancestry_map.keys(),
-                accepted_bay_types=accepted_bay_types,
-            )
-
-        return match_against({bay.name: bay for bay in bays if bay.module_id == module_id}) or match_against(
-            InstallBranchView._subtree_bays(device, bays, module_id, holder_of=holder_of)
+        if holder_of is None:
+            holder_of = _module_holder_map(device)
+        if not InstallBranchView._module_is_within(parent_module, provider_module, holder_of):
+            return None
+        return BaseModuleTableView._match_bay_for_item(
+            item,
+            naming_map,
+            {bay.name: bay for bay in bays if bay.module_id == parent_module},
+            exact_mappings=exact_mappings,
+            regex_mappings=regex_mappings,
+            manufacturer_id=manufacturer_id,
+            norm_rules_bay=norm_rules_bay,
+            foreign_indices=naming_map.keys() - ancestry_map.keys(),
+            accepted_bay_types=accepted_bay_types,
         )
 
     @staticmethod
-    def _provided_module(item, provider_index, index_map, installed_for):
+    def _module_is_within(module_id, ancestor_id, holder_of):
         """
-        Return the module that this request installed for the nearest ancestor row of *item*, up to its provider.
-
-        Returns None for a row without a provider, and when no ancestor up to the provider got a module.
-        """
-        if not provider_index:
-            return None
-        current, seen = item, set()
-        while (parent := _coerce_positive_int(current.get("entPhysicalContainedIn"))) and parent not in seen:
-            if parent in installed_for:
-                return installed_for[parent]
-            if parent == provider_index or parent not in index_map:
-                return None
-            seen.add(parent)
-            current = index_map[parent]
-        return None
-
-    @staticmethod
-    def _subtree_bays(device, bays, module_id, *, holder_of=None):
-        """
-        Return the bays that *module_id* or a module below it owns, keyed by a name that one of them alone carries.
-
-        LibreNMS can omit an intermediate module, so a row can trace to an ancestor while its bay belongs to a
-        descendant: a Nokia connector reports as ``2/x1/1/c2`` under the XIOM when the MDA is missing, and its
-        bay ``1/c2`` belongs to that MDA. A name that two of these bays carry is dropped rather than guessed.
+        Report whether the module *module_id* is *ancestor_id* or sits in a bay below it.
 
         Args:
-            device (Device): The device being installed onto, used to read the module ancestry.
-            bays: The candidate module bays, with ``installed_module`` selected.
-            module_id (int): The module whose subtree gives the bays.
-            holder_of (dict | None): Preloaded ancestry, updated as modules are installed.
-
-        Returns:
-            dict: A ``name -> bay`` mapping to match the inventory item against.
-
-        """
-        # Ancestry comes from every module on the device, never from *bays*: that queryset is
-        # permission-restricted, so a bay the user cannot change would cut the chain and hide a
-        # descendant bay they can. Only the candidates below stay restricted.
-        if holder_of is None:
-            holder_of = _module_holder_map(device)
-        scoped: dict = {}
-        for bay in bays:
-            if InstallBranchView._bay_is_owned_within_subtree(bay, module_id, holder_of):
-                scoped.setdefault(bay.name, []).append(bay)
-        return {name: candidates[0] for name, candidates in scoped.items() if len(candidates) == 1}
-
-    @staticmethod
-    def _bay_is_owned_within_subtree(bay, parent_module_id, holder_of):
-        """
-        Report whether *bay* belongs to the module *parent_module_id* or to a module below it.
-
-        Args:
-            bay (ModuleBay): The bay to judge.
-            parent_module_id (int): The module whose subtree is searched.
+            module_id (int): The module to judge.
+            ancestor_id (int): The module whose subtree is searched.
             holder_of (dict): Module pk -> pk of the module whose bay holds it, device-wide.
 
         Returns:
-            bool: True when the bay sits in the module's subtree.
+            bool: True when the module is the ancestor or below it.
 
         """
-        module_id = bay.module_id
         seen = set()
         while module_id is not None and module_id not in seen:
-            if module_id == parent_module_id:
+            if module_id == ancestor_id:
                 return True
             seen.add(module_id)
             module_id = holder_of.get(module_id)
