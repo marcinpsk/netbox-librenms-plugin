@@ -2378,6 +2378,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     def _activate_row_context(self, target_context, selected_device):
         """Select the device-specific state used while one inventory row is built."""
         self._current_device_bays = target_context.get("device_bays") or {}
+        self._current_all_bays = target_context.get("all_bays") or {}
         self._current_foreign_indices = getattr(self, "_foreign_indices_by_device", {}).get(
             selected_device.id, frozenset()
         )
@@ -3469,6 +3470,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Always expose empty bay names on No Bay rows so the table can
         # pre-fill an "Add Carrier Rule" form even when no rule matches.
         row["device_empty_bay_names"] = [name for name, _ in empty_bays]
+        # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
+        all_bays = getattr(self, "_current_all_bays", None) or device_bays
+        row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
 
         rules = getattr(self, "_carrier_install_rules", None) or []
         if not rules:

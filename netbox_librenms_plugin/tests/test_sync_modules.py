@@ -6057,3 +6057,44 @@ def test_the_child_of_a_nested_row_with_an_ambiguous_bay_gets_no_bay(client, set
     assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
     assert " disabled" in _checkbox(html, 7)
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("spare", [True, False], ids=["with-a-unique-bay", "only-the-shared-bay"])
+def test_map_existing_bay_offers_no_bay_name_that_a_module_bay_also_carries(client, settings, spare):
+    """The device's empty "Port 7" and a carrier's "Port 7" share the name, so a mapping to it would be ambiguous."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    bays = ["Port 7", "Carrier", *(["Spare 3"] if spare else [])]
+    device = make_device_with_module_bays(f"map-existing-ambiguous-{spare}", bays)
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("MAP-EXISTING-CARRIER", manufacturer=manufacturer, bay_names=["Port 7"])
+    card = make_module_type_with_bays("MAP-EXISTING-CARD", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="MAP-EXISTING-CARRIER-SN", manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "0/7", card.model, "MAP-EXISTING-CARD-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser(f"map-existing-ambiguous-user-{spare}")
+    try:
+        html = render_module_tab(device, user=user)
+    finally:
+        cache.delete(key)
+    client.force_login(user)
+    url = reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk})
+    inputs = {"mode": "map_existing", "librenms_name": "0/7", "librenms_class": "module"}
+
+    dialog = client.get(url, inputs)
+    saved = client.post(url, {**inputs, "name": "Port 7", "mapping_kind": "exact"})
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="map-existing-bay"' in row) is spare
+    assert dialog.context["available_bay_names"] == (["Spare 3"] if spare else [])
+    assert saved.status_code == 400
+    assert not ModuleBayMapping.objects.filter(librenms_name="0/7").exists()
