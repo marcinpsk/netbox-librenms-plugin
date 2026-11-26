@@ -1808,6 +1808,37 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("may_view_sync_member", [True, False], ids=["viewable", "hidden"])
+def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
+    client, librenms_server, may_view_sync_member
+):
+    """A viewer of the member who may not view the sync member gets the reason without its name and link."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
+    _chassis, (master, member) = make_virtual_chassis_members(f"reason-scope-{may_view_sync_member}")
+    seed_stored_mapping(member, 6694, save=True)
+    seed_mapping(master, SERVER_KEY, own=6695)
+    _register_device(librenms_server, 6694, "reason-scope-legacy")
+    _register_device(librenms_server, 6695, "reason-scope-scoped")
+    viewable = [member.pk, master.pk] if may_view_sync_member else [member.pk]
+    client.force_login(
+        make_user_with_perms(
+            f"reason-scope-{may_view_sync_member}", [("view", Device)], constraints={"pk__in": viewable}
+        )
+    )
+
+    page = client.get(_sync_url(member), {"server_key": SERVER_KEY})
+
+    reason = re.search(r"<p[^>]*data-chassis-member-refusal>(.*?)</p>", page.content.decode(), flags=re.S).group(1)
+    assert CHASSIS_MEMBER_FIELDS_REFUSAL in reason
+    assert (master.name in reason) is may_view_sync_member
+    assert (master.get_absolute_url() in reason) is may_view_sync_member
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("writer", ["update_device_name", "update_device_type", "update_device_serial"])
 def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(logged_in_client, librenms_server, writer):
     """The page shows the field rows only for the sync member, so a POST for its sibling writes nothing."""

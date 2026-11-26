@@ -721,7 +721,7 @@
 <!-- The field writers refuse this member with the same text, so the page states it whatever the chassis banner shows. -->
 <p class="text-muted mb-3" data-chassis-member-refusal>
     <i class="mdi mdi-information-outline"></i> {{ chassis_member_refusal }}
-    {% if librenms_sync_device %}<a href="{{ librenms_sync_device.get_absolute_url }}">{{ librenms_sync_device }}</a>{% endif %}
+    {% if viewable_sync_device %}<a href="{{ viewable_sync_device.get_absolute_url }}">{{ viewable_sync_device }}</a>{% endif %}
 </p>
 {% endif %} <!-- End conditional for showing cards -->
 

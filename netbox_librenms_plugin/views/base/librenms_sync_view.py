@@ -4,6 +4,7 @@ from collections import Counter
 from dataclasses import asdict
 from functools import cached_property
 
+from dcim.models import Device
 from django.conf import settings as django_settings
 from django.contrib import messages
 from django.shortcuts import redirect, render
@@ -377,6 +378,12 @@ class BaseLibreNMSSyncView(
                     # The field writers refuse the same members: one reader of the sync member for both.
                     "chassis_member_refusal": chassis_member_refusal(
                         is_sync_device=field_sync_device(obj, server_key=self.librenms_api.server_key).pk == obj.pk
+                    ),
+                    # The reason names and links the sync member only for a viewer who may view it.
+                    "viewable_sync_device": (
+                        Device.objects.restrict(request.user, "view").filter(pk=librenms_sync_device.pk).first()
+                        if librenms_sync_device
+                        else None
                     ),
                 }
             )
