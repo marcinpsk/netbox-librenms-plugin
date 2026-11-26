@@ -1353,8 +1353,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
             )
         )
-        # A rule or stack refusal comes after a complete read: the snapshot stays, and each render refuses again.
-        refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
+        # A stack refusal comes after a complete read: the snapshot stays, and each render refuses again. The policy
+        # load above already refused a rule that does not work.
+        refused = bool(context.get("vc_numbering_error"))
         refresh_incomplete = refresh_incomplete or (context.get("table") is None and not refused)
         if ports_error:
             logger.warning("Port metadata fetch failed for device %s: %s", self.librenms_id, ports_error)
