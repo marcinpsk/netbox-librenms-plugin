@@ -123,7 +123,6 @@ from netbox_librenms_plugin.views.base.modules_view import (
     select_module_interface,
     subtree_owns_bay,
     tree_holds,
-    holds_permissions,
     install_permissions,
     install_refusal,
     keyed_token,
@@ -132,6 +131,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     move_refusal,
     module_serial_permissions,
     module_serial_refusal,
+    permission_refusal,
     viewable_modules,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -2332,7 +2332,9 @@ class UpdateModuleSerialView(
                 _require_posted_module(posted)
                 # Before the locks the write knows the type, the identity and the fit; the change is read under them.
                 context = serial_rules.for_module_target(target_device)
+                # The permission gate above refused a user without the update's permissions.
                 if refusal := module_serial_refusal(
+                    permission_refusal="",
                     serial=display(incoming),
                     type_matches=_module_type_matches(target_device, librenms_item, posted.first()),
                     incoming_identity=is_identity(incoming, context),
@@ -2366,6 +2368,7 @@ class UpdateModuleSerialView(
                 # A stored form that names the same hardware is rewritten as the LibreNMS text.
                 assignment = None if fit_refusal else module_assignment(module, incoming, rules=serial_rules)
                 if refusal := module_serial_refusal(
+                    permission_refusal="",
                     serial=serial,
                     type_matches=_module_type_matches(target_device, librenms_item, module),
                     # An update never clears a stored serial because LibreNMS reports none.
@@ -2856,6 +2859,7 @@ def replace_permissions():
 
 def replace_refusal(
     *,
+    permission_refusal,
     serial,
     holder: ResolutionKind,
     holder_removable,
@@ -2873,6 +2877,8 @@ def replace_refusal(
     says that the delete scope covers every module that Replace removes, and *held* that another Module on the
     device can be the same part.
     """
+    if permission_refusal:
+        return permission_refusal
     if holder is ResolutionKind.UNAVAILABLE:
         return REPLACE_SERIAL_UNAVAILABLE.format(serial=serial)
     if holder is ResolutionKind.AMBIGUOUS:
@@ -3067,6 +3073,7 @@ class ModuleMismatchPreviewView(
             rules=serial_rules,
         )
         serial_refusal = module_serial_refusal(
+            permission_refusal=permission_refusal(request.user, module_serial_permissions()),
             serial=librenms_serial,
             type_matches=type_matched,
             incoming_identity=is_identity(incoming, serial_context),
@@ -3096,6 +3103,7 @@ class ModuleMismatchPreviewView(
                 if serial_refusal == MODULE_SERIAL_HELD.format(serial=librenms_serial)
                 else "",
                 "replace_refusal": replace_refusal(
+                    permission_refusal=permission_refusal(request.user, replace_permissions()),
                     serial=librenms_serial,
                     holder=elsewhere.kind,
                     holder_removable=serial_conflict is not None and deletable.filter(pk=serial_conflict.pk).exists(),
@@ -3108,8 +3116,8 @@ class ModuleMismatchPreviewView(
                 "serial_conflict": serial_conflict,
                 # A Move needs the visible holder, and deletes the module in this bay and the modules below it first.
                 "can_move_from": serial_conflict is not None
-                and holds_permissions(request.user, move_permissions())
                 and not move_refusal(
+                    permission_refusal=permission_refusal(request.user, move_permissions()),
                     relocates=netbox_relocates_module_subtree(),
                     identity_admitted=module_move_serials_admitted(incoming, serial_conflict.serial, serial_context),
                     into_own_subtree=serial_conflict_owns_bay,
@@ -3290,7 +3298,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 if previous is not None and (removable or not visible):
                     removals[previous.pk] = module_subtree_serials(previous.pk)
                 # Before the locks the write knows only the holder; the other facts are read under the locks.
+                # The permission gate above refused a user without the Replace permissions.
                 if refusal := replace_refusal(
+                    permission_refusal="",
                     serial=display(incoming),
                     holder=held.kind if held.kind is ResolutionKind.UNAVAILABLE or visible else ResolutionKind.NO_MATCH,
                     holder_removable=removable,
@@ -3385,6 +3395,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     [HolderQuery(incoming, target_device.pk, serial_context, removed)], rules=serial_rules
                 )
                 if refusal := replace_refusal(
+                    permission_refusal="",
                     serial=display(incoming),
                     holder=elsewhere.kind,
                     holder_removable=conflict_module is not None,
@@ -3511,7 +3522,9 @@ class MoveModuleView(
             return _modules_action_response(request, page_device, server_key)
 
         # The rendered control is advisory; a scripted POST never reads it. The other facts are read under the locks.
+        # The permission gate above refused a user without the Move permissions.
         if refusal := move_refusal(
+            permission_refusal="",
             relocates=netbox_relocates_module_subtree(),
             identity_admitted=True,
             into_own_subtree=False,
@@ -3566,6 +3579,7 @@ class MoveModuleView(
             # The destination's current rules decide whether the stored serial is still the signed LibreNMS one.
             destination = serial_rules.for_module_target(target_device)
             if refusal := move_refusal(
+                permission_refusal="",
                 relocates=True,
                 identity_admitted=module_move_serials_admitted(incoming, module.serial, destination),
                 into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),

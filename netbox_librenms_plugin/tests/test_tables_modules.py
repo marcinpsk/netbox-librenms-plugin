@@ -410,12 +410,16 @@ class TestActionRendering:
         assert 'name="module_type_id" value="34"' in rendered
         assert 'hx-target="#module-sync-content"' in rendered
 
-    def test_replace_requires_the_replace_permissions(self):
+    def test_the_comparison_control_needs_the_permissions_of_one_of_its_actions(self):
+        """The control opens the dialog that offers Replace, Move and Update Serial Only, each by its own grants."""
         device = make_device("table-replace")
         record = {"can_replace": True, "installed_module_id": 55, "module_bay_id": 7, "ent_physical_index": 200}
+        flags = ("can_replace_module", "can_move_module", "can_update_module_serial")
+        none = dict.fromkeys(flags, False)
 
-        assert "replace" not in _actions(str(_table(device, can_replace_module=False).render_actions(None, record)))
-        assert _actions(str(_table(device).render_actions(None, record))) == ["replace"]
+        assert "replace" not in _actions(str(_table(device, **none).render_actions(None, record)))
+        for flag in flags:
+            assert _actions(str(_table(device, **{**none, flag: True}).render_actions(None, record))) == ["replace"]
 
     def test_replace_opens_the_preview_through_an_htmx_swap(self):
         device = make_device("table-replace-preview")

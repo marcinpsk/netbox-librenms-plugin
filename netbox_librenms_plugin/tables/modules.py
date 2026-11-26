@@ -1011,9 +1011,10 @@ class LibreNMSModuleTable(tables.Table):
                 )
             )
 
-        # Replace button for type/serial mismatch rows: it opens the mismatch dialog, which offers Replace.
+        # Replace button for type/serial mismatch rows: it opens the comparison dialog, which also offers Move and
+        # Update Serial Only, so a user who may run one of them gets it.
         if (
-            self.can_replace_module
+            (self.can_replace_module or self.can_move_module or self.can_update_module_serial)
             and record.get("can_replace")
             and record.get("installed_module_id")
             and offered("replace")
