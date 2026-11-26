@@ -12,9 +12,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 # Change this when the fingerprint reads other inputs or the collector reads them differently.
-INVENTORY_POLICY_VERSION = 3
-
-_SERIAL_SCOPE = "serial"
+INVENTORY_POLICY_VERSION = 4
 
 
 def _concrete_values(obj):
@@ -59,7 +57,8 @@ class InventoryPolicy:
         members (tuple): The Virtual Chassis members ordered by pk, or only the page device.
         inventory_rules (tuple): Every InventoryIgnoreRule, enabled or not, ordered by pk.
         serial_rules (tuple): Every serial-scope NormalizationRule, ordered by pk.
-        fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above and of every ModuleBayMapping.
+        fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above, of the module type and module
+            bay NormalizationRules, and of every ModuleBayMapping, ModuleTypeMapping and CarrierAutoInstallRule.
 
     """
 
@@ -135,7 +134,13 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
     """
     from dcim.models import Device
 
-    from netbox_librenms_plugin.models import InventoryIgnoreRule, ModuleBayMapping, NormalizationRule
+    from netbox_librenms_plugin.models import (
+        CarrierAutoInstallRule,
+        InventoryIgnoreRule,
+        ModuleBayMapping,
+        ModuleTypeMapping,
+        NormalizationRule,
+    )
 
     page = Device.objects.select_related("virtual_chassis").get(pk=page_device_id)
     master_id = page.virtual_chassis.master_id if page.virtual_chassis_id else None
@@ -149,7 +154,9 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         # The page device left or joined a Virtual Chassis between the two reads.
         raise Device.DoesNotExist(f"Device {page_device_id} changed while its inventory policy was read")
     inventory_rules = tuple(InventoryIgnoreRule.objects.order_by("pk"))
-    serial_rules = tuple(NormalizationRule.objects.filter(scope=_SERIAL_SCOPE).order_by("pk"))
+    serial_rules = tuple(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).order_by("pk"))
+    # The other NormalizationRule scopes that the Modules table applies: the module type and module bay lookups.
+    module_scopes = (NormalizationRule.SCOPE_MODULE_TYPE, NormalizationRule.SCOPE_MODULE_BAY)
     _validate_rules(inventory_rules, serial_rules)
     canonical = {
         "version": INVENTORY_POLICY_VERSION,
@@ -157,8 +164,13 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
         "serial_rules": [_concrete_values(rule) for rule in serial_rules],
-        # The table and the writers load the bay mappings on their own; an edit to one refuses the earlier forms.
+        # The table and the writers load these rule tables on their own; an edit to one refuses the earlier forms.
+        "module_rules": [
+            _concrete_values(rule) for rule in NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk")
+        ],
         "bay_mappings": [_concrete_values(mapping) for mapping in ModuleBayMapping.objects.order_by("pk")],
+        "type_mappings": [_concrete_values(mapping) for mapping in ModuleTypeMapping.objects.order_by("pk")],
+        "carrier_rules": [_concrete_values(rule) for rule in CarrierAutoInstallRule.objects.order_by("pk")],
     }
     serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
     return InventoryPolicy(

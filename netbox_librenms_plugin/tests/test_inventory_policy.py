@@ -121,6 +121,37 @@ def _serial_rule(field, value):
     return change
 
 
+def _module_rule_added(model_name, fields):
+    """Return a change that adds a row of a module rule table, whose *fields* callable gives the column values."""
+
+    def change(page, member, virtual_chassis):
+        from netbox_librenms_plugin import models
+
+        values = fields()
+        before = fingerprint(page)
+        getattr(models, model_name).objects.create(**values)
+        return before
+
+    return change
+
+
+def _type_mapping():
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+
+    return {"librenms_model": "POLICY-REPORTED", "netbox_module_type": make_module_type("POLICY-MAPPED")}
+
+
+def _carrier_rule():
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+
+    return {
+        "librenms_child_class": "port",
+        "librenms_child_name_pattern": "Transceiver",
+        "netbox_bay_name_pattern": "Slot 1",
+        "carrier_module_type": make_module_type("POLICY-CARRIER"),
+    }
+
+
 CHANGES = {
     "rule-added": _rule_added,
     "rule-deleted": _rule_deleted,
@@ -143,6 +174,17 @@ CHANGES = {
     "serial-rule-pattern": _serial_rule("match_pattern", "^SN (.+)$"),
     "serial-rule-replacement": _serial_rule("replacement", r"\g<1>"),
     "serial-rule-priority": _serial_rule("priority", 5),
+    "module-bay-rule": _module_rule_added(
+        "NormalizationRule", lambda: {"scope": "module_bay", "match_pattern": "^Slot", "replacement": "Bay"}
+    ),
+    "module-type-rule": _module_rule_added(
+        "NormalizationRule", lambda: {"scope": "module_type", "match_pattern": "^X-(.+)$", "replacement": r"\1"}
+    ),
+    "bay-mapping": _module_rule_added(
+        "ModuleBayMapping", lambda: {"librenms_name": "Slot 1", "librenms_class": "", "netbox_bay_name": "Slot 1"}
+    ),
+    "type-mapping": _module_rule_added("ModuleTypeMapping", _type_mapping),
+    "carrier-rule": _module_rule_added("CarrierAutoInstallRule", _carrier_rule),
 }
 
 
@@ -155,7 +197,7 @@ def test_each_policy_input_changes_the_fingerprint(chassis, change):
 
 
 def test_inputs_outside_the_policy_keep_the_fingerprint(chassis):
-    """Bays, names and other rule scopes decide where a row installs, not whether the table renders it."""
+    """Bays, names and the rule scopes that the Modules table does not apply leave the fingerprint as it is."""
     from dcim.models import Device, ModuleBay
 
     from netbox_librenms_plugin.models import NormalizationRule
@@ -164,7 +206,7 @@ def test_inputs_outside_the_policy_keep_the_fingerprint(chassis):
     before = fingerprint(page)
     _update(ModuleBay, ModuleBay.objects.get(device=member, name="Slot 1").pk, name="Slot 9")
     _update(Device, member.pk, name="policy-member-renamed")
-    NormalizationRule.objects.create(scope="module_bay", match_pattern="^Slot", replacement="Bay")
+    NormalizationRule.objects.create(scope="device_type", match_pattern="^DT", replacement="Type")
 
     assert fingerprint(page) == before
 
