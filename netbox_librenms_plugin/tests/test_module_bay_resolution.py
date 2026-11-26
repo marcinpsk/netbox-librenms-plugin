@@ -59,9 +59,12 @@ def _bays(device):
 
 
 def _find_parent(item, index_map, bays, exact=(), regex=()):
+    """Return the installed parent module ID that the writer's parent walk finds for *item*."""
     from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
-    return InstallBranchView._find_parent_module_id(item, index_map, bays, list(exact), list(regex), None)
+    return InstallBranchView._find_parent_module_id(
+        item, index_map, bays, list(exact), list(regex), None, rendered_rows=frozenset()
+    )[0]
 
 
 def _match_bay(item, index_map, module_bays, *, exact=(), regex=()):
@@ -434,6 +437,7 @@ class TestInstallSingleResolutionPaths:
         from dcim.models import Interface, ModuleBay
 
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
+        from netbox_librenms_plugin.views.base.modules_view import _is_holder
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
 
         module_types = {mt.model: mt for mt in overrides.pop("module_types", [])}
@@ -452,7 +456,14 @@ class TestInstallSingleResolutionPaths:
         kwargs.update(overrides)
         index_map = index_map if index_map is not None else {item["entPhysicalIndex"]: item}
         return InstallBranchView._install_single(
-            device, item, module_types, naming_map=index_map, ancestry_map=index_map, **kwargs
+            device,
+            item,
+            module_types,
+            naming_map=index_map,
+            ancestry_map=index_map,
+            # The table renders no row for a holder.
+            rendered_rows=frozenset(index for index, entry in index_map.items() if not _is_holder(entry)),
+            **kwargs,
         )
 
     def test_a_resolved_parent_narrows_the_search_without_hiding_a_device_level_bay(self):

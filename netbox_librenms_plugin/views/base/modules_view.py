@@ -1740,8 +1740,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         emitted = Counter(coerce_positive_int(row.get("ent_physical_index")) for row in table_data)
         branch = None
+        selectable_by_index = {}
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
+            provider = row.get("_bay_provider")
             row["selectable"] = bool(
                 grants_enabled
                 and index is not None
@@ -1751,7 +1753,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and not row.get("member_withheld")
                 and not row.get("member_unattributed")
                 and not _install_refused(row)
+                # The row's bay comes with the module of an ancestor row, so a withheld ancestor withholds it too.
+                and (provider is None or selectable_by_index.get(provider, False))
             )
+            selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
             if row.get("depth", 0) == 0:
                 branch = row["branch_rows"] = []
                 # The bays of the children of a matched empty bay come with its module, which the holder refuses.
@@ -2412,6 +2417,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # unmatched containers so deeply-nested items still show the right hint.
         scope_empty_installed_bays_init = bool(parent_module_id) and not child_bays
         scope_empty_installed_bays_by_depth = {0: scope_empty_installed_bays_init}
+        # The row whose module brings the bays of a scope: the nearest ancestor with a matched, empty bay.
+        provider_init = row.get("ent_physical_index") if parent_bay_matched_but_uninstalled else None
+        provider_by_depth = {0: provider_init}
         parent_ent_idx = item.get("entPhysicalIndex")
         if parent_ent_idx is None:
             return
@@ -2449,11 +2457,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_empty_installed_bays = scope_empty_installed_bays_by_depth.get(
                     depth, scope_empty_installed_bays_init
                 )
+                provider = provider_by_depth.get(depth, provider_init)
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
+                provider = None
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2472,6 +2482,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sub_row["member_resolution_source"] = sub_resolution_source
             sub_row["member_unattributed"] = sub_resolution_source == UNATTRIBUTED_SOURCE
             sub_row["member_withheld"] = sub_target_context["withheld"]
+            sub_row["_bay_provider"] = provider
             self._describe_type_fixes_without_page_device(sub_row, sub_item)
             self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
@@ -2491,15 +2502,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_uninstalled_by_depth[depth + 1] = False
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = not sub_bays
+                    provider_by_depth[depth + 1] = None
                 else:
                     bays_by_depth[depth + 1] = {}
                     scope_uninstalled_by_depth[depth + 1] = True
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = False
+                    provider_by_depth[depth + 1] = sub_row.get("ent_physical_index")
             else:
                 # Preserve parent scope for unmatched intermediate containers
                 bays_by_depth[depth + 1] = scope_bays
                 scope_uninstalled_by_depth[depth + 1] = scope_uninstalled
+                provider_by_depth[depth + 1] = provider
                 # Integrated children (e.g. Nokia MDA fused into a XIOM) share
                 # the integrating ancestor's bay scope at the correct hierarchical
                 # level, so propagate the parent's scope_preserved flag rather

@@ -420,6 +420,16 @@ def _serial_refusal_level(refusal):
     return messages.INFO if refusal == MODULE_SERIAL_UNCHANGED else messages.ERROR
 
 
+def _mapped_bay(name, entity_class, bays_by_name, exact_mappings, regex_mappings, manufacturer_id):
+    """Return the bay of *bays_by_name* that a bay mapping gives the ancestor name *name*, or None."""
+    # The parent walk resolves no module type for the ancestor row, so no bay type constrains the bay.
+    return BaseModuleTableView._lookup_exact_bay_mapping(
+        name, entity_class, bays_by_name, exact_mappings, manufacturer_id, accepted_bay_types=frozenset()
+    ) or BaseModuleTableView._lookup_regex_bay_mapping(
+        name, entity_class, bays_by_name, regex_mappings, manufacturer_id, accepted_bay_types=frozenset()
+    )
+
+
 def _require_posted_module(authorized):
     """Refuse a posted module outside *authorized* as a missing one, before the write observes or locks its device."""
     if not authorized.exists():
@@ -1435,6 +1445,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         write_scope=scope,
                         naming_map=granted.index_map,
                         ancestry_map=member_index_maps[target_device.pk],
+                        rendered_rows=frozenset(index for index, _target_id in grant.rows),
                         exact_mappings=policy["exact_mappings"],
                         regex_mappings=policy["regex_mappings"],
                         manufacturer_id=mfr_id,
@@ -1528,6 +1539,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         write_scope,
         naming_map,
         ancestry_map,
+        rendered_rows,
         module_bays,
         allowed_module_type_ids,
         changeable_components,
@@ -1555,6 +1567,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             write_scope: The complete Device and ModuleType claims of the batch.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
             ancestry_map (dict): The items keyed by index that the parent-module walk may use.
+            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
             module_bays (QuerySet): The module bays available to the caller.
             allowed_module_type_ids (set[int]): The module type IDs available to the caller.
             changeable_components (dict): The component querysets available for adoption.
@@ -1610,6 +1623,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 norm_rules_bay,
                 naming_map=naming_map,
                 ancestry_map=ancestry_map,
+                rendered_rows=rendered_rows,
                 holder_of=holder_of,
                 accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
             )
@@ -1707,6 +1721,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         *,
         naming_map,
         ancestry_map,
+        rendered_rows,
         holder_of=None,
         accepted_bay_types=frozenset(),
     ):
@@ -1733,6 +1748,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             norm_rules_bay (dict | None): The module bay normalization rules.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
             ancestry_map (dict): The items keyed by index that the parent-module walk may use.
+            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
             holder_of (dict | None): Preloaded module ancestry for a bulk install.
             accepted_bay_types (frozenset): The module bay types the module type fits.
 
@@ -1757,9 +1773,12 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         foreign_indices = naming_map.keys() - ancestry_map.keys()
 
         # The bay names come from the whole render, as in the table; the module walk stops at a member boundary.
-        parent_module_id = InstallBranchView._find_parent_module_id(
-            item, ancestry_map, bays, exact_mappings, regex_mappings, manufacturer_id
+        parent_module_id, waiting = InstallBranchView._find_parent_module_id(
+            item, ancestry_map, bays, exact_mappings, regex_mappings, manufacturer_id, rendered_rows=rendered_rows
         )
+        if waiting:
+            # The item's bay comes with the module of an ancestor row that is not installed, so no bay fits it yet.
+            return None
         matched = match_against(InstallBranchView._candidate_bays_for_item(bays, parent_module_id))
         if not matched and parent_module_id:
             matched = match_against(
@@ -1901,13 +1920,17 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         return installed is not None and installed.pk == parent_module_id
 
     @staticmethod
-    def _find_parent_module_id(item, index_map, device_bays, exact_mappings, regex_mappings, manufacturer_id):
+    def _find_parent_module_id(
+        item, index_map, device_bays, exact_mappings, regex_mappings, manufacturer_id, *, rendered_rows
+    ):
         """
         Find the NetBox module ID for the installed parent of this inventory item.
 
         Walks up the LibreNMS hierarchy to the first ancestor whose name, directly or through a
         bay mapping, names an occupied module bay on the device. Mappings resolve through the
-        same lookups as the bay matcher.
+        same lookups as the bay matcher. An ancestor in *rendered_rows* on the way that names an
+        empty bay is a module that is not installed yet, so the item's bay can only come with it.
+        An ancestor that the table shows as no row, such as a holder, can name the item's own bay.
 
         Args:
             item (dict): The inventory item.
@@ -1916,18 +1939,21 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             exact_mappings (list): The exact ModuleBayMapping entries.
             regex_mappings (list): The regex ModuleBayMapping entries.
             manufacturer_id (int | None): The device manufacturer ID.
+            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
 
         Returns:
-            int | None: The installed parent module ID, or None if no ancestor resolves.
+            tuple: ``(installed parent module ID or None, whether an ancestor row below it names an empty bay)``.
 
         """
         bays_by_name = InstallBranchView._parent_bays_by_name(device_bays)
+        empty_by_name = {bay.name: bay for bay in device_bays if not getattr(bay, "installed_module", None)}
+        waiting = False
         current = item
         visited = set()
         while True:
             parent_idx = current.get("entPhysicalContainedIn", 0)
             if not parent_idx or parent_idx not in index_map or parent_idx in visited:
-                return None
+                return None, waiting
             visited.add(parent_idx)
             parent = index_map[parent_idx]
             parent_class = _normalize_librenms_text(parent.get("entPhysicalClass"))
@@ -1941,16 +1967,21 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             ]
             for bay in device_bays:
                 if bay.name in names and getattr(bay, "installed_module", None):
-                    return bay.installed_module.pk
+                    return bay.installed_module.pk, waiting
+
             for name in names:
-                # The walk resolves no module type for the parent row, so no bay type constrains the bay.
-                bay = BaseModuleTableView._lookup_exact_bay_mapping(
-                    name, parent_class, bays_by_name, exact_mappings, manufacturer_id, accepted_bay_types=frozenset()
-                ) or BaseModuleTableView._lookup_regex_bay_mapping(
-                    name, parent_class, bays_by_name, regex_mappings, manufacturer_id, accepted_bay_types=frozenset()
+                if bay := _mapped_bay(
+                    name, parent_class, bays_by_name, exact_mappings, regex_mappings, manufacturer_id
+                ):
+                    return bay.installed_module.pk, waiting
+            waiting = waiting or (
+                parent_idx in rendered_rows
+                and any(
+                    name in empty_by_name
+                    or _mapped_bay(name, parent_class, empty_by_name, exact_mappings, regex_mappings, manufacturer_id)
+                    for name in names
                 )
-                if bay is not None:
-                    return bay.installed_module.pk
+            )
             current = parent
 
     @staticmethod
@@ -2147,6 +2178,8 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         write_scope=scope,
                         naming_map=granted.index_map,
                         ancestry_map=(pinned_maps if pinned else manifest_maps)[target_device.pk],
+                        # The manifest names every row that the table rendered.
+                        rendered_rows=frozenset(index for index, _target_id, _selectable in granted.grant.rows),
                         exact_mappings=exact_mappings,
                         regex_mappings=regex_mappings,
                         manufacturer_id=mfr_id,
