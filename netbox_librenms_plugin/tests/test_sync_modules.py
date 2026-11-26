@@ -5875,3 +5875,31 @@ def test_the_child_of_a_row_with_an_ambiguous_bay_gets_no_bay(client, settings):
     assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
     assert " disabled" in _checkbox(html, 2)
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("cards", [1, 2])
+def test_add_mapping_suggests_no_bay_name_that_two_bays_carry(settings, cards):
+    """With two cards, "Port 7" names two bays, so a mapping to it would leave the row ambiguous."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"suggest-unique-{cards}", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"SUGGEST-UNIQUE-{cards}-CARD", manufacturer=manufacturer, bay_names=["Port 7"])
+    optic = make_module_type_with_bays(f"SUGGEST-UNIQUE-{cards}-OPTIC", manufacturer=manufacturer)
+    for slot in ("Slot 1", "Slot 2")[:cards]:
+        install_module(device, slot, card.model, serial=f"SUGGEST-{cards}-{slot[-1]}", manufacturer=manufacturer)
+    rows = [_placement_row(3, 0, "0/7", optic.model, f"SUGGEST-UNIQUE-{cards}-OPTIC-SN", phys_class="port")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device)
+    finally:
+        cache.delete(key)
+
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
+    assert ('data-action="add-bay-mapping"' in row) is (cards == 1)

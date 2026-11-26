@@ -4532,6 +4532,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         item_name = (item.get("entPhysicalName") or "").strip()
         if not item_name or not module_bays:
             return None
+        # A name that more than one bay of the scope carries makes the row ambiguous, so no mapping targets it.
+        unique_names = [name for name in module_bays if len(_bays_named(module_bays, name)) == 1]
 
         # Match either trailing digits (e.g. "Slot 1", "0/0") or a trailing
         # alphabetic token (e.g. "Slot A", "CMA-A") so chassis that label
@@ -4548,7 +4550,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # bay named "<CLASS> <slot>" even when the LibreNMS name is just a
         # model number with no positional info. Runs before the class filter
         # so 'container' MICs/PICs/etc. still get a suggestion.
-        descr_suggestion = BaseModuleTableView._suggest_bay_mapping_from_descr(item, module_bays, item_name, item_class)
+        descr_suggestion = BaseModuleTableView._suggest_bay_mapping_from_descr(
+            item, unique_names, item_name, item_class
+        )
 
         # Filter bays by hardware class so transceivers don't propose chassis
         # line-card bays as targets, fans don't propose Slot N, etc.
@@ -4560,9 +4564,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         phys_class = item_class.lower()
         if phys_class in class_keywords:
             keywords = class_keywords[phys_class]
-            candidate_names = [n for n in module_bays if any(k in n.lower() for k in keywords)]
+            candidate_names = [n for n in unique_names if any(k in n.lower() for k in keywords)]
         elif phys_class in module_classes:
-            candidate_names = list(module_bays)
+            candidate_names = unique_names
         else:
             return descr_suggestion
 
@@ -4629,7 +4633,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         }
 
     @staticmethod
-    def _suggest_bay_mapping_from_descr(item, module_bays, item_name, item_class):
+    def _suggest_bay_mapping_from_descr(item, bay_names, item_name, item_class):
         r"""
         Derive a ModuleBayMapping suggestion from the item's description.
 
@@ -4639,7 +4643,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Args:
             item (dict): The LibreNMS inventory item to inspect.
-            module_bays (dict): Available NetBox module bays keyed by name.
+            bay_names (list): The names that one bay of the scope alone carries.
             item_name (str): The item's display name.
             item_class (str): The item's physical class.
 
@@ -4650,7 +4654,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         """
         descr = _normalize_librenms_text(item.get("entPhysicalDescr"))
-        if not descr or not module_bays:
+        if not descr or not bay_names:
             return None
         dm = re.match(r"^([A-Z][A-Za-z0-9_]{0,15}):\s+.*@\s*(\d+)(?:/|\s|$)", descr)
         if not dm:
@@ -4658,7 +4662,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         descr_class = dm.group(1)
         descr_slot = dm.group(2)
         expected_bay = f"{descr_class} {descr_slot}"
-        if expected_bay not in module_bays:
+        if expected_bay not in bay_names:
             return None
         librenms_pattern = "^" + re.escape(descr_class) + r":\s+.*@\s*(\d+)(?:/.*)?$"
         return {
