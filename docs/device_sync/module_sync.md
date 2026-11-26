@@ -53,6 +53,15 @@ Only an install action (**Install**, **Install Carrier**) shows its label in the
 
 The inventory actions (**Install**, **Install Branch**, **Install Selected**, the serial and interface updates, and **Replace**) are valid only for the state the table was rendered from: the same cached inventory, the same Inventory Rules and serial Normalization Rules, and the same Virtual Chassis devices (serial, position and device type). When one of these changes, the action changes nothing and tells you to refresh the table. **Replace** also changes nothing when the installed module has another type, bay or serial than the comparison dialog showed, or when the LibreNMS model now resolves to another module type. The serial and interface updates change nothing when the module is no longer in the bay that the row showed. A change to any rule refuses open pages, also when the rule does not touch their rows. When an enabled rule stores a regex or a replacement that does not work, the tab names the rule and shows no table, and no module action runs until you fix the rule. When LibreNMS reports one entPhysicalIndex for two rows, the table offers none of these inventory actions. **Install Carrier**, **Move** and **Review Interface Types** read only NetBox data, so a rule or inventory change does not refuse them, and the table offers them also when LibreNMS reports an index twice.
 
+The table and the comparison dialog offer an action only when you hold every object permission that its writer needs:
+
+- **Install**, **Install Branch**, **Install Selected** and **Install Carrier**: view devices, module bays and module types, add modules, and add, change and delete interfaces
+- **Update Serial**: view devices and change modules
+- **Replace**: view devices and module types, add, change and delete modules, and add, change and delete interfaces
+- **Move**: view devices and module bays, and change and delete modules
+
+The table also offers an install only of a module type that you can view. The comparison dialog shows why it offers no **Replace** or no **Update Serial Only**. Serial identity is device-scoped: a module on another device that holds the serial does not block an install or a serial update, and the dialog can then also offer **Move**. A module on the same device that can be the same part refuses both.
+
 **Install Selected** installs nothing when one of the selected rows has no valid action: for example, a row that the table no longer shows. Otherwise it installs each selected row and reports each row that it skips or that fails. Each row installs on the member that the table shows for it. To install a row on another member, select that member in the row: the plugin checks the row for that member, and the row actions and **Install Selected** wait until the check is complete. **Install Branch** installs the rows that the table shows below the module.
 
 ## Module Interfaces
@@ -71,9 +80,11 @@ Some chassis (e.g. Nokia 7750 SR-s) report child components (CPMs, MDAs) without
 
 For Virtual Chassis devices, the Modules tab automatically distributes inventory rows across the correct VC member based on the component's position in the ENTITY-MIB tree. Each row shows the member hostname to make it clear which physical switch a component belongs to.
 
-When the inventory is a stack that import detection recognizes, only a member row (for example a stack chassis or a Junos FPC) names a member by its position. Rows below a member row belong to that member, unless a serial names another member. The stack root and rows directly under it belong to the device whose page is open. For an inventory that is not a recognized stack, the plugin reads a position of 1 or more, or a leading number in the name, as the member number.
+When the inventory is a stack that import detection recognizes, only a member row (for example a stack chassis or a Junos FPC) names a member by its position. Rows below a member row belong to that member, unless a serial names another member. The stack root and rows directly under it belong to the device whose page is open.
 
-On a Junos Virtual Chassis, all members hang under one root. A row such as "FPC 1 Power Supply 0" belongs to the same member as the FPC that reports slot 1, and a row below an FPC belongs to that FPC's member. An FPC's member comes from its serial first, then from its detected position. If no FPC or more than one FPC reports the slot, the row stays on the open page. Routing Engine numbers are not member numbers.
+When the inventory of a virtual chassis is not a stack that import detection recognizes, the plugin cannot tell which member reported a row. The tab then shows an alert in place of the table, with no rows and no module action. Refresh Modules when LibreNMS reports the stack. A device that is not in a virtual chassis keeps all its rows.
+
+On a Junos Virtual Chassis, all members hang under one root. A row such as "FPC 1 Power Supply 0" belongs to the same member as the FPC that reports slot 1, and a row below an FPC belongs to that FPC's member. An FPC's member comes from its serial first, then from its detected position. If no FPC or more than one FPC reports the slot, the row belongs to no member: it offers no write action until you select its member. Routing Engine numbers are not member numbers.
 
 ## Screenshot
 
