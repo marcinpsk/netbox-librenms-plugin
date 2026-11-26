@@ -154,6 +154,7 @@ class LibreNMSModuleTable(tables.Table):
         can_delete_module=False,
         can_replace_module=False,
         can_move_module=False,
+        can_update_module_serial=False,
         can_add_module_bay_template=False,
         can_add_module_type=False,
         can_add_carrier_rule=False,
@@ -181,6 +182,7 @@ class LibreNMSModuleTable(tables.Table):
         # Each action flag holds every object permission that the action's writer requires.
         self.can_replace_module = can_replace_module
         self.can_move_module = can_move_module
+        self.can_update_module_serial = can_update_module_serial
         self.can_add_module_bay_template = can_add_module_bay_template
         self.can_add_module_type = can_add_module_type
         self.can_add_carrier_rule = can_add_carrier_rule
@@ -886,7 +888,7 @@ class LibreNMSModuleTable(tables.Table):
         # Update serial button for serial mismatch rows (requires change). The view resolves the
         # serial through the cached row, so a row without an index has no usable action.
         if (
-            self.can_change_module
+            self.can_update_module_serial
             and record.get("can_update_serial")
             and record.get("installed_module_id")
             and offered("update-serial")

@@ -26,6 +26,7 @@ def _table(device=None, **overrides):
         "can_delete_module": True,
         "can_replace_module": True,
         "can_move_module": True,
+        "can_update_module_serial": True,
         "can_add_module_bay_template": True,
         "can_add_module_type": True,
         "can_add_carrier_rule": True,
@@ -512,7 +513,7 @@ class TestActionRendering:
             "ent_physical_index": 99,
         }
 
-        add_only = str(_table(device, can_change_module=False).render_actions(None, record))
+        add_only = str(_table(device, can_update_module_serial=False).render_actions(None, record))
         change_only = str(_table(device, can_add_module=False).render_actions(None, record))
 
         assert _actions(add_only) == ["install"]

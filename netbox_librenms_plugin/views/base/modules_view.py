@@ -215,13 +215,11 @@ def _is_holder(item) -> bool:
     )
 
 
-def _withdraw_serial_writes(row) -> None:
-    """Withdraw the Install and Update Serial actions of a row whose serial another Module on its device holds."""
+def _withdraw_held_install(row) -> None:
+    """Withdraw the Install of a row whose serial another Module on its device holds."""
     # A batch install refuses the row too, so the grant marking reads the withheld install.
     row["install_withheld"] = bool(row.get("can_install"))
-    for action in ("can_install", "can_update_serial"):
-        if row.get(action):
-            row[action] = False
+    row["can_install"] = False
 
 
 UNLINKED_OPTIC_REFUSAL = (
@@ -403,6 +401,44 @@ MOVE_OCCUPANT_HOLDS_MODULE = "The module in the destination bay contains the mod
 MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
     "A module that Move would delete from the destination bay is outside your delete permission. Nothing was moved."
 )
+
+
+# The refusals of the module serial update; the table and the mismatch dialog offer no update that one refuses.
+MODULE_SERIAL_TYPE_DIFFERS = (
+    "The LibreNMS model is not the type of the installed module, so only Replace can write it. Nothing was changed."
+)
+NO_INCOMING_SERIAL_MESSAGE = "LibreNMS reports no serial for this module. Nothing was changed."
+MODULE_SERIAL_UNCHANGED = "The module serial already matches LibreNMS. No change was needed."
+MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device. Nothing was changed."
+
+
+def module_serial_permissions():
+    """Return the object permissions of the module serial update; the table and the dialog offer it by them."""
+    from dcim.models import Device, Module
+
+    return [("view", Device), ("change", Module)]
+
+
+def module_serial_refusal(*, serial, type_matches, incoming_identity, fit_refusal, changes, held) -> str:
+    """
+    Return why the module serial update writes nothing, else "".
+
+    The table, the mismatch dialog and ``UpdateModuleSerialView`` call it. *type_matches* says that the LibreNMS
+    model resolves to the installed module's type, *incoming_identity* that the incoming *serial* has an identity
+    under the device's rules, *changes* that the module stores another text, and *held* that another Module on the
+    device can be the same part. :data:`MODULE_SERIAL_UNCHANGED` is a state, not an error.
+    """
+    if not type_matches:
+        return MODULE_SERIAL_TYPE_DIFFERS
+    if not incoming_identity:
+        return NO_INCOMING_SERIAL_MESSAGE
+    if fit_refusal:
+        return fit_refusal
+    if not changes:
+        return MODULE_SERIAL_UNCHANGED
+    if held:
+        return MODULE_SERIAL_HELD.format(serial=serial)
+    return ""
 
 
 def holds_permissions(user, permissions) -> bool:
@@ -4077,10 +4113,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if stored_form_differs(installed.serial, serial, serial_context):
                     row["serial_stored_form_differs"] = True
                     update_serial = True
+            fit_refusal = assignment_fit_refusal(serial, Module, serial_context)
             if update_serial:
                 # The writer refuses a serial that does not fit the field, so the row shows why instead of the action.
-                row["serial_fit_refusal"] = assignment_fit_refusal(serial, Module, serial_context)
-                row["can_update_serial"] = not row["serial_fit_refusal"]
+                row["serial_fit_refusal"] = fit_refusal
+            # The holder on the device is read for every row at once, after the rows are built.
+            row["_serial_update"] = {
+                "serial": display(serial),
+                "type_matches": True,
+                "incoming_identity": is_identity(serial, serial_context),
+                "fit_refusal": fit_refusal,
+                "changes": update_serial,
+            }
+            row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=False)
         else:
             row["status"] = "No Type"
 
@@ -4946,4 +4991,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ]
         for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
             if held is not None:
-                _withdraw_serial_writes(row)
+                _withdraw_held_install(row)
+            if row.get("_serial_update"):
+                row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=held is not None)

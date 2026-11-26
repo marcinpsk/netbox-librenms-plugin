@@ -638,8 +638,8 @@ class TestUpdateModuleSerialView:
             sign_module_grant,
         )
         from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.views.base.modules_view import NO_INCOMING_SERIAL_MESSAGE
         from netbox_librenms_plugin.views.sync.modules import (
-            NO_INCOMING_SERIAL_MESSAGE,
             UpdateModuleSerialView,
             _get_cached_module_snapshot,
         )
@@ -673,6 +673,51 @@ class TestUpdateModuleSerialView:
         assert message_texts(request, "error") == [NO_INCOMING_SERIAL_MESSAGE]
         module.refresh_from_db()
         assert module.serial == "OLD"
+
+    @pytest.mark.parametrize("model", ["OTHER-TYPE-CARD", "NO-SUCH-TYPE"], ids=["other-type", "no-type"])
+    def test_the_serial_update_refuses_a_module_whose_type_the_model_does_not_resolve_to(self, live_librenms, model):
+        """The table and the dialog offer the update only for the installed type; a signed post gets the same answer."""
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+        from netbox_librenms_plugin.module_grants import (
+            ACTION_UPDATE_SERIAL,
+            RENDER_ATTRIBUTED,
+            installed_module_target,
+            module_inventory_snapshot_digest,
+            sign_module_grant,
+        )
+        from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.tests.conftest import make_module_type
+        from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_TYPE_DIFFERS
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView, _get_cached_module_snapshot
+
+        device = make_device_with_module_bays(f"serial-type-{model}", ["Slot 1"])
+        seed_mapping(device, "default", own=69)
+        module = install_module(device, "Slot 1", "SERIAL-TYPE-INSTALLED", serial="OLD-SERIAL-1")
+        make_module_type("OTHER-TYPE-CARD", manufacturer=device.device_type.manufacturer)
+        view = UpdateModuleSerialView()
+        view._librenms_api = live_librenms.api
+        seed_inventory(view, device, [_item(12, model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL-1")], librenms_id=69)
+        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
+        # The dialog signs the update of every row it opens for; it renders the form only where the types match.
+        grant = sign_module_grant(
+            page_device_id=device.pk,
+            device_id=device.pk,
+            server_key="default",
+            action=ACTION_UPDATE_SERIAL,
+            inventory_digest=module_inventory_snapshot_digest(inventory),
+            policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
+            render_mode=RENDER_ATTRIBUTED,
+            ent_index=12,
+            action_target=installed_module_target(module.pk, module.module_bay_id),
+        )
+        data = {"module_id": module.pk, "ent_index": 12, "server_key": "default", "inventory_binding": grant}
+        request = make_request("post", data, user=make_superuser(), path="/modules/")
+
+        view_post(view, request, pk=device.pk)
+
+        assert message_texts(request, "error") == [MODULE_SERIAL_TYPE_DIFFERS]
+        module.refresh_from_db()
+        assert module.serial == "OLD-SERIAL-1"
 
     def test_a_snapshot_merged_under_another_serial_context_refuses_the_update(self, live_librenms):
         """The grant signs the policy and the rows; the snapshot stamp must also be the policy's context."""

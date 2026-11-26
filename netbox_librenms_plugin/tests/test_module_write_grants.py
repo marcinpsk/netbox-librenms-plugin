@@ -2858,6 +2858,7 @@ def _rendered_actions(page, records, **flags):
                 "can_delete_module",
                 "can_replace_module",
                 "can_move_module",
+                "can_update_module_serial",
                 "can_add_module_bay_template",
                 "can_add_module_type",
                 "can_add_carrier_rule",

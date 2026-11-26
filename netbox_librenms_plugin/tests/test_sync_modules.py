@@ -2252,6 +2252,23 @@ class TestModulesActionResponse:
             Module.objects.create(device=other, module_bay=other_bay, module_type=module_type, serial="ACTION-1")
         return device, module
 
+    def test_the_dialog_and_the_writer_update_a_serial_that_a_module_of_another_device_holds(self, client, settings):
+        """Serial identity is device-scoped, so the dialog offers the update that the writer runs."""
+        from dcim.models import Module
+
+        self._configure_server(settings)
+        device, module = self._seed_serial_mismatch("elsewhere", conflict=True, librenms_id=9213)
+        client.force_login(make_superuser())
+        preview = client.get(rendered_preview_url(render_module_tab(device, server_key=self.SERVER_KEY), 8201))
+        action, fields = rendered_module_form(preview.content.decode(), "update-module-serial", 8201)
+
+        response = client.post(action, fields)
+
+        assert response.status_code == 302
+        module.refresh_from_db()
+        assert module.serial == "ACTION-1"
+        assert Module.objects.exclude(device=device).get(serial="ACTION-1")
+
     @pytest.mark.parametrize(
         ("conflict", "expected_action"),
         [(False, "update-module-serial"), (True, "move-module")],
@@ -2281,9 +2298,10 @@ class TestModulesActionResponse:
         assert "closeHtmxModal()" in body
         assert 'class="modal-body"' in body
         forms = open_tags(body, "form")
-        # Both branches render the replace form plus the one the conflict state selects.
-        assert len(forms) == 2
+        # Both branches render the serial update and the replace form; a holder on another device adds the Move.
+        assert len(forms) == 2 + conflict
         assert any(expected_action in form["action"] for form in forms)
+        assert any("update-module-serial" in form["action"] for form in forms)
         assert any("replace-module" in form["action"] for form in forms)
         for form in forms:
             # The forms are swapped into the modal, so their own target must be the module tab.
