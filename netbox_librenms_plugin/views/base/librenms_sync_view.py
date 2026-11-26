@@ -66,6 +66,7 @@ from netbox_librenms_plugin.views.sync.device_fields import (
     device_serial_sync,
     device_type_refusal,
     field_permission_refusal,
+    field_sync_device,
     vc_serials_permissions,
     vc_serials_refusal,
 )
@@ -227,11 +228,8 @@ class BaseLibreNMSSyncView(
         # helper-based VC status computed in get_context_data().  A legacy bare-int mapping
         # on the viewed member must not shadow an explicit per-server mapping on another
         # member — get_librenms_sync_device() applies the full priority order.
-        librenms_lookup_device = obj
-        if not unresolved and hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-            sync_device = get_librenms_sync_device(obj, server_key=self.librenms_api.server_key)
-            if sync_device:
-                librenms_lookup_device = sync_device
+        # The field writers read the same device through field_sync_device().
+        librenms_lookup_device = obj if unresolved else field_sync_device(obj, server_key=self.librenms_api.server_key)
 
         # Store for use in get_context_data (badge generation needs the same object)
         self._librenms_lookup_device = librenms_lookup_device
@@ -698,6 +696,9 @@ class BaseLibreNMSSyncView(
                         "device_type_synced": type_refusal == DEVICE_TYPE_ALREADY_MATCHES,
                         "name_refusal": name_refusal,
                         "name_synced": name_refusal == NAME_ALREADY_MATCHES,
+                        # The rename form posts the naming options of this preview, so it writes the same name.
+                        "name_use_sysname": use_sysname,
+                        "name_strip_domain": strip_domain,
                         "librenms_device_os": os_name,
                         "librenms_device_version": version,
                         "librenms_device_features": features,

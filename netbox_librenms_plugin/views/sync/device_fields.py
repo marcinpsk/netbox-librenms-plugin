@@ -117,6 +117,12 @@ VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
 
 
+def field_sync_device(device, *, server_key):
+    """Return the device whose LibreNMS link the Sync page fields read: for a chassis member, the chassis sync member."""
+    # A legacy ID on the member must not shadow the scoped ID of another member; the helper orders them.
+    return get_librenms_sync_device(device, server_key=server_key) or device
+
+
 def device_field_permissions():
     """Return the object permissions of the Sync page writers of the device name, type and serial."""
     return [("change", Device)]
@@ -439,7 +445,7 @@ def _live_platform_facts(view, subject, server_key):
         tuple: ``(PlatformFacts, FactsSource, None)``, or ``(None, None, text)`` when the lookup failed.
 
     """
-    lookup_subject = get_librenms_sync_device(subject, server_key=server_key) or subject
+    lookup_subject = field_sync_device(subject, server_key=server_key)
     source = FactsSource(lookup_subject.pk, getattr(subject, "virtual_chassis_id", None))
     view.librenms_id, lookup_error = view.resolve_librenms_id(lookup_subject)
     if lookup_error is not None:
@@ -480,18 +486,8 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return _device_sync_redirect(request, pk, server_key)
 
-        # For VC members without their own librenms_id, use the VC sync device. Scope the
-        # resolution to the POST-rebound server_key so a multi-server VC picks the sibling
-        # linked to *this* server, not the server-agnostic "any member with any id" fallback
-        # (which would rename the device from a different server's LibreNMS device).
-        librenms_lookup_device = device
-        if hasattr(device, "virtual_chassis") and device.virtual_chassis:
-            if not read_mapping(device).has_recorded_state:
-                sync_device = get_librenms_sync_device(device, server_key=server_key)
-                if sync_device:
-                    librenms_lookup_device = sync_device
-
-        self.librenms_id, lookup_error = self.resolve_librenms_id(librenms_lookup_device)
+        # The LibreNMS device that the Sync page read, scoped to the POST-rebound server.
+        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))
@@ -556,7 +552,7 @@ class UpdateDeviceSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixi
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(device)
+        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))
@@ -619,7 +615,7 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(device)
+        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))

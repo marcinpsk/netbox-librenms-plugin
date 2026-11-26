@@ -538,6 +538,8 @@
                                             against the global selected server, not this tab's server.
                                             {% endcomment %}
                                             {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+                                            <input type="hidden" name="use_sysname" value="{{ name_use_sysname|yesno:'true,false' }}">
+                                            <input type="hidden" name="strip_domain" value="{{ name_strip_domain|yesno:'true,false' }}">
                                             <button type="submit" class="btn btn-sm btn-outline-primary"
                                                     title="Sync name to {{ resolved_name }}">
                                                 <i class="mdi mdi-sync"></i> Sync to NetBox

@@ -1748,3 +1748,53 @@ def test_a_broken_serial_rule_of_another_manufacturer_refuses_only_the_serial_ro
     assert [str(message) for message in get_messages(response.wsgi_request)] == [refusal]
     device.refresh_from_db()
     assert device.serial == "OLD-BROKEN-RULE"
+
+
+def _form_data(content, action):
+    """Return the hidden inputs of the form that posts to *action*, as the browser submits them."""
+    from html import unescape
+
+    form = re.search(rf'<form[^>]*action="{re.escape(action)}".*?</form>', content, flags=re.S).group(0)
+    return {
+        unescape(name): unescape(value)
+        for name, value in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form)
+    }
+
+
+@pytest.mark.django_db
+def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_client, librenms_server):
+    """The page previews the hostname under use_sysname=false; its form writes that name, not the saved default."""
+    device = make_device("rename-preview-old", librenms_cf={SERVER_KEY: 6693})
+    _register_device(librenms_server, 6693, "unused", hostname="host-name-preview", sysName="sys-name-preview")
+    action = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk])
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY, "use_sysname": "false"})
+    response = logged_in_client.post(action, _form_data(page.content.decode(), action))
+
+    assert page.context["resolved_name"] == "host-name-preview"
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert device.name == "host-name-preview"
+
+
+@pytest.mark.django_db
+def test_the_rename_of_a_chassis_member_reads_the_librenms_device_of_the_chassis_sync_member(
+    logged_in_client, librenms_server
+):
+    """A legacy ID on the member does not shadow the scoped ID of its sibling: the writer reads the page's device."""
+    _chassis, (master, member) = make_virtual_chassis_members("rename-lookup")
+    seed_stored_mapping(member, 6691, save=True)
+    seed_mapping(master, SERVER_KEY, own=6692)
+    _register_device(librenms_server, 6691, "legacy-lookup-name")
+    _register_device(librenms_server, 6692, "scoped-lookup-name")
+
+    page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
+    )
+
+    # The page reads the chassis through the sync member, so it offers this member no field sync.
+    assert page.context["librenms_sync_device"] == master
+    assert response.status_code == 302
+    member.refresh_from_db()
+    assert member.name.startswith("scoped-lookup-name")
