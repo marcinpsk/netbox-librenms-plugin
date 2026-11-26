@@ -199,15 +199,22 @@ class TestUpdateDeviceNameView:
         assert _messages(response, "warning") == [_MEMBER_NAME_RULES_UNAVAILABLE if hostname else _NO_LIBRENMS_NAME]
 
     def test_real_duplicate_name_validation_rolls_the_change_back(self, logged_in_client, librenms_server):
+        """The page after the failed rename offers the same name, as the redirect keeps the naming options."""
         device = _linked_device("name-before-duplicate", 6503)
         duplicate = make_device("occupied-name")
         librenms_server.device_info_response(device_id=6503, hostname=duplicate.name)
+        librenms_server.routes["/api/v0/devices/6503"][1]["devices"][0]["sysName"] = "sysname-of-duplicate"
 
-        response = _post(logged_in_client, "update_device_name", device)
+        response = logged_in_client.post(
+            _url("update_device_name", device.pk),
+            {"server_key": SERVER_KEY, "use_sysname": "false", "strip_domain": "false"},
+            follow=True,
+        )
 
         device.refresh_from_db()
         assert device.name == "name-before-duplicate"
         assert any("Failed to update device name" in text for text in _messages(response, "error"))
+        assert response.context["resolved_name"] == duplicate.name
 
     def test_a_pre_existing_invalid_field_is_reported_as_unrelated(self, logged_in_client, librenms_server):
         """A device already failing validation elsewhere must not read as a name problem."""
@@ -2224,7 +2231,9 @@ class TestCommonFieldUpdateFailures:
         assert _messages(response) == ["Device no longer exists."]
         assert _messages(response, "error") == ["Device no longer exists."]
         assert response.status_code == 302
-        assert response.url == f"{_url('device_librenms_sync', device.pk)}?server_key={SERVER_KEY}"
+        # The rename redirect keeps the naming options of the post.
+        naming = "use_sysname=true&strip_domain=false&" if view_name == "update_device_name" else ""
+        assert response.url == f"{_url('device_librenms_sync', device.pk)}?{naming}server_key={SERVER_KEY}"
         assert not Device.objects.filter(pk=device.pk).exists()
         device_type = ContentType.objects.get_for_model(Device)
         assert not ObjectChange.objects.filter(changed_object_type=device_type, changed_object_id=device.pk).exists()

@@ -370,11 +370,14 @@ class _WriteRefused(Exception):
         self.level = level
 
 
-def _write_device_field(view, request, pk, server_key, field, value, action, *, check=None):
+def _write_device_field(
+    view, request, pk, server_key, field, value, action, *, check=None, redirect=_device_sync_redirect
+):
     """
     Write *value* to *field* of the locked device, and report a failure to *request*.
 
     *check*, when given, reads the locked row before the write and raises ``_WriteRefused`` to stop it.
+    *redirect* builds the redirect of a failure from ``(request, pk, server_key)``.
 
     Returns:
         tuple: ``(old_value, None)`` after the write, or ``(None, redirect)`` when the write failed.
@@ -392,15 +395,15 @@ def _write_device_field(view, request, pk, server_key, field, value, action, *, 
         update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
     except Device.DoesNotExist:
         messages.error(request, DEVICE_GONE)
-        return None, _device_sync_redirect(request, pk, server_key)
+        return None, redirect(request, pk, server_key)
     except _WriteRefused as exc:
         messages.add_message(request, exc.level, str(exc))
-        return None, _device_sync_redirect(request, pk, server_key)
+        return None, redirect(request, pk, server_key)
     except (ValidationError, IntegrityError) as e:
         if classify_conflict(e):
             raise
         messages.error(request, write_failure_message(e, action, field, Device, request.user))
-        return None, _device_sync_redirect(request, pk, server_key)
+        return None, redirect(request, pk, server_key)
     return old_values[0], None
 
 
@@ -542,7 +545,14 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             return _name_sync_redirect(request, pk, server_key)
 
         old_name, failed = _write_device_field(
-            self, request, pk, server_key, "name", resolved_name, f"update device name to '{resolved_name}'"
+            self,
+            request,
+            pk,
+            server_key,
+            "name",
+            resolved_name,
+            f"update device name to '{resolved_name}'",
+            redirect=_name_sync_redirect,
         )
         if failed is not None:
             return failed
