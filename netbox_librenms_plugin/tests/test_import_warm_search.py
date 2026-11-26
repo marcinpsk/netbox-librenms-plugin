@@ -137,6 +137,25 @@ class TestNetBoxChanges:
         assert warm["existing_device"] is None
         assert any("Both a VM and Device exist with hostname" in warning for warning in warm["warnings"])
 
+    @pytest.mark.parametrize("identity", ["serial", "primary_ip"])
+    def test_a_stronger_match_drops_the_hostname_warning_of_a_vm_and_a_device(self, librenms, identity):
+        """The serial or management IP binds the row to the Device, so no warning says the match is undetermined."""
+        from dcim.models import Device
+
+        host = make_device(f"b11-{identity}-shared-with-vm", serial="B11-HOST-SERIAL" if identity == "serial" else "")
+        make_vm(host.name)
+        if identity == "serial":
+            row = _row(5543, host.name, serial="B11-HOST-SERIAL", ip="")
+        else:
+            Device.objects.filter(pk=host.pk).update(primary_ip4=ip_on(host, "198.18.43.1/24", "eth0"))
+            row = _row(5543, host.name, serial="-", ip="198.18.43.1")
+        _serve(librenms, row)
+
+        validation = _search(librenms, clear_cache=True)[5543]
+
+        assert (validation["existing_device"], validation["existing_match_type"]) == (host, identity)
+        assert not any("Both a VM and Device exist with hostname" in warning for warning in validation["warnings"])
+
     def test_a_nameless_row_matches_the_device_named_by_its_id(self, librenms):
         row = _row(5523, "", sysName="", serial="-", ip="")
         _serve(librenms, row)

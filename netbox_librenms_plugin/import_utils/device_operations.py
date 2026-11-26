@@ -1124,6 +1124,7 @@ def validate_device_for_import(  # noqa: C901
         # fail-closed ambiguity contract (mirrors the librenms_id block guard above).
         # The name that an existing NetBox object carries: the resolved name, the raw hostname or the raw sysName.
         matched_name = hostname
+        cross_model_warning = None
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
             # Check by hostname/name - Check both VMs and Devices for conflicts
@@ -1136,10 +1137,11 @@ def validate_device_for_import(  # noqa: C901
                     f"Hostname conflict: Both VM '{existing_vm.name}' and Device "
                     f"'{existing_device.name}' exist with hostname '{matched_name}'"
                 )
-                result["warnings"].append(
+                cross_model_warning = (
                     f"Both a VM and Device exist with hostname '{matched_name}' in NetBox. "
                     f"Cannot determine which to match. Please set the librenms_id custom field on the correct object."
                 )
+                result["warnings"].append(cross_model_warning)
                 # Fail closed when EITHER side ALSO has same-model duplicates. Nothing binds in
                 # this branch, so the Stage-1 duplicate guard below (keyed on a bound
                 # existing_device) never sees them — without this, two Devices plus one VM on a
@@ -1560,6 +1562,10 @@ def validate_device_for_import(  # noqa: C901
                                 f"IP address {primary_ip} is already assigned to a device in NetBox ({link_note})"
                             )
                             result["can_import"] = False
+
+        # A serial or management IP match below the name collision binds the row, so the collision is not open.
+        if result["existing_device"] is not None and cross_model_warning in result["warnings"]:
+            result["warnings"].remove(cross_model_warning)
 
         # Refresh local mode after ALL detection branches. The refresh at the top of the
         # unmatched-device block only runs when nothing matched by librenms_id; an existing
