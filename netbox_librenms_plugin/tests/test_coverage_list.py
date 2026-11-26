@@ -1336,7 +1336,7 @@ class TestImportListRequest:
         client.force_login(user)
         _register_devices(librenms_server, [_device(4131), _device(4132)])
         matches = [
-            make_device(f"job-manifest-match-{device_id}", librenms_cf={SERVER_KEY: {"id": device_id}})
+            seed_mapping(make_device(f"job-manifest-match-{device_id}"), SERVER_KEY, own=device_id)
             for device_id in (4131, 4132)
         ]
         job = Job.objects.create(name="Exclude existing search", user=user, job_id=uuid4(), data={})
