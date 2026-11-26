@@ -14,7 +14,7 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.template.loader import render_to_string
 from django.urls import reverse
-from django.utils.html import escape, format_html
+from django.utils.html import escape, format_html, format_html_join
 from django.utils.safestring import mark_safe
 from django.views import View
 
@@ -1416,9 +1416,11 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # #htmx-modal-content, and htmx does not swap 4xx responses by default.
             # The expiry notice keeps the errors of the other rows: a refresh does not resolve a refusal.
             error_alert = (
-                '<div class="alert alert-danger mt-2 mb-0">'
-                f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors)}"
-                "</div>"
+                format_html(
+                    '<div class="alert alert-danger mt-2 mb-0"><div>{} error(s) occurred:{}</div></div>',
+                    len(errors),
+                    _error_list_html(errors),
+                )
                 if errors
                 else ""
             )
@@ -1447,10 +1449,12 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             else:
                 # Generic error - validation failed for all devices
                 return HttpResponse(
-                    '<div class="alert alert-danger mb-0">'
-                    "No valid devices selected. "
-                    f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors) if errors else 'Please check device validation status.'}"
-                    "</div>"
+                    format_html(
+                        '<div class="alert alert-danger mb-0"><div>No valid devices selected. {}</div></div>',
+                        format_html("{} error(s) occurred:{}", len(errors), _error_list_html(errors))
+                        if errors
+                        else "Please check device validation status.",
+                    )
                 )
 
         context = {
@@ -1477,6 +1481,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             "netbox_librenms_plugin/htmx/bulk_import_confirm.html",
             context,
         )
+
+
+def _error_list_html(errors):
+    """Return the refusals of the bulk form as a list with one row per refusal."""
+    return format_html(
+        '<ul class="mb-0 ps-3">{}</ul>', format_html_join("", "<li>{}</li>", ((error,) for error in errors))
+    )
 
 
 # The refusals of a bulk import post that the import page never offers: a hand-made selection or a failed run.
