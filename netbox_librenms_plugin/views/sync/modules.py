@@ -2937,7 +2937,11 @@ class ModuleMismatchPreviewView(
                     ),
                 ),
                 "move_token": move_offer_token(
-                    serial_conflict, installed_module.module_bay_id, installed_tree, incoming
+                    serial_conflict,
+                    installed_module.module_bay_id,
+                    installed_tree,
+                    incoming,
+                    granted.policy.fingerprint,
                 )
                 if serial_conflict is not None
                 else "",
@@ -3272,6 +3276,18 @@ def _require_unchanged_module_subtrees(observed):
         raise ValidationError("The modules to remove changed. Refresh Modules and try again.")
 
 
+def _move_policy_fingerprint(page_device):
+    """Return the inventory policy fingerprint of the Modules page of *page_device*; a broken rule refuses as stale."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import RuleConfigurationError
+
+    try:
+        return load_inventory_policy(page_device.pk).fingerprint
+    except (Device.DoesNotExist, RuleConfigurationError) as exc:
+        raise _ModuleActionRefused(MOVE_STALE) from exc
+
+
 def _parse_move_ids(post):
     """Return (module, target bay, optional occupant) IDs from a move form, or None when a required one is invalid."""
     try:
@@ -3357,9 +3373,10 @@ class MoveModuleView(
                 same_device_empty_bay and Module.objects.filter(module_bay=target_bay).exists()
             ):
                 raise _ModuleActionRefused(MOVE_STALE)
-            # The offer signed the module it moves, the bay it fills, the occupant tree it deletes and the serial
-            # that it compared; a post without the offer's token moves nothing.
-            if request.POST.get("move_token") != str(move_offer_token(module, target_bay.pk, removing, incoming)):
+            # The offer signed the module it moves, the bay it fills, the occupant tree it deletes, the serial that it
+            # compared and the policy it compared under; a post without the offer's token moves nothing.
+            token = move_offer_token(module, target_bay.pk, removing, incoming, _move_policy_fingerprint(page_device))
+            if request.POST.get("move_token") != str(token):
                 raise _ModuleActionRefused(MOVE_STALE)
             moved_tree = module_subtree_serials(module.pk)
             # Remove whatever is currently in the target bay (if provided and different).

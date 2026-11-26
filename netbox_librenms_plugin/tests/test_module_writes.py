@@ -790,16 +790,26 @@ def test_a_module_move_whose_commit_meets_a_lock_conflict_sends_no_event(client,
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("destination", ["same-device", "cross-device", "occupied", "occupied-without-serial"])
-def test_move_claims_serials_only_when_ownership_changes_or_a_serial_is_removed(client, destination):
-    from dcim.models import Manufacturer, Module, ModuleBay
-    from django.contrib.messages import get_messages
+@pytest.mark.parametrize(
+    ("destination", "claimed"),
+    [
+        ("same-device", set()),
+        ("cross-device", {"ABC123"}),
+        ("occupied", {"DEF456"}),
+        ("occupied-without-serial", set()),
+    ],
+)
+def test_move_claims_serials_only_when_ownership_changes_or_a_serial_is_removed(client, destination, claimed):
+    """A Move claims a serial that changes device or that the removed occupant stores, and no other serial."""
+    from dcim.models import Module, ModuleBay
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
     from django.urls import reverse
 
-    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import _LOCK_PREFIX
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
-    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.utils import advisory_lock_key, netbox_relocates_module_subtree
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -807,21 +817,15 @@ def test_move_claims_serials_only_when_ownership_changes_or_a_serial_is_removed(
     target = (
         make_device_with_module_bays("move-policy-target", ["Target Bay"]) if destination == "cross-device" else source
     )
-    serial = "" if destination == "occupied" else "ABC123"
+    # A moved serial on its own device is no claim, so only the occupant's serial can claim in this case.
+    serial = "GHI789" if destination == "occupied" else "ABC123"
     moving = install_module(source, "Source Bay", "MOVE-POLICY-CARD", serial=serial)
-    source_bay_id = moving.module_bay_id
     target_bay = ModuleBay.objects.get(device=target, name="Target Bay")
     occupant = None
     if destination in {"occupied", "occupied-without-serial"}:
         occupant_serial = "DEF456" if destination == "occupied" else ""
         occupant = install_module(target, target_bay.name, "MOVE-POLICY-OCCUPANT", serial=occupant_serial)
-    other_maker = Manufacturer.objects.create(name="Move Policy Other Maker", slug="move-policy-other-maker")
-    rule = NormalizationRule.objects.create(
-        scope="serial", match_pattern=r"^TAG (.+)$", replacement=r"\1", manufacturer=other_maker
-    )
-    NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
     client.force_login(make_superuser("move-policy-user"))
-
     data = {
         "conflict_module_id": moving.pk,
         "target_bay_id": target_bay.pk,
@@ -829,24 +833,21 @@ def test_move_claims_serials_only_when_ownership_changes_or_a_serial_is_removed(
     }
     if occupant:
         data.update(module_id=occupant.pk, **move_offer_fields(occupant, moving))
-    response = client.post(reverse("plugins:netbox_librenms_plugin:move_module", args=[target.pk]), data)
+    locks = {
+        text: f"pg_advisory_xact_lock({advisory_lock_key(f'{_LOCK_PREFIX}:{Module._meta.label_lower}:{text}')})"
+        for text in ("ABC123", "DEF456", "GHI789")
+    }
+
+    with CaptureQueriesContext(connection) as queries:
+        response = client.post(reverse("plugins:netbox_librenms_plugin:move_module", args=[target.pk]), data)
 
     assert response.status_code == 302
+    executed = " ".join(query["sql"] for query in queries.captured_queries)
+    assert {text for text, lock in locks.items() if lock in executed} == claimed
     moving.refresh_from_db()
-    assert moving.serial == serial
-    if destination in {"same-device", "occupied-without-serial"}:
-        assert moving.module_bay_id == target_bay.pk
-        if occupant:
-            assert not Module.objects.filter(pk=occupant.pk).exists()
-    else:
-        assert any(
-            f"(ID {rule.pk}) stores an invalid match_pattern: (." in str(message)
-            for message in get_messages(response.wsgi_request)
-        ), "the invalid serial rule did not cause the refusal"
-        assert moving.device_id == source.pk
-        assert moving.module_bay_id == source_bay_id
-        if occupant:
-            assert Module.objects.filter(pk=occupant.pk, module_bay=target_bay, serial="DEF456").exists()
+    assert (moving.serial, moving.module_bay_id) == (serial, target_bay.pk)
+    if occupant:
+        assert not Module.objects.filter(pk=occupant.pk).exists()
 
 
 @transactional_db_with_all_apps()

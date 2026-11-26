@@ -4161,11 +4161,15 @@ class TestDetectSerialConflicts:
         from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
         from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+
         view = self._view()
         # The Move offer reads the user's change scope, so the view needs a request.
         view.request = make_request("get", user=make_superuser())
         conflict = self._make_module("install", "CONFLICT_SERIAL")
         target = make_device("serial-conflict-install-target")
+        # The table build loads the policy that its Move tokens sign.
+        view._inventory_policy = load_inventory_policy(target.pk)
 
         row = {
             "can_install": True,
@@ -4195,8 +4199,12 @@ class TestDetectSerialConflicts:
             self._make_module(f"move-query-{number}", f"MOVE-QUERY-{number}")
 
         def count(numbers):
+            from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+
             view = self._view()
             view.request = make_request("get", user=make_superuser("move-query-user"))
+            # The table build loads the policy that its Move tokens sign.
+            view._inventory_policy = load_inventory_policy(page.pk)
             rows = [
                 {
                     "can_install": True,
@@ -4218,6 +4226,7 @@ class TestDetectSerialConflicts:
         """The destination check refuses per target Device, so a refusal on one member must not hide another."""
         from dcim.models import ModuleBay
 
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
         from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays, make_superuser
         from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
@@ -4230,6 +4239,8 @@ class TestDetectSerialConflicts:
         accepting = make_device_with_module_bays("per-target-accepting", ["Bay"])
         view = self._view()
         view.request = make_request("get", user=make_superuser("per-target-user"))
+        # The table build loads the policy that its Move tokens sign.
+        view._inventory_policy = load_inventory_policy(accepting.pk)
         rows = [
             {
                 "can_install": True,
