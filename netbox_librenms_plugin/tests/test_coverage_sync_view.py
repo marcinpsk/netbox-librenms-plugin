@@ -1807,9 +1807,7 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    "writer", ["update_device_name", "update_device_type", "update_device_serial", "update_device_platform"]
-)
+@pytest.mark.parametrize("writer", ["update_device_name", "update_device_type", "update_device_serial"])
 def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(logged_in_client, librenms_server, writer):
     """The page shows the field rows only for the sync member, so a POST for its sibling writes nothing."""
     from dcim.models import Device, DeviceType
@@ -1822,7 +1820,7 @@ def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(log
     other_type = DeviceType.objects.create(
         manufacturer=master.device_type.manufacturer, model="B1 other model", slug=f"b1-other-{writer}"
     )
-    _register_device(librenms_server, 6701, "b1-chassis", serial="B1-MASTER-NEW", hardware=other_type.model, os="junos")
+    _register_device(librenms_server, 6701, "b1-chassis", serial="B1-MASTER-NEW", hardware=other_type.model)
     before = Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get()
 
     page = logged_in_client.get(_sync_url(sibling), {"server_key": SERVER_KEY})

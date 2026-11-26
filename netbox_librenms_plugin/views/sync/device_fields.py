@@ -124,7 +124,7 @@ CHASSIS_MEMBER_FIELDS_REFUSAL = (
 
 
 def chassis_member_refusal(*, is_sync_device) -> str:
-    """Return why the Sync page and the field writers sync no field of a chassis member that is not the sync member."""
+    """Return why the Sync page and the name, type and serial writers sync no field of a member that is not the sync member."""
     return "" if is_sync_device else CHASSIS_MEMBER_FIELDS_REFUSAL
 
 
@@ -459,14 +459,13 @@ def _live_platform_facts(view, subject, server_key):
     Return the live LibreNMS platform facts of *subject*, read through *view*'s bound server.
 
     A virtual chassis member reads the facts of the chassis sync device for *server_key*, as the sync page does.
+    The platform goes to every member of the chassis, so the sync of any member has the same result.
 
     Returns:
         tuple: ``(PlatformFacts, FactsSource, None)``, or ``(None, None, text)`` when the lookup failed.
 
     """
     lookup_subject = field_sync_device(subject, server_key=server_key)
-    if refusal := chassis_member_refusal(is_sync_device=lookup_subject.pk == subject.pk):
-        return None, None, refusal
     source = FactsSource(lookup_subject.pk, getattr(subject, "virtual_chassis_id", None))
     view.librenms_id, lookup_error = view.resolve_librenms_id(lookup_subject)
     if lookup_error is not None:

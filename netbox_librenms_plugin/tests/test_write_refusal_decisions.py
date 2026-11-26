@@ -66,8 +66,6 @@ ACTIONS = {
             (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
         ),
         pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_context_data"),),
-        # The platform writers read the LibreNMS facts through it.
-        readers=((DEVICE_FIELDS, "_live_platform_facts"),),
     ),
     "assign VC serials": Action(
         "vc_serials_refusal",
