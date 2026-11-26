@@ -1525,6 +1525,43 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
     assert MOVE_STALE in messages_of(response)
 
 
+@pytest.mark.parametrize(
+    ("stored", "incoming", "refusal"),
+    [("12", "12", "MOVE_NO_IDENTITY"), ("CARD12345", "OTHER67890", "MOVE_SERIAL_DIFFERS")],
+    ids=["no-identity", "other-hardware"],
+)
+def test_a_move_names_why_its_signed_serial_does_not_admit_the_module(ui, stored, incoming, refusal):
+    """A serial without an identity and a serial of other hardware are two refusals with two texts."""
+    from dcim.models import ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base import modules_view
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device = make_device_with_module_bays(f"move-identity-{refusal}", ["Slot 1", "Slot 2"])
+    module = install_in_bay(device, "Slot 1", f"MOVE-IDENTITY-{refusal}-CARD", serial=stored)
+    target_bay = ModuleBay.objects.get(device=device, name="Slot 2")
+
+    response = post(
+        ui,
+        reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]),
+        {
+            "selected_device_id": str(device.pk),
+            "conflict_module_id": str(module.pk),
+            "target_bay_id": str(target_bay.pk),
+            **move_offer_fields(None, module, target_bay.pk, incoming=incoming),
+        },
+    )
+
+    module.refresh_from_db()
+    assert module.module_bay.name == "Slot 1"
+    assert messages_of(response) == [getattr(modules_view, refusal)]
+
+
 @pytest.mark.parametrize("serial", ["12", "CARD12345"], ids=["short", "identity"])
 def test_a_move_on_one_device_requires_a_serial_with_an_identity(ui, serial):
     """The one Move identity predicate decides a Move inside one device too, as the offers decide it."""

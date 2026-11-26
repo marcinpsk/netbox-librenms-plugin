@@ -63,7 +63,7 @@ from netbox_librenms_plugin.serial_identity import (
     held_on_devices,
     is_identity,
     module_assignment,
-    module_move_serials_admitted,
+    module_move_identity,
     module_subtree_serials,
     locked_type_context,
     relocation_conflict,
@@ -2921,7 +2921,7 @@ class ModuleMismatchPreviewView(
                 and not move_refusal(
                     permission_refusal=permission_refusal(request.user, move_permissions()),
                     relocates=netbox_relocates_module_subtree(),
-                    identity_admitted=module_move_serials_admitted(incoming, serial_conflict.serial, serial_context),
+                    identity=module_move_identity(incoming, serial_conflict.serial, serial_context),
                     into_own_subtree=serial_conflict_owns_bay,
                     tree_movable=all_trees_in_scope(movable_modules(self), holder_trees),
                     occupant_holds_module=tree_holds(installed_tree, serial_conflict.pk),
@@ -3344,7 +3344,7 @@ class MoveModuleView(
         if refusal := move_refusal(
             permission_refusal="",
             relocates=netbox_relocates_module_subtree(),
-            identity_admitted=True,
+            identity=Comparison.SAME,
             into_own_subtree=False,
             tree_movable=True,
             occupant_holds_module=False,
@@ -3400,7 +3400,7 @@ class MoveModuleView(
             if refusal := move_refusal(
                 permission_refusal="",
                 relocates=True,
-                identity_admitted=module_move_serials_admitted(incoming, module.serial, destination),
+                identity=module_move_identity(incoming, module.serial, destination),
                 into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
                 tree_movable=all_trees_in_scope(movable_modules(self), [moved_tree]),
                 occupant_holds_module=occupant is not None and tree_holds(removing, module.pk),
