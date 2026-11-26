@@ -1800,7 +1800,8 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
     )
 
     assert page.context["librenms_sync_device"] == master
-    assert page.context["chassis_member_refusal"] == CHASSIS_MEMBER_FIELDS_REFUSAL
+    # The member's own recorded mapping hides the chassis banner, so the page shows the reason itself.
+    assert CHASSIS_MEMBER_FIELDS_REFUSAL in page.content.decode()
     assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
     member.refresh_from_db()
     assert member.name == "rename-lookup-m2"
