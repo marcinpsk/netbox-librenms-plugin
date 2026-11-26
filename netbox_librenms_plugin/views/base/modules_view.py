@@ -458,13 +458,13 @@ MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
 )
 
 
-# The refusals of the module serial update; the table and the mismatch dialog offer no update that one refuses.
-MODULE_SERIAL_TYPE_DIFFERS = (
-    "The LibreNMS model is not the type of the installed module, so only Replace can write it. Nothing was changed."
-)
-NO_INCOMING_SERIAL_MESSAGE = "LibreNMS reports no serial for this module. Nothing was changed."
+# The refusals of the module serial update; the table and the dialog offer no update that one refuses, and the dialog
+# shows them, so they do not say that nothing changed.
+MODULE_SERIAL_TYPE_DIFFERS = "The LibreNMS model is not the type of the installed module, so only Replace can write it."
+NO_INCOMING_SERIAL_MESSAGE = "LibreNMS reports no serial for this module."
+MODULE_SERIAL_NO_IDENTITY = "The LibreNMS serial '{serial}' identifies no hardware."
 MODULE_SERIAL_UNCHANGED = "The module serial already matches LibreNMS. No change was needed."
-MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device. Nothing was changed."
+MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device."
 
 
 def module_serial_permissions():
@@ -490,7 +490,7 @@ def module_serial_refusal(
     if not type_matches:
         return MODULE_SERIAL_TYPE_DIFFERS
     if not incoming_identity:
-        return NO_INCOMING_SERIAL_MESSAGE
+        return MODULE_SERIAL_NO_IDENTITY.format(serial=serial) if serial else NO_INCOMING_SERIAL_MESSAGE
     if fit_refusal:
         return fit_refusal
     if not changes:
