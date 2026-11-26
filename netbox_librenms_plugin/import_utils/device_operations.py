@@ -705,14 +705,19 @@ def _stack_import(result, incoming_serial, serial_rules) -> tuple[bool, str]:
         return False, ""
     members = stack_members(vc["members"], master)
     taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
-    created = {
-        id(member)
-        for member, *_rest in members_to_create(
-            members, taken, context, lambda member, _position, _serial: member.get("suggested_name")
-        )
-    }
+    planned = list(
+        members_to_create(members, taken, context, lambda member, _position, _serial: member.get("suggested_name"))
+    )
     pattern = _load_vc_member_name_pattern()
-    return True, stack_refusal(vc["members"], master, pattern=pattern, context=context, taken=taken, created=created)
+    return True, stack_refusal(
+        vc["members"],
+        master,
+        pattern=pattern,
+        context=context,
+        taken=taken,
+        planned=planned,
+        master_name=master.get("suggested_name"),
+    )
 
 
 def validate_device_for_import(  # noqa: C901

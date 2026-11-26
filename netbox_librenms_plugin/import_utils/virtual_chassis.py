@@ -1015,6 +1015,10 @@ def create_virtual_chassis_with_members(
                 return _member_name(original_master_name, position, serial, vc_pattern, context)
 
             created = list(members_to_create(others, taken, context, named))
+            # Rename the master device with its own position, from its member entry like every other member
+            master_device_new_name = _member_name(
+                original_master_name, master_pos, master_member.get("serial"), vc_pattern, context
+            )
             # The import validation reads the same decision, so the form shows this text before the import.
             if refusal := stack_refusal(
                 members_info,
@@ -1022,15 +1026,12 @@ def create_virtual_chassis_with_members(
                 pattern=vc_pattern,
                 context=context,
                 taken=taken,
-                created={id(member) for member, *_rest in created},
+                planned=created,
+                master_name=master_device_new_name,
             ):
                 raise StackRefused(refusal)
             master_device.device_type = member_type
             master_device.snapshot()
-            # Rename the master device with its own position, from its member entry like every other member
-            master_device_new_name = _member_name(
-                original_master_name, master_pos, master_member.get("serial"), vc_pattern, context
-            )
 
             # Check if renamed master conflicts with existing device
             rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
@@ -1145,7 +1146,7 @@ def members_to_create(members, taken, context, name_of):
         yield member, position, serial, member_name
 
 
-def stack_refusal(members_info, master_member, *, pattern, context, taken, created) -> str:
+def stack_refusal(members_info, master_member, *, pattern, context, taken, planned, master_name) -> str:
     """
     Return why the import refuses the whole stack, else ""; the import validation and the stack writer call it.
 
@@ -1155,7 +1156,8 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, creat
         pattern: The member name pattern.
         context: The serial context of the chassis master.
         taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
-        created: The ids of the members that :func:`members_to_create` yields.
+        planned: The ``(member, position, serial, name)`` rows that :func:`members_to_create` yields.
+        master_name: The name that the import gives the chassis master.
 
     """
     refusals = [
@@ -1169,13 +1171,38 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, creat
         for _member, position, serial in others
         if (refusal := member_serial_refusal(serial, taken[serial]))
     ]
+    created = {id(member) for member, *_rest in planned}
     # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
     fit_refusals = [
         f"Stack member {position}: {refusal}"
         for member, position, serial in others
         if not serial_refusals and id(member) in created and (refusal := stored_form_refusal(serial, Device))
     ]
-    return " ".join([*refusals, *serial_refusals, *fit_refusals])
+    return " ".join(
+        [
+            *refusals,
+            *serial_refusals,
+            *fit_refusals,
+            *_shared_names(members_info, master_member, planned, master_name, pattern),
+        ]
+    )
+
+
+def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:
+    """Return a refusal for each planned member whose name the master or an earlier planned member has too."""
+    positions = _member_positions([member.get("position") for member in members_info])
+    master_position = next(pos for member, pos in zip(members_info, positions, strict=True) if member is master_member)
+    # NetBox compares device names without case.
+    named = {master_name.casefold(): master_position} if master_name else {}
+    refusals = []
+    for _member, position, _serial, name in planned:
+        if not name:
+            continue
+        if (other := named.setdefault(name.casefold(), position)) != position:
+            refusals.append(
+                f"Stack member {position}: the member name pattern '{pattern}' gives it the name of stack member {other}."
+            )
+    return refusals
 
 
 def member_serial_refusal(serial, resolution) -> str:

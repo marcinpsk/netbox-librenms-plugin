@@ -1414,3 +1414,54 @@ def test_a_manual_device_type_that_identifies_the_master_needs_the_chassis_permi
     assert result["virtual_chassis_created"] == 0
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
     assert not Device.objects.filter(serial__in=["MANUAL1", "PREFIX:MANUAL2"]).exists()
+
+
+@pytest.mark.django_db
+def test_a_member_name_that_the_master_has_too_refuses_the_stack_in_the_form_and_the_writer(client, live_librenms):
+    """Under -{position}{serial}, position 1 with 23ABC and position 12 with 3ABC give one name, so the stack refuses."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{position}{serial}")
+    device_id = 96421
+    members = [_chassis(100, "23ABC", position=1), _chassis(200, "3ABC", position=12)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "shared-member-name", members=members)
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("shared-member-name-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = "Stack member 12: the member name pattern '-{position}{serial}' gives it the name of stack member 1."
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=["23ABC", "3ABC"]).exists()
+
+
+@pytest.mark.django_db
+def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_locks(live_librenms):
+    """The writer decides again with the names it plans; two members with one name refuse the chassis."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{position}{serial}")
+    master = make_device("shared-planned", serial="MASTERX")
+    members = [
+        {"serial": serial, "position": position, "model": "WS-C3750X", "name": f"Switch {position}"}
+        for serial, position in (("MASTERX", 1), ("23ABC", 2), ("3ABC", 22))
+    ]
+
+    with pytest.raises(StackRefused) as refused:
+        create_virtual_chassis_with_members(master, members, {"device_id": 96422}, "default", master_member=members[0])
+
+    assert str(refused.value) == (
+        "Stack member 22: the member name pattern '-{position}{serial}' gives it the name of stack member 2."
+    )
+    assert not VirtualChassis.objects.exists()
+    assert list(Device.objects.values_list("name", flat=True)) == ["shared-planned"]
