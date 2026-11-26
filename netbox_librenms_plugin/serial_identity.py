@@ -948,11 +948,82 @@ def module_assignment(module, incoming, *, rules: SerialRules) -> Assignment:
         return Assignment(None)
     # The Device lock serializes its module writers. A conflict only refuses this write,
     # so it must not wait for a Module held by a writer that is waiting for this Device.
-    conflict = resolve_module(incoming, rules=rules, device_ids=[device.pk], exclude_pks=[module.pk], writer=context)
-    # A legacy row that stores the key of the incoming serial can be the same part, so it refuses too.
-    if conflict.kind in REFUSING or conflict.uncertain:
-        return Assignment(None, conflict)
+    (held,) = held_on_devices([HolderQuery(incoming, device.pk, context, (module.pk,))], rules=rules)
+    if held is not None:
+        return Assignment(None, held)
     return Assignment(value)
+
+
+@dataclass(frozen=True)
+class HolderQuery:
+    """One question to :func:`held_on_devices`: does a Module on *device_id* hold *serial*, apart from *exclude_pks*."""
+
+    serial: object
+    device_id: int
+    # The writer context of the target Device.
+    context: SerialContext
+    exclude_pks: tuple = ()
+
+
+def held_on_devices(queries, *, rules: SerialRules | None, lock=False) -> list:
+    """
+    Return, per :class:`HolderQuery`, the refusing Resolution of the Modules on its Device that hold its serial, or None.
+
+    This is the one reader of a serial holder on a module write's target Device: the Modules tab and the module
+    writers both call it. Identity is device-scoped: a serial on another Device never refuses. A legacy row that
+    stores the writer's key of the serial can be the same part, so it refuses too, and so does an identity that
+    cannot be read. One read per writer context; *lock* locks the confirmed matches in the caller's transaction.
+    """
+    results = [None] * len(queries)
+    groups = {}
+    for position, query in enumerate(queries):
+        groups.setdefault(query.context.fingerprint, []).append((position, query))
+    for members in groups.values():
+        devices = {query.device_id for _position, query in members}
+        excluded = {pk for _position, query in members for pk in query.exclude_pks}
+        found = _holder_read([query for _position, query in members], devices, excluded, rules=rules, lock=lock)
+        for position, query in members:
+            held = _held_on(found[_text(query.serial)], query, alone=len(devices) == 1)
+            if held is None:
+                # The read of several Devices stopped early or met an unreadable row: read this Device alone.
+                one = _holder_read([query], {query.device_id}, set(query.exclude_pks), rules=rules, lock=lock)
+                held = _held_on(one[_text(query.serial)], query, alone=True)
+            results[position] = held or None
+    return results
+
+
+def _holder_read(queries, devices, excluded, *, rules, lock):
+    """Read the Modules on *devices* that hold the serials of *queries* under their common writer context."""
+    single = len(queries) == 1
+    return resolve_modules(
+        [query.serial for query in queries],
+        rules=rules,
+        device_ids=sorted(devices),
+        # One query leaves its rows out of the read; a batch reads past them and leaves them out per query.
+        exclude_pks=excluded if single else (),
+        spare=0 if single else len(excluded),
+        lock=lock,
+        writer=queries[0].context,
+    )
+
+
+def _held_on(found: Resolution, query: HolderQuery, *, alone: bool):
+    """
+    Return the refusing Resolution of *found* on the Device of *query*, False when none holds it, or None when unknown.
+
+    *alone* is True when the read covered only that Device. A read of several Devices cannot tell when it stopped
+    early or met an unreadable row, because the rows it did not count can be on any of them.
+    """
+    if found.kind is ResolutionKind.UNAVAILABLE:
+        return found if alone else None
+    if not found.complete and not alone:
+        return None
+    excluded = set(query.exclude_pks)
+    matches = tuple(row for row in found.matches if row.device_id == query.device_id and row.pk not in excluded)
+    uncertain = tuple(row for row in found.uncertain if row.device_id == query.device_id and row.pk not in excluded)
+    if not matches and not uncertain:
+        return False
+    return _counted(matches, complete=found.complete, uncertain=uncertain)
 
 
 # The refusal of a DeviceType change; it names no device, because the lookup is unrestricted.

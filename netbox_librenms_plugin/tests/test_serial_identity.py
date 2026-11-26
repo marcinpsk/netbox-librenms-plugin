@@ -913,6 +913,76 @@ class TestWriters:
         assert "import-race-holder" not in result["error"]
 
 
+@pytest.mark.django_db
+class TestHolderOnDevice:
+    """One reader answers whether a Module on a write's target Device holds a serial, for the Modules tab and its writers."""
+
+    @staticmethod
+    def _devices(tag, count=2):
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+        return [make_device_with_module_bays(f"holder-{tag}-{n}", ["Slot 1", "Slot 2"]) for n in range(count)]
+
+    def test_only_a_module_on_the_target_device_holds_the_serial(self):
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only()
+        target, other = self._devices("scope")
+        rules = SerialRules.load()
+        context = rules.for_module_target(target)
+        own = install_module(target, "Slot 1", "HOLDER-CARD", serial="HELD-ON-TARGET")
+        install_module(other, "Slot 1", "HOLDER-CARD", serial="HELD-ELSEWHERE")
+
+        held = held_on_devices(
+            [
+                HolderQuery("HELD-ON-TARGET", target.pk, context),
+                HolderQuery("HELD-ON-TARGET", target.pk, context, (own.pk,)),
+                HolderQuery("HELD-ELSEWHERE", target.pk, context),
+                HolderQuery("NOT-HELD-ANYWHERE", target.pk, context),
+            ],
+            rules=rules,
+        )
+
+        assert [resolution.object if resolution else None for resolution in held] == [own, None, None, None]
+
+    def test_one_read_answers_each_device_of_a_batch(self, django_assert_num_queries):
+        """Rows on two members share one writer context, so one read serves both."""
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only()
+        first, second = self._devices("batch")
+        rules = SerialRules.load()
+        context = rules.for_module_target(first)
+        install_module(second, "Slot 1", "HOLDER-CARD", serial="BATCH-SN1")
+        queries = [HolderQuery("BATCH-SN1", first.pk, context), HolderQuery("BATCH-SN1", second.pk, context)]
+
+        with django_assert_num_queries(1):
+            held = held_on_devices(queries, rules=rules)
+
+        assert [resolution is not None for resolution in held] == [False, True]
+
+    def test_a_legacy_row_on_the_device_holds_the_serial(self):
+        """A row that stores the rule output of the serial can be the same part, so it refuses a write beside it."""
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only((r"^0(.+)$", r"\1", None))
+        (target,) = self._devices("legacy", count=1)
+        legacy = install_module(target, "Slot 1", "HOLDER-CARD")
+        # An earlier release stored the rule output; the rule strips its own output again.
+        Module.objects.filter(pk=legacy.pk).update(serial="0LEGACY123")
+        rules = SerialRules.load()
+
+        (held,) = held_on_devices([HolderQuery("00LEGACY123", target.pk, rules.for_module_target(target))], rules=rules)
+
+        assert held is not None
+        assert [row.pk for row in (*held.matches, *held.uncertain)] == [legacy.pk]
+
+
 @pytest.fixture
 def serial_librenms(settings, monkeypatch):
     """A real loopback LibreNMS under the server key ``default``."""

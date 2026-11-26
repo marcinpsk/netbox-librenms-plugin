@@ -41,6 +41,8 @@ from netbox_librenms_plugin.serial_identity import (
     compare,
     display,
     is_identity,
+    HolderQuery,
+    held_on_devices,
     module_move_serials_admitted,
     plain_context,
     module_subtrees,
@@ -4766,25 +4768,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             rows.append(row)
         return rows
 
-    @staticmethod
-    def _withdraw_held_writes(row, found, resolution) -> bool:
-        """
-        Withdraw the serial writes of *row* that a holder on its target device refuses.
-
-        Returns:
-            bool: Whether the install or the update needs a read scoped to the target device, because this
-            read stopped early.
-
-        """
-        device_id = row.get("selected_device_id")
-        if device_id is None or not (row.get("can_install") or row.get("can_update_serial")):
-            return False
-        # *found* leaves out the row's own module; the update refuses beside another holder on its device, as the install.
-        if any(module.device_id == device_id for module in (*found.matches, *found.uncertain)):
-            _withdraw_serial_writes(row)
-            return False
-        return not resolution.complete or resolution.kind is ResolutionKind.UNAVAILABLE
-
     def _offer_moves(self, move_candidates, serial_rules):
         """Set ``can_move_from`` on each ``(row, holder, bay owner)`` candidate whose Move the Move POST would run."""
         # A Move changes every module of the holder's tree and refuses a bay of that tree; one walk serves all rows.
@@ -4846,11 +4829,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Existence is read unrestricted: a module the operator cannot see still occupies the
         # serial. Which of them may be NAMED is decided separately, below.
         # One spare read: each row leaves out the module in its own bay below.
-        # An install guard reads its target with the row's context as the writer; the same read finds its legacy rows.
-        holder_contexts = {row["serial"]: row["_serial_context"] for row in rows if row.get("_serial_context")}
-        resolutions = resolve_modules(
-            [row["serial"] for row in rows], rules=serial_rules, spare=1, holder_contexts=holder_contexts
-        )
+        resolutions = resolve_modules([row["serial"] for row in rows], rules=serial_rules, spare=1)
         matched_pks = {module.pk for resolution in resolutions.values() for module in resolution.matches}
         # Fail closed when there is no request to scope against: name nothing rather than risk
         # disclosing a module the operator cannot see.
@@ -4861,7 +4840,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             visible_conflict_pks = set(viewable_modules(self).filter(pk__in=matched_pks).values_list("pk", flat=True))
         bay_ids = {row["module_bay_id"] for row in rows if row.get("module_bay_id")}
         bay_owners = dict(ModuleBay.objects.filter(pk__in=bay_ids).values_list("pk", "module_id")) if bay_ids else {}
-        pending_installs = defaultdict(list)
         move_candidates = []
         for row in rows:
             serial = row["serial"]
@@ -4880,23 +4858,25 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     move_candidates.append((row, conflict, bay_owners.get(row.get("module_bay_id"))))
             elif found.kind is ResolutionKind.AMBIGUOUS:
                 row["serial_conflict_ambiguous"] = True
-            if self._withdraw_held_writes(row, found, resolution):
-                pending_installs[row["selected_device_id"]].append((row, own_bay))
 
         if scoped:
             self._offer_moves(move_candidates, serial_rules)
 
-        for device_id, target_rows in pending_installs.items():
-            scoped = resolve_modules(
-                [row["serial"] for row, _ in target_rows],
-                rules=serial_rules,
-                device_ids=[device_id],
-                spare=1,
-                holder_contexts={
-                    row["serial"]: row["_serial_context"] for row, _ in target_rows if row.get("_serial_context")
-                },
+        # The writers read the holder on the target Device with the same reader, under their locks.
+        writes = [
+            row
+            for row in rows
+            if row.get("selected_device_id") is not None and (row.get("can_install") or row.get("can_update_serial"))
+        ]
+        queries = [
+            HolderQuery(
+                row["serial"],
+                row["selected_device_id"],
+                row["_serial_context"],
+                (row["installed_module_id"],) if row.get("installed_module_id") else (),
             )
-            for row, own_bay in target_rows:
-                held = scoped[row["serial"]].excluding(own_bay)
-                if held.matches or held.uncertain:
-                    _withdraw_serial_writes(row)
+            for row in writes
+        ]
+        for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
+            if held is not None:
+                _withdraw_serial_writes(row)

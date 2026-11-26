@@ -4287,8 +4287,14 @@ class TestDetectSerialConflicts:
             self._make_module(f"scope-{tag}", "SCOPE-SN1")
         page = make_device_with_module_bays("serial-conflict-scope-page", ["Slot 1", "Slot 2"])
         install_module(page, "Slot 1", "SERIAL-CONFLICT-scope-page", serial="SCOPE-SN1")
-        row = {"can_install": True, "serial": "SCOPE-SN1", "selected_device_id": page.pk}
-        unassigned = {"can_install": True, "serial": "SCOPE-SN2", "selected_device_id": page.pk}
+        context = view._row_serial_context()
+        row = {"can_install": True, "serial": "SCOPE-SN1", "selected_device_id": page.pk, "_serial_context": context}
+        unassigned = {
+            "can_install": True,
+            "serial": "SCOPE-SN2",
+            "selected_device_id": page.pk,
+            "_serial_context": context,
+        }
 
         # Each row gets its own call: a second open serial would keep the global read going past three holders.
         view._detect_serial_conflicts([row])
@@ -8428,8 +8434,9 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
     }
     assert {row["serial"]: row["serial_conflict_module"] for row in rows if row.get("can_move_from")} == holders
     serial_reads = [query for query in queries if 'BTRIM("dcim_module"."serial"' in query["sql"]]
-    # One read for the conflicts, and one destination check per member that a cross-device Move offer targets.
-    assert len(serial_reads) == 1 + (len(members) - 1 if with_holders else 0)
+    # One read for the conflicts, one for the holders on the members, and one destination check per member that a
+    # cross-device Move offer targets.
+    assert len(serial_reads) == 2 + (len(members) - 1 if with_holders else 0)
 
 
 @pytest.mark.django_db
