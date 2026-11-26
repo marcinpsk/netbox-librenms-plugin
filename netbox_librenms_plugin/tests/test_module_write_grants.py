@@ -1459,6 +1459,37 @@ def test_a_move_form_whose_compared_serial_is_changed_moves_nothing(ui, c8300):
     assert holder.module_bay_id == holder_bay_id
 
 
+def test_an_open_move_form_refuses_when_another_device_installs_its_serial(ui, c8300):
+    """The dialog found the one holder of the serial; a second holder installed later is no policy change."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    serial = _nim(entities)[1]
+    holder = install_module(
+        device, _bay_name(entities, SERVICE_MODULE), entities[SERVICE_MODULE]["entPhysicalModelName"], serial
+    )
+    holder_bay_id = holder.module_bay_id
+    installed = install_module(
+        device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD"
+    )
+    (form,) = _move_forms(_preview_html(ui, device))
+    other = make_device_with_module_bays("move-later-holder", ["Slot 1"])
+    install_in_bay(other, "Slot 1", "MOVE-LATER-HOLDER-CARD", serial=serial)
+
+    response = post(ui, form["action"], form["fields"])
+
+    assert MOVE_STALE in messages_of(response)
+    assert Module.objects.filter(pk=installed.pk).exists()
+    holder.refresh_from_db()
+    assert holder.module_bay_id == holder_bay_id
+
+
 def test_an_open_move_form_refuses_when_a_rule_gives_its_serial_a_second_holder(ui, c8300):
     """The dialog found the one holder of the serial; a rule added later makes a "TAG <serial>" module hold it too."""
     from dcim.models import Module

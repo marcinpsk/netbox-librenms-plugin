@@ -3368,6 +3368,10 @@ class MoveModuleView(
                 ),
             ):
                 raise _ModuleActionRefused(refusal)
+            # The offer named this module as the one holder of the serial; a holder added since withholds it.
+            holder = resolve_module(incoming, rules=serial_rules, exclude_pks=[occupant.pk] if occupant else [])
+            if holder.kind is not ResolutionKind.UNIQUE or holder.object.pk != module.pk:
+                raise _ModuleActionRefused(MOVE_STALE)
             if occupant is not None:
                 occupant_removed_msg = f"Removed {occupant.module_type.model} from {target_bay.name}."
                 occupant.delete()
