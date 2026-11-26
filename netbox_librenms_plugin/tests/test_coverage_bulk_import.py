@@ -1586,11 +1586,11 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
         live_librenms.server.register(f"/api/v0/inventory/{refused}", {"status": "error"}, status=500)
         reason = STACK_DETECTION_FAILED_MESSAGE
     elif case == "existing":
-        make_device("confirm-existing-holder", librenms_cf={"default": refused})
+        seed_mapping(make_device("confirm-existing-holder"), "default", own=refused)
         reason = f"Device {refused} already exists in NetBox"
     elif case == "ambiguous-id":
         for index in range(2):
-            make_device(f"confirm-ambiguous-holder-{index}", librenms_cf={"default": refused})
+            seed_mapping(make_device(f"confirm-ambiguous-holder-{index}"), "default", own=refused)
         reason = "Import blocked: ambiguous LibreNMS ID matches multiple NetBox records."
     elif case == "duplicate-serial":
         for index in range(2):
@@ -1673,7 +1673,7 @@ def test_the_bulk_confirmation_names_a_refused_row_beside_a_row_that_it_cannot_r
     unread, refused = 321, 322
     live_librenms.server.register(f"/api/v0/devices/{unread}", {"status": "error"}, status=404)
     _register_device(live_librenms, _cached_row(refused, "confirm-expiry-refused", "EXPIRY-322", prerequisites))
-    make_device("confirm-expiry-holder", librenms_cf={"default": refused})
+    seed_mapping(make_device("confirm-expiry-holder"), "default", own=refused)
 
     submitted, content = _confirm(client, [unread, refused], "expiry")
 
