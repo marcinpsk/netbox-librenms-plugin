@@ -5143,3 +5143,27 @@ def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, s
     assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (not mapping_added)
     texts = [str(message.message) for message in get_messages(response.wsgi_request)]
     assert (GrantRefusal.POLICY.message in texts) is mapping_added
+
+
+def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():
+    """The helper reads only the serial and the position of a member, so plain values stand in for the devices."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="", vc_position=1), SimpleNamespace(serial="", vc_position=2)]
+    chassis = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalSerialNum": "",
+    }
+
+    rows = stack_inventory([chassis], members)
+
+    positions = {
+        row["entPhysicalIndex"]: row["entPhysicalParentRelPos"]
+        for row in rows
+        if row.get("entPhysicalContainedIn") == STACK_ROOT_INDEX
+    }
+    assert positions == {1: 1, STACK_ROOT_INDEX + 3: 2}
