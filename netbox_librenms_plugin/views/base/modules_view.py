@@ -30,6 +30,7 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED,
     RENDER_ATTRIBUTED,
     RENDER_PINNED,
+    Placement,
     duplicate_inventory_indices,
     module_inventory_snapshot_digest,
     sign_module_grant,
@@ -275,8 +276,9 @@ def _install_refused(row) -> bool:
     """
     Return whether a selected or branch install refuses the row by ``install_refusal``.
 
-    Such an install can create the row's bay with its parent first, and it resolves the type again, so only a
-    resolved type that the user may not use refuses. Before the holders are read, the row reads as not held.
+    Such an install writes the row only where the table placed it: its matched bay, or a bay of the module that
+    it installs for the row's provider. It resolves the type again, so only a resolved type that the user may
+    not use refuses. Before the holders are read, the row reads as not held.
     """
     facts = row.get("_install")
     if facts is None:
@@ -285,7 +287,7 @@ def _install_refused(row) -> bool:
         install_refusal(
             **facts,
             type_usable=row.get("_install_type_usable", True),
-            bay_found=True,
+            bay_found=bool(Placement.of(row)),
             held=row.get("install_held", False),
         )
     )
@@ -1794,7 +1796,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 if row.get("install_withheld"):
                     branch = None
             if branch is not None and row["selectable"]:
-                branch.append([index, row["selected_device_id"]])
+                branch.append([index, row["selected_device_id"], *Placement.of(row).columns])
 
     @staticmethod
     def _mark_verify_rows(table_data):
@@ -1819,7 +1821,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
             if index is not None:
-                rows.setdefault(index, [index, row["selected_device_id"], row["selectable"]])
+                rows.setdefault(
+                    index, [index, row["selected_device_id"], row["selectable"], *Placement.of(row).columns]
+                )
         return sign_module_grant(
             page_device_id=table.device.pk,
             device_id=table.device.pk,

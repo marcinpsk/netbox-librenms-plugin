@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
 
 from django.contrib import messages
@@ -35,6 +36,7 @@ from netbox_librenms_plugin.module_grants import (
     RENDER_PINNED,
     GrantRefusal,
     GrantRefused,
+    Placement,
     installed_module_target,
     read_module_grant,
     sign_module_grant,
@@ -96,6 +98,7 @@ from netbox_librenms_plugin.utils import (
     get_vc_member_positions,
     load_module_type_bay_types,
     is_vc_position,
+    module_bay_fits,
     module_type_bay_type_ids,
     librenms_text,
     netbox_relocates_module_subtree,
@@ -418,16 +421,6 @@ def _module_type_matches(device, item, module) -> bool:
 def _serial_refusal_level(refusal):
     """Return the message level of a module serial refusal: an unchanged serial is a state, not an error."""
     return messages.INFO if refusal == MODULE_SERIAL_UNCHANGED else messages.ERROR
-
-
-def _mapped_bay(name, entity_class, bays_by_name, exact_mappings, regex_mappings, manufacturer_id):
-    """Return the bay of *bays_by_name* that a bay mapping gives the ancestor name *name*, or None."""
-    # The parent walk resolves no module type for the ancestor row, so no bay type constrains the bay.
-    return BaseModuleTableView._lookup_exact_bay_mapping(
-        name, entity_class, bays_by_name, exact_mappings, manufacturer_id, accepted_bay_types=frozenset()
-    ) or BaseModuleTableView._lookup_regex_bay_mapping(
-        name, entity_class, bays_by_name, regex_mappings, manufacturer_id, accepted_bay_types=frozenset()
-    )
 
 
 def _require_posted_module(authorized):
@@ -1361,7 +1354,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 action_target={"parent_index": parent_index},
             )
             # The table signed the branch it rendered; the writer runs exactly that list, in that order.
-            entries = [(granted.row(index), target_id) for index, target_id in grant.rows]
+            entries = [(granted.row(row[0]), row[1]) for row in grant.rows]
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
             return
@@ -1427,11 +1420,13 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         skipped = []
         failed = []
         bound_any = False
+        placements = grant.placements
+        installed_for = {}
 
         try:
             with atomic_with_events():
                 holder_of_by_device = {}
-                for item, target_id in entries:
+                for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True):
                     target_device = targets[target_id]
                     if target_device.pk not in holder_of_by_device:
                         holder_of_by_device[target_device.pk] = _module_holder_map(target_device)
@@ -1443,9 +1438,10 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         item,
                         module_types,
                         write_scope=scope,
+                        placement=placements[index],
+                        installed_for=installed_for,
                         naming_map=granted.index_map,
                         ancestry_map=member_index_maps[target_device.pk],
-                        rendered_rows=frozenset(index for index, _target_id in grant.rows),
                         exact_mappings=policy["exact_mappings"],
                         regex_mappings=policy["regex_mappings"],
                         manufacturer_id=mfr_id,
@@ -1460,6 +1456,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         holder_of=holder_of,
                         user=request.user,
                     )
+                    if result["status"] == "installed":
+                        installed_for[index] = result["module_pk"]
                     should_bind = _should_attempt_bind_for_result(result)
                     _record_install_result(result, installed, skipped, failed)
 
@@ -1537,9 +1535,10 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         module_types,
         *,
         write_scope,
+        placement,
+        installed_for,
         naming_map,
         ancestry_map,
-        rendered_rows,
         module_bays,
         allowed_module_type_ids,
         changeable_components,
@@ -1555,19 +1554,19 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         user=None,
     ):
         """
-        Try to install a single inventory item.
+        Try to install a single inventory item where the table placed it.
 
         Re-fetches module bays each time since parent installs create new ones.
-        Scopes bay lookup to the correct parent module to handle duplicate bay names.
 
         Args:
             device (Device): The NetBox device that receives the module.
             item (dict): The LibreNMS inventory item to install.
             module_types (dict): The available module types indexed for matching.
             write_scope: The complete Device and ModuleType claims of the batch.
+            placement (Placement): The bay or the providing row that the grant signs for the item.
+            installed_for (dict): The pk of each module that this request installed, keyed by its row index.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
-            ancestry_map (dict): The items keyed by index that the parent-module walk may use.
-            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
+            ancestry_map (dict): The items keyed by index that the render attributes to the device.
             module_bays (QuerySet): The module bays available to the caller.
             allowed_module_type_ids (set[int]): The module type IDs available to the caller.
             changeable_components (dict): The component querysets available for adoption.
@@ -1592,8 +1591,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         incoming = item.get("entPhysicalSerialNum")
         name = item.get("entPhysicalName", "") or model_name
 
-        # The shared chokepoint of the branch and selected installs; a NetBox change after the render can give the row
-        # a type or a free bay, so the writer decides again what the table decided.
+        # The shared chokepoint of the branch and selected installs: a type added after the render can resolve, but
+        # the bay is only where the table placed the row.
         never_installable = _never_installable_reason(item) or ""
         unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, locked_type_context(device, rules=serial_rules)))
         matched_type = matched_bay = None
@@ -1613,17 +1612,18 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
                 exact_mappings, regex_mappings = load_bay_mappings()
 
-            matched_bay = InstallBranchView._resolve_bay_for_item(
+            matched_bay = InstallBranchView._placed_bay(
                 device,
                 item,
+                placement,
                 bays,
-                exact_mappings,
-                regex_mappings,
-                manufacturer_id,
-                norm_rules_bay,
+                installed_for=installed_for,
                 naming_map=naming_map,
                 ancestry_map=ancestry_map,
-                rendered_rows=rendered_rows,
+                exact_mappings=exact_mappings,
+                regex_mappings=regex_mappings,
+                manufacturer_id=manufacturer_id,
+                norm_rules_bay=norm_rules_bay,
                 holder_of=holder_of,
                 accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
             )
@@ -1710,52 +1710,54 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         }
 
     @staticmethod
-    def _resolve_bay_for_item(
+    def _placed_bay(
         device,
         item,
+        placement,
         bays,
+        *,
+        installed_for,
+        naming_map,
+        ancestry_map,
         exact_mappings,
         regex_mappings,
         manufacturer_id,
         norm_rules_bay,
-        *,
-        naming_map,
-        ancestry_map,
-        rendered_rows,
-        holder_of=None,
-        accepted_bay_types=frozenset(),
+        holder_of,
+        accepted_bay_types,
     ):
         """
-        Return the module bay to install *item* into, or None when nothing matches.
+        Return the bay where the table placed *item*, or None when the write has no such bay.
 
-        An installed parent module narrows the candidate names so duplicate bay names resolve to
-        the right module. It must not shrink the search to nothing: the parent only resolves once
-        it is installed, so an item whose NetBox bay sits outside that module (a device-level bay)
-        installed on a first pass and then skipped as "no matching bay" on the next, which is what
-        a second branch install, or installing the rows one at a time first, produces.
-
-        The fallback widens to the device-level bays and to the resolved parent's own subtree.
-        A bay owned by a module OUTSIDE that subtree is never offered: it may be unambiguous, but
-        unambiguous is not the same as correctly owned, so installing into it is a wrong-bay write.
+        A matched bay counts while it still fits the module type. A row whose bay comes with the module of an
+        ancestor row goes only into a bay of the module that this request installed for the nearest such
+        ancestor, up to the providing row: the bays of that module first, then the bays below it.
 
         Args:
             device (Device): The device being installed onto.
             item (dict): The LibreNMS inventory item to place.
-            bays: The device's module bays, with ``installed_module`` selected.
+            placement (Placement): The bay or the providing row that the grant signs for the item.
+            bays: The device's module bays that the user may use, with ``installed_module`` selected.
+            installed_for (dict): The pk of each module that this request installed, keyed by its row index.
+            naming_map (dict): The rendered inventory items keyed by index, for the bay names.
+            ancestry_map (dict): The items keyed by index that the render attributes to the device.
             exact_mappings (list): The exact module bay mappings.
             regex_mappings (list): The regular expression module bay mappings.
             manufacturer_id (int | None): The device manufacturer ID.
             norm_rules_bay (dict | None): The module bay normalization rules.
-            naming_map (dict): The rendered inventory items keyed by index, for the bay names.
-            ancestry_map (dict): The items keyed by index that the parent-module walk may use.
-            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
-            holder_of (dict | None): Preloaded module ancestry for a bulk install.
+            holder_of (dict | None): The module ancestry of the device, updated as modules are installed.
             accepted_bay_types (frozenset): The module bay types the module type fits.
 
         Returns:
             ModuleBay | None: The bay to install into.
 
         """
+        if placement.bay_id:
+            bay = next((bay for bay in bays if bay.pk == placement.bay_id), None)
+            return bay if bay is not None and module_bay_fits(bay, accepted_bay_types) else None
+        module_id = InstallBranchView._provided_module(item, placement.provider_index, naming_map, installed_for)
+        if module_id is None:
+            return None
 
         def match_against(candidate_bays):
             return BaseModuleTableView._match_bay_for_item(
@@ -1766,66 +1768,46 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 regex_mappings=regex_mappings,
                 manufacturer_id=manufacturer_id,
                 norm_rules_bay=norm_rules_bay,
-                foreign_indices=foreign_indices,
+                foreign_indices=naming_map.keys() - ancestry_map.keys(),
                 accepted_bay_types=accepted_bay_types,
             )
 
-        foreign_indices = naming_map.keys() - ancestry_map.keys()
-
-        # The bay names come from the whole render, as in the table; the module walk stops at a member boundary.
-        parent_module_id, waiting = InstallBranchView._find_parent_module_id(
-            item, ancestry_map, bays, exact_mappings, regex_mappings, manufacturer_id, rendered_rows=rendered_rows
+        return match_against({bay.name: bay for bay in bays if bay.module_id == module_id}) or match_against(
+            InstallBranchView._subtree_bays(device, bays, module_id, holder_of=holder_of)
         )
-        if waiting:
-            # The item's bay comes with the module of an ancestor row that is not installed, so no bay fits it yet.
-            return None
-        matched = match_against(InstallBranchView._candidate_bays_for_item(bays, parent_module_id))
-        if not matched and parent_module_id:
-            matched = match_against(
-                InstallBranchView._fallback_bays_for_resolved_parent(
-                    device, bays, parent_module_id, holder_of=holder_of
-                )
-            )
-        return matched
 
     @staticmethod
-    def _fallback_bays_for_resolved_parent(device, bays, parent_module_id, *, holder_of=None):
+    def _provided_module(item, provider_index, index_map, installed_for):
         """
-        Return the bays a row may fall back to once its resolved parent narrowed the search away.
+        Return the module that this request installed for the nearest ancestor row of *item*, up to its provider.
 
-        Two different questions decide membership, and _bay_is_owned_within_subtree and
-        _bay_holds_resolved_parent name them: where a NEW module may go, and whether this row IS
-        the module already there. They feed ONE candidate set on purpose. _match_bay_for_item resolves a
-        candidate name through exact mappings, then regex, then direct names, then position, each
-        as a pass over the whole set, and the positional pass rejects a position held by two bays.
-        Answering the two questions as separate searches would put every method of one ahead of
-        every method of the other, and would let a positional tie that this set rejects resolve
-        inside the smaller one. So they are merged here and searched together.
+        Returns None for a row without a provider, and when no ancestor up to the provider got a module.
+        """
+        if not provider_index:
+            return None
+        current, seen = item, set()
+        while (parent := _coerce_positive_int(current.get("entPhysicalContainedIn"))) and parent not in seen:
+            if parent in installed_for:
+                return installed_for[parent]
+            if parent == provider_index or parent not in index_map:
+                return None
+            seen.add(parent)
+            current = index_map[parent]
+        return None
 
-        The resolved parent bounds the result. Three kinds of bay qualify, and nothing else.
+    @staticmethod
+    def _subtree_bays(device, bays, module_id, *, holder_of=None):
+        """
+        Return the bays that *module_id* or a module below it owns, keyed by a name that one of them alone carries.
 
-        Bays outside every module, for the row whose NetBox bay is device-level.
-
-        Bays owned by the parent or by a module below it. LibreNMS can omit an intermediate
-        module, so a row can trace to an ancestor while its bay belongs to a descendant: a Nokia
-        connector reports as ``2/x1/1/c2`` under the XIOM when the MDA is missing, and its bay
-        ``1/c2`` belongs to that MDA. See _nest_synthetic_transceivers.
-
-        The bay the parent itself occupies, which is owned by the parent's own holder and so sits
-        outside the subtree. The row can BE that module, because LibreNMS reports a container and
-        the module inside it as two rows. The resulting "bay already occupied" carries the module
-        pk, and that is the only way a SKIPPED row reaches _should_attempt_bind_for_result and
-        binds its LibreNMS port to an interface. An installed row carries its own module pk.
-
-        A bay owned by a module outside the subtree, a sibling above all, stays out.
-
-        A device-level bay wins a name collision, and a name owned by two modules in the subtree
-        is dropped rather than guessed. Both match _candidate_bays_for_item.
+        LibreNMS can omit an intermediate module, so a row can trace to an ancestor while its bay belongs to a
+        descendant: a Nokia connector reports as ``2/x1/1/c2`` under the XIOM when the MDA is missing, and its
+        bay ``1/c2`` belongs to that MDA. A name that two of these bays carry is dropped rather than guessed.
 
         Args:
             device (Device): The device being installed onto, used to read the module ancestry.
             bays: The candidate module bays, with ``installed_module`` selected.
-            parent_module_id (int): The installed parent module the narrowed pass used.
+            module_id (int): The module whose subtree gives the bays.
             holder_of (dict | None): Preloaded ancestry, updated as modules are installed.
 
         Returns:
@@ -1837,51 +1819,24 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         # descendant bay they can. Only the candidates below stay restricted.
         if holder_of is None:
             holder_of = _module_holder_map(device)
-
-        fallback = {bay.name: bay for bay in bays if not bay.module_id}
         scoped: dict = {}
         for bay in bays:
-            if bay.name in fallback:
-                continue
-            if InstallBranchView._bay_holds_resolved_parent(
-                bay, parent_module_id
-            ) or InstallBranchView._bay_is_owned_within_subtree(bay, parent_module_id, holder_of):
+            if InstallBranchView._bay_is_owned_within_subtree(bay, module_id, holder_of):
                 scoped.setdefault(bay.name, []).append(bay)
-
-        for name, candidates in scoped.items():
-            if len(candidates) == 1:
-                fallback[name] = candidates[0]
-            else:
-                logger.info(
-                    "Bulk install: dropping ambiguous bay name %r — %d modules under the resolved "
-                    "parent define it; the row skips as 'no matching bay' instead of installing "
-                    "into an arbitrary one.",
-                    name,
-                    len(candidates),
-                )
-        return fallback
+        return {name: candidates[0] for name, candidates in scoped.items() if len(candidates) == 1}
 
     @staticmethod
     def _bay_is_owned_within_subtree(bay, parent_module_id, holder_of):
         """
-        Report whether *bay* belongs to the resolved parent or to a module below it.
-
-        This is the INSTALL question: may a new module go here. Ownership is strict, because a
-        bay owned by a module outside the subtree, a sibling above all, is not this row's to
-        take. It may be unambiguous, but unambiguous is not the same as correctly owned.
-
-        The subtree reaches all the way down, not one level. LibreNMS can omit an intermediate
-        module, so a row traces to an ancestor while its bay belongs to a descendant. A Nokia
-        connector reports as ``2/x1/1/c2`` and nests under the XIOM when the MDA is missing, and
-        the bay ``1/c2`` belongs to that MDA. See _nest_synthetic_transceivers.
+        Report whether *bay* belongs to the module *parent_module_id* or to a module below it.
 
         Args:
             bay (ModuleBay): The bay to judge.
-            parent_module_id (int): The installed parent module the narrowed pass used.
+            parent_module_id (int): The module whose subtree is searched.
             holder_of (dict): Module pk -> pk of the module whose bay holds it, device-wide.
 
         Returns:
-            bool: True when the bay sits in the parent's subtree.
+            bool: True when the bay sits in the module's subtree.
 
         """
         module_id = bay.module_id
@@ -1893,182 +1848,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             module_id = holder_of.get(module_id)
         return False
 
-    @staticmethod
-    def _bay_holds_resolved_parent(bay, parent_module_id):
-        """
-        Report whether *bay* is the one the resolved parent already occupies.
 
-        This is the IDENTITY question, and it is a different one: not where a new module goes,
-        but whether this row IS the module that is already there. LibreNMS reports a container
-        and the module inside it as two rows, so a row can resolve its own module as its parent.
-        Matching this bay makes _install_single report "bay already occupied" carrying the module
-        pk, which is the only way a SKIPPED row reaches _should_attempt_bind_for_result and binds
-        its LibreNMS port to an interface. An installed row carries its own module pk instead.
+class _SelectedRow(NamedTuple):
+    """One row of a selected install: its index, inventory item, target device, authorization and placement."""
 
-        The bay belongs to the parent's own holder, so the subtree test cannot reach it, and it
-        can be nested: a converter inside a line card occupies a module-scoped bay.
-
-        Args:
-            bay (ModuleBay): The bay to judge.
-            parent_module_id (int): The installed parent module the narrowed pass used.
-
-        Returns:
-            bool: True when the parent module is installed in this bay.
-
-        """
-        installed = getattr(bay, "installed_module", None)
-        return installed is not None and installed.pk == parent_module_id
-
-    @staticmethod
-    def _find_parent_module_id(
-        item, index_map, device_bays, exact_mappings, regex_mappings, manufacturer_id, *, rendered_rows
-    ):
-        """
-        Find the NetBox module ID for the installed parent of this inventory item.
-
-        Walks up the LibreNMS hierarchy to the first ancestor whose name, directly or through a
-        bay mapping, names an occupied module bay on the device. Mappings resolve through the
-        same lookups as the bay matcher. An ancestor in *rendered_rows* on the way that names an
-        empty bay is a module that is not installed yet, so the item's bay can only come with it.
-        An ancestor that the table shows as no row, such as a holder, can name the item's own bay.
-
-        Args:
-            item (dict): The inventory item.
-            index_map (dict): The inventory items keyed by index.
-            device_bays: The device's module bays, with ``installed_module`` selected.
-            exact_mappings (list): The exact ModuleBayMapping entries.
-            regex_mappings (list): The regex ModuleBayMapping entries.
-            manufacturer_id (int | None): The device manufacturer ID.
-            rendered_rows (frozenset): The indices of the rows that the table rendered for the write.
-
-        Returns:
-            tuple: ``(installed parent module ID or None, whether an ancestor row below it names an empty bay)``.
-
-        """
-        bays_by_name = InstallBranchView._parent_bays_by_name(device_bays)
-        empty_by_name = {bay.name: bay for bay in device_bays if not getattr(bay, "installed_module", None)}
-        waiting = False
-        current = item
-        visited = set()
-        while True:
-            parent_idx = current.get("entPhysicalContainedIn", 0)
-            if not parent_idx or parent_idx not in index_map or parent_idx in visited:
-                return None, waiting
-            visited.add(parent_idx)
-            parent = index_map[parent_idx]
-            parent_class = _normalize_librenms_text(parent.get("entPhysicalClass"))
-            names = [
-                name
-                for name in (
-                    _normalize_librenms_text(parent.get("entPhysicalName")),
-                    _normalize_librenms_text(parent.get("entPhysicalDescr")),
-                )
-                if name
-            ]
-            for bay in device_bays:
-                if bay.name in names and getattr(bay, "installed_module", None):
-                    return bay.installed_module.pk, waiting
-
-            for name in names:
-                if bay := _mapped_bay(
-                    name, parent_class, bays_by_name, exact_mappings, regex_mappings, manufacturer_id
-                ):
-                    return bay.installed_module.pk, waiting
-            waiting = waiting or (
-                parent_idx in rendered_rows
-                and any(
-                    name in empty_by_name
-                    or _mapped_bay(name, parent_class, empty_by_name, exact_mappings, regex_mappings, manufacturer_id)
-                    for name in names
-                )
-            )
-            current = parent
-
-    @staticmethod
-    def _parent_bays_by_name(device_bays):
-        """
-        Return the occupied bays a mapping can resolve to, keyed by a name exactly one occupied bay carries.
-
-        The lookups skip a name that is absent, so a mapping to an empty bay gives way to the next mapping.
-
-        Args:
-            device_bays: The device's module bays, with ``installed_module`` selected.
-
-        Returns:
-            dict: The occupied bays keyed by name.
-
-        """
-        occupied: dict = {}
-        for bay in device_bays:
-            if getattr(bay, "installed_module", None):
-                occupied.setdefault(bay.name, []).append(bay)
-        return {name: bays[0] for name, bays in occupied.items() if len(bays) == 1}
-
-    @staticmethod
-    def _candidate_bays_for_item(bays, parent_module_id):
-        """
-        Return the name→bay dict to match an inventory item against.
-
-        When the item traces to an installed parent module, scope to that module's
-        child bays (so duplicate bay names resolve to the right parent). Otherwise
-        match against the SAME combined set the table uses (``all_bays``): device-level
-        bays plus every module-scoped bay, device bays winning on a name collision.
-        That combined fallback is essential for items whose matched bay is
-        module-scoped but whose hierarchy does not resolve a parent module — the common
-        case being a synthetic transceiver rendered as a top-level row whose
-        ``Transceiver N/M`` bay lives under an installed line card (those bays are
-        module-scoped, never top-level). Without it, bulk install skips such a row as
-        "no matching bay" even though the table matched it and a single install (which
-        trusts the table's bay) succeeds.
-
-        This is the WRITE path (bulk install), so a bay name that appears under more
-        than one installed module — and isn't overridden by a device-level bay — is
-        dropped rather than resolved by lowest module PK: installing into an
-        arbitrarily-picked sibling module's same-named bay would be a wrong-bay write.
-        The row then skips as "no matching bay", exactly as it did when the fallback
-        only considered device-level bays.
-
-        Args:
-            bays: The candidate module bays for the device.
-            parent_module_id: The installed parent module id, or falsy to use the
-                combined device + module-scoped set.
-
-        Returns:
-            dict: A ``name -> bay`` mapping to match the inventory item against.
-
-        """
-        if parent_module_id:
-            return {bay.name: bay for bay in bays if bay.module_id == parent_module_id}
-
-        device_bays = {bay.name: bay for bay in bays if not bay.module_id}
-        module_scoped_bays: dict = {}
-        for bay in bays:
-            if bay.module_id:
-                module_scoped_bays.setdefault(bay.module_id, {})[bay.name] = bay
-        all_bays = BaseModuleTableView._compute_all_bays(device_bays, module_scoped_bays)
-
-        # Names defined by two or more DIFFERENT modules are ambiguous install targets.
-        seen_module: dict = {}
-        ambiguous: set = set()
-        for mid, named in module_scoped_bays.items():
-            for bay_name in named:
-                if bay_name in seen_module and seen_module[bay_name] != mid:
-                    ambiguous.add(bay_name)
-                seen_module[bay_name] = mid
-        # A device-level bay with the same name isn't ambiguous — device bays win the
-        # merge in _compute_all_bays, matching the pre-fallback behaviour.
-        ambiguous -= set(device_bays)
-        if ambiguous:
-            logger.info(
-                "Bulk install: dropping ambiguous module-scoped bay name(s) %s — defined by "
-                "multiple installed modules and the item's hierarchy resolves no parent module; "
-                "matching rows will skip as 'no matching bay' instead of installing into an "
-                "arbitrary module's bay.",
-                sorted(ambiguous),
-            )
-            for bay_name in ambiguous:
-                all_bays.pop(bay_name, None)
-        return all_bays
+    index: int
+    item: dict
+    target: object
+    pinned: bool
+    placement: Placement
 
 
 class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
@@ -2137,34 +1925,38 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 granted.grant.require(device_id=page_device.pk)
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[target.pk for _item, target, _pinned in plan]),
-                    incoming=[item.get("entPhysicalSerialNum") for item, _target, _pinned in plan],
+                    observe_module_write(device_ids=[row.target.pk for row in plan]),
+                    incoming=[row.item.get("entPhysicalSerialNum") for row in plan],
                     rules=granted.policy.serial_identity_rules,
                 )
-                plan = [(item, scope.devices[target.pk], pinned) for item, target, pinned in plan]
                 scope = scope.lock_module_types(
                     matched.pk
-                    for item, target, _pinned in plan
-                    if (matched := _resolve_install_module_type(target, item, module_types, allowed_module_type_ids))
+                    for row in plan
+                    if (
+                        matched := _resolve_install_module_type(
+                            scope.devices[row.target.pk], row.item, module_types, allowed_module_type_ids
+                        )
+                    )
                     is not None
                 )
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
                 )
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
-                scope.require_devices([target.pk for _item, target, _pinned in plan])
-                plan = [(item, scope.devices[target.pk], pinned) for item, target, pinned in plan]
-                # A row walks its parent modules in the render that authorized it: the manifest or a pinned override.
+                scope.require_devices([row.target.pk for row in plan])
+                # A row's bay names come from the render that authorized it: the manifest or a pinned override.
                 manifest_maps = InstallBranchView._ancestry_maps(
-                    granted, {target.pk for _item, target, pinned in plan if not pinned}
+                    granted, {row.target.pk for row in plan if not row.pinned}
                 )
                 pinned_maps = {
                     target_id: InstallBranchView._attributed_rows(
                         granted, granted.policy.member(target_id), [], {target_id}
                     )[target_id]
-                    for target_id in {target.pk for _item, target, pinned in plan if pinned}
+                    for target_id in {row.target.pk for row in plan if row.pinned}
                 }
-                for item, target_device, pinned in plan:
+                installed_for = {}
+                for row in plan:
+                    item, target_device = row.item, scope.devices[row.target.pk]
                     mfr_id = target_device.device_type.manufacturer_id
                     if target_device.pk not in holder_of_by_device:
                         holder_of_by_device[target_device.pk] = _module_holder_map(target_device)
@@ -2176,10 +1968,10 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         item,
                         module_types,
                         write_scope=scope,
+                        placement=row.placement,
+                        installed_for=installed_for,
                         naming_map=granted.index_map,
-                        ancestry_map=(pinned_maps if pinned else manifest_maps)[target_device.pk],
-                        # The manifest names every row that the table rendered.
-                        rendered_rows=frozenset(index for index, _target_id, _selectable in granted.grant.rows),
+                        ancestry_map=(pinned_maps if row.pinned else manifest_maps)[target_device.pk],
                         exact_mappings=exact_mappings,
                         regex_mappings=regex_mappings,
                         manufacturer_id=mfr_id,
@@ -2194,6 +1986,8 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         holder_of=holder_of,
                         user=request.user,
                     )
+                    if result["status"] == "installed":
+                        installed_for[row.index] = result["module_pk"]
                     should_bind = _should_attempt_bind_for_result(result)
                     _record_install_result(result, installed, skipped, failed)
 
@@ -2228,16 +2022,18 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
     def _granted_selection(self, request, granted, selected_list, page_device, server_key):
         """
-        Return ``[(row, target device, pinned)]`` for the selected indices, or refuse the whole request.
+        Return a ``_SelectedRow`` for each selected index, or refuse the whole request.
 
         A posted override, which a verify request signed for the row and its target, authorizes the
         row on any target, the manifest target too: the row then shows the verified render. Without an
         override, the row installs only onto the target the manifest signed and offered for it.
-        ``pinned`` is True when the override, not the manifest, authorized the row.
+        ``pinned`` is True when the override, not the manifest, authorized the row, and the placement
+        comes from the grant that authorized it.
         """
         from dcim.models import Device
 
-        manifest = {index: (target_id, selectable) for index, target_id, selectable in granted.grant.rows}
+        manifest = {row[0]: (row[1], row[2]) for row in granted.grant.rows}
+        placements = granted.grant.placements
         plan, refused = [], []
         for index in selected_list:
             entry = manifest.get(index)
@@ -2248,6 +2044,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 continue
             override_token = request.POST.get(f"selection_grant_{index}")
             pinned = bool(override_token) or not (target_id == entry[0] and entry[1])
+            placement = placements[index]
             if pinned:
                 try:
                     override = read_module_grant(
@@ -2263,13 +2060,14 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 except GrantRefused:
                     refused.append(index)
                     continue
-            plan.append((index, target_id, pinned))
+                placement = Placement.from_target(override.action_target)
+            plan.append((index, target_id, pinned, placement))
         # A parent install creates the bays of its children, so a row runs after every selected ancestor.
         plan.sort(key=lambda entry: _inventory_depth(granted.index_map, entry[0]))
         if refused:
             names = [str(granted.index_map.get(index, {}).get("entPhysicalName") or index) for index in refused]
             raise _ModuleActionRefused(SELECTED_ROWS_REFUSED_MESSAGE.format(rows=", ".join(names)))
-        target_ids = {target_id for _index, target_id, _pinned in plan}
+        target_ids = {target_id for _index, target_id, _pinned, _placement in plan}
         targets = {
             device.pk: device
             for device in self.restricted_queryset(Device)
@@ -2278,7 +2076,10 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         }
         if len(targets) != len(target_ids):
             raise GrantRefused(GrantRefusal.DESTINATION)
-        return [(granted.row(index), targets[target_id], pinned) for index, target_id, pinned in plan]
+        return [
+            _SelectedRow(index, granted.row(index), targets[target_id], pinned, placement)
+            for index, target_id, pinned, placement in plan
+        ]
 
 
 class UpdateModuleSerialView(

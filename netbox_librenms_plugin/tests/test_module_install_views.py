@@ -75,7 +75,7 @@ def _with_installable_child(rows, parent_index, tag):
 
 def _branch_names(rows_by_index, parent_index):
     """Return the names of the rows that the branch list of top-level row *parent_index* holds."""
-    return {rows_by_index[index]["name"] for index, _target in rows_by_index[parent_index]["branch_rows"]}
+    return {rows_by_index[index]["name"] for index, *_columns in rows_by_index[parent_index]["branch_rows"]}
 
 
 def _post_branch(device, rows, parent_index, librenms_id, live_librenms):
@@ -342,7 +342,8 @@ class TestInstallBranchView:
         optic_names = {row["entPhysicalName"] for row in rows if row["entPhysicalContainedIn"] in cage_indexes}
         assert (len(cage_names), len(optic_names)) == (54, 31)
         assert not cage_names & optic_names
-        device = make_device("branch-nxos-line-card")
+        # The card's bay places the card, and the optics' bays come with the card.
+        device = make_device_with_module_bays("branch-nxos-line-card", [line_card["entPhysicalName"]])
         seed_mapping(device, "default", own=recording["device_id"])
         seed_inventory(InstallBranchView(), device, rows, librenms_id=recording["device_id"])
 
@@ -353,7 +354,7 @@ class TestInstallBranchView:
     def test_the_branch_holds_no_placeholder_model_the_table_hides(self, live_librenms):
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
-        device = make_device("branch-placeholder-models")
+        device = make_device_with_module_bays("branch-placeholder-models", ["Card"])
         seed_mapping(device, "default", own=70)
         rows = [
             _item(10, "BRANCH-PLACEHOLDER-CARD", "Card"),
@@ -838,14 +839,16 @@ class TestInventoryIgnoreRulesDuringCollection:
         )
 
     @staticmethod
-    def _rows(rows, tag):
+    def _rows(rows, tag, bays):
+        """Render *rows* for a device with the module bays *bays*; a branch holds only rows that the table places."""
         from netbox_librenms_plugin.tests.test_modules_view import _make_view, _run_build_context_real
 
-        return {row["ent_physical_index"]: row for row in _run_build_context_real(_make_view(), rows, make_device(tag))}
+        device = make_device_with_module_bays(tag, bays)
+        return {row["ent_physical_index"]: row for row in _run_build_context_real(_make_view(), rows, device)}
 
     @staticmethod
     def _branch(rows, index):
-        return [entry_index for entry_index, _target in rows[index]["branch_rows"]]
+        return [entry_index for entry_index, *_columns in rows[index]["branch_rows"]]
 
     def test_a_skip_rule_drops_the_item_and_its_subtree(self):
         rows = [
@@ -856,7 +859,7 @@ class TestInventoryIgnoreRulesDuringCollection:
         ]
         self._rule("idprom-skip", "IDPROM", "skip")
 
-        assert self._branch(self._rows(rows, "branch-skip"), 1) == [1, 4]
+        assert self._branch(self._rows(rows, "branch-skip", ["Slot 1"]), 1) == [1, 4]
 
     def test_a_transparent_rule_promotes_the_children(self):
         rows = [
@@ -866,7 +869,7 @@ class TestInventoryIgnoreRulesDuringCollection:
         ]
         self._rule("idprom-transparent", "IDPROM", "transparent")
 
-        assert self._branch(self._rows(rows, "branch-transparent"), 1) == [1, 3]
+        assert self._branch(self._rows(rows, "branch-transparent", ["Slot 1"]), 1) == [1, 3]
 
     def test_a_transparent_root_is_replaced_by_its_children(self):
         rows = [
@@ -875,7 +878,7 @@ class TestInventoryIgnoreRulesDuringCollection:
         ]
         self._rule("root-transparent", "IDPROM", "transparent")
 
-        rendered = self._rows(rows, "branch-transparent-root")
+        rendered = self._rows(rows, "branch-transparent-root", ["Optic 1"])
 
         assert set(rendered) == {2}
         assert self._branch(rendered, 2) == [2]
@@ -887,7 +890,7 @@ class TestInventoryIgnoreRulesDuringCollection:
         ]
         self._rule("root-skip", "IDPROM", "skip")
 
-        assert self._rows(rows, "branch-skip-root") == {}
+        assert self._rows(rows, "branch-skip-root", []) == {}
 
 
 @pytest.mark.parametrize(("held", "offered"), [("S/N ABC123", False), ("OTHER123", True)])

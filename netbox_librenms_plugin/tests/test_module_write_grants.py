@@ -2476,7 +2476,8 @@ def test_a_stack_row_that_no_member_reported_offers_no_module_type_fix(ui, vc_gr
     (child_row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 1}".*?</tr>', content, flags=re.S)
     (child_checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{CARD + 1}"[^>]*>', child_row)
     assert ("data-member-unattributed" in child_row) is withheld
-    assert (" disabled" in child_checkbox) is withheld
+    # The card's type has no bay for the daughter, so no install places it on either member.
+    assert " disabled" in child_checkbox
     assert (f'<option value="{page.pk}" selected>' in child_row) is (not withheld)
 
 
@@ -2876,7 +2877,7 @@ def _flag_guard_records():
             "module_type_id": 10,
             "has_installable_children": True,
             "ent_physical_index": 42,
-            "branch_rows": [[42, 1]],
+            "branch_rows": [[42, 1, 7, None]],
         },
         {
             "status": "Installed",

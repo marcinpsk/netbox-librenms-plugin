@@ -54,14 +54,11 @@ class TestInstallSerialRulePreloading:
     """The install loop must not re-read the serial NormalizationRule rows per item."""
 
     def _install_two_items(self, device, bays, module_type, **kwargs):
-        # Calls the installer directly: the shared _run_install_single helper is rewritten
-        # further up the stack and its signature is not stable across branches.
-        from unittest.mock import patch
-
+        # Each row carries the bay that the table placed it in, so no bay matcher runs.
         from dcim.models import Interface, ModuleBay
 
+        from netbox_librenms_plugin.module_grants import Placement
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
-        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
 
         items = [
@@ -75,38 +72,34 @@ class TestInstallSerialRulePreloading:
             for index in (10, 11)
         ]
         index_map = {item["entPhysicalIndex"]: item for item in items}
-        remaining = list(bays)
         scope = lock_module_write(
             observe_module_write(device_ids=[device.pk]),
             incoming=[item["entPhysicalSerialNum"] for item in items],
             rules=kwargs.get("serial_rules"),
         ).lock_module_types([module_type.pk])
         results = []
-        with (
-            patch.object(InstallBranchView, "_find_parent_module_id", return_value=(None, False)),
-            patch.object(BaseModuleTableView, "_match_bay_for_item", side_effect=lambda *a, **kw: remaining.pop(0)),
-        ):
-            for item in items:
-                result = InstallBranchView._install_single(
-                    device,
-                    item,
-                    {module_type.model: module_type},
-                    write_scope=scope,
-                    naming_map=index_map,
-                    ancestry_map=index_map,
-                    rendered_rows=frozenset(index_map),
-                    module_bays=ModuleBay.objects.all(),
-                    allowed_module_type_ids={module_type.pk},
-                    changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-                    changeable_interfaces=Interface.objects.all(),
-                    deletable_interfaces=Interface.objects.all(),
-                    exact_mappings=[],
-                    regex_mappings=[],
-                    manufacturer_id=device.device_type.manufacturer_id,
-                    norm_rules_bay={},
-                    **kwargs,
-                )
-                results.append(result["status"])
+        for item, bay in zip(items, bays, strict=True):
+            result = InstallBranchView._install_single(
+                device,
+                item,
+                {module_type.model: module_type},
+                write_scope=scope,
+                placement=Placement(bay.pk),
+                installed_for={},
+                naming_map=index_map,
+                ancestry_map=index_map,
+                module_bays=ModuleBay.objects.all(),
+                allowed_module_type_ids={module_type.pk},
+                changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+                changeable_interfaces=Interface.objects.all(),
+                deletable_interfaces=Interface.objects.all(),
+                exact_mappings=[],
+                regex_mappings=[],
+                manufacturer_id=device.device_type.manufacturer_id,
+                norm_rules_bay={},
+                **kwargs,
+            )
+            results.append(result["status"])
         return results
 
     @staticmethod
@@ -255,23 +248,26 @@ def _inventory_item(index, model, name, *, parent=0, serial="", phys_class="modu
 
 
 def _run_install_single(device, item, index_map, module_types):
-    """Run the shared installer against unrestricted real model querysets."""
+    """Run the shared installer against unrestricted real model querysets, placed in the bay named like the item."""
     from dcim.models import Interface, ModuleBay
 
+    from netbox_librenms_plugin.module_grants import Placement
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
     from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
 
     scope = lock_module_write(
         observe_module_write(device_ids=[device.pk]), incoming=[item.get("entPhysicalSerialNum")]
     ).lock_module_types(module_type.pk for module_type in module_types.values())
+    bay = ModuleBay.objects.filter(device=device, name=item["entPhysicalName"]).first()
     return InstallBranchView._install_single(
         device,
         item,
         module_types,
         write_scope=scope,
+        placement=Placement(bay.pk if bay else None),
+        installed_for={},
         naming_map=index_map,
         ancestry_map=index_map,
-        rendered_rows=frozenset(index_map),
         module_bays=ModuleBay.objects.all(),
         allowed_module_type_ids={module_type.pk for module_type in module_types.values()},
         changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
@@ -765,17 +761,19 @@ class TestBranchCollection:
     """The table builds each branch list from its own rows, parent first, in the order it renders them."""
 
     @staticmethod
-    def _rows(rows, tag):
+    def _rows(rows, tag, *, bays=()):
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
         from netbox_librenms_plugin.tests.test_modules_view import _make_view, _run_build_context_real
 
-        return _run_build_context_real(_make_view(), rows, make_device(tag))
+        return _run_build_context_real(_make_view(), rows, make_device_with_module_bays(tag, list(bays)))
 
     @staticmethod
     def _branch(rendered, index):
         (row,) = [row for row in rendered if row["ent_physical_index"] == index]
-        return [entry for entry, _target in row["branch_rows"]]
+        return [entry for entry, *_columns in row["branch_rows"]]
 
     def test_parent_and_nested_children_are_collected_depth_first(self):
+        """The children's bays come with the parent's module, so the parent's empty bay places all of them."""
         rows = [
             _inventory_item(1, "PARENT", "Slot 1"),
             _inventory_item(2, "CHILD", "Daughter 1", parent=1),
@@ -783,7 +781,7 @@ class TestBranchCollection:
             _inventory_item(4, "SIBLING", "Daughter 2", parent=1),
         ]
 
-        assert self._branch(self._rows(rows, "branch-depth-first"), 1) == [1, 2, 3, 4]
+        assert self._branch(self._rows(rows, "branch-depth-first", bays=["Slot 1"]), 1) == [1, 2, 3, 4]
 
     def test_a_cycle_renders_no_row_and_so_no_branch(self):
         rows = [
@@ -799,7 +797,7 @@ class TestBranchCollection:
             _inventory_item(2, "CHILD", "Child", parent=1),
         ]
 
-        rendered = self._rows(rows, "branch-holder")
+        rendered = self._rows(rows, "branch-holder", bays=["Container"])
 
         assert [row["ent_physical_index"] for row in rendered] == [2]
         assert self._branch(rendered, 2) == [2]
@@ -5167,3 +5165,154 @@ def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member
         if row.get("entPhysicalContainedIn") == STACK_ROOT_INDEX
     }
     assert positions == {1: 1, STACK_ROOT_INDEX + 3: 2}
+
+
+def _placement_row(index, parent, name, model, serial, phys_class="module"):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": phys_class,
+        "entPhysicalName": name,
+        "entPhysicalModelName": model,
+        "entPhysicalSerialNum": serial,
+    }
+
+
+def _post_selected(client, device, rows, user, selected, *, extra=None):
+    """Render the cached Modules tab of *device*, check that it offers *selected*, and post Install Selected."""
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    try:
+        html = render_module_tab(device, user=user)
+        for index in selected:
+            assert " disabled" not in _checkbox(html, index), f"the table does not offer row {index}"
+        action, fields = rendered_module_form(html, "install-selected")
+        client.force_login(user)
+        return client.post(action, {**fields, "select": [str(index) for index in selected], **(extra or {})}), html
+    finally:
+        cache.delete(key)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("selected", [(2,), (1, 2)], ids=["optic-alone", "card-and-optic"])
+def test_an_optic_whose_card_takes_its_bay_through_a_hidden_holder_goes_only_into_that_card(client, settings, selected):
+    """A holder that the table hides gives the card "Slot 1"; the optic's bay comes only with the card it shows."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"hidden-holder-{len(selected)}"
+    device = make_device_with_module_bays(f"{tag}-device", ["Slot 1", "Slot 2"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag}-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    other = install_module(device, "Slot 2", card.model, serial=f"{tag.upper()}-OTHER-SN", manufacturer=manufacturer)
+    rows = [
+        _placement_row(10, 0, "Slot 1", "", "", phys_class="container"),
+        _placement_row(1, 10, "Line card", card.model, f"{tag.upper()}-CARD-SN"),
+        _placement_row(2, 1, "Cage 1", optic.model, f"{tag.upper()}-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser(f"{tag}-user"), selected)
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    if selected == (2,):
+        assert list(Module.objects.filter(device=device).values_list("pk", flat=True)) == [other.pk]
+    else:
+        new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
+        assert Module.objects.get(module_type=optic).module_bay.module_id == new_card.pk
+
+
+@pytest.mark.django_db
+def test_an_optic_below_an_integrated_row_named_like_an_empty_bay_installs_into_the_offered_cage(client, settings):
+    """The Integrated row keeps the installed card's bays for the optic, whatever bay name the row carries."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("integrated-name-device", ["Slot 1", "Slot 3"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays("INTEGRATED-NAME-CARD", manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("INTEGRATED-NAME-OPTIC", manufacturer=manufacturer)
+    installed = install_module(
+        device, "Slot 1", card.model, serial="INTEGRATED-NAME-CARD-SN", manufacturer=manufacturer
+    )
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, "INTEGRATED-NAME-CARD-SN"),
+        # The same model and serial as its parent make this row Integrated; its name is the empty "Slot 3".
+        _placement_row(5, 1, "Slot 3", card.model, "INTEGRATED-NAME-CARD-SN"),
+        _placement_row(2, 5, "Cage 1", optic.model, "INTEGRATED-NAME-OPTIC-SN"),
+    ]
+
+    _response, html = _post_selected(client, device, rows, make_superuser("integrated-name-user"), (2,))
+
+    (integrated,) = re.findall(r'<tr[^>]*data-ent-index="5"[^>]*>', html)
+    assert 'data-status="Integrated"' in integrated
+    assert Module.objects.get(module_type=optic).module_bay == installed.modulebays.get(name="Cage 1")
+
+
+@pytest.mark.django_db
+def test_a_verified_optic_whose_card_shows_only_on_the_verified_member_goes_into_no_other_card(client, settings):
+    """A rule hides the card on the page member; the verified member shows it, and the optic's bay comes with it."""
+    from dcim.models import Manufacturer, Module
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays("pinned-provider-page", ["Slot 1"], serial="PINNED-PAGE-SN")
+    vendor = Manufacturer.objects.create(name="Pinned Provider Vendor", slug="pinned-provider-vendor")
+    member = make_device_with_module_bays(
+        "pinned-provider-member", ["Slot 1", "Slot 2"], manufacturer=vendor, serial="PINNED-MEMBER-SN"
+    )
+    make_virtual_chassis("pinned-provider-vc", page, member)
+    card = make_module_type_with_bays("PINNED-PROVIDER-CARD", manufacturer=vendor, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays("PINNED-PROVIDER-OPTIC", manufacturer=vendor)
+    other = install_module(member, "Slot 2", card.model, serial="PINNED-OTHER-SN", manufacturer=vendor)
+    InventoryIgnoreRule.objects.all().delete()
+    InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")
+    InventoryIgnoreRule.objects.create(
+        name="Page cards are transparent",
+        manufacturer=page.device_type.manufacturer,
+        match_type="contains",
+        pattern="Slot 1",
+        action="transparent",
+        require_serial_match_parent=False,
+    )
+    rows = stack_inventory(
+        [
+            _placement_row(1, 0, "Slot 1", card.model, "PINNED-CARD-SN"),
+            _placement_row(2, 1, "Cage 1", optic.model, "PINNED-OPTIC-SN"),
+        ],
+        [page, member],
+        on_member={1: page.vc_position},
+    )
+    user = make_superuser("pinned-provider-user")
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(page, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(page, user=user)
+        assert 'data-ent-index="1"' not in html
+        action, fields = rendered_module_form(html, "install-selected")
+        grant = _verified_selection_grant(client, html, page, member, 2)
+        client.post(
+            action,
+            {**fields, "select": ["2"], "device_selection_2": str(member.pk), "selection_grant_2": grant},
+        )
+    finally:
+        cache.delete(key)
+
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert list(Module.objects.filter(device=member).values_list("pk", flat=True)) == [other.pk]
