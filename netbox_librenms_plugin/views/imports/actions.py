@@ -1356,7 +1356,9 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     device_id,
                     libre_device.get("serial"),
                     missing_permissions=[
-                        perm for perm in import_permissions(validation) if not request.user.has_perm(perm)
+                        perm
+                        for perm in import_permissions(validation, creates_chassis=validation["creates_chassis"])
+                        if not request.user.has_perm(perm)
                     ],
                     site=validation["site"].get("site"),
                     device_type=effective_import_device_type(validation["device_type"].get("device_type")),

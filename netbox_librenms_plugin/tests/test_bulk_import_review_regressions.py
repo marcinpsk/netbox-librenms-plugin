@@ -1376,3 +1376,41 @@ def test_an_existing_stack_device_is_skipped_as_the_bulk_form_says_without_the_c
     assert f"Device ID {device_id} cannot be imported: {refusal}" in content
     assert result["failed"] == []
     assert result["skipped"] == [{"device_id": device_id, "reason": refusal}]
+
+
+@pytest.mark.django_db
+def test_a_manual_device_type_that_identifies_the_master_needs_the_chassis_permission(live_librenms):
+    """Only the manual DeviceType's rule names the master, so the writer decides the chassis permission after it."""
+    from dcim.models import Device, DeviceRole, DeviceType, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import import_permission_refusal
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    device_id = 96420
+    members = [_chassis(100, "PREFIX:MANUAL1", position=1), _chassis(200, "PREFIX:MANUAL2", position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "manual-type-chassis", members=members)
+    device_type = DeviceType.objects.get(pk=prerequisites["device_type_id"])
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=device_type.manufacturer, match_pattern=r"^PREFIX:(.+)$", replacement=r"\1"
+    )
+    # The hardware matches no DeviceType, so only the manual DeviceType gives the rule that names the master.
+    row.update({"serial": "MANUAL1", "hardware": "HW-MANUAL-CHASSIS"})
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    user = make_user_with_perms("manual-type-chassis-user", [("add", Device), ("change", Device), ("view", DeviceRole)])
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=user,
+    )
+
+    assert result["failed"] == [
+        {"device_id": device_id, "error": import_permission_refusal(["dcim.add_virtualchassis"])}
+    ]
+    assert result["virtual_chassis_created"] == 0
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=["MANUAL1", "PREFIX:MANUAL2"]).exists()

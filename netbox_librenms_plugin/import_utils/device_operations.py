@@ -1891,11 +1891,17 @@ DEVICE_TYPE_REQUIRED = "Device type is required but not provided"
 DEVICE_ROLE_REQUIRED = "Device role is required but not provided"
 
 
-def import_permissions(validation) -> list[str]:
-    """Return the model permissions that the import writer needs for the row of *validation*; the bulk form reads them."""
+def import_permissions(validation, *, creates_chassis) -> list[str]:
+    """
+    Return the model permissions that the import writer needs for the row of *validation*; the bulk form reads them.
+
+    *creates_chassis* tells whether the import creates a virtual chassis for the row, under the DeviceType that it
+    imports as: the validation's ``creates_chassis`` for the bulk form, and the writer's master decision after a
+    manual DeviceType applies.
+    """
     if validation.get("import_as_vm"):
         return list(VM_IMPORT_PERMISSIONS)
-    return [*DEVICE_IMPORT_PERMISSIONS, *(CHASSIS_IMPORT_PERMISSIONS if validation["creates_chassis"] else ())]
+    return [*DEVICE_IMPORT_PERMISSIONS, *(CHASSIS_IMPORT_PERMISSIONS if creates_chassis else ())]
 
 
 def import_permission_refusal(missing) -> str:

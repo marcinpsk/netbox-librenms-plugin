@@ -501,8 +501,6 @@ def bulk_import_devices_shared(  # noqa: C901
                 serial_rules=serial_rules,
             )
 
-            # The bulk form reads the same permissions; import_single_device refuses the row with them.
-            _, missing_permissions = check_user_permissions(user, import_permissions(validation))
             vc_data = validation.get("virtual_chassis", {})
             # Build manual mappings from validation + any provided overrides
             device_mappings = {}
@@ -536,6 +534,10 @@ def bulk_import_devices_shared(  # noqa: C901
                 master_context = serial_rules.for_device_type(device_type)
                 master_member = identify_vc_master(vc_data["members"], libre_device.get("serial"), master_context)
             creates_vc = master_member is not None
+            # After the manual DeviceType decides the master; import_single_device refuses the row with them.
+            _, missing_permissions = check_user_permissions(
+                user, import_permissions(validation, creates_chassis=creates_vc)
+            )
 
             selected_role_id = device_mappings.pop("device_role_id", None)
             if selected_role_id:
