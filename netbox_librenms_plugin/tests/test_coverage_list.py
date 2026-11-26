@@ -1111,6 +1111,36 @@ class TestImportListRequest:
         assert [row["device_id"] for row in one_match_deleted.context["table"].data] == [4131]
 
     @pytest.mark.django_db
+    def test_a_job_that_matched_no_device_shows_an_empty_result(self, client, django_user_model, librenms_server):
+        """The job stored an empty row list, so its results page is empty and not expired."""
+        from core.choices import JobStatusChoices
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        user = _create_user(django_user_model, "job-matched-no-device")
+        client.force_login(user)
+        _register_devices(librenms_server, [])
+        job = Job.objects.create(name="Empty search", user=user, job_id=uuid4(), data={})
+        FilterDevicesJob.handle(
+            job=job,
+            filters={"hostname": "edge"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=False,
+            server_key=SERVER_KEY,
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+
+        page = client.get(_import_url(), {"job_id": job.pk})
+
+        assert job.data["device_ids"] == []
+        assert list(page.context["table"].data) == []
+        assert message_texts(page.wsgi_request) == []
+
+    @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(
         self, client, django_user_model, librenms_server
     ):

@@ -118,8 +118,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         """
         from core.models import Job
 
-        # True once a raw row of the job is read, so a job whose rows all match NetBox now is not expired.
-        self._job_rows_read = False
+        # True once the job's results are read: an empty row list, or a raw row of it, so no such job is expired.
+        self._job_results_read = False
         try:
             job = Job.objects.get(pk=job_id, user=user)
         except Job.DoesNotExist:
@@ -162,8 +162,11 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         # Preserve VC detection intent for follow-up actions (confirm/import)
         self._vc_detection_enabled = vc_enabled
 
-        if not device_ids:
+        if "device_ids" not in job_data:
             logger.warning(f"Job {job_id} missing device_ids")
+            return []
+        if not device_ids:
+            self._job_results_read = True
             return []
 
         # The job cached the raw LibreNMS rows; each row is validated again as a search validates it.
@@ -175,7 +178,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 continue
             devices.append(device)
 
-        self._job_rows_read = bool(devices)
+        self._job_results_read = bool(devices)
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
@@ -194,7 +197,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             device["_validation"] = validation
             validated_devices.append(device)
 
-        if not self._job_rows_read:
+        if not self._job_results_read:
             logger.error(f"Job {job_id} cache expired. Processed {len(device_ids)} devices but none in cache.")
         else:
             # Mirror the job's naming settings so toggle state matches the cached results
@@ -269,7 +272,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 job_id = int(job_id)
                 logger.info(f"Loading results from job {job_id}")
                 validated_devices = self._load_job_results(job_id, request.user)
-                if self._job_rows_read:
+                if self._job_results_read:
                     self._import_data = validated_devices
                     self._job_results_loaded = True
                     # Job results are cached data, so mark as from_cache
