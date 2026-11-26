@@ -45,7 +45,7 @@ from netbox_librenms_plugin.serial_identity import (
     is_identity,
     HolderQuery,
     held_on_devices,
-    module_move_serials_admitted,
+    module_move_identity,
     plain_context,
     module_subtrees,
     relocations_held,
@@ -453,6 +453,7 @@ def movable_modules(view):
 # The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
 MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
 MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
+MOVE_SERIAL_DIFFERS = "The module serial and the LibreNMS serial name different hardware at the destination."
 MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
 MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
 MOVE_OCCUPANT_HOLDS_MODULE = "The module in the destination bay contains the module to move. Nothing was moved."
@@ -537,7 +538,7 @@ def move_refusal(
     *,
     permission_refusal,
     relocates,
-    identity_admitted,
+    identity,
     into_own_subtree,
     tree_movable,
     occupant_holds_module,
@@ -547,8 +548,8 @@ def move_refusal(
     """
     Return why Move writes nothing, else ""; the table, the mismatch dialog and ``MoveModuleView`` call it.
 
-    *relocates* says that NetBox moves a module's subtree. *identity_admitted* is ``module_move_serials_admitted``
-    under the destination rules, *into_own_subtree* that the destination bay belongs to the moved tree, and
+    *relocates* says that NetBox moves a module's subtree. *identity* is ``module_move_identity`` under the
+    destination rules, *into_own_subtree* that the destination bay belongs to the moved tree, and
     *tree_movable* that the user may change every module of it. The occupant facts describe the module that Move
     deletes from the destination bay first, and *relocation_held* that the destination holds a moved identity.
     """
@@ -556,7 +557,9 @@ def move_refusal(
         return permission_refusal
     if not relocates:
         return MODULE_MOVE_REQUIRES_NETBOX_MESSAGE
-    if not identity_admitted:
+    if identity is Comparison.DIFFERENT:
+        return MOVE_SERIAL_DIFFERS
+    if identity is not Comparison.SAME:
         return MOVE_NO_IDENTITY
     if into_own_subtree:
         return MOVE_INTO_OWN_SUBTREE
@@ -5042,7 +5045,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             refusal = move_refusal(
                 permission_refusal="",
                 relocates=relocates,
-                identity_admitted=module_move_serials_admitted(row["serial"], holder.serial, row["_serial_context"]),
+                identity=module_move_identity(row["serial"], holder.serial, row["_serial_context"]),
                 into_own_subtree=subtree_owns_bay(trees[holder.pk], owner),
                 tree_movable=holder.pk in movable,
                 occupant_holds_module=False,
