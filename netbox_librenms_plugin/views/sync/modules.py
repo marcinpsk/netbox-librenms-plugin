@@ -133,6 +133,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     move_permissions,
     move_refusal,
     module_serial_permissions,
+    mismatch_preview_permissions,
     module_serial_refusal,
     permission_refusal,
     viewable_modules,
@@ -2762,7 +2763,7 @@ class ModuleMismatchPreviewView(
     def get(self, request, pk):
         from dcim.models import Device, Module
 
-        self.required_object_permissions = {"GET": [("view", Device), ("view", Module)]}
+        self.required_object_permissions = {"GET": mismatch_preview_permissions()}
         if error := self.require_object_permissions("GET"):
             return error
 

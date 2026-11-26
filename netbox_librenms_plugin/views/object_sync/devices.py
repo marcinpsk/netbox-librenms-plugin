@@ -874,6 +874,7 @@ class DeviceModuleTableView(BaseModuleTableView):
         from ..base.modules_view import (
             holds_permissions,
             install_permissions,
+            mismatch_preview_permissions,
             module_serial_permissions,
             move_permissions,
         )
@@ -910,6 +911,7 @@ class DeviceModuleTableView(BaseModuleTableView):
                     for action, model in module_interface_type_preview_permissions()
                 )
             ),
+            can_open_comparison=may(mismatch_preview_permissions()),
             can_replace_module=may(replace_permissions()),
             can_move_module=may(move_permissions()),
             can_update_module_serial=may(module_serial_permissions()),

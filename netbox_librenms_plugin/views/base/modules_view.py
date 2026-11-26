@@ -470,6 +470,13 @@ MODULE_SERIAL_UNCHANGED = "The module serial already matches LibreNMS. No change
 MODULE_SERIAL_HELD = "Serial '{serial}' is already installed on this device."
 
 
+def mismatch_preview_permissions():
+    """Return the object permissions of the comparison dialog; the table offers the dialog only with them."""
+    from dcim.models import Device, Module
+
+    return [("view", Device), ("view", Module)]
+
+
 def module_serial_permissions():
     """Return the object permissions of the module serial update; the table and the dialog offer it by them."""
     from dcim.models import Device, Module
