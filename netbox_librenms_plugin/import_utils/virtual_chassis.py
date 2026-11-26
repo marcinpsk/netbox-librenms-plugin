@@ -1,7 +1,6 @@
 """Virtual chassis detection, creation, and management."""
 
 import logging
-import re
 from contextlib import nullcontext
 from string import Formatter
 from typing import List, NamedTuple
@@ -12,7 +11,6 @@ from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
 from ..constants import (
-    GENERIC_CONTAINER_MODELS,
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_MEMBER_DESCR_RE,
     JUNOS_VC_ROOT_DESCR_MARKER,
@@ -280,6 +278,17 @@ def identify_vc_master(members: list, device_serial, context) -> dict | None:
     return matches[0] if len(matches) == 1 else None
 
 
+# A fixed text: the refusal reaches any Modules tab viewer, so it names no member, serial or rule.
+VC_NUMBERING_UNRECOGNIZED = (
+    "The LibreNMS inventory of this virtual chassis does not describe its stack members, so no row can be given "
+    "to a member. Refresh Modules when LibreNMS reports the stack."
+)
+
+
+class VCNumberingError(Exception):
+    """The member numbers of a stack cannot be decided; the message is one of the fixed ``VC_NUMBERING_*`` texts."""
+
+
 def vc_master_view(vc_data: dict, device_serial, context) -> dict:
     """Return a display copy of detection data that marks the master the way import will identify it."""
     members = vc_data.get("members", [])
@@ -425,9 +434,6 @@ def _stack_rows(rows, contexts) -> _StackRows:
     )
 
 
-# A leading member number of 1 or more, then "/", ":" or "-", as in "2/1/1".
-_NAME_HINT_RE = re.compile(r"^\D*([1-9]\d*)[/:\-].*")
-
 # The source of a row that no rule attributes while it or an ancestor reports a serial without an identity.
 UNATTRIBUTED_SOURCE = "unattributed"
 
@@ -448,13 +454,10 @@ class _Attribution:
             for index in self.stack.positions
             if (member := self.serial_owner(self.by_index.get(index, {}))) is not None
         }
-        # The Junos FPC rows below each Virtual Chassis root, for the "FPC <n>" link outside a recognized stack.
-        self.junos_fpcs = {}
-        for item in rows:
-            root = self.by_index.get(item.get("entPhysicalContainedIn"))
-            if isinstance(root, dict) and _is_junos_vc_root(root) and _is_junos_fpc(item):
-                self.junos_fpcs.setdefault(root.get("entPhysicalIndex"), []).append(item)
         self.results = {}
+        # A row whose member is unknown would land on the page device, so the whole inventory is refused.
+        if vc_members and rows and not self.stack.positions:
+            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
 
     def member_at(self, position):
         """Return the member at *position*, or None."""
@@ -468,18 +471,16 @@ class _Attribution:
         members = self.by_serial.find(row.get("entPhysicalSerialNum"))
         return members[0] if len(members) == 1 else None
 
-    def resolve(self, row, resolving=frozenset()):
-        """Return ``(member | None, source)`` for one row, its parent resolved first."""
+    def resolve(self, row):
+        """Return ``(member | None, source)`` for one row."""
         if id(row) in self.results:
             return self.results[id(row)]
         if not self.vc_members:
             result = (None, "default")
         elif (member := self.serial_owner(row)) is not None:
             result = (member, "serial")
-        elif self.stack.positions:
-            result = self._in_stack(row)
         else:
-            result = self._without_stack(row, resolving | {id(row)})
+            result = self._in_stack(row)
         self.results[id(row)] = result
         return result
 
@@ -504,24 +505,6 @@ class _Attribution:
         """Return whether the row reports serial text that no member's rules give an identity."""
         serial = row.get("entPhysicalSerialNum")
         return bool(display(serial)) and not self.by_serial.admits(serial)
-
-    def _junos_link(self, row):
-        """Return the FPC rows that a row under a Junos root is or names as "FPC <n>", or None for no link."""
-        root = self.by_index.get(row.get("entPhysicalContainedIn"))
-        if not (isinstance(root, dict) and _is_junos_vc_root(root)):
-            return None
-        # A root that reports no FPC row gives a named row no FPC, never the root's own serial.
-        fpcs = self.junos_fpcs.get(root.get("entPhysicalIndex"), [])
-        if _is_junos_fpc(row):
-            linked = [row]
-        elif (slot := _junos_fpc_named_slot(row)) is not None:
-            linked = [fpc for fpc in fpcs if _as_int(fpc.get("entPhysicalParentRelPos")) == slot]
-        else:
-            return None
-        # Blank FPC serials give no link, so their rows keep the develop walk for blank serial chains.
-        if linked and not any(display(fpc.get("entPhysicalSerialNum")) for fpc in linked):
-            return None
-        return linked
 
     def _member_row_owner(self, row):
         """Return the member a member row resolves to: its serial first, then its detected position."""
@@ -566,84 +549,20 @@ class _Attribution:
             current = self.by_index.get(current.get("entPhysicalContainedIn"))
         return None, "default"
 
-    def _inherited(self, row, resolving):
-        """Return ``(inherits, member, source)`` from the row's parent; a generic root owns nothing."""
-        parent = self.by_index.get(row.get("entPhysicalContainedIn"))
-        if parent is None or id(parent) in resolving:
-            return False, None, None
-        member, source = self.resolve(parent, resolving)
-        parent_class = librenms_text(parent.get("entPhysicalClass"))
-        parent_model = librenms_text(parent.get("entPhysicalModelName")).lower()
-        generic_root = source == "default" and (
-            parent_class == "stack" or (parent_class == "container" and parent_model in GENERIC_CONTAINER_MODELS)
-        )
-        return not generic_root, member, source
-
-    def _without_stack(self, row, resolving):
-        """Attribute a row of an unrecognized shape with the position and name heuristic."""
-        # A Junos FPC, or a row that names "FPC <n>", resolves only through that one FPC, never an ancestor serial.
-        if (fpcs := self._junos_link(row)) is not None:
-            member = self.serial_owner(fpcs[0]) if len(fpcs) == 1 else None
-            if member is None:
-                return None, UNATTRIBUTED_SOURCE
-            return member, "junos-member"
-        parent_index = row.get("entPhysicalContainedIn", 0)
-        visited = set()
-        # A row whose serial has no identity can be a member row itself, so no member is inherited across it.
-        crossed = self._has_serial_without_identity(row)
-        while parent_index and parent_index in self.by_index and parent_index not in visited:
-            visited.add(parent_index)
-            parent = self.by_index[parent_index]
-            if (member := self.serial_owner(parent)) is not None:
-                return (None, UNATTRIBUTED_SOURCE) if crossed else (member, "ancestor-serial")
-            crossed = crossed or self._has_serial_without_identity(parent)
-            # A row below an FPC link inherits the linked row's result.
-            if self._junos_link(parent) is not None:
-                member, _source = self.resolve(parent, resolving)
-                return (None, UNATTRIBUTED_SOURCE) if member is None or crossed else (member, "parent-context")
-            parent_index = parent.get("entPhysicalContainedIn", 0)
-        # A descendant's parentRelPos is its hardware slot, so it inherits its parent's member.
-        inherits, member, source = self._inherited(row, resolving)
-        if inherits:
-            if source == UNATTRIBUTED_SOURCE or (member is not None and crossed):
-                return None, UNATTRIBUTED_SOURCE
-            return member, "parent-context"
-        # This shape has no member rows, so any row's position or name hint from 1 names a member.
-        if (member := self.member_at(_from_one(row.get("entPhysicalParentRelPos")))) is not None:
-            return member, "position"
-        for field in ("entPhysicalName", "entPhysicalDescr", "entPhysicalModelName"):
-            match = _NAME_HINT_RE.match(librenms_text(row.get(field)))
-            if match and (member := self.member_at(match.group(1))) is not None:
-                return member, "name-hint"
-        return None, "default"
-
-
-def _from_one(value) -> int | None:
-    """Return *value* as a position of 1 or more, or None."""
-    position = _as_int(value)
-    return position if position is not None and position >= 1 else None
-
 
 def attribute_inventory(rows: list, vc_members: list, context, member_context=None) -> list[tuple]:
     """
     Return the Virtual Chassis member that owns each inventory row, in row order.
 
-    This is all of module sync's member attribution. A row's own serial decides first. In a stack
-    that :func:`extract_vc_members` recognizes, only a member row gives a member by its position
-    (a position from row order gives none to a member row that reports a serial no member owns, and
-    no position gives a member that another member row owns by serial; a member row that names no
-    NetBox member, and the rows below it, are unattributed),
-    its descendants inherit it unless a nearer serial names another member, and the stack root and
-    the other rows directly under it own no member. A Junos PSU or fan tray named "FPC <n> ..."
-    follows the FPC that reports slot n. For an inventory that is not a recognized stack, a row
-    inherits its parent's member, or a position or leading name number of 1 or more names one.
-    Outside a recognized stack, a Junos FPC that reports a serial, and a row whose description names
-    "FPC <n>", resolve only through that one FPC: the member that owns its serial, else unattributed.
-    A link to FPCs that all report a blank serial gives no link, so its rows resolve as on develop. No row inherits a member across a row (itself
-    included) whose serial has no identity, because such a row can be a member row; it and a child of
-    an unattributed parent are unattributed instead.
-    A row that no rule attributes has the source "default", or :data:`UNATTRIBUTED_SOURCE` when it
-    or an ancestor reports a serial that has no identity, because such a serial names no member.
+    This is all of module sync's member attribution. A row's own serial decides first. Only a
+    member row of the stack that :func:`extract_vc_members` recognizes gives a member, by its
+    position (a position from row order gives none to a member row that reports a serial no member
+    owns, and no position gives a member that another member row owns by serial; such a member row,
+    and the rows below it, are unattributed); its descendants inherit it unless a nearer serial
+    names another member, and the stack root and the other rows directly under it own no member. A
+    Junos PSU or fan tray named "FPC <n> ..." follows the FPC that reports slot n. A row that no
+    rule attributes has the source "default", or :data:`UNATTRIBUTED_SOURCE` when it or an ancestor
+    reports a serial that has no identity, because such a serial names no member.
 
     Args:
         rows: The main inventory rows of one device; OOB controller rows are no part of it.
@@ -653,6 +572,9 @@ def attribute_inventory(rows: list, vc_members: list, context, member_context=No
 
     Returns:
         list[tuple]: ``(member Device | None, source)`` per row, where None means the page device.
+
+    Raises:
+        VCNumberingError: The members have rows, and the inventory describes no stack.
 
     """
     attribution = _Attribution(rows, vc_members, context, member_context)

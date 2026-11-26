@@ -41,6 +41,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     rendered_module_form,
     rendered_preview_query,
     rendered_preview_url,
+    stack_inventory,
     trusted_module_inventory_payload,
 )
 from netbox_librenms_plugin.module_grants import GrantRefusal, module_inventory_snapshot_digest
@@ -1485,7 +1486,7 @@ class TestInstallAndUpdateViews:
         view, request = _rendered_post(
             InstallSelectedView,
             page,
-            [item],
+            stack_inventory([item], [page, member]),
             77,
             live_librenms,
             "install-selected",
@@ -1530,10 +1531,13 @@ class TestInstallAndUpdateViews:
             require_serial_match_parent=False,
             manufacturer=member_mfr,
         )
-        rows = [
-            _inventory_item(100, "ANCESTOR-PAGE-CARD", "Card A"),
-            _inventory_item(101, module_type.model, "Optic B", parent=100, serial="SN-MEMBER"),
-        ]
+        rows = stack_inventory(
+            [
+                _inventory_item(100, "ANCESTOR-PAGE-CARD", "Card A"),
+                _inventory_item(101, module_type.model, "Optic B", parent=100, serial="SN-MEMBER"),
+            ],
+            [page, member],
+        )
         table_indexes = {row["ent_physical_index"] for row in _run_build_context_real(_make_view(), rows, page)}
         view, request = _rendered_post(
             InstallSelectedView,
@@ -3176,8 +3180,13 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
         for number in (1, 2, 3)
     )
     if member is not None:
-        # The position attributes the slot to the member, so the table renders it there.
-        rows[2]["entPhysicalParentRelPos"] = member.vc_position
+        # The stack's member rows give Slot 2 to the member, so the table renders it there.
+        rows.extend(
+            {"entPhysicalIndex": index, "entPhysicalContainedIn": 1, "entPhysicalClass": "chassis", **position}
+            for index, position in ((10, {"entPhysicalParentRelPos": 1}), (11, {"entPhysicalParentRelPos": 2}))
+        )
+        for row, chassis_index in zip(rows[1:4], (10, 11, 10), strict=True):
+            row["entPhysicalContainedIn"] = chassis_index
     cache.set(
         CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, rows)
     )
@@ -3472,6 +3481,7 @@ def test_a_selected_install_uses_each_members_destination_and_ignore_policy(clie
             "entPhysicalSerialNum": member.serial,
         },
     ]
+    rows = stack_inventory(rows, [page, member])
     policy_inputs = load_inventory_policy(page.pk)
     _default, contexts = BaseModuleTableView()._build_inventory_ignore_contexts(
         policy_inputs.page_device, rows, policy_inputs.vc_members, policy_inputs
@@ -3664,7 +3674,7 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
             require_serial_match_parent=False,
         )
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     user = make_superuser("branch-boundary-user")
     client.force_login(user)
     try:
@@ -3728,7 +3738,7 @@ def _member_card_under_page_carrier(*, card_on_member):
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     return page, member, unrelated, card_type, key
 
 
@@ -3834,7 +3844,7 @@ def test_table_counts_a_bay_position_only_under_a_module_of_the_target_member(an
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     request = make_request("get", {"server_key": "default"}, user=make_superuser("position-boundary-user"), path="/m/")
     view = DeviceModuleTableView()
     view.setup(request, pk=page.pk)
@@ -3961,7 +3971,7 @@ def test_branch_install_runs_onto_the_signed_member_until_it_leaves_the_chassis(
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
     user = make_superuser("branch-moved-user")
     fields = _rendered_fields(page, "install-branch", 2, user=user)
     assert fields["selected_device_id"] == str(member.pk)
@@ -4348,7 +4358,9 @@ def test_selected_install_refreshes_target_serial_after_waiting_for_its_lock(
         )
         selected_index = 2
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    cache.set(
+        key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, target]) if selected_member else rows)
+    )
     user = make_superuser("selected-fresh-page-user")
     fields = _rendered_fields(page, "install-selected", user=user)
     client.force_login(user)
@@ -4574,7 +4586,7 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         },
     ]
     key = CacheMixin().get_cache_key(member, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(member, rows))
+    cache.set(key, trusted_module_inventory_payload(member, stack_inventory(rows, [page, member])))
     action, fields = rendered_module_form(render_module_tab(member), "install-module", 2)
     assert (action, fields["selected_device_id"]) == (
         reverse("plugins:netbox_librenms_plugin:install_module", args=[member.pk]),
@@ -4768,3 +4780,94 @@ class TestGenericModuleTypeFallback:
         assert response.status_code == 200
         # The badge marks a LibreNMS model that resolved to the installed module's type.
         assert b"mdi-check-decagram" in response.content
+
+
+def _chassis_card_tab(settings, tag, *, in_chassis):
+    """Return ``(page, member, card row)``: two devices with a "Slot 1" bay each, in one chassis when *in_chassis*."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"])
+    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"])
+    if in_chassis:
+        make_virtual_chassis(f"{tag}-vc", page, member)
+    card = make_module_type(f"{tag} card", manufacturer=page.device_type.manufacturer)
+    # The card reports position 2, which names no member outside a stack.
+    row = {
+        "entPhysicalIndex": 2,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Slot 1",
+        "entPhysicalModelName": card.model,
+        "entPhysicalSerialNum": f"SN-{tag.upper()}",
+        "entPhysicalParentRelPos": 2,
+    }
+    return page, member, row
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("shape", ["not-a-stack", "stack", "standalone"])
+def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(client, settings, shape):
+    """A chassis inventory without stack positions shows the alert and no row or action; other shapes keep rows."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    page, member, row = _chassis_card_tab(settings, f"tab-{shape}", in_chassis=shape != "standalone")
+    rows = stack_inventory([row], [page, member], on_member={2: member.vc_position}) if shape == "stack" else [row]
+    librenms_id = {"not-a-stack": 9361, "stack": 9362, "standalone": 9363}[shape]
+    payload = trusted_module_inventory_payload(page, rows, librenms_id=librenms_id)
+    cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
+    cache.set(f"librenms_device_info_default_{librenms_id}", (True, {"device_id": librenms_id}), 300)
+    client.force_login(make_superuser(f"tab-{shape}-user"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[page.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    assert response.status_code == 200
+    module_sync = response.context["module_sync"]
+    content = response.content.decode()
+    if shape == "not-a-stack":
+        assert (module_sync["table"], module_sync["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
+        assert 'id="module-vc-numbering-error"' in content
+        assert VC_NUMBERING_UNRECOGNIZED in content
+        assert "data-ent-index" not in content
+        assert [form["action"] for form in module_tab_forms(content).forms if "module" in form["action"]] == []
+        return
+    owner = member if shape == "stack" else page
+    shown = {item["ent_physical_index"]: item for item in module_sync["table"].data}
+    assert shown[2]["selected_device_id"] == owner.pk
+    _action, fields = rendered_module_form(content, "install-module", 2)
+    assert fields["selected_device_id"] == str(owner.pk)
+    assert 'id="module-vc-numbering-error"' not in content
+
+
+@pytest.mark.django_db
+def test_a_module_write_for_an_inventory_that_is_not_a_stack_is_refused(client, settings):
+    """The tab signs no action for such an inventory, so a form from an earlier stack render writes nothing."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    page, member, row = _chassis_card_tab(settings, "write-not-a-stack", in_chassis=True)
+    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
+    # Under a recognized stack the card belongs to the member, so the tab signs its install there.
+    cache.set(key, trusted_module_inventory_payload(page, stack_inventory([row], [page, member], on_member={2: 2})))
+    action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
+    assert fields["selected_device_id"] == str(member.pk)
+    # LibreNMS now reports the same card without the stack rows.
+    cache.set(key, trusted_module_inventory_payload(page, [row]))
+    assert "data-ent-index" not in render_module_tab(page)
+    client.force_login(make_superuser("write-not-a-stack-user"))
+
+    response = client.post(action, fields)
+
+    assert not Module.objects.filter(device__in=[page, member]).exists()
+    assert GrantRefusal.SNAPSHOT.message in [str(message.message) for message in get_messages(response.wsgi_request)]

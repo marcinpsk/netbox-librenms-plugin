@@ -16,7 +16,11 @@ from netbox_librenms_plugin.constants import (
     OOB_INVENTORY_SOURCE,
     is_librenms_placeholder,
 )
-from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE, attribute_inventory
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    UNATTRIBUTED_SOURCE,
+    VCNumberingError,
+    attribute_inventory,
+)
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
 from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, repair_dangling_parents
 from netbox_librenms_plugin.librenms_ids import (
@@ -1163,7 +1167,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
             )
         )
-        refresh_incomplete = refresh_incomplete or context.get("table") is None
+        # A rule or stack refusal comes after a complete read: the snapshot stays, and each render refuses again.
+        refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
+        refresh_incomplete = refresh_incomplete or (context.get("table") is None and not refused)
         if ports_error:
             logger.warning("Port metadata fetch failed for device %s: %s", self.librenms_id, ports_error)
             messages.warning(
@@ -1193,7 +1199,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 server_key,
                 actor_id=request_actor_id(request),
             ):
-                messages.success(request, "Inventory data refreshed successfully.")
+                if not refused:
+                    messages.success(request, "Inventory data refreshed successfully.")
             else:
                 messages.error(
                     request,
@@ -1390,6 +1397,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "cache_expiry": None,
                 "server_key": self._active_server_key,
                 "inventory_rule_error": exc.shown_to(request.user),
+            }
+        except VCNumberingError as exc:
+            # A row whose member is unknown would land on the page device, so the tab shows no rows.
+            logger.warning("Module table for %s not built: %s", obj, exc)
+            return {
+                "table": None,
+                "object": obj,
+                "cache_expiry": None,
+                "server_key": self._active_server_key,
+                "vc_numbering_error": str(exc),
             }
 
     def _build_table_context(
