@@ -6,6 +6,9 @@ page renders the text that it gets, and it does not see drift in the facts that 
 follow a refusal that a callee raises. It accepts any re-report of a caught exception, of a parameter and of a field
 of another result, and it reads the bindings of a local name only in the same function. The ``STALE_REFUSALS`` and
 ``TRANSPORT_REFUSALS`` lists need a review whenever a name is added. Templates are not scanned.
+It does not see a binding later in a loop body that reaches a use in the next iteration.
+It reads a name in a subscript or attribute target, such as ``row[reason] = True``, as a binding of that name.
+It does not see that a walrus in an ``if`` test runs before its body, so an earlier binding still counts there.
 """
 
 import ast
