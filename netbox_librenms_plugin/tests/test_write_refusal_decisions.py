@@ -58,6 +58,17 @@ ACTIONS = {
         pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_librenms_device_info"),),
         readers=((DEVICE_FIELDS, "device_serial_sync"),),
     ),
+    "sync a field of a chassis member": Action(
+        "chassis_member_refusal",
+        writers=(
+            (DEVICE_FIELDS, "UpdateDeviceNameView.post"),
+            (DEVICE_FIELDS, "UpdateDeviceTypeView.post"),
+            (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
+        ),
+        pages=((SYNC_PAGE, "BaseLibreNMSSyncView.get_context_data"),),
+        # The platform writers read the LibreNMS facts through it.
+        readers=((DEVICE_FIELDS, "_live_platform_facts"),),
+    ),
     "assign VC serials": Action(
         "vc_serials_refusal",
         writers=((DEVICE_FIELDS, "AssignVCSerialView.post"),),

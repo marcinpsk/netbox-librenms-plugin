@@ -362,7 +362,7 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import messages_on
-    from netbox_librenms_plugin.views.sync.device_fields import NAME_ALREADY_MATCHES
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
 
     _libre_device, previewed, master = _import_stack(
         live_librenms,
@@ -386,8 +386,8 @@ def test_a_non_idempotent_rule_keys_a_member_serial_once_on_every_name_path(clie
         reverse("plugins:netbox_librenms_plugin:update_device_name", kwargs={"pk": member.pk}),
         {"server_key": "default"},
     )
-    # The name sync computes the stored name, so it reports that the name matches and writes nothing.
-    assert messages_on(synced.wsgi_request) == [("info", NAME_ALREADY_MATCHES)]
+    # The page shows field rows only for the chassis sync member, so the name sync of this member refuses.
+    assert messages_on(synced.wsgi_request) == [("error", CHASSIS_MEMBER_FIELDS_REFUSAL)]
     assert type(member).objects.get(pk=member.pk).name == member.name
 
 

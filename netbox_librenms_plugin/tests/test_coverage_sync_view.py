@@ -1778,10 +1778,14 @@ def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_clien
 
 
 @pytest.mark.django_db
-def test_the_rename_of_a_chassis_member_reads_the_librenms_device_of_the_chassis_sync_member(
+def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_is_the_sync_member(
     logged_in_client, librenms_server
 ):
-    """A legacy ID on the member does not shadow the scoped ID of its sibling: the writer reads the page's device."""
+    """A legacy ID on the member does not shadow the scoped ID of its sibling, so the member is not the sync member."""
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
     _chassis, (master, member) = make_virtual_chassis_members("rename-lookup")
     seed_stored_mapping(member, 6691, save=True)
     seed_mapping(master, SERVER_KEY, own=6692)
@@ -1793,8 +1797,40 @@ def test_the_rename_of_a_chassis_member_reads_the_librenms_device_of_the_chassis
         reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
     )
 
-    # The page reads the chassis through the sync member, so it offers this member no field sync.
     assert page.context["librenms_sync_device"] == master
-    assert response.status_code == 302
+    assert page.context["chassis_member_refusal"] == CHASSIS_MEMBER_FIELDS_REFUSAL
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
     member.refresh_from_db()
-    assert member.name.startswith("scoped-lookup-name")
+    assert member.name == "rename-lookup-m2"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "writer", ["update_device_name", "update_device_type", "update_device_serial", "update_device_platform"]
+)
+def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(logged_in_client, librenms_server, writer):
+    """The page shows the field rows only for the sync member, so a POST for its sibling writes nothing."""
+    from dcim.models import Device, DeviceType
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
+    _chassis, (master, sibling) = make_virtual_chassis_members(f"b1-{writer}")
+    seed_mapping(master, SERVER_KEY, own=6701)
+    other_type = DeviceType.objects.create(
+        manufacturer=master.device_type.manufacturer, model="B1 other model", slug=f"b1-other-{writer}"
+    )
+    _register_device(librenms_server, 6701, "b1-chassis", serial="B1-MASTER-NEW", hardware=other_type.model, os="junos")
+    before = Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get()
+
+    page = logged_in_client.get(_sync_url(sibling), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{writer}", args=[sibling.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.context["chassis_member_refusal"] == CHASSIS_MEMBER_FIELDS_REFUSAL
+    assert response.status_code == 302
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
+    assert (
+        Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get() == before
+    )

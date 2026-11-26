@@ -117,6 +117,17 @@ VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
 
 
+# The Sync page shows the field rows only on the page of the chassis sync member.
+CHASSIS_MEMBER_FIELDS_REFUSAL = (
+    "This device is a member of a virtual chassis. Sync its fields on the page of the chassis sync member."
+)
+
+
+def chassis_member_refusal(*, is_sync_device) -> str:
+    """Return why the Sync page and the field writers sync no field of a chassis member that is not the sync member."""
+    return "" if is_sync_device else CHASSIS_MEMBER_FIELDS_REFUSAL
+
+
 def field_sync_device(device, *, server_key):
     """Return the device whose LibreNMS link the Sync page fields read: for a chassis member, the chassis sync member."""
     # A legacy ID on the member must not shadow the scoped ID of another member; the helper orders them.
@@ -446,6 +457,8 @@ def _live_platform_facts(view, subject, server_key):
 
     """
     lookup_subject = field_sync_device(subject, server_key=server_key)
+    if refusal := chassis_member_refusal(is_sync_device=lookup_subject.pk == subject.pk):
+        return None, None, refusal
     source = FactsSource(lookup_subject.pk, getattr(subject, "virtual_chassis_id", None))
     view.librenms_id, lookup_error = view.resolve_librenms_id(lookup_subject)
     if lookup_error is not None:
@@ -487,7 +500,11 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             return _device_sync_redirect(request, pk, server_key)
 
         # The LibreNMS device that the Sync page read, scoped to the POST-rebound server.
-        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
+        sync_device = field_sync_device(device, server_key=server_key)
+        if refusal := chassis_member_refusal(is_sync_device=sync_device.pk == device.pk):
+            messages.error(request, refusal)
+            return _device_sync_redirect(request, pk, server_key)
+        self.librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))
@@ -552,7 +569,11 @@ class UpdateDeviceSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixi
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
+        sync_device = field_sync_device(device, server_key=server_key)
+        if refusal := chassis_member_refusal(is_sync_device=sync_device.pk == device.pk):
+            messages.error(request, refusal)
+            return _device_sync_redirect(request, pk, server_key)
+        self.librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))
@@ -615,7 +636,11 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return _device_sync_redirect(request, pk, server_key)
 
-        self.librenms_id, lookup_error = self.resolve_librenms_id(field_sync_device(device, server_key=server_key))
+        sync_device = field_sync_device(device, server_key=server_key)
+        if refusal := chassis_member_refusal(is_sync_device=sync_device.pk == device.pk):
+            messages.error(request, refusal)
+            return _device_sync_redirect(request, pk, server_key)
+        self.librenms_id, lookup_error = self.resolve_librenms_id(sync_device)
 
         if lookup_error is not None:
             messages.error(request, self.scoped_lookup_message(lookup_error))

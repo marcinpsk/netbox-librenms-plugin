@@ -12,6 +12,8 @@ The plugin automatically detects Virtual Chassis configurations and displays all
 
 > **Note:** LibreNMS treats a Virtual Chassis as a single logical device. Only one member (the sync device) should have the `librenms_id` custom field set.
 
+Only the LibreNMS Sync page of the sync device shows the name, device type, serial and platform rows. A sync of these fields for another member changes nothing and tells you to use the page of the sync device.
+
 ## Stack Detection
 
 On import, the plugin reads the ENTITY-MIB inventory root and its direct children. It detects a stack from one of two shapes:

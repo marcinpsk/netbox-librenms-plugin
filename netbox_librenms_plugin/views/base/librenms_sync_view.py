@@ -61,6 +61,7 @@ from netbox_librenms_plugin.views.sync.device_fields import (
     DEVICE_TYPE_ALREADY_MATCHES,
     NAME_ALREADY_MATCHES,
     SERIAL_ALREADY_MATCHES,
+    chassis_member_refusal,
     device_field_permissions,
     device_name_sync,
     device_serial_sync,
@@ -373,6 +374,10 @@ class BaseLibreNMSSyncView(
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
                     "librenms_sync_device": librenms_sync_device,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
+                    # The field writers refuse the same members: one reader of the sync member for both.
+                    "chassis_member_refusal": chassis_member_refusal(
+                        is_sync_device=field_sync_device(obj, server_key=self.librenms_api.server_key).pk == obj.pk
+                    ),
                 }
             )
 
