@@ -160,6 +160,14 @@ class TestSerialRuleLanguage:
         with pytest.raises(RuleConfigurationError):
             SerialRules.load().context(None)
 
+    def test_a_serial_rule_is_never_applied_as_a_substitution(self):
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+
+        with pytest.raises(TypeError):
+            NormalizationRule.objects.get(pk=rule.pk).apply("S/N ABC")
+
 
 @pytest.mark.django_db
 class TestKeyAdmission:
@@ -1201,42 +1209,16 @@ def test_the_guard_scan_finds_each_bypass_form():
     assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9]
 
 
-# The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
-_MODULE_TAB_FILES = {"inventory_policy.py", "views/base/modules_view.py", "views/sync/modules.py"}
-_MODULE_TAB_KEYS = {
-    "_Attribution",
-    "chassis_serial_key",
-    "normalize_inventory_serial",
-    "normalize_stack_serial",
-    "vc_serial_key",
-}
-
-
-def _module_tab_key_lines(source):
-    """Return the line numbers of the Modules tab serial key definitions in *source*."""
-    import ast
-
-    return {
-        line
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in _MODULE_TAB_KEYS
-        for line in range(node.lineno, node.end_lineno + 1)
-    }
-
-
 def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column():
     from pathlib import Path
 
     package = Path(__file__).resolve().parents[1]
-    offenders = {}
-    for path in package.rglob("*.py"):
-        name = str(path.relative_to(package))
-        skipped = {"tests", "migrations"} & set(path.relative_to(package).parts) or name in _MODULE_TAB_FILES
-        if skipped or path.name == "serial_identity.py":
-            continue
-        source = path.read_text()
-        exempt = _module_tab_key_lines(source)
-        if found := [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]:
-            offenders[name] = found
+    offenders = {
+        str(path.relative_to(package)): found
+        for path in package.rglob("*.py")
+        if not {"tests", "migrations"} & set(path.relative_to(package).parts)
+        and path.name != "serial_identity.py"
+        and (found := _serial_bypasses(path.read_text()))
+    }
 
     assert offenders == {}
