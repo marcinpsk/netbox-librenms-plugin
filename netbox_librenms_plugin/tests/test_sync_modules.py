@@ -2011,7 +2011,7 @@ class TestModuleBindLockConflicts:
 
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
-        device = make_device("adopt-fail-update", librenms_cf={"default": 85})
+        device = seed_mapping(make_device("adopt-fail-update"), "default", own=85)
         bay = make_module_bay(device, "Adopt Fail Bay")
         module = install_module(device, bay.name, "ADOPT-FAIL-CARD", serial="SN-ADOPT-FAIL-CARD")
         for name in ("c2/1", "c2/2"):
