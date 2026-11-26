@@ -871,10 +871,16 @@ class DeviceModuleTableView(BaseModuleTableView):
 
     def get_table(self, data, obj):
         """Return the module sync table."""
-        from ..sync.modules import module_interface_type_preview_permissions
+        from ..sync.modules import module_interface_type_preview_permissions, replace_permissions
 
         user = self.request.user
         has_write_permission = self.has_write_permission()
+
+        def may(permissions):
+            return has_write_permission and all(
+                user.has_perm(get_permission_for_model(model, action)) for action, model in permissions
+            )
+
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         table_class, member_kwargs = LibreNMSModuleTable, {}
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
@@ -902,6 +908,7 @@ class DeviceModuleTableView(BaseModuleTableView):
                 )
             ),
             can_delete_module=has_write_permission and user.has_perm("dcim.delete_module"),
+            can_replace_module=may(replace_permissions()),
             can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(

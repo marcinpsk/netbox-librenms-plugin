@@ -217,9 +217,8 @@ def _mismatch_modal(**context):
         "device_pk": 1,
         "ent_index": 200,
         "csrf_token": "test-token",
-        # The view offers Replace only when the delete scope covers both removal trees.
-        "replace_in_delete_scope": True,
-        "replace_type_usable": True,
+        # The view offers Replace when its decision gives no refusal.
+        "replace_refusal": "",
         "replace_removal": {"count": 1, "names": ["Test Card"], "hidden": 0},
     }
     return engine.from_string(template.read_text()).render(Context({**base, **context}, use_l10n=False))

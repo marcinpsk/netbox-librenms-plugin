@@ -2862,7 +2862,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         from netbox_librenms_plugin.views.sync.modules import (
             ModuleMismatchPreviewView,
             ReplaceModuleView,
-            _SerialConflictUnavailable,
+            REPLACE_HOLDER_UNAVAILABLE,
         )
 
         device = make_device("scope-replace-kept")
@@ -2938,7 +2938,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         holder.refresh_from_db()
         assert (target.serial, holder.serial) == ("OLD-KEPT", "INCOMING-KEPT")
         # The refusal of the holder's delete scope, not an earlier refusal of the preview.
-        assert message_texts(request, "error") == [_SerialConflictUnavailable.MESSAGE.format(serial="INCOMING-KEPT")]
+        assert message_texts(request, "error") == [REPLACE_HOLDER_UNAVAILABLE.format(serial="INCOMING-KEPT")]
         assert other_device.name not in " ".join(message_texts(request, "error"))
         # The delete scope refuses before the write locks the holder's Device or walks the holder's subtree.
         assert self._locks_device(queries, other_device.pk) is False
@@ -2961,7 +2961,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
 
     def test_module_preview_does_not_expose_a_hidden_serial_conflict(self):
         """The preview must not render the location or id of a conflict outside view scope."""
-        from dcim.models import Device, Module
+        from dcim.models import Device, Interface, Module, ModuleType
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
@@ -2991,6 +2991,11 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 (Module, "add", None),
                 (Module, "change", {"pk": target.pk}),
                 (Module, "delete", {"pk": target.pk}),
+                # The rest of the Replace grants, so the table offers the dialog.
+                (ModuleType, "view", None),
+                (Interface, "add", None),
+                (Interface, "change", None),
+                (Interface, "delete", None),
             ],
         )
         view = ModuleMismatchPreviewView()

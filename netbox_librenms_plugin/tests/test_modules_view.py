@@ -7811,6 +7811,7 @@ class TestRenderActionsPortIdentityFields:
         table.can_add_module = True
         table.can_change_module = False
         table.can_delete_module = False
+        table.can_replace_module = False
 
         record = {
             "can_install": True,
@@ -7848,6 +7849,7 @@ class TestRenderActionsPortIdentityFields:
         table.can_add_module = True
         table.can_change_module = False
         table.can_delete_module = False
+        table.can_replace_module = False
 
         record = {
             "can_install": False,
