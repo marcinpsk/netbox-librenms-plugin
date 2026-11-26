@@ -19,6 +19,8 @@ EXEMPT = {
     ("transactions.py", "atomic_with_events"),
     # The cache key reads serial rules in a savepoint. The read writes no rows.
     ("import_utils/virtual_chassis.py", "_cached_virtual_chassis_data"),
+    # The collision pre-check reads serial rules in a savepoint. The read writes no rows.
+    ("import_utils/bulk_import.py", "_serial_rules_unreadable"),
 }
 
 

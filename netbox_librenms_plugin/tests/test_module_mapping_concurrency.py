@@ -23,13 +23,12 @@ from netbox_librenms_plugin.tests.conftest import (
     make_module_bay,
     make_superuser,
     make_virtual_chassis,
-    stack_inventory,
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.link_intent_helpers import lifecycle_url, offered_token, unlink_page
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_mapped_modules
-from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
+from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form, stack_inventory
 from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
 
