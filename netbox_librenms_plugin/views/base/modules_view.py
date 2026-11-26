@@ -2450,15 +2450,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         parent_module_id = None
         parent_bay_matched_but_uninstalled = False
         parent_installed_module = None
-        if row.get("module_bay_id"):
-            matched_bay = item_bays.get(row["module_bay"])
-            if matched_bay and hasattr(matched_bay, "installed_module") and matched_bay.installed_module:
+        matched_bay = row.get("_module_bay")
+        if matched_bay is not None:
+            if getattr(matched_bay, "installed_module", None):
                 parent_module_id = matched_bay.installed_module.pk
                 parent_installed_module = matched_bay.installed_module
             else:
                 parent_bay_matched_but_uninstalled = True
+        # A row whose bay is ambiguous has no module, so its children find no bay either.
+        parent_ambiguous = row.get("status") == "Ambiguous Bay"
 
-        if parent_bay_matched_but_uninstalled:
+        if parent_bay_matched_but_uninstalled or parent_ambiguous:
             child_bays = {}
         elif parent_module_id:
             child_bays = target_context["module_scoped_bays"].get(parent_module_id, {})
@@ -2475,7 +2477,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Parallel state: was the scope inherited from an unmatched ancestor?
         # Used to suppress mapping suggestions whose target bays would be at
         # the wrong physical level.
-        scope_preserved_init = not (parent_module_id or parent_bay_matched_but_uninstalled)
+        scope_preserved_init = not (parent_module_id or parent_bay_matched_but_uninstalled or parent_ambiguous)
         scope_preserved_by_depth = {0: scope_preserved_init}
         # Parallel state: is the empty scope specifically because an installed
         # module's type has no bay templates defined?  Distinct from
@@ -2574,13 +2576,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             parent_row_by_depth[depth + 1] = sub_row.get("ent_physical_index")
 
             # Update bay scope for children of this sub-item.
-            if sub_row.get("module_bay_id"):
-                matched_sub_bay = scope_bays.get(sub_row["module_bay"])
-                if (
-                    matched_sub_bay
-                    and hasattr(matched_sub_bay, "installed_module")
-                    and matched_sub_bay.installed_module
-                ):
+            matched_sub_bay = sub_row.get("_module_bay")
+            if matched_sub_bay is not None:
+                if getattr(matched_sub_bay, "installed_module", None):
                     sub_module_id = matched_sub_bay.installed_module.pk
                     sub_bays = sub_target_context["module_scoped_bays"].get(sub_module_id, {})
                     bays_by_depth[depth + 1] = sub_bays
@@ -2594,6 +2592,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = False
                     provider_by_depth[depth + 1] = sub_row.get("ent_physical_index")
+            elif sub_row.get("status") == "Ambiguous Bay":
+                # A row whose bay is ambiguous has no module, so its children find no bay either.
+                bays_by_depth[depth + 1] = {}
+                scope_uninstalled_by_depth[depth + 1] = False
+                scope_preserved_by_depth[depth + 1] = False
+                scope_empty_installed_bays_by_depth[depth + 1] = False
+                provider_by_depth[depth + 1] = None
             else:
                 # Preserve parent scope for unmatched intermediate containers
                 bays_by_depth[depth + 1] = scope_bays
@@ -4059,6 +4064,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "status": status,
             "can_install": False,
             "module_bay_id": matched_bay.pk if matched_bay else None,
+            # The decided bay itself: a later step never looks a bay up again by its name.
+            "_module_bay": matched_bay,
             "module_type_id": matched_type.pk if matched_type else None,
             "depth": depth,
             "ent_physical_index": item.get("entPhysicalIndex"),

@@ -5771,3 +5771,84 @@ def test_the_children_of_an_integrated_row_take_the_parent_of_its_integrating_ca
     assert 'data-status="Integrated"' in part
     new_outer = Module.objects.get(device=device, module_bay__name="Slot 1")
     assert Module.objects.get(module_type=optic).module_bay.module_id == new_outer.pk
+
+
+@pytest.mark.django_db
+def test_the_children_of_a_row_placed_by_position_use_the_bay_that_was_decided(client, settings):
+    """Two carriers carry "Cage"; the card takes the empty one at its position, not the first one of that name."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("decided-bay-device", ["Carrier A", "Carrier B"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("DECIDED-BAY-CARRIER", manufacturer=manufacturer, bay_names=["Cage"])
+    occupant = make_module_type_with_bays("DECIDED-BAY-OCCUPANT", manufacturer=manufacturer, bay_names=["Port 1"])
+    card = make_module_type_with_bays("DECIDED-BAY-CARD", manufacturer=manufacturer, bay_names=["Port 1"])
+    optic = make_module_type_with_bays("DECIDED-BAY-OPTIC", manufacturer=manufacturer)
+    first = install_module(device, "Carrier A", carrier.model, serial="DECIDED-CARRIER-A", manufacturer=manufacturer)
+    install_module(device, "Carrier B", carrier.model, serial="DECIDED-CARRIER-B", manufacturer=manufacturer)
+    ModuleBay.objects.filter(device=device, name="Cage", module=first).update(position="1")
+    ModuleBay.objects.filter(device=device, name="Cage").exclude(module=first).update(position="2")
+    other = install_module(
+        device, "Cage", occupant.model, serial="DECIDED-OCCUPANT", manufacturer=manufacturer, parent_module=first
+    )
+    rows = [
+        _placement_row(1, 0, "Chassis", "DECIDED-CHASSIS", "DECIDED-CHASSIS-SN", phys_class="chassis"),
+        {**_placement_row(10, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 1},
+        {**_placement_row(11, 1, "", "", "", phys_class="container"), "entPhysicalParentRelPos": 2},
+        # The card in the second slot has no name that a bay carries, so its position decides the bay.
+        _placement_row(20, 11, "Line card", card.model, "DECIDED-CARD-SN"),
+        _placement_row(30, 20, "Port 1", optic.model, "DECIDED-OPTIC-SN"),
+    ]
+
+    _post_selected(client, device, rows, make_superuser("decided-bay-user"), (20, 30))
+
+    new_card = Module.objects.get(module_type=card)
+    assert new_card.module_bay.module_id != first.pk
+    assert not Module.objects.filter(module_bay__module=other).exists()
+    assert Module.objects.get(module_type=optic).module_bay.module_id == new_card.pk
+
+
+@pytest.mark.django_db
+def test_the_child_of_a_row_with_an_ambiguous_bay_gets_no_bay(client, settings):
+    """The device and a carrier both carry "Card"; the optic below the ambiguous card goes into neither."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("ambiguous-parent-device", ["Card", "Carrier"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays("AMBIGUOUS-PARENT-CARRIER", manufacturer=manufacturer, bay_names=["Card"])
+    card = make_module_type_with_bays("AMBIGUOUS-PARENT-CARD", manufacturer=manufacturer, bay_names=["Cage"])
+    optic = make_module_type_with_bays("AMBIGUOUS-PARENT-OPTIC", manufacturer=manufacturer)
+    install_module(device, "Carrier", carrier.model, serial="AMBIGUOUS-PARENT-CARRIER-SN", manufacturer=manufacturer)
+    rows = [
+        _placement_row(1, 0, "Card", card.model, "AMBIGUOUS-PARENT-CARD-SN"),
+        _placement_row(2, 1, "Cage", optic.model, "AMBIGUOUS-PARENT-OPTIC-SN"),
+    ]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser("ambiguous-parent-user")
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        action, fields = rendered_module_form(html, "install-selected")
+        client.post(action, {**fields, "select": ["2"]})
+    finally:
+        cache.delete(key)
+
+    (parent,) = re.findall(r'<tr[^>]*data-ent-index="1"[^>]*>', html)
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', html, flags=re.S)
+    assert 'data-status="Ambiguous Bay"' in parent
+    assert not [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    assert " disabled" in _checkbox(html, 2)
+    assert not Module.objects.filter(module_type=optic).exists()
