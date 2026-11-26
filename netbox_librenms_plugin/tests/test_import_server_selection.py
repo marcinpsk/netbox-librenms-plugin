@@ -439,8 +439,12 @@ def test_synchronous_import_search_and_cache_are_scoped_to_the_active_server(cli
         "plugins:netbox_librenms_plugin:device_validation_details",
         kwargs={"device_id": 46102},
     )
+    from netbox_librenms_plugin.tests.conftest import _shared_infra
+
+    site, _manufacturer, device_type, role = _shared_infra()
     primary = librenms_device(46101, "primary-edge")
-    secondary = librenms_device(46102, "secondary-edge")
+    # The confirmation offers a row that the import can create: its site and DeviceType match NetBox.
+    secondary = {**librenms_device(46102, "secondary-edge"), "location": site.name, "hardware": device_type.model}
     _register_device(servers.primary, primary)
     _register_device(servers.secondary, secondary)
     for server in (servers.primary, servers.secondary):
@@ -465,6 +469,7 @@ def test_synchronous_import_search_and_cache_are_scoped_to_the_active_server(cli
         {
             "server_key": "secondary",
             "select": ["46102"],
+            "role_46102": str(role.pk),
             "use_sysname": "true",
             "strip_domain": "false",
         },

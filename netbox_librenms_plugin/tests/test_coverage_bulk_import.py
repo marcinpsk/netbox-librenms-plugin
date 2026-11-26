@@ -806,12 +806,17 @@ def test_bulk_confirmation_reuses_serial_rules_and_refreshes_them_next_request(c
         assert get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)["is_stack"]
     client.force_login(make_superuser("confirm-rules-user"))
     table = f'"{NormalizationRule._meta.db_table}"'
+    role = prerequisites["device_role_id"]
 
     def confirm(device_ids):
         with CaptureQueriesContext(connection) as queries:
             response = client.post(
                 reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-                {"server_key": "default", "select": [str(device_id) for device_id in device_ids]},
+                {
+                    "server_key": "default",
+                    "select": [str(device_id) for device_id in device_ids],
+                    **{f"role_{device_id}": str(role) for device_id in device_ids},
+                },
                 HTTP_HX_REQUEST="true",
             )
         assert response.status_code == 200
@@ -831,17 +836,20 @@ def test_bulk_confirmation_reuses_serial_rules_and_refreshes_them_next_request(c
     assert batch_reads == one_key_reads
 
 
-def _confirm(client, device_ids, tag):
-    """Post the bulk confirmation; return the row ids that its form submits and its text."""
+def _confirm(client, device_ids, tag, *, role=True):
+    """Post the bulk confirmation, with a role for each row; return the row ids that its form submits and its text."""
     import re
     from html import unescape
 
     from django.urls import reverse
 
+    from netbox_librenms_plugin.tests.conftest import _shared_infra
+
     client.force_login(make_superuser(f"confirm-{tag}-user"))
+    roles = {f"role_{device_id}": str(_shared_infra()[3].pk) for device_id in device_ids} if role else {}
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
-        {"server_key": "default", "select": [str(device_id) for device_id in device_ids]},
+        {"server_key": "default", "select": [str(device_id) for device_id in device_ids], **roles},
         HTTP_HX_REQUEST="true",
     )
     assert response.status_code == 200

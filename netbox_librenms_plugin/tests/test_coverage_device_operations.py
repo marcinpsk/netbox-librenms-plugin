@@ -176,6 +176,7 @@ def _validation(*, site=None, device_type=None, role=None, resolved_name="import
         "device_role": {"role": role},
         "platform": {"platform": None},
         "rack": {"rack": None},
+        "write_refusals": [],
     }
     result.update(overrides)
     return result
@@ -690,6 +691,7 @@ class TestValidateDeviceForImport:
             "virtual_chassis",
             "issues",
             "write_refusals",
+            "creates_chassis",
             "netbox_failed",
             "warnings",
             "site",

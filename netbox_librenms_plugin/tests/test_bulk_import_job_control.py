@@ -8,6 +8,7 @@ Companion to ``test_coverage_bulk_import.py`` (the primary home for
 
 import logging
 import operator
+import re
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -498,7 +499,7 @@ class TestStackImportPermission:
     """A stack row is refused before import when the user cannot create a virtual chassis."""
 
     def _import_without_vc_permission(self, live_librenms, device_id, job=None):
-        from dcim.models import Device
+        from dcim.models import Device, DeviceRole
 
         from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
@@ -519,7 +520,7 @@ class TestStackImportPermission:
         )
         user = make_user_with_perms(
             f"stack-noperm-user-{device_id}",
-            [("add", Device), ("change", Device)],
+            [("add", Device), ("change", Device), ("view", DeviceRole)],
             plugin_write=False,
         )
 
@@ -539,16 +540,9 @@ class TestStackImportPermission:
             result = self._import_without_vc_permission(live_librenms, 401)
 
         assert result["success"] == []
-        assert result["failed"] == [
-            {
-                "device_id": 401,
-                "error": "Cannot import stack device 401: missing permission dcim.add_virtualchassis",
-            }
-        ]
-        assert any(
-            "missing permission dcim.add_virtualchassis" in message
-            for message in _messages_from(caplog, _MODULE_LOGGER)
-        )
+        refusal = "You do not have the permissions that the import needs (missing: dcim.add_virtualchassis)."
+        assert result["failed"] == [{"device_id": 401, "error": refusal}]
+        assert any(refusal in message for message in _messages_from(caplog, _MODULE_LOGGER))
         assert not Device.objects.filter(name="stack-noperm-401").exists()
 
     def test_a_job_logger_receives_the_refusal(self, live_librenms, rq_job, caplog):
@@ -559,8 +553,7 @@ class TestStackImportPermission:
 
         assert result["failed"][0]["device_id"] == 402
         assert any(
-            "missing permission dcim.add_virtualchassis" in message
-            for message in _messages_from(caplog, "stack-perm-job")
+            "(missing: dcim.add_virtualchassis)" in message for message in _messages_from(caplog, "stack-perm-job")
         )
         assert not _messages_from(caplog, _MODULE_LOGGER)
 
@@ -686,16 +679,19 @@ class TestStackImportCreatesTheVirtualChassis:
             user=make_superuser("stack-short-user"),
         )
 
-        # The preview needs a role picked before import in every case; the member issues are the stack's own.
-        assert [issue.partition(":")[0] for issue in preview["issues"] if issue.startswith("Stack member ")] == [
-            f"Stack member {position}" for position in refused_positions
-        ]
+        # The preview needs a role picked before import in every case; one stack issue names each refused member.
+        stack_issues = [issue for issue in preview["issues"] if issue.startswith("Stack member ")]
+        assert len(stack_issues) == (1 if refused_positions else 0)
+        assert [
+            int(position) for position in re.findall(r"Stack member (\d+):", " ".join(stack_issues))
+        ] == refused_positions
         previewed = {member["position"]: member["suggested_name"] for member in preview["virtual_chassis"]["members"]}
         # The preview suggests no name for a member that the pattern gives none.
         assert [position for position, name in previewed.items() if not name] == refused_positions
         if refused_positions:
             assert [entry["device_id"] for entry in result["failed"]] == [461]
-            assert all(f"Stack member {position}" in result["failed"][0]["error"] for position in refused_positions)
+            # The import refuses with the text that the preview shows.
+            assert result["failed"][0]["error"] == stack_issues[0]
             assert not Device.objects.filter(name__startswith="stack-short-461").exists()
             assert not VirtualChassis.objects.filter(domain="librenms-default-461").exists()
             return

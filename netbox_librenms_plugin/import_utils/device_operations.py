@@ -65,6 +65,7 @@ from ..utils import (
 )
 from .cache import get_import_device_cache_key
 from .naming import _name_candidates, _resolve_device_name
+from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
     _existing_member_name,
     _load_vc_member_name_pattern,
@@ -72,10 +73,9 @@ from .virtual_chassis import (
     existing_member_name_refusal,
     get_virtual_chassis_data,
     identify_vc_master,
-    member_serial_refusal,
     members_to_create,
-    unnamed_member_refusal,
-    unnamed_members,
+    stack_members,
+    stack_refusal,
     update_vc_member_suggested_names,
 )
 from netbox_librenms_plugin.server_mappings import (
@@ -101,6 +101,11 @@ VALIDATION_ERROR_ISSUE_PREFIX = "Validation error:"
 # The fragment of the blocker of a row whose serial no lookup can read.
 SERIAL_UNAVAILABLE_ISSUE_MARKER = "cannot be matched:"
 STACK_DETECTION_FAILED_MESSAGE = "Stack detection failed. Refresh LibreNMS data and try again."
+# The import writer could not read the LibreNMS row; format it with the device_id.
+LIBRENMS_DEVICE_UNREADABLE = "Failed to retrieve device {device_id} from LibreNMS"
+# A selection of the import form names an object that the user may not view.
+RACK_UNAVAILABLE = "Selected rack is unavailable"
+ROLE_UNAVAILABLE = "Selected role is unavailable"
 
 
 def _resolve_rack_for_import(site, rack_token):
@@ -671,48 +676,27 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     }
 
 
-def _stack_member_serial_refusals(result, incoming_serial, serial_rules) -> list:
-    """Return an issue for each stack member that the import creates with a serial that does not fit the field."""
+def _stack_import(result, incoming_serial, serial_rules) -> tuple[bool, str]:
+    """Return whether the import creates a chassis for the stack of *result*, and the :func:`stack_refusal` of it."""
     vc = result.get("virtual_chassis") or {}
     if not vc.get("is_stack"):
-        return []
+        return False, ""
     device_type = effective_import_device_type(result["device_type"].get("device_type"))
     context = serial_rules.for_device_type(device_type)
     master = identify_vc_master(vc["members"], incoming_serial, context)
     # A stack without an identified master imports as one device and creates no member.
     if master is None:
-        return []
-    # The member writer names every member, the master too, and refuses the stack when one gets no name.
-    pattern = _load_vc_member_name_pattern()
-    unnamed_ids = {id(member) for member, _position in unnamed_members(vc["members"], pattern, context)}
-    unnamed = [
-        unnamed_member_refusal(member.get("position"), member.get("serial"), pattern)
-        for member in vc["members"]
-        if id(member) in unnamed_ids
-    ]
-    members = [(member, member.get("position"), display(member.get("serial"))) for member in vc["members"]]
-    members = [entry for entry in members if entry[0] is not master]
+        return False, ""
+    members = stack_members(vc["members"], master)
     taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
-    # The member writer refuses the whole stack for such a member, so validation blocks it too.
-    refusals = [
-        f"Stack member {position}: {refusal}"
-        for _member, position, serial in members
-        if (refusal := member_serial_refusal(serial, taken[serial]))
-    ]
-    if refusals:
-        return unnamed + refusals
     created = {
         id(member)
         for member, *_rest in members_to_create(
             members, taken, context, lambda member, _position, _serial: member.get("suggested_name")
         )
     }
-    # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
-    return unnamed + [
-        f"Stack member {position}: {refusal}"
-        for member, position, serial in members
-        if id(member) in created and (refusal := stored_form_refusal(serial, Device))
-    ]
+    pattern = _load_vc_member_name_pattern()
+    return True, stack_refusal(vc["members"], master, pattern=pattern, context=context, taken=taken, created=created)
 
 
 def validate_device_for_import(  # noqa: C901
@@ -885,6 +869,7 @@ def validate_device_for_import(  # noqa: C901
         "device_type_mismatch": False,  # True when existing device's type differs from LibreNMS
         "issues": [],
         "write_refusals": [],  # The issues that the import writer refuses; they are in "issues" too
+        "creates_chassis": False,  # Whether the import creates a virtual chassis for the stack of the row
         "netbox_failed": False,  # True when validation stopped at a NetBox database error or a broken stored rule
         "warnings": [],
         "virtual_chassis": empty_virtual_chassis_data(),
@@ -1829,7 +1814,9 @@ def validate_device_for_import(  # noqa: C901
             if not import_as_vm and (refusal := stored_form_refusal(incoming_serial, Device)):
                 result["write_refusals"].append(refusal)
             if not import_as_vm:
-                result["write_refusals"].extend(_stack_member_serial_refusals(result, incoming_serial, serial_rules))
+                result["creates_chassis"], refusal = _stack_import(result, incoming_serial, serial_rules)
+                if refusal:
+                    result["write_refusals"].append(refusal)
             result["issues"].extend(result["write_refusals"])
             result["can_import"] = len(result["issues"]) == 0
 
@@ -1898,8 +1885,31 @@ def stopped_at_unavailable_serial(validation: dict) -> bool:
     return any(SERIAL_UNAVAILABLE_ISSUE_MARKER in str(issue) for issue in validation.get("issues", []))
 
 
-def import_refusal(validation, device_id, incoming_serial) -> str:
-    """Return why the import writer refuses the Device row of *validation* before any write, else ""."""
+# The refusals of a Device row without the objects that the import needs; validation lists them as issues too.
+SITE_REQUIRED = "Site is required but not provided"
+DEVICE_TYPE_REQUIRED = "Device type is required but not provided"
+DEVICE_ROLE_REQUIRED = "Device role is required but not provided"
+
+
+def import_permissions(validation) -> list[str]:
+    """Return the model permissions that the import writer needs for the row of *validation*; the bulk form reads them."""
+    if validation.get("import_as_vm"):
+        return list(VM_IMPORT_PERMISSIONS)
+    return [*DEVICE_IMPORT_PERMISSIONS, *(CHASSIS_IMPORT_PERMISSIONS if validation["creates_chassis"] else ())]
+
+
+def import_permission_refusal(missing) -> str:
+    """Return why the import refuses a user that lacks the model permissions *missing*, else ""."""
+    return f"You do not have the permissions that the import needs (missing: {', '.join(missing)})." if missing else ""
+
+
+def import_refusal(validation, device_id, incoming_serial, *, missing_permissions, site, device_type, role) -> str:
+    """
+    Return why the import writer refuses the Device row of *validation* before any write, else "".
+
+    The bulk form and the import writers call it. *missing_permissions* are the :func:`import_permissions`
+    that the user lacks; *site*, *device_type* and *role* are the objects that the import uses.
+    """
     if validation.get("virtual_chassis", {}).get("detection_failed"):
         return STACK_DETECTION_FAILED_MESSAGE
     if validation.get("existing_device"):
@@ -1919,7 +1929,16 @@ def import_refusal(validation, device_id, incoming_serial) -> str:
     if stopped_at_unavailable_serial(validation):
         unavailable = Resolution(ResolutionKind.UNAVAILABLE, reason=UNAVAILABLE_MASTER_LINK)
         return _serial_taken_message(device_id, incoming_serial, unavailable)
-    return ""
+    if refusal := import_permission_refusal(missing_permissions):
+        return refusal
+    if not site:
+        return SITE_REQUIRED
+    if not device_type:
+        return DEVICE_TYPE_REQUIRED
+    if not role:
+        return DEVICE_ROLE_REQUIRED
+    # The serial that does not fit the field, and the stack that the stack writer refuses.
+    return next(iter(validation["write_refusals"]), "")
 
 
 def import_single_device(  # noqa: C901
@@ -1932,6 +1951,7 @@ def import_single_device(  # noqa: C901
     user=None,
     text_viewer=None,
     serial_rules: SerialRules | None = None,
+    missing_permissions=(),
 ) -> dict:
     """
     Import a single LibreNMS device to NetBox.
@@ -1955,6 +1975,7 @@ def import_single_device(  # noqa: C901
         text_viewer: User who reads the ``error`` text. None (the default) for text that is saved,
             such as job output, so that only the hidden text of a NetBox refusal is kept.
         serial_rules: The batch's :class:`SerialRules`; None reads them once for this import.
+        missing_permissions: The :func:`import_permissions` of the row that the caller found the user lacks.
 
     Returns:
         dict: Import result with structure:
@@ -1986,7 +2007,7 @@ def import_single_device(  # noqa: C901
                     "success": False,
                     "device": None,
                     "message": "",
-                    "error": f"Failed to retrieve device {device_id} from LibreNMS",
+                    "error": LIBRENMS_DEVICE_UNREADABLE.format(device_id=device_id),
                     "synced": {},
                 }
 
@@ -2004,17 +2025,6 @@ def import_single_device(  # noqa: C901
                 server_key=api.server_key,
                 serial_rules=serial_rules,
             )
-
-        # The refusals before any write; the bulk confirmation reads the same function.
-        if refusal := import_refusal(validation, device_id, libre_device.get("serial")):
-            detection_failed = validation.get("virtual_chassis", {}).get("detection_failed")
-            return {
-                "success": False,
-                "device": None if detection_failed else validation.get("existing_device"),
-                "message": "",
-                "error": refusal,
-                "synced": {},
-            }
 
         # Use validation-derived matches, allow manual mappings to override specific fields
         site = validation["site"].get("site")
@@ -2043,34 +2053,27 @@ def import_single_device(  # noqa: C901
                         "success": False,
                         "device": None,
                         "message": "",
-                        "error": "Selected rack is unavailable",
+                        "error": RACK_UNAVAILABLE,
                         "synced": {},
                     }
                 rack_explicitly_selected = True
 
-        # Validate required fields
-        if not site:
+        # The refusals before any write; the bulk confirmation reads the same function.
+        if refusal := import_refusal(
+            validation,
+            device_id,
+            libre_device.get("serial"),
+            missing_permissions=missing_permissions,
+            site=site,
+            device_type=device_type,
+            role=device_role,
+        ):
+            detection_failed = validation.get("virtual_chassis", {}).get("detection_failed")
             return {
                 "success": False,
-                "device": None,
+                "device": None if detection_failed else validation.get("existing_device"),
                 "message": "",
-                "error": "Site is required but not provided",
-                "synced": {},
-            }
-        if not device_type:
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Device type is required but not provided",
-                "synced": {},
-            }
-        if not device_role:
-            return {
-                "success": False,
-                "device": None,
-                "message": "",
-                "error": "Device role is required but not provided",
+                "error": refusal,
                 "synced": {},
             }
 

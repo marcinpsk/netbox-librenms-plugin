@@ -45,6 +45,21 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 
 
+def _importable_row():
+    """Return LibreNMS fields that match a NetBox site and DeviceType, and the role that the bulk form selects."""
+    from netbox_librenms_plugin.tests.conftest import _shared_infra
+
+    site, _manufacturer, device_type, role = _shared_infra()
+    return {"hardware": device_type.model, "location": site.name}, role
+
+
+def _import_user(name):
+    """Return a user with the plugin grants and the model permissions of a Device and stack import."""
+    from dcim.models import Device, DeviceRole, VirtualChassis
+
+    return make_view_user(name, [("add", Device), ("change", Device), ("add", VirtualChassis), ("view", DeviceRole)])
+
+
 @pytest.fixture(autouse=True)
 def _configured_import_servers(settings):
     """Give action tests explicit local server keys unless a test replaces them."""
@@ -479,7 +494,9 @@ class TestBulkImportConfirmView:
 
     def test_valid_devices_renders_confirm_template(self, settings, librenms_server):
         server_key = "confirm-valid"
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=1,
             hostname="confirm-router-01",
             serial="CONFIRM-SERIAL-01",
@@ -512,11 +529,12 @@ class TestBulkImportConfirmView:
             },
         )
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-valid-user", [])
+        user = _import_user("confirm-valid-user")
         request = make_view_request(
             "post",
             {
                 "server_key": server_key,
+                "role_1": str(role.pk),
                 "select": ["1"],
                 "enable_vc_detection": "false",
             },
@@ -535,7 +553,9 @@ class TestBulkImportConfirmView:
 
     def test_uses_return_url_vc_flag_for_context_and_validation(self, settings, librenms_server, client):
         server_key = "confirm-return-url-vc"
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=1,
             hostname="confirm-return-url-router",
             serial="",
@@ -552,13 +572,14 @@ class TestBulkImportConfirmView:
                 }
             },
         )
-        user = make_view_user("confirm-return-url-user", [])
+        user = _import_user("confirm-return-url-user")
         client.force_login(user)
 
         response = client.post(
             url_for("plugins:netbox_librenms_plugin:bulk_import_confirm"),
             {
                 "server_key": server_key,
+                "role_1": str(role.pk),
                 "select": ["1"],
                 "return_url": "/plugins/librenms_plugin/librenms-import/?enable_vc_detection=true",
             },
@@ -718,21 +739,23 @@ class TestBulkImportConfirmViewIntegration:
     def test_duplicate_device_id_renders_one_device(self, settings, librenms_server):
         """A repeated LibreNMS ID produces one confirmation row and one selected device."""
         server_key = "confirm-integration-duplicate"
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=11,
             hostname="confirm-integration-duplicate-router",
-            hardware="Test duplicate hardware",
             os="test-duplicate-os",
             serial="CONFIRM-INTEGRATION-DUPLICATE-SERIAL",
             ip="198.18.0.11",
         )
         librenms_server.vc_inventory_callable(11, [], {})
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-duplicate-user", [])
+        user = _import_user("confirm-integration-duplicate-user")
         request = make_view_request(
             "post",
             {
                 "server_key": server_key,
+                "role_11": str(role.pk),
                 "select": ["11", "11"],
                 "use_sysname": "true",
                 "strip_domain": "false",
@@ -786,10 +809,11 @@ class TestBulkImportConfirmViewIntegration:
         settings_row, _ = settings_model.objects.get_or_create(pk=1)
         settings_row.vc_member_name_pattern = "-M{position}"
         settings_row.save(update_fields=["vc_member_name_pattern"])
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=21,
             hostname="confirm-integration-stack.example.test",
-            hardware="Test stack hardware",
             os="test-stack-os",
             serial="CONFIRM-INTEGRATION-STACK-SERIAL-1",
             ip="198.18.0.21",
@@ -821,11 +845,12 @@ class TestBulkImportConfirmViewIntegration:
             },
         )
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-stack-names-user", [])
+        user = _import_user("confirm-integration-stack-names-user")
         request = make_view_request(
             "post",
             {
                 "server_key": server_key,
+                "role_21": str(role.pk),
                 "select": ["21"],
                 "use_sysname": "true",
                 "strip_domain": "true",
@@ -851,10 +876,11 @@ class TestBulkImportConfirmViewIntegration:
         settings_row, _ = settings_model.objects.get_or_create(pk=1)
         settings_row.vc_member_name_pattern = "-F{position}"
         settings_row.save(update_fields=["vc_member_name_pattern"])
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=71,
             hostname=".confirm-integration-stack-fallback.example.test",
-            hardware="Test fallback stack hardware",
             os="test-fallback-stack-os",
             serial="CONFIRM-INTEGRATION-STACK-FALLBACK-SERIAL-1",
             ip="198.18.0.71",
@@ -886,11 +912,12 @@ class TestBulkImportConfirmViewIntegration:
             },
         )
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-stack-fallback-user", [])
+        user = _import_user("confirm-integration-stack-fallback-user")
         request = make_view_request(
             "post",
             {
                 "server_key": server_key,
+                "role_71": str(role.pk),
                 "select": ["71"],
                 "use_sysname": "true",
                 "strip_domain": "true",
@@ -1089,7 +1116,7 @@ class TestBulkImportConfirmViewIntegration:
 
     def test_device_row_shows_selected_role_and_rack(self, settings, librenms_server):
         """A device confirmation row shows its selected role and rack in their own fields."""
-        from dcim.models import DeviceRole, Rack
+        from dcim.models import Device, DeviceRole, Rack, VirtualChassis
 
         role_issue = "Device role must be manually selected before import"
         server_key = "confirm-integration-device-selections"
@@ -1107,7 +1134,7 @@ class TestBulkImportConfirmViewIntegration:
         librenms_server.device_info_response(
             device_id=41,
             hostname="confirm-integration-device",
-            hardware="Test device hardware",
+            hardware=site_source.device_type.model,
             os="test-device-os",
             serial="CONFIRM-INTEGRATION-DEVICE-SERIAL",
             ip="198.18.0.41",
@@ -1115,7 +1142,9 @@ class TestBulkImportConfirmViewIntegration:
         )
         librenms_server.vc_inventory_callable(41, [], {})
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-device-selections-user", [])
+        user = make_view_user(
+            "confirm-integration-device-selections-user", [("add", Device), ("change", Device), ("add", VirtualChassis)]
+        )
         user = grant_view_permission(user, "view", DeviceRole, constraints={"pk": role.pk})
         user = grant_view_permission(user, "view", Rack, constraints={"pk": rack.pk})
         request = make_view_request(
@@ -1154,21 +1183,23 @@ class TestBulkImportConfirmViewIntegration:
     def test_partial_expiry_renders_survivor_and_warning(self, settings, librenms_server):
         """A valid row survives confirmation when another selected LibreNMS row has expired."""
         server_key = "confirm-integration-partial-expiry"
+        importable, role = _importable_row()
         librenms_server.device_info_response(
+            **importable,
             device_id=51,
             hostname="confirm-integration-partial-survivor",
-            hardware="Test partial expiry hardware",
             os="test-partial-expiry-os",
             serial="CONFIRM-INTEGRATION-PARTIAL-SERIAL",
             ip="198.18.0.51",
         )
         librenms_server.vc_inventory_callable(51, [], {})
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-partial-expiry-user", [])
+        user = _import_user("confirm-integration-partial-expiry-user")
         request = make_view_request(
             "post",
             {
                 "server_key": server_key,
+                "role_51": str(role.pk),
                 "select": ["51", "52"],
                 "use_sysname": "true",
                 "strip_domain": "false",

@@ -61,6 +61,8 @@ from netbox_librenms_plugin.import_utils import (
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
+    import_permission_refusal,
+    import_permissions,
     import_refusal,
     match_import_device_type,
     resolve_device_by_host_ip,
@@ -146,6 +148,7 @@ from netbox_librenms_plugin.utils import (
     CREATE_MISSING_INTERFACES_PREFERENCE,
     IMPORT_CONTEXT_COLUMNS_PREFERENCE,
     INTERFACE_SYNC_OPTIONS_PREFERENCE,
+    LIBRENMS_SERVER_UNCONFIGURED,
     SET_PRIMARY_IP_PREFERENCE,
     coerce_model_pk,
     coerce_positive_int,
@@ -1275,21 +1278,6 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 include_vc_detection=True,
                 serial_rules=serial_rules,
             )
-            # The import writer refuses this row, so the form does not submit it. The text names no NetBox object.
-            refusals = [*validation["write_refusals"]]
-            # The form submits the operator's selection, so that mode decides the writer; validation can switch modes.
-            if not is_vm and (refusal := import_refusal(validation, device_id, libre_device.get("serial"))):
-                refusals.insert(0, refusal)
-            if refusals:
-                refused.append(
-                    {
-                        "device_id": device_id,
-                        "device_name": validation.get("resolved_name") or f"device-{device_id}",
-                        "validation": validation,
-                    }
-                )
-                errors.append(f"Device ID {device_id} cannot be imported: {'; '.join(refusals)}")
-                continue
             # Mark validation with VC detection flag for proper URL generation in table
             # Bulk confirm should respect the initial filter's VC detection preference
             validation["_vc_detection_enabled"] = vc_detection_enabled
@@ -1359,6 +1347,25 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 if isinstance(target.placement, HostPlacement) and host_device is None:
                     errors.append(f"Device ID {device_id} has an unavailable host-device selection")
                     continue
+
+            # The import writer refuses this row, so the form does not submit it. The text names no NetBox object.
+            # The form submits the operator's selection, so that mode decides the writer; validation can switch modes.
+            if not is_vm and (
+                refusal := import_refusal(
+                    validation,
+                    device_id,
+                    libre_device.get("serial"),
+                    missing_permissions=[
+                        perm for perm in import_permissions(validation) if not request.user.has_perm(perm)
+                    ],
+                    site=validation["site"].get("site"),
+                    device_type=effective_import_device_type(validation["device_type"].get("device_type")),
+                    role=role or validation["device_role"].get("role"),
+                )
+            ):
+                refused.append({"device_id": device_id, "device_name": device_name, "validation": validation})
+                errors.append(f"Device ID {device_id} cannot be imported: {refusal}")
+                continue
 
             if is_vm:
                 if cluster:
@@ -1472,6 +1479,70 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         )
 
 
+# The refusals of a bulk import post that the import page never offers: a hand-made selection or a failed run.
+NO_DEVICES_SELECTED = "No devices selected"
+NO_DEVICES_SELECTED_MESSAGE = "No devices selected for import"
+INVALID_DEVICE_IDENTIFIER = "Invalid device identifier"
+INVALID_DEVICE_IDENTIFIER_MESSAGE = "Invalid device identifier supplied"
+INVALID_IMPORT_SELECTION = "Invalid import selection"
+IMPORT_FAILED = "Import failed. Please check server logs."
+BULK_IMPORT_FAILED = "Bulk import failed. Please check server logs."
+
+
+def _bulk_import_summary(request, is_htmx, device_result, vm_result, sync_fallback_msg, precheck_skip_msg):
+    """Report the outcome of a synchronous bulk import; return the toasts of the HTMX answer."""
+    # Combine results
+    success_count = len(device_result.get("success", [])) + len(vm_result.get("success", []))
+    failed_count = len(device_result.get("failed", [])) + len(vm_result.get("failed", []))
+    skipped_count = len(device_result.get("skipped", [])) + len(vm_result.get("skipped", []))
+
+    # Build summary text once. The two response paths surface it differently and must
+    # not double up: the HTMX path renders device_import_row.html (which deliberately
+    # does NOT include inc/messages.html) and shows htmx_toasts via an OOB swap, so any
+    # messages.* queued here would NOT be consumed and would leak onto the next full
+    # page load as stale/duplicate toasts. So only queue Django messages for the
+    # non-HTMX (redirect) path; the HTMX path relies solely on htmx_toasts.
+    htmx_toasts = []  # [(bg_class, mdi_class, label, text), ...]
+
+    # Surface the background→synchronous fallback to HTMX users too: the non-HTMX
+    # path queued a Django message before the import ran, but the HTMX path renders
+    # only htmx_toasts — without this entry the blocking synchronous run happens
+    # with no explanation and the user may re-submit or assume the job system worked.
+    if sync_fallback_msg is not None:
+        # Informational: the fallback did the work, so a warning next to the success toast
+        # reads as a failed import.
+        htmx_toasts.append(("text-bg-info", "mdi-information", "Info", sync_fallback_msg))
+
+    if success_count:
+        _msg = f"Successfully imported {success_count} LibreNMS device{'s' if success_count != 1 else ''}"
+        if not is_htmx:
+            messages.success(request, _msg)
+        htmx_toasts.append(("text-bg-success", "mdi-check-circle", "Success", _msg))
+    # An imported object whose follow-up work failed, such as its virtual chassis or version platform.
+    for warning in [*device_result["warnings"], *vm_result.get("warnings", [])]:
+        if not is_htmx:
+            messages.warning(request, warning)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", warning))
+
+    if failed_count:
+        _msg = f"Failed to import {failed_count} device{'s' if failed_count != 1 else ''}"
+        if not is_htmx:
+            messages.error(request, _msg)
+        htmx_toasts.append(("text-bg-danger", "mdi-alert-circle", "Error", _msg))
+    if skipped_count:
+        _msg = f"Skipped {skipped_count} existing device{'s' if skipped_count != 1 else ''}"
+        if not is_htmx:
+            messages.warning(request, _msg)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", _msg))
+    # Rows the collision pre-check couldn't fetch/validate were skipped (not imported) rather
+    # than blocking the whole batch; surface that so the user knows which rows to retry.
+    if precheck_skip_msg:
+        if not is_htmx:
+            messages.warning(request, precheck_skip_msg)
+        htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", precheck_skip_msg))
+    return htmx_toasts
+
+
 class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
     """Handle bulk import requests coming from the LibreNMS import table."""
 
@@ -1513,12 +1584,11 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # Rebind to the POSTed server, failing closed on a blank/unknown/misconfigured key so a
         # missing or broken default can't raise a 500 via the lazy self.librenms_api property.
         if _rebind_configured_import_server(self, request.POST) is None:
-            msg = "Selected LibreNMS server is no longer configured."
             # HTMX gets a 200 OOB toast; a non-HTMX POST must get the normal
             # message + redirect flow, not a toast fragment served as a full page.
             if is_htmx:
-                return _htmx_error_response(msg)
-            messages.error(request, msg)
+                return _htmx_error_response(LIBRENMS_SERVER_UNCONFIGURED)
+            messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
             return redirect(_invalid_import_page_url(request.POST))
         active_import_url = _import_page_url(self.librenms_api.server_key)
 
@@ -1528,8 +1598,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # showErrorToast); a non-HTMX POST gets the message + redirect flow so
             # full-page users actually see the error, not a bare 400 body.
             if is_htmx:
-                return HttpResponse("No devices selected", status=400)
-            messages.error(request, "No devices selected for import")
+                return HttpResponse(NO_DEVICES_SELECTED, status=400)
+            messages.error(request, NO_DEVICES_SELECTED_MESSAGE)
             return redirect(active_import_url)
 
         try:
@@ -1539,8 +1609,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             parsed_ids = list(dict.fromkeys(int(device_id) for device_id in device_ids))
         except (TypeError, ValueError):
             if is_htmx:
-                return HttpResponse("Invalid device identifier", status=400)
-            messages.error(request, "Invalid device identifier supplied")
+                return HttpResponse(INVALID_DEVICE_IDENTIFIER, status=400)
+            messages.error(request, INVALID_DEVICE_IDENTIFIER_MESSAGE)
             return redirect(active_import_url)
 
         use_sysname, strip_domain = resolve_naming_preferences(request)
@@ -1557,10 +1627,9 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             import_plans = [parse_import_row_plan(request.POST, device_id) for device_id in parsed_ids]
         except InvalidImportIntent as exc:
             logger.warning("Rejecting invalid import plan: %s", exc)
-            public_message = "Invalid import selection"
             if is_htmx:
-                return HttpResponse(public_message, status=400)
-            messages.error(request, public_message)
+                return HttpResponse(INVALID_IMPORT_SELECTION, status=400)
+            messages.error(request, INVALID_IMPORT_SELECTION)
             return redirect(active_import_url)
 
         device_ids_to_import, manual_mappings_per_device, vm_imports = partition_import_plans(import_plans)
@@ -1575,8 +1644,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # every import, before either path starts.
         required_import_perms = required_import_permissions(device_ids_to_import, vm_imports)
         missing_import_perms = [p for p in required_import_perms if not request.user.has_perm(p)]
-        if missing_import_perms:
-            deny_msg = f"You do not have permission to import these rows (missing: {', '.join(missing_import_perms)})."
+        if deny_msg := import_permission_refusal(missing_import_perms):
             messages.error(request, deny_msg)
             if is_htmx:
                 # 200 + HX-Redirect, like the other denial paths: HTMX skips the swap on non-2xx.
@@ -1767,60 +1835,13 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         except Exception:  # pragma: no cover - defensive guard
             logger.exception("Error during bulk import")
             if request.htmx:
-                return HttpResponse("Import failed. Please check server logs.", status=500)
-            messages.error(request, "Bulk import failed. Please check server logs.")
+                return HttpResponse(IMPORT_FAILED, status=500)
+            messages.error(request, BULK_IMPORT_FAILED)
             return redirect(active_import_url)
 
-        # Combine results
-        success_count = len(device_result.get("success", [])) + len(vm_result.get("success", []))
-        failed_count = len(device_result.get("failed", [])) + len(vm_result.get("failed", []))
-        skipped_count = len(device_result.get("skipped", [])) + len(vm_result.get("skipped", []))
-
-        # Build summary text once. The two response paths surface it differently and must
-        # not double up: the HTMX path renders device_import_row.html (which deliberately
-        # does NOT include inc/messages.html) and shows htmx_toasts via an OOB swap, so any
-        # messages.* queued here would NOT be consumed and would leak onto the next full
-        # page load as stale/duplicate toasts. So only queue Django messages for the
-        # non-HTMX (redirect) path; the HTMX path relies solely on htmx_toasts. (is_htmx
-        # was resolved at the top of post().)
-        htmx_toasts = []  # [(bg_class, mdi_class, label, text), ...]
-
-        # Surface the background→synchronous fallback to HTMX users too: the non-HTMX
-        # path queued a Django message before the import ran, but the HTMX path renders
-        # only htmx_toasts — without this entry the blocking synchronous run happens
-        # with no explanation and the user may re-submit or assume the job system worked.
-        if sync_fallback_msg is not None:
-            # Informational: the fallback did the work, so a warning next to the success toast
-            # reads as a failed import.
-            htmx_toasts.append(("text-bg-info", "mdi-information", "Info", sync_fallback_msg))
-
-        if success_count:
-            _msg = f"Successfully imported {success_count} LibreNMS device{'s' if success_count != 1 else ''}"
-            if not is_htmx:
-                messages.success(request, _msg)
-            htmx_toasts.append(("text-bg-success", "mdi-check-circle", "Success", _msg))
-        # An imported object whose follow-up work failed, such as its virtual chassis or version platform.
-        for warning in [*device_result["warnings"], *vm_result.get("warnings", [])]:
-            if not is_htmx:
-                messages.warning(request, warning)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", warning))
-
-        if failed_count:
-            _msg = f"Failed to import {failed_count} device{'s' if failed_count != 1 else ''}"
-            if not is_htmx:
-                messages.error(request, _msg)
-            htmx_toasts.append(("text-bg-danger", "mdi-alert-circle", "Error", _msg))
-        if skipped_count:
-            _msg = f"Skipped {skipped_count} existing device{'s' if skipped_count != 1 else ''}"
-            if not is_htmx:
-                messages.warning(request, _msg)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", _msg))
-        # Rows the collision pre-check couldn't fetch/validate were skipped (not imported) rather
-        # than blocking the whole batch; surface that so the user knows which rows to retry.
-        if precheck_skip_msg:
-            if not is_htmx:
-                messages.warning(request, precheck_skip_msg)
-            htmx_toasts.append(("text-bg-warning", "mdi-alert", "Warning", precheck_skip_msg))
+        htmx_toasts = _bulk_import_summary(
+            request, is_htmx, device_result, vm_result, sync_fallback_msg, precheck_skip_msg
+        )
 
         if request.htmx:
             # Return updated rows for all imported devices using HTMX OOB swaps

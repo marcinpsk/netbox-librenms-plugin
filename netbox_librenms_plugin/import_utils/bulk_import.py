@@ -35,15 +35,18 @@ from .cache import (
 )
 from .collisions import detect_bulk_collisions, scope_bulk_collisions
 from .device_operations import (
+    LIBRENMS_DEVICE_UNREADABLE,
+    ROLE_UNAVAILABLE,
     VALIDATION_ERROR_ISSUE_PREFIX,
     DeviceTypeOverrideError,
     effective_import_device_type,
+    import_permissions,
     import_single_device,
     stopped_at_unavailable_serial,
     validate_device_for_import,
 )
 from .filters import _safe_disabled, get_librenms_devices_for_import
-from .permissions import check_user_permissions, require_permissions
+from .permissions import DEVICE_IMPORT_PERMISSIONS, check_user_permissions, require_permissions
 from .virtual_chassis import (
     VC_MASTER_UNKNOWN_WARNING,
     create_virtual_chassis_with_members,
@@ -417,11 +420,7 @@ def bulk_import_devices_shared(  # noqa: C901
     text_viewer = None if job is not None else user
 
     # change_device is needed for VC master/member updates.
-    required_perms = [
-        "dcim.add_device",
-        "dcim.change_device",
-    ]
-    require_permissions(user, required_perms, "import devices")
+    require_permissions(user, list(DEVICE_IMPORT_PERMISSIONS), "import devices")
 
     total = len(device_ids)
     success_list = []
@@ -478,7 +477,7 @@ def bulk_import_devices_shared(  # noqa: C901
                     libre_devices_cache[device_id] = libre_device
 
             if not success or not libre_device:
-                error_msg = f"Failed to retrieve device {device_id} from LibreNMS"
+                error_msg = LIBRENMS_DEVICE_UNREADABLE.format(device_id=device_id)
                 failed_list.append({"device_id": device_id, "error": error_msg})
                 if job and job.logger:
                     job.logger.error(error_msg)
@@ -502,29 +501,9 @@ def bulk_import_devices_shared(  # noqa: C901
                 serial_rules=serial_rules,
             )
 
-            if validation.get("import_as_vm"):
-                has_vm_perm, _ = check_user_permissions(user, ["virtualization.add_virtualmachine"])
-                if not has_vm_perm:
-                    error_msg = (
-                        f"Cannot import device row {device_id} as a VM: "
-                        "missing permission virtualization.add_virtualmachine"
-                    )
-                    failed_list.append({"device_id": device_id, "error": error_msg})
-                    if job and job.logger:
-                        job.logger.error(error_msg)
-                    else:
-                        logger.error(error_msg)
-                    continue
-
+            # The bulk form reads the same permissions; import_single_device refuses the row with them.
+            _, missing_permissions = check_user_permissions(user, import_permissions(validation))
             vc_data = validation.get("virtual_chassis", {})
-            if vc_data.get("detection_failed"):
-                error_msg = f"Cannot import device {device_id}: virtual chassis detection failed"
-                failed_list.append({"device_id": device_id, "error": error_msg})
-                if job and job.logger:
-                    job.logger.error(error_msg)
-                else:
-                    logger.error(error_msg)
-                continue
             # Build manual mappings from validation + any provided overrides
             device_mappings = {}
 
@@ -557,16 +536,6 @@ def bulk_import_devices_shared(  # noqa: C901
                 master_context = serial_rules.for_device_type(device_type)
                 master_member = identify_vc_master(vc_data["members"], libre_device.get("serial"), master_context)
             creates_vc = master_member is not None
-            if creates_vc:
-                has_vc_perm, _ = check_user_permissions(user, ["dcim.add_virtualchassis"])
-                if not has_vc_perm:
-                    error_msg = f"Cannot import stack device {device_id}: missing permission dcim.add_virtualchassis"
-                    failed_list.append({"device_id": device_id, "error": error_msg})
-                    if job and job.logger:
-                        job.logger.error(error_msg)
-                    else:
-                        logger.error(error_msg)
-                    continue
 
             selected_role_id = device_mappings.pop("device_role_id", None)
             if selected_role_id:
@@ -574,7 +543,7 @@ def bulk_import_devices_shared(  # noqa: C901
 
                 selected_role = DeviceRole.objects.restrict(user, "view").filter(pk=selected_role_id).first()
                 if selected_role is None:
-                    error_msg = "Selected role is unavailable"
+                    error_msg = ROLE_UNAVAILABLE
                     failed_list.append({"device_id": device_id, "error": error_msg})
                     if job and job.logger:
                         job.logger.error(error_msg)
@@ -604,6 +573,7 @@ def bulk_import_devices_shared(  # noqa: C901
                         user=user,
                         text_viewer=text_viewer,
                         serial_rules=serial_rules,
+                        missing_permissions=missing_permissions,
                     )
                     if builds_vc and result["success"]:
                         vc = create_virtual_chassis_with_members(
@@ -664,6 +634,8 @@ def bulk_import_devices_shared(  # noqa: C901
                 failed_list.append({"device_id": device_id, "error": result["error"]})
                 if job and job.logger:
                     job.logger.error(f"Failed to import device {device_id}: {result['error']}")
+                else:
+                    logger.error(f"Failed to import device {device_id}: {result['error']}")
 
         except Exception as e:
             detail = exception_text_for(e, Device, text_viewer)

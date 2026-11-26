@@ -2022,6 +2022,7 @@ def test_a_device_import_that_meets_a_held_claim_reports_the_fixed_busy_text(set
         "device_role": {"found": True, "role": role},
         "platform": {"found": False, "platform": None},
         "rack": {"rack": None},
+        "write_refusals": [],
     }
     libre_device = {"device_id": 61004, "hostname": "held-claim-import-device", "serial": "-", "status": 1}
 
@@ -2066,6 +2067,7 @@ def test_device_and_vm_imports_serialize_one_librenms_id_claim(settings):
             "device_role": {"found": True, "role": role},
             "platform": {"found": False, "platform": None},
             "rack": {"rack": None},
+            "write_refusals": [],
         }
         libre_device = {
             "device_id": librenms_id,

@@ -3748,6 +3748,8 @@ def hidden_refusal_text(model, fields) -> str:
 
 # The one text of a database error: PostgreSQL's own text can name rows and values outside the viewer's scope.
 DATABASE_ERROR_MESSAGE = "The database refused the operation. Refresh the data and try again."
+# A post names a LibreNMS server that the settings no longer configure.
+LIBRENMS_SERVER_UNCONFIGURED = "Selected LibreNMS server is no longer configured."
 
 
 # This is the rule that caught-error-text trusts.

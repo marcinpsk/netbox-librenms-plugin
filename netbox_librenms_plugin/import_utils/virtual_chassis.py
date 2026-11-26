@@ -33,6 +33,7 @@ from ..serial_identity import (
     plain_context,
     resolve_devices_write,
     stored_form,
+    stored_form_refusal,
 )
 from ..transactions import atomic_with_events
 from ..utils import exception_text_for, is_vc_position, librenms_text
@@ -792,6 +793,10 @@ class StackRefused(ValueError):
     """The import refuses the whole stack; the text names only LibreNMS data, so every viewer and job log reads it."""
 
 
+# The master check under the locks: the device type of the master changed after the import read it.
+STACK_MASTER_CHANGED = "The stack master does not match under the current device type; no chassis was created."
+
+
 def unnamed_member_refusal(position, serial, pattern) -> str:
     """Return the issue of a stack member at *position* that *pattern* gives no name."""
     reported = display(serial)
@@ -993,16 +998,33 @@ def create_virtual_chassis_with_members(
             member_type = DeviceType.objects.select_for_update(no_key=True).get(pk=locked_master.device_type_id)
             context = serial_rules.for_device_type(member_type)
             if identify_vc_master(members_info, locked_master.serial, context) is not master_member:
-                raise StackRefused(
-                    "The stack master does not match under the current device type; no chassis was created."
-                )
+                raise StackRefused(STACK_MASTER_CHANGED)
             # Load naming pattern once to avoid a DB query per member
             vc_pattern = _load_vc_member_name_pattern()
-            if unnamed := unnamed_members(members_info, vc_pattern, context):
-                refusals = [
-                    unnamed_member_refusal(position, member.get("serial"), vc_pattern) for member, position in unnamed
-                ]
-                raise StackRefused(" ".join([*refusals, "No chassis was created."]))
+            others = stack_members(members_info, master_member)
+            # One lookup for the whole stack, after the serial identity locks. A holder's own rules can admit a serial
+            # that the master's rules blank. The master holds its own entry's serial, apart from every other member.
+            taken = resolve_devices_write(
+                [serial for _member, _position, serial in others],
+                context,
+                rules=serial_rules,
+                exclude_pks=[master_device.pk],
+            )
+
+            def named(_member, position, serial):
+                return _member_name(original_master_name, position, serial, vc_pattern, context)
+
+            created = list(members_to_create(others, taken, context, named))
+            # The import validation reads the same decision, so the form shows this text before the import.
+            if refusal := stack_refusal(
+                members_info,
+                master_member,
+                pattern=vc_pattern,
+                context=context,
+                taken=taken,
+                created={id(member) for member, *_rest in created},
+            ):
+                raise StackRefused(refusal)
             master_device.device_type = member_type
             master_device.snapshot()
             # Rename the master device with its own position, from its member entry like every other member
@@ -1036,17 +1058,7 @@ def create_virtual_chassis_with_members(
                 save_fields.append("name")
             master_device.save(update_fields=save_fields)
 
-            members_created = _create_member_devices(
-                master_device,
-                original_master_name,
-                members_info,
-                positions,
-                master_member,
-                vc,
-                vc_pattern,
-                context,
-                serial_rules,
-            )
+            members_created = _create_member_devices(master_device, created, vc)
             expected_members = len(members_info) - 1
             if members_created < expected_members:
                 logger.warning(
@@ -1076,29 +1088,11 @@ def create_virtual_chassis_with_members(
         raise
 
 
-def _create_member_devices(
-    master_device, base_name, members_info, positions, master_member, vc, vc_pattern, context, serial_rules
-) -> int:
-    """Create a device for each non-master member at its stack position; return how many were created."""
+def _create_member_devices(master_device, created, vc) -> int:
+    """Create a device for each stack member of *created* at its stack position; return how many were created."""
     member_rack = master_device.rack
     member_location = master_device.location or (member_rack.location if member_rack and member_rack.location else None)
-    # Text keys: the JSON numbers 123 and 123.0 are one dict key, but two serials.
-    members = [
-        (member, position, display(member.get("serial")))
-        for member, position in zip(members_info, positions, strict=True)
-        if member is not master_member
-    ]
-    # One lookup for the whole stack, after the serial identity locks. A holder's own rules can admit a serial
-    # that the master's rules blank. The master holds its own entry's serial, apart from every other member.
-    taken = resolve_devices_write(
-        [serial for _member, _position, serial in members], context, rules=serial_rules, exclude_pks=[master_device.pk]
-    )
-    created = 0
-
-    def named(_member, position, serial):
-        return _member_name(base_name, position, serial, vc_pattern, context)
-
-    for member, position, serial, member_name in members_to_create(members, taken, context, named):
+    for member, position, serial, member_name in created:
         Device.objects.create(
             name=member_name,
             device_type=master_device.device_type,
@@ -1112,8 +1106,19 @@ def _create_member_devices(
             vc_position=position,
             comments=f"VC member (LibreNMS: {member.get('name', 'Unknown')})\nAuto-created from stack inventory",
         )
-        created += 1
-    return created
+    return len(created)
+
+
+def stack_members(members_info, master_member) -> list[tuple]:
+    """Return ``(member, position, serial text)`` for each stack member apart from *master_member*, in order."""
+    # Caller-supplied members can lack positions; the stack rule then numbers them in row order.
+    positions = _member_positions([member.get("position") for member in members_info])
+    # Text keys: the JSON numbers 123 and 123.0 are one dict key, but two serials.
+    return [
+        (member, position, display(member.get("serial")))
+        for member, position in zip(members_info, positions, strict=True)
+        if member is not master_member
+    ]
 
 
 def members_to_create(members, taken, context, name_of):
@@ -1121,7 +1126,7 @@ def members_to_create(members, taken, context, name_of):
     Yield ``(member, position, serial, name)`` for each stack member that the import creates, in order.
 
     Args:
-        members: The ``(member, position, serial text)`` triples of the non-master members.
+        members: The :func:`stack_members` triples.
         taken: The ``resolve_devices_write`` result of their serials.
         context: The serial context of the chassis master.
         name_of: Return the name of a member from its ``(member, position, serial)``.
@@ -1129,7 +1134,8 @@ def members_to_create(members, taken, context, name_of):
     """
     created_members = SerialGroups(context)
     for member, position, serial in members:
-        if _member_serial_taken(serial, taken[serial], created_members):
+        if created_members.find(serial) or taken[serial].kind is ResolutionKind.UNIQUE:
+            logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
             continue
         member_name = name_of(member, position, serial)
         if Device.objects.filter(name=member_name).exists():
@@ -1137,6 +1143,39 @@ def members_to_create(members, taken, context, name_of):
             continue
         created_members.add(serial, member)
         yield member, position, serial, member_name
+
+
+def stack_refusal(members_info, master_member, *, pattern, context, taken, created) -> str:
+    """
+    Return why the import refuses the whole stack, else ""; the import validation and the stack writer call it.
+
+    Args:
+        members_info: The stack members, the master included.
+        master_member: The entry of *members_info* that the import creates as the chassis master.
+        pattern: The member name pattern.
+        context: The serial context of the chassis master.
+        taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
+        created: The ids of the members that :func:`members_to_create` yields.
+
+    """
+    refusals = [
+        unnamed_member_refusal(position, member.get("serial"), pattern)
+        for member, position in unnamed_members(members_info, pattern, context)
+    ]
+    others = stack_members(members_info, master_member)
+    # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
+    serial_refusals = [
+        f"Stack member {position}: {refusal}"
+        for _member, position, serial in others
+        if (refusal := member_serial_refusal(serial, taken[serial]))
+    ]
+    # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
+    fit_refusals = [
+        f"Stack member {position}: {refusal}"
+        for member, position, serial in others
+        if not serial_refusals and id(member) in created and (refusal := stored_form_refusal(serial, Device))
+    ]
+    return " ".join([*refusals, *serial_refusals, *fit_refusals])
 
 
 def member_serial_refusal(serial, resolution) -> str:
@@ -1156,24 +1195,3 @@ def member_serial_refusal(serial, resolution) -> str:
         )
     # A Unique holder without an uncertain row is the member itself, so the writer skips it.
     return ""
-
-
-def _member_serial_taken(serial, resolution, created_members) -> bool:
-    """
-    Return whether a stack member with *serial* exists already, and log why it is skipped.
-
-    Args:
-        serial: The LibreNMS member serial.
-        resolution: The Devices that held *serial* before this stack's members were created.
-        created_members: The members that this stack created so far, grouped by serial.
-
-    Raises:
-        StackRefused: The import cannot create the member safely, so it refuses the whole stack.
-
-    """
-    if refusal := member_serial_refusal(serial, resolution):
-        raise StackRefused(refusal)
-    if created_members.find(serial) or resolution.kind is ResolutionKind.UNIQUE:
-        logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
-        return True
-    return False
