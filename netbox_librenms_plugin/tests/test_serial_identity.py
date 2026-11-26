@@ -923,6 +923,23 @@ class TestEquivalentFormsAcrossDecisions:
         assert Device.objects.get(pk=target.pk).serial == "S/N HEAL-SN1"
 
 
+_REPLACED_HELPERS = frozenset(
+    {
+        "normalize_serial",
+        "normalize_stack_serial",
+        "normalize_inventory_serial",
+        "vc_serial_key",
+        "serials_match",
+        "chassis_serial_key",
+        "devices_with_serial",
+        "find_devices_by_serial",
+        "candidate_vc_serial_keys",
+        "members_by_serial_key",
+        "serial_rule_sets",
+    }
+)
+
+
 @pytest.fixture
 def caching_librenms(settings, monkeypatch, request):
     """A real loopback LibreNMS whose search results the plugin caches, under a server key of this test only."""
@@ -1082,3 +1099,92 @@ class TestCompletedSearchJobResults:
             assert (
                 tuple(row["_validation"][key] for key in ("existing_match_type", "can_import", "is_ready")) == blocked
             )
+
+
+def _serial_bypasses(source):
+    """Return ``(line, form)`` for each replaced-helper reference and each lookup on the serial column."""
+    import ast
+
+    found = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.ImportFrom):
+            found += [(node.lineno, alias.name) for alias in node.names if alias.name in _REPLACED_HELPERS]
+        elif isinstance(node, (ast.Name, ast.Attribute)):
+            name = node.id if isinstance(node, ast.Name) else node.attr
+            if name in _REPLACED_HELPERS:
+                found.append((node.lineno, name))
+        if isinstance(node, ast.Call):
+            callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
+            if callee in {"filter", "exclude", "get", "Q"}:
+                for keyword in node.keywords:
+                    # A ``**{...}`` keyword has no arg; its literal string keys name the lookups.
+                    names = (
+                        [keyword.arg]
+                        if keyword.arg
+                        else [
+                            key.value
+                            for key in getattr(keyword.value, "keys", ())
+                            if isinstance(key, ast.Constant) and isinstance(key.value, str)
+                        ]
+                    )
+                    found += [(node.lineno, name) for name in names if "serial" in name.split("__")]
+    return found
+
+
+def test_the_guard_scan_finds_each_bypass_form():
+    """The control: without it, a scan that finds nothing would pass the package check by accident."""
+    source = (
+        "from netbox_librenms_plugin.utils import normalize_serial\n"
+        "virtual_chassis.vc_serial_key()\n"
+        "Device.objects.filter(serial=value)\n"
+        "Module.objects.exclude(device=device, serial__in=values)\n"
+        "Q(serial__iexact=value)\n"
+        "Module(device=device, serial=value)\n"
+        "Module.objects.filter(device__serial=value)\n"
+        "Q(module__serial__iexact=value)\n"
+        "Device.objects.filter(**{'serial': value})\n"
+        "Device.objects.filter(serial_number=value, **{'name': value})\n"
+    )
+
+    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9]
+
+
+# The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
+_MODULE_TAB_FILES = {"inventory_policy.py", "views/base/modules_view.py", "views/sync/modules.py"}
+_MODULE_TAB_KEYS = {
+    "_Attribution",
+    "chassis_serial_key",
+    "normalize_inventory_serial",
+    "normalize_stack_serial",
+    "vc_serial_key",
+}
+
+
+def _module_tab_key_lines(source):
+    """Return the line numbers of the Modules tab serial key definitions in *source*."""
+    import ast
+
+    return {
+        line
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in _MODULE_TAB_KEYS
+        for line in range(node.lineno, node.end_lineno + 1)
+    }
+
+
+def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column():
+    from pathlib import Path
+
+    package = Path(__file__).resolve().parents[1]
+    offenders = {}
+    for path in package.rglob("*.py"):
+        name = str(path.relative_to(package))
+        skipped = {"tests", "migrations"} & set(path.relative_to(package).parts) or name in _MODULE_TAB_FILES
+        if skipped or path.name == "serial_identity.py":
+            continue
+        source = path.read_text()
+        exempt = _module_tab_key_lines(source)
+        if found := [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]:
+            offenders[name] = found
+
+    assert offenders == {}
