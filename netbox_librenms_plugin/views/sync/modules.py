@@ -4355,8 +4355,8 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         """
         Return whether *item* matches a bay of *device* now, as the table matches a chassis-level row.
 
-        Bay mappings are not part of the grant, and a mapping edit keeps the cached snapshot, so the
-        bay that the table found is matched again here.
+        The policy fingerprint signs the bay mappings but not the module bays, and a new bay keeps the cached
+        snapshot, so the bay that the table found is matched again here.
         """
         from dcim.models import ModuleBay
 

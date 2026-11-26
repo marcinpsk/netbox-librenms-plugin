@@ -13,7 +13,8 @@ from functools import cached_property
 
 # Change this when the fingerprint reads other inputs or the collector reads them differently.
 # 3: the Modules tab keys its serials in the serial identity owner.
-INVENTORY_POLICY_VERSION = 3
+# 4: the fingerprint signs the bay mappings.
+INVENTORY_POLICY_VERSION = 4
 
 _SERIAL_SCOPE = "serial"
 
@@ -60,7 +61,7 @@ class InventoryPolicy:
         members (tuple): The Virtual Chassis members ordered by pk, or only the page device.
         inventory_rules (tuple): Every InventoryIgnoreRule, enabled or not, ordered by pk.
         serial_rules (tuple): Every serial-scope NormalizationRule, ordered by pk.
-        fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above.
+        fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above and of every ModuleBayMapping.
 
     """
 
@@ -136,7 +137,7 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
     """
     from dcim.models import Device
 
-    from netbox_librenms_plugin.models import InventoryIgnoreRule, NormalizationRule
+    from netbox_librenms_plugin.models import InventoryIgnoreRule, ModuleBayMapping, NormalizationRule
 
     page = Device.objects.select_related("virtual_chassis").get(pk=page_device_id)
     master_id = page.virtual_chassis.master_id if page.virtual_chassis_id else None
@@ -158,6 +159,8 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
         "serial_rules": [_concrete_values(rule) for rule in serial_rules],
+        # The table and the writers load the bay mappings on their own; an edit to one refuses the earlier forms.
+        "bay_mappings": [_concrete_values(mapping) for mapping in ModuleBayMapping.objects.order_by("pk")],
     }
     serialized = json.dumps(canonical, sort_keys=True, separators=(",", ":"), default=str)
     return InventoryPolicy(

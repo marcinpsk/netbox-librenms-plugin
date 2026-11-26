@@ -5115,3 +5115,31 @@ def test_install_carrier_names_and_offers_only_a_carrier_type_the_user_can_view(
     ]
     assert [form["fields"]["module_type_id"] for form in carriers] == ([str(carrier.pk)] if carrier_visible else [])
     assert (carrier.model in html) is carrier_visible
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("mapping_added", [True, False], ids=["broken-mapping-added", "no-mapping-change"])
+def test_an_install_form_signed_before_a_bay_mapping_change_is_refused(client, settings, mapping_added):
+    """A refresh keeps the snapshot when a bay mapping breaks, so only the policy fingerprint refuses the open form."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device, rows = _install_tab(settings, f"bay-mapping-edit-{mapping_added}")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows))
+    action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
+    if mapping_added:
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
+        )
+    client.force_login(make_superuser(f"bay-mapping-edit-user-{mapping_added}"))
+
+    response = client.post(action, fields)
+
+    assert Module.objects.filter(device=device, module_bay__name="Slot 3").exists() is (not mapping_added)
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert (GrantRefusal.POLICY.message in texts) is mapping_added

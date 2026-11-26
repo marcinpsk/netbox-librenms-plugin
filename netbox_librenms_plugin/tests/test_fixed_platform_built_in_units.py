@@ -470,7 +470,7 @@ class TestMarkBuiltIn:
         assert [rule.manufacturer_id for rule in built_in_rules()] == [vendor.pk]
 
     def test_a_bay_mapped_after_render_refuses_the_mark(self):
-        """A bay mapping is not part of the grant, so the writer matches the row's bay again."""
+        """The policy fingerprint signs the bay mappings, so a mapping added after the render refuses the mark."""
         from netbox_librenms_plugin.models import ModuleBayMapping
         from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.conftest import make_module_bay
@@ -488,7 +488,7 @@ class TestMarkBuiltIn:
 
         refused = mark(device, fields)
 
-        assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
+        assert message_texts(refused, "error") == [GrantRefusal.POLICY.message]
         assert written(device) == before
         assert tab_rows(device)[SLOT_1]["module_bay"] == "System Board"
 
