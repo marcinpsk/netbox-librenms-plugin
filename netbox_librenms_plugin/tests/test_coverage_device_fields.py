@@ -890,7 +890,36 @@ class TestAssignVCSerialView:
         assert (absent.serial, kept.serial, placeholder.serial) == ("", "DUP-SERIAL", "PLACEHOLDER-KEPT")
         from netbox_librenms_plugin.views.sync.device_fields import SERIAL_NO_IDENTITY
 
-        assert _messages(response, "error") == [f"{absent.name}: {SERIAL_NO_IDENTITY}"]
+        assert _messages(response, "error") == [
+            f"{absent.name}: {SERIAL_NO_IDENTITY}",
+            f"{placeholder.name}: {SERIAL_NO_IDENTITY}",
+        ]
+
+    def test_a_selected_placeholder_refuses_the_post_beside_a_valid_change(self, logged_in_client, librenms_server):
+        """A placeholder names no hardware, so Sync All refuses it and writes none of the other members either."""
+        from netbox_librenms_plugin.views.sync.device_fields import SERIAL_NO_IDENTITY
+
+        placeholder = make_device("vc-serial-only-placeholder", serial="PLACEHOLDER-STAYS")
+        changed = make_device("vc-serial-valid-change", serial="OLD-VALID")
+        make_virtual_chassis("vc-serial-placeholder-pair", placeholder, changed)
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            placeholder,
+            {
+                "librenms_serial_1": "-",
+                "member_id_1": str(placeholder.pk),
+                "librenms_serial_2": "NEW-VALID",
+                "member_id_2": str(changed.pk),
+            },
+        )
+
+        for member in (placeholder, changed):
+            member.refresh_from_db()
+        assert (placeholder.serial, changed.serial) == ("PLACEHOLDER-STAYS", "OLD-VALID")
+        assert _messages(response, "error") == [f"{placeholder.name}: {SERIAL_NO_IDENTITY}"]
+        assert _messages(response, "success") == []
 
     def test_only_a_saved_serial_counts_as_an_assignment(self, logged_in_client, librenms_server):
         """A member that already holds the serial is not saved, so the success count leaves it out."""

@@ -937,7 +937,8 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         errors = []
         targets = []
         for raw_serial, member_id in rows:
-            if not member_id or not display(raw_serial):
+            # A selected member is written or refused, also for a placeholder serial; a row without one is skipped.
+            if not member_id:
                 continue
             try:
                 targets.append((int(member_id), raw_serial))
