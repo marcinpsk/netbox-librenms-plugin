@@ -103,6 +103,26 @@ def make_request(method="post", data=None, *, user=None, path="/", **factory_kwa
     return request
 
 
+@contextmanager
+def queued_events(user):
+    """Open NetBox's request event queue as its request processor does, without the flush; yield its reader."""
+    from netbox.context import current_request, events_queue
+
+    request = make_request(user=user)
+    request.id = uuid4()
+    request_token, queue_token = current_request.set(request), events_queue.set({})
+
+    def read():
+        """Return the ``(model name, pk)`` of each queued event."""
+        return {(event["object_type"].model, event["object_id"]) for event in events_queue.get().values()}
+
+    try:
+        yield read
+    finally:
+        current_request.reset(request_token)
+        events_queue.reset(queue_token)
+
+
 def queued_request(user):
     """Return the ``copy_safe_request()`` copy that the import view queues with a background job."""
     from uuid import uuid4
@@ -275,6 +295,16 @@ def rendered_preview_query(device, ent_index, *, user=None, server_key="default"
     return dict(parse_qsl(urlsplit(url).query))
 
 
+def move_offer_fields(occupant, source, target_bay_id=None):
+    """Return the field that a Move offer signs: the *source* module, the target bay and the *occupant* tree."""
+    from netbox_librenms_plugin.serial_identity import module_subtree_serials
+    from netbox_librenms_plugin.views.base.modules_view import move_offer_token
+
+    tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
+    bay_id = target_bay_id if occupant is None else occupant.module_bay_id
+    return {"move_token": str(move_offer_token(source, bay_id, tree))}
+
+
 def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="default"):
     """Return ``(action URL, fields)`` of a form in the modal that the rendered Replace button of row *ent_index* opens."""
     from types import SimpleNamespace
@@ -362,13 +392,16 @@ def missing_pk(model, offset=1000):
 
 def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1):
     """Build a module inventory payload bound to the device's verified current LibreNMS mapping."""
-    from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload, module_snapshot_serial_context
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
     seed_mapping(device, server_key, own=librenms_id)
     # cf is a cached_property over the applicable custom fields: drop it so the next read sees the write.
     device.__dict__.pop("cf", None)
-    return module_inventory_cache_payload(inventory, librenms_id, None)
+    # Read the chassis from the database, as the production writer does, not from cached relations.
+    serial_context = module_snapshot_serial_context(load_inventory_policy(device.pk), device)
+    return module_inventory_cache_payload(inventory, librenms_id, None, serial_context=serial_context)
 
 
 def assert_locked_before_update(captured, table):
