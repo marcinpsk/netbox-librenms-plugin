@@ -160,6 +160,14 @@ class TestSerialRuleLanguage:
         with pytest.raises(RuleConfigurationError):
             SerialRules.load().context(None)
 
+    def test_a_serial_rule_is_never_applied_as_a_substitution(self):
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+
+        with pytest.raises(TypeError):
+            NormalizationRule.objects.get(pk=rule.pk).apply("S/N ABC")
+
 
 @pytest.mark.django_db
 class TestKeyAdmission:
@@ -1323,55 +1331,16 @@ def test_the_guard_scan_finds_each_bypass_form():
     assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17]
 
 
-# The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
-_MODULE_TAB_FILES = {"inventory_policy.py", "views/base/modules_view.py", "views/sync/modules.py"}
-_MODULE_TAB_KEYS = {
-    ("import_utils/virtual_chassis.py", "_Attribution"),
-    ("import_utils/virtual_chassis.py", "chassis_serial_key"),
-    ("import_utils/virtual_chassis.py", "vc_serial_key"),
-    ("utils.py", "normalize_inventory_serial"),
-    ("utils.py", "normalize_stack_serial"),
-}
-
-
-def _module_tab_key_lines(name, source):
-    """Return the line numbers of the Modules tab serial key definitions in the package file *name*."""
-    import ast
-
-    keys = {key for path, key in _MODULE_TAB_KEYS if path == name}
-    return {
-        line
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in keys
-        for line in range(node.lineno, node.end_lineno + 1)
-    }
-
-
-def _owner_bypasses(name, source):
-    """Return the serial bypasses of the package file *name* outside the Modules tab key definitions of that file."""
-    exempt = _module_tab_key_lines(name, source)
-    return [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]
-
-
-def test_the_guard_exempts_a_modules_tab_key_only_in_its_own_file():
-    """The control: a key definition with the same name in an import module is no exemption."""
-    source = "def vc_serial_key(value):\n    return Device.objects.filter(serial=value)\n"
-
-    assert _owner_bypasses("import_utils/virtual_chassis.py", source) == []
-    assert _owner_bypasses("import_utils/device_operations.py", source) == [(2, "serial")]
-
-
 def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column():
     from pathlib import Path
 
     package = Path(__file__).resolve().parents[1]
-    offenders = {}
-    for path in package.rglob("*.py"):
-        name = path.relative_to(package).as_posix()
-        skipped = {"tests", "migrations"} & set(path.relative_to(package).parts) or name in _MODULE_TAB_FILES
-        if skipped or path.name == "serial_identity.py":
-            continue
-        if found := _owner_bypasses(name, path.read_text()):
-            offenders[name] = found
+    offenders = {
+        str(path.relative_to(package)): found
+        for path in package.rglob("*.py")
+        if not {"tests", "migrations"} & set(path.relative_to(package).parts)
+        and path.name != "serial_identity.py"
+        and (found := _serial_bypasses(path.read_text()))
+    }
 
     assert offenders == {}
