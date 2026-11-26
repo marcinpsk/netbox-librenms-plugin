@@ -162,6 +162,22 @@ def _detect_oob_type_from_name(name):
     return normalize_oob_type(name, "")
 
 
+def _name_match(names) -> str:
+    """Return the first of *names* that a NetBox Device or VM carries, ignoring case; else the first name."""
+    names = [name for name in dict.fromkeys(names) if name]
+    if not names:
+        return ""
+    lookup = Q()
+    for name in names:
+        lookup |= Q(name__iexact=name)
+    held = {
+        name.lower()
+        for model in (Device, VirtualMachine)
+        for name in model.objects.filter(lookup).values_list("name", flat=True)
+    }
+    return next((name for name in names if name.lower() in held), names[0])
+
+
 def _describe_existing_librenms_link(obj, server_key):
     """
     Describe the current LibreNMS linkage on a NetBox object.
@@ -1106,19 +1122,22 @@ def validate_device_for_import(  # noqa: C901
         # Skip when an ambiguous librenms_id was flagged — hostname/serial/IP matching
         # would otherwise rebind existing_device/existing_match_type and defeat the
         # fail-closed ambiguity contract (mirrors the librenms_id block guard above).
+        # The name that an existing NetBox object carries: the resolved name, the raw hostname or the raw sysName.
+        matched_name = hostname
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
+            matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
             # Check by hostname/name - Check both VMs and Devices for conflicts
-            existing_vm = VirtualMachine.objects.filter(name__iexact=hostname).first()
-            existing_device = Device.objects.filter(name__iexact=hostname).first()
+            existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
+            existing_device = Device.objects.filter(name__iexact=matched_name).first()
 
             # If BOTH exist with same hostname, it's ambiguous - don't match either
             if existing_vm and existing_device:
                 logger.warning(
                     f"Hostname conflict: Both VM '{existing_vm.name}' and Device "
-                    f"'{existing_device.name}' exist with hostname '{hostname}'"
+                    f"'{existing_device.name}' exist with hostname '{matched_name}'"
                 )
                 result["warnings"].append(
-                    f"Both a VM and Device exist with hostname '{hostname}' in NetBox. "
+                    f"Both a VM and Device exist with hostname '{matched_name}' in NetBox. "
                     f"Cannot determine which to match. Please set the librenms_id custom field on the correct object."
                 )
                 # Fail closed when EITHER side ALSO has same-model duplicates. Nothing binds in
@@ -1128,8 +1147,8 @@ def validate_device_for_import(  # noqa: C901
                 # RELAX the terminal protection the 2-Devices-no-VM case gets. Mirrors that
                 # guard's terminal state, including its early return: a hostname-bound
                 # duplicate never falls through to serial/IP re-binding either.
-                _device_peers = list(Device.objects.filter(name__iexact=hostname)[:2])
-                _vm_peers = list(VirtualMachine.objects.filter(name__iexact=hostname)[:2])
+                _device_peers = list(Device.objects.filter(name__iexact=matched_name)[:2])
+                _vm_peers = list(VirtualMachine.objects.filter(name__iexact=matched_name)[:2])
                 if len(_device_peers) > 1 or len(_vm_peers) > 1:
                     _dup_kind = "devices" if len(_device_peers) > 1 else "virtual machines"
                     _dup_msg = (
@@ -1294,8 +1313,8 @@ def validate_device_for_import(  # noqa: C901
             _matched_is_vm = isinstance(result.get("existing_device"), VirtualMachine)
             _PeerModel = VirtualMachine if _matched_is_vm else Device
             _hostname_peers = (
-                list(_PeerModel.objects.filter(name__iexact=hostname)[:2])
-                if _dup_eligible and _match_type == "hostname" and hostname
+                list(_PeerModel.objects.filter(name__iexact=matched_name)[:2])
+                if _dup_eligible and _match_type == "hostname" and matched_name
                 else []
             )
             _serial_peers = (
@@ -1306,7 +1325,7 @@ def validate_device_for_import(  # noqa: C901
             )
             if _dup_eligible:
                 _dup_current = False
-                if _match_type == "hostname" and hostname:
+                if _match_type == "hostname" and matched_name:
                     _dup_current = len(_hostname_peers) > 1
                 elif _match_type == "serial":
                     _dup_current = len(_serial_peers) > 1

@@ -60,7 +60,7 @@ def _librenms_now_reports(librenms, *rows):
     cache.delete(get_import_search_cache_key("default", {}, {}))
 
 
-def _search(librenms, *, clear_cache=False, exclude_existing=False):
+def _search(librenms, *, clear_cache=False, exclude_existing=False, strip_domain=False):
     """Run the import search; return ``{device_id: validation}`` of the rows it shows."""
     from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
 
@@ -71,6 +71,7 @@ def _search(librenms, *, clear_cache=False, exclude_existing=False):
         clear_cache=clear_cache,
         show_disabled=True,
         exclude_existing=exclude_existing,
+        strip_domain=strip_domain,
     )
     return {row["device_id"]: row["_validation"] for row in rows}
 
@@ -205,6 +206,35 @@ class TestNetBoxChanges:
         assert not any(str(issue).startswith(VALIDATION_ERROR_ISSUE_PREFIX) for issue in warm["issues"])
         assert warm["site"]["found"] is True
         assert warm["device_type"]["found"] is True
+
+
+class TestNameMatches:
+    """A search matches an existing object by the resolved name, the raw hostname or the raw sysName."""
+
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+    def test_the_raw_hostname_matches_when_the_sysname_names_the_row(self, librenms, warm):
+        host = make_device("a2-raw-hostname")
+        row = _row(5540, "a2-raw-hostname", sysName="a2-preferred-sysname", serial="-", ip="")
+        _serve(librenms, row)
+        cold = _search(librenms, clear_cache=True)[5540]
+
+        validation = _search(librenms)[5540] if warm else cold
+
+        assert cold["resolved_name"] == "a2-preferred-sysname"
+        assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
+        assert validation["can_import"] is False
+
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
+    def test_the_full_sysname_matches_when_the_domain_is_stripped(self, librenms, warm):
+        host = make_device("a2-stripped.example.net")
+        row = _row(5541, "", sysName="a2-stripped.example.net", serial="-", ip="")
+        _serve(librenms, row)
+        cold = _search(librenms, clear_cache=True, strip_domain=True)[5541]
+
+        validation = _search(librenms, strip_domain=True)[5541] if warm else cold
+
+        assert cold["resolved_name"] == "a2-stripped"
+        assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
 
 
 class TestLibreNMSChanges:
