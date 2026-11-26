@@ -526,12 +526,12 @@ def test_the_preview_offers_replace_only_for_a_model_that_resolves_to_a_module_t
 
 def _user_with_permissions(name, permissions):
     """Create a user who may view the Modules tab and holds the object *permissions*, ``(action, model)`` pairs."""
-    from dcim.models import Device, Module, ModuleBay
+    from dcim.models import Device, Module
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     user = make_user_with_perms(name, [("view", Device)])
-    for action, model in {("view", Module), ("view", ModuleBay), *permissions}:
+    for action, model in {("view", Module), *permissions}:
         user = grant(user, action, model)
     return user
 
@@ -569,6 +569,30 @@ def test_the_preview_offers_replace_only_for_a_module_type_the_user_can_view(cli
     hidden = viewer == "installed-type-only"
     assert len(_replace_forms(html)) == (0 if hidden else 1)
     assert (REPLACE_NO_TYPE in html) is hidden
+
+
+@pytest.mark.parametrize("bay_view", [True, False], ids=["every-grant", "no-bay-view"])
+def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_writer(client, c8300, bay_view):
+    """The Move writer needs the ModuleBay view, so neither the table nor the mismatch dialog offers Move without it."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import move_permissions
+    from netbox_librenms_plugin.views.sync.modules import replace_permissions
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    _tagged_holder(device, entities, owns_destination=False)
+    permissions = {*replace_permissions(), *move_permissions()} - (set() if bay_view else {("view", ModuleBay)})
+    client.force_login(_user_with_permissions(f"move-grants-{bay_view}", permissions))
+    table = render(client, device)
+    # The dialog of the occupied bay offers the Move of the holder too.
+    install_module(device, _bay_name(entities, REAL_NIM), _nim(entities)[0], "OLD")
+    dialog = client.get(rendered_preview_url(render(client, device), REAL_NIM), HTTP_HX_REQUEST="true")
+
+    assert dialog.status_code == 200, dialog.content
+    assert (bool(_move_forms(table)), bool(_move_forms(dialog.content.decode()))) == (bay_view, bay_view)
 
 
 @pytest.mark.parametrize("owns_destination", [True, False], ids=["ancestor", "sibling"])
@@ -943,7 +967,7 @@ def test_move_refuses_an_occupant_that_contains_the_holder(ui, c8300):
     from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
     from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_OCCUPANT_HOLDS_MODULE
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_OCCUPANT_HOLDS_MODULE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -979,7 +1003,7 @@ def test_move_refuses_a_moved_subtree_with_a_module_outside_the_change_scope(cli
     from users.models import ObjectPermission
 
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_OUTSIDE_CHANGE_SCOPE
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_OUTSIDE_CHANGE_SCOPE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1007,7 +1031,7 @@ def test_move_refuses_a_holder_that_the_save_takes_outside_the_change_scope(clie
     from dcim.models import Module
 
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_OUTSIDE_CHANGE_SCOPE
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_OUTSIDE_CHANGE_SCOPE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1099,7 +1123,7 @@ def test_move_refuses_an_occupant_tree_with_a_module_outside_the_delete_scope(cl
     from users.models import ObjectPermission
 
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1217,7 +1241,7 @@ def test_move_refuses_a_module_into_a_bay_of_its_own_subtree(ui, c8300, depth):
     from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
-    from netbox_librenms_plugin.views.sync.modules import MOVE_INTO_OWN_SUBTREE
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_INTO_OWN_SUBTREE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1332,8 +1356,40 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
             )
         before = written_state(device)
         response = post(ui, reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]), fields)
-        assert messages_of(response) == [f"Move failed: {RELOCATION_HELD}"]
+        assert messages_of(response) == [RELOCATION_HELD]
         assert written_state(device) == before
+
+
+@pytest.mark.parametrize("serial", ["12", "CARD12345"], ids=["short", "identity"])
+def test_a_move_on_one_device_requires_a_serial_with_an_identity(ui, serial):
+    """The one Move identity predicate decides a Move inside one device too, as the offers decide it."""
+    from dcim.models import ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import MOVE_NO_IDENTITY
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device = make_device_with_module_bays(f"move-one-device-{serial}", ["Slot 1", "Slot 2"])
+    module = install_in_bay(device, "Slot 1", "MOVE-ONE-DEVICE-CARD", serial=serial)
+    target_bay = ModuleBay.objects.get(device=device, name="Slot 2")
+
+    # A scripted Move into an empty bay carries no offer token.
+    response = post(
+        ui,
+        reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]),
+        {
+            "selected_device_id": str(device.pk),
+            "conflict_module_id": str(module.pk),
+            "target_bay_id": str(target_bay.pk),
+        },
+    )
+
+    module.refresh_from_db()
+    assert (module.module_bay_id == target_bay.pk) is (serial == "CARD12345")
+    assert (MOVE_NO_IDENTITY in messages_of(response)) is (serial == "12")
 
 
 @pytest.mark.parametrize(("reported_serial", "admitted"), [("TAG 12", False), ("TAG CARD123", True)])
@@ -2801,6 +2857,7 @@ def _rendered_actions(page, records, **flags):
                 "can_review_interface_types",
                 "can_delete_module",
                 "can_replace_module",
+                "can_move_module",
                 "can_add_module_bay_template",
                 "can_add_module_type",
                 "can_add_carrier_rule",

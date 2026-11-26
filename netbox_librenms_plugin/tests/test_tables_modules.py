@@ -25,6 +25,7 @@ def _table(device=None, **overrides):
         "can_review_interface_types": True,
         "can_delete_module": True,
         "can_replace_module": True,
+        "can_move_module": True,
         "can_add_module_bay_template": True,
         "can_add_module_type": True,
         "can_add_carrier_rule": True,

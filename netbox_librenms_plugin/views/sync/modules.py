@@ -48,7 +48,6 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
 )
 from netbox_librenms_plugin.serial_identity import (
-    RELOCATION_HELD,
     UNAVAILABLE_MASTER_LINK,
     Comparison,
     HolderQuery,
@@ -104,6 +103,7 @@ from netbox_librenms_plugin.utils import (
 )
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
+    MOVE_OUTSIDE_CHANGE_SCOPE,
     UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
     DeviceIdentity,
@@ -119,8 +119,11 @@ from netbox_librenms_plugin.views.base.modules_view import (
     select_module_interface,
     subtree_owns_bay,
     tree_holds,
+    holds_permissions,
     keyed_token,
     move_offer_token,
+    move_permissions,
+    move_refusal,
     viewable_modules,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -135,7 +138,6 @@ from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableVi
 logger = logging.getLogger(__name__)
 
 # Every module action below scopes its cache reads and its LibreNMS id writes by server key.
-MODULE_MOVE_REQUIRES_NETBOX_MESSAGE = "Moving a module needs NetBox 4.7 or later. Earlier releases move only the module itself and leave its interfaces, its module bays and any modules installed in them on the original device."
 NO_LIBRENMS_SERVER_MESSAGE = (
     "The selected LibreNMS server is not configured. Reload the page, or add the server to the plugin "
     "configuration before syncing modules."
@@ -454,18 +456,15 @@ REPLACE_NO_TYPE = "The LibreNMS model matches no NetBox module type that you can
 REPLACE_HELD_ON_DEVICE = (
     "Another module on this device can be the same part as serial '{serial}'. Reconcile the two modules first."
 )
-MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE = (
-    "A module that Move would delete from the destination bay is outside your delete permission. Nothing was moved."
-)
-MOVE_OUTSIDE_CHANGE_SCOPE = "A module that Move would change is outside your change permission. Nothing was moved."
-MOVE_OCCUPANT_HOLDS_MODULE = "The module in the destination bay contains the module to move. Nothing was moved."
 MOVE_STALE = "The modules or module bays changed. Refresh Modules and try again."
-MOVE_INTO_OWN_SUBTREE = "The destination bay belongs to the module or to a module below it. Nothing was moved."
+# A change constraint that admits the module only at its old place refuses the saved rows.
+MOVE_SAVED_OUTSIDE_CHANGE_SCOPE = MOVE_OUTSIDE_CHANGE_SCOPE
 
 
 REPLACE_SERIAL_UNAVAILABLE = "Serial '{serial}' cannot be matched: " + UNAVAILABLE_MASTER_LINK
 # "It changed, refresh": the Replace refusals that only the writer meets, under its locks.
 MODULE_GONE = "Module no longer exists."
+MODULE_BAY_GONE = "Module bay no longer exists."
 REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
@@ -1034,19 +1033,6 @@ def _never_installable_reason(item):
     if _is_holder(item):
         return "not hardware"
     return None
-
-
-def _refuse_identity_move(module, target_device, moving, serial_rules, scope):
-    """
-    Raise ValidationError when moving the locked *module* and its subtree onto *target_device* must not run.
-
-    Another device's rules decide the moved serials. *moving* is the subtree as read before the
-    identity locks; a change since then refuses too. See ``relocation_conflict``.
-    """
-    if module.device_id != target_device.pk and relocation_conflict(
-        module, target_device, moving, rules=serial_rules, scope=scope
-    ):
-        raise ValidationError(RELOCATION_HELD)
 
 
 class _ModuleActionRefused(Exception):
@@ -3027,27 +3013,27 @@ class ModuleMismatchPreviewView(
                     held=held_for_replace is not None,
                 ),
                 "serial_conflict": serial_conflict,
-                # The Move POST refuses every move below NetBox 4.7.
-                "can_move_from": netbox_relocates_module_subtree()
-                and serial_conflict is not None
-                and not serial_conflict_owns_bay
-                # A cross-device Move changes every module of the holder's tree.
-                and all_trees_in_scope(movable_modules(self), holder_trees)
-                # Move deletes the module in this bay and the modules below it, so the holder must not be one.
-                and all_trees_in_scope(deletable, [installed_tree])
-                and not tree_holds(installed_tree, serial_conflict.pk)
-                # The Move POST refuses a cross-device move beside a destination row that holds a moved identity.
-                and (
-                    serial_conflict.device_id == target_device.pk
-                    or not relocations_held(
-                        {serial_conflict.pk: holder_trees[0]},
-                        serial_context,
-                        target_device.pk,
-                        rules=serial_rules,
-                        exclude_pks=[pk for pk, _serial in installed_tree],
-                    )
-                )
-                and module_move_serials_admitted(incoming, serial_conflict.serial, serial_context),
+                # A Move needs the visible holder, and deletes the module in this bay and the modules below it first.
+                "can_move_from": serial_conflict is not None
+                and holds_permissions(request.user, move_permissions())
+                and not move_refusal(
+                    relocates=netbox_relocates_module_subtree(),
+                    identity_admitted=module_move_serials_admitted(incoming, serial_conflict.serial, serial_context),
+                    into_own_subtree=serial_conflict_owns_bay,
+                    tree_movable=all_trees_in_scope(movable_modules(self), holder_trees),
+                    occupant_holds_module=tree_holds(installed_tree, serial_conflict.pk),
+                    occupant_deletable=all_trees_in_scope(deletable, [installed_tree]),
+                    relocation_held=serial_conflict.device_id != target_device.pk
+                    and bool(
+                        relocations_held(
+                            {serial_conflict.pk: holder_trees[0]},
+                            serial_context,
+                            target_device.pk,
+                            rules=serial_rules,
+                            exclude_pks=[pk for pk, _serial in installed_tree],
+                        )
+                    ),
+                ),
                 "move_token": move_offer_token(serial_conflict, installed_module.module_bay_id, installed_tree)
                 if serial_conflict is not None
                 else "",
@@ -3452,14 +3438,7 @@ class MoveModuleView(
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Module, ModuleBay
 
-        self.required_object_permissions = {
-            "POST": [
-                ("view", Device),
-                ("view", ModuleBay),
-                ("change", Module),
-                ("delete", Module),
-            ]
-        }
+        self.required_object_permissions = {"POST": move_permissions()}
         if error := self.require_all_permissions("POST"):
             return error
 
@@ -3472,9 +3451,17 @@ class MoveModuleView(
             messages.error(request, GrantRefusal.DESTINATION.message)
             return _modules_action_response(request, page_device, server_key)
 
-        # The rendered control is advisory; a scripted POST never reads it.
-        if not netbox_relocates_module_subtree():
-            messages.error(request, MODULE_MOVE_REQUIRES_NETBOX_MESSAGE)
+        # The rendered control is advisory; a scripted POST never reads it. The other facts are read under the locks.
+        if refusal := move_refusal(
+            relocates=netbox_relocates_module_subtree(),
+            identity_admitted=True,
+            into_own_subtree=False,
+            tree_movable=True,
+            occupant_holds_module=False,
+            occupant_deletable=True,
+            relocation_held=False,
+        ):
+            messages.error(request, refusal)
             return _modules_action_response(request, page_device, server_key)
 
         if (move_ids := _parse_move_ids(request.POST)) is None:
@@ -3496,23 +3483,16 @@ class MoveModuleView(
                 same_device_empty_bay and Module.objects.filter(module_bay=target_bay).exists()
             ):
                 raise _ModuleActionRefused(MOVE_STALE)
-            if module.device_id != target_device.pk and not is_identity(
-                module.serial, serial_rules.for_module_target(target_device)
-            ):
-                raise _ModuleActionRefused("The module serial has no identity at the destination.")
             # The offer signed the module it moves, the bay it fills and the occupant tree it deletes.
             # A form that names an occupant must carry it; a scripted Move into an empty bay may leave it out.
             token = request.POST.get("move_token")
             if (module_id or token is not None) and token != str(move_offer_token(module, target_bay.pk, removing)):
                 raise _ModuleActionRefused(MOVE_STALE)
             moved_tree = module_subtree_serials(module.pk)
-            if subtree_owns_bay(moved_tree, target_bay.module_id):
-                raise _ModuleActionRefused(MOVE_INTO_OWN_SUBTREE)
-            if not all_trees_in_scope(movable_modules(self), [moved_tree]):
-                raise _ModuleActionRefused(MOVE_OUTSIDE_CHANGE_SCOPE)
             # Remove whatever is currently in the target bay (if provided and different).
             # Scoped by "delete": the device and bay filters prove where the row sits, not that
             # the grant covers it, and the gate asked has_perm without an instance.
+            occupant = None
             if module_id and module_id != module.pk:
                 occupant = (
                     self.restricted_queryset(Module, "delete")
@@ -3524,13 +3504,31 @@ class MoveModuleView(
                 if occupant is None:
                     raise _ModuleActionRefused(MOVE_STALE)
                 _require_unchanged_module_subtrees({occupant.pk: removing})
-                if tree_holds(removing, module.pk):
-                    raise _ModuleActionRefused(MOVE_OCCUPANT_HOLDS_MODULE)
-                if not all_trees_in_scope(self.restricted_queryset(Module, "delete"), [removing]):
-                    raise _ModuleActionRefused(MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE)
+            # The Move has no inventory row: the serial that the offer signed stands in for the LibreNMS one.
+            destination = serial_rules.for_module_target(target_device)
+            if refusal := move_refusal(
+                relocates=True,
+                identity_admitted=module_move_serials_admitted(module.serial, module.serial, destination),
+                into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
+                tree_movable=all_trees_in_scope(movable_modules(self), [moved_tree]),
+                occupant_holds_module=occupant is not None and tree_holds(removing, module.pk),
+                occupant_deletable=occupant is None
+                or all_trees_in_scope(self.restricted_queryset(Module, "delete"), [removing]),
+                # Another device's rules decide the moved serials; a change of the subtree since the read refuses too.
+                relocation_held=module.device_id != target_device.pk
+                and relocation_conflict(
+                    module,
+                    target_device,
+                    moving,
+                    rules=serial_rules,
+                    scope=scope,
+                    exclude_pks=[pk for pk, _serial in removing] if occupant is not None else (),
+                ),
+            ):
+                raise _ModuleActionRefused(refusal)
+            if occupant is not None:
                 occupant_removed_msg = f"Removed {occupant.module_type.model} from {target_bay.name}."
                 occupant.delete()
-            _refuse_identity_move(module, target_device, moving, serial_rules, scope)
             from_device, from_bay = module.device.name, module.module_bay.name
             module.module_bay = target_bay
             module.device = target_device
@@ -3565,7 +3563,7 @@ class MoveModuleView(
                     .first()
                 )
                 if not target_bay:
-                    raise _ModuleActionRefused("Module bay no longer exists.")
+                    raise _ModuleActionRefused(MODULE_BAY_GONE)
 
                 # Scoped like the primary lookup: this module's device and bay are reassigned, and
                 # its pk comes straight from the POST, so an unscoped read would move a module the
@@ -3576,10 +3574,10 @@ class MoveModuleView(
                         move,
                     )
                 except Module.DoesNotExist:
-                    raise _ModuleActionRefused("Module no longer exists.") from None
+                    raise _ModuleActionRefused(MODULE_GONE) from None
                 # A change constraint can name the old place, so the saved rows must still be in scope.
                 if not all_trees_in_scope(movable_modules(self), [module_subtree_serials(conflict_module.pk)]):
-                    raise _ModuleActionRefused(MOVE_OUTSIDE_CHANGE_SCOPE)
+                    raise _ModuleActionRefused(MOVE_SAVED_OUTSIDE_CHANGE_SCOPE)
 
             if occupant_removed_msg:
                 messages.info(request, occupant_removed_msg)
