@@ -11,6 +11,7 @@ which reports no refusal and is not scanned. ``KNOWN_GAPS`` lists the write acti
 It does not see a binding later in a loop body that reaches a use in the next iteration.
 It reads a name in a subscript or attribute target, such as ``row[reason] = True``, as a binding of that name.
 It does not see that a walrus in an ``if`` test runs before its body, so an earlier binding still counts there.
+It accepts a literal that a handler binds on one branch to a name that it also binds from the caught exception.
 """
 
 import ast
@@ -349,11 +350,9 @@ def _reports_caught(expr, scope, handlers, seen=frozenset()):
         if node.id in handlers:
             return True
         for value, binding_handlers in scope.reaching(node.id, node):
-            if (
-                value is not _PROPAGATED
-                and binding_handlers
-                and _reports_caught(value, scope, binding_handlers, seen | {node.id})
-            ):
+            # A binding in a sibling handler names an exception that this handler did not catch.
+            shared = tuple(name for name in binding_handlers if name in handlers)
+            if value is not _PROPAGATED and shared and _reports_caught(value, scope, shared, seen | {node.id}):
                 return True
     return False
 
@@ -736,6 +735,33 @@ OWN_TEXT_CASES = {
                 messages.error(request, f"Replace failed: {detail}")
         """,
         False,
+    ),
+    "a literal refusal beside a re-report in a sibling handler": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+            except LookupError as missing:
+                detail = "The module is gone."
+                messages.error(request, detail)
+        """,
+        True,
+    ),
+    "a conditional literal refusal beside a re-report in a sibling handler": (
+        """
+        def post(self, request, gone):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+            except LookupError as missing:
+                if gone:
+                    detail = "The module is gone."
+                messages.error(request, detail)
+        """,
+        True,
     ),
     "a re-report of the caught exception": (
         """
