@@ -49,15 +49,16 @@ from netbox_librenms_plugin.server_mappings import (
 )
 from netbox_librenms_plugin.serial_identity import (
     RELOCATION_HELD,
-    REFUSING,
     UNAVAILABLE_MASTER_LINK,
     Comparison,
+    HolderQuery,
     SerialRules,
     Resolution,
     ResolutionKind,
     compare,
     display,
     freshness_token,
+    held_on_devices,
     is_identity,
     module_assignment,
     module_move_serials_admitted,
@@ -258,16 +259,8 @@ def _module_already_on_device(device, incoming, serial_rules, *, exclude_pk=None
     """
     # The lookup reads the module context after the device row lock: a type change commits first.
     context = locked_type_context(device, rules=serial_rules)
-    held = resolve_module(
-        incoming,
-        rules=serial_rules,
-        device_ids=[device.pk],
-        exclude_pks=[exclude_pk] if exclude_pk else (),
-        lock=True,
-        writer=context,
-    )
-    # A legacy row that stores the key of the incoming serial can be the same part, so it refuses too.
-    return held.kind in REFUSING or bool(held.uncertain)
+    query = HolderQuery(incoming, device.pk, context, (exclude_pk,) if exclude_pk else ())
+    return held_on_devices([query], rules=serial_rules, lock=True)[0] is not None
 
 
 def _get_cached_module_snapshot(sync_device, server_key, get_cache_key):
@@ -2776,15 +2769,6 @@ class ApplyModuleInterfaceTypesView(
         return _modules_action_response(request, page_device, server_key)
 
 
-def _legacy_holder_beside(target_device, incoming, serial_context, *, rules, exclude_pks) -> bool:
-    """Return whether a Module on *target_device*, apart from *exclude_pks*, stores the writer's key of *incoming*."""
-    # Such a legacy row can be the same part, so a write of *incoming* on the device refuses beside it.
-    held = resolve_module(
-        incoming, rules=rules, device_ids=[target_device.pk], exclude_pks=exclude_pks, writer=serial_context
-    )
-    return bool(held.uncertain)
-
-
 def _replacement_type_usable(view, matched_type):
     """Return whether Replace may install *matched_type*: a type resolved and inside the user's view scope."""
     from dcim.models import ModuleType
@@ -2963,12 +2947,17 @@ class ModuleMismatchPreviewView(
         move_removal = _removal_note(self, [installed_tree])
         replace_removal = _removal_note(self, [installed_tree, *holder_trees])
         # The serial update and Replace refuse beside a legacy row on the device; each excludes what it removes.
-        legacy_update = _legacy_holder_beside(
-            target_device, incoming, serial_context, rules=serial_rules, exclude_pks=[installed_module.pk]
-        )
-        replace_removes = [pk for tree in [installed_tree, *holder_trees] for pk, _serial in tree]
-        legacy_replace = _legacy_holder_beside(
-            target_device, incoming, serial_context, rules=serial_rules, exclude_pks=replace_removes
+        replace_removes = tuple(pk for tree in [installed_tree, *holder_trees] for pk, _serial in tree)
+        # The dialog names a holder elsewhere in its own alert, so only a legacy row on the device counts here.
+        legacy_update, legacy_replace = (
+            held is not None and bool(held.uncertain)
+            for held in held_on_devices(
+                [
+                    HolderQuery(incoming, target_device.pk, serial_context, (installed_module.pk,)),
+                    HolderQuery(incoming, target_device.pk, serial_context, replace_removes),
+                ],
+                rules=serial_rules,
+            )
         )
         return render(
             request,
@@ -3281,13 +3270,10 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 # The delete cascades through both trees, so the delete scope must cover every module in them.
                 if not all_trees_in_scope(self.restricted_queryset(Module, "delete"), removals.values()):
                     raise _ModuleActionRefused(REMOVAL_OUTSIDE_DELETE_SCOPE)
-                if _legacy_holder_beside(
-                    target_device,
-                    incoming,
-                    serial_context,
-                    rules=serial_rules,
-                    exclude_pks=[pk for subtree in removals.values() for pk, _serial in subtree],
-                ):
+                removed = tuple(pk for subtree in removals.values() for pk, _serial in subtree)
+                if held_on_devices(
+                    [HolderQuery(incoming, target_device.pk, serial_context, removed)], rules=serial_rules
+                )[0]:
                     raise _ModuleActionRefused(
                         f"Serial '{serial}' is already installed on this device. Nothing was replaced."
                     )
