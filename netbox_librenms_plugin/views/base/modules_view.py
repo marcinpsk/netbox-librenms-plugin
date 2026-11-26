@@ -406,12 +406,17 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     """
     Return the token of one Move offer.
 
-    It signs the *source* module's row, place and serial, the bay, the occupant tree, the *incoming* LibreNMS serial
-    that the offer compared with the source's serial, and the fingerprint of the inventory policy it compared under.
+    It signs the grant version, the *source* module's row, place and serial, the bay, the occupant tree, the
+    *incoming* LibreNMS serial that the offer compared with the source's serial, and the fingerprint of the inventory
+    policy it compared under.
     """
+    from netbox_librenms_plugin import module_grants
+
     place = [source.pk, source.device_id, source.module_bay_id, source.serial]
     occupants = [pk for pk, _serial in occupant_tree]
-    return keyed_token(["move-offer", *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
+    # The grant version changes with the bay decision, so a Move offered by another release refuses as stale.
+    version = module_grants.GRANT_VERSION
+    return keyed_token(["move-offer", version, *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
 
 
 def viewable_modules(view):
