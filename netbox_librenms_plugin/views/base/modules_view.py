@@ -1461,6 +1461,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Get context from cache (used on initial page load and by the module actions' in-place re-render)."""
         scoped_server, sync_device, payload, empty = self._read_render_inventory(request, obj, server_key)
         if empty is not None:
+            # A refresh that met a broken rule keeps no snapshot, so the empty tab still names the rule.
+            from dcim.models import Device
+
+            from netbox_librenms_plugin.models import RuleConfigurationError
+
+            try:
+                load_inventory_policy(obj.pk)
+            except RuleConfigurationError as exc:
+                return {**empty, "inventory_rule_error": exc.shown_to(request.user)}
+            except Device.DoesNotExist:
+                return empty
             return empty
         # Pass the resolved server explicitly (like post() does) so _active_server_key keys on it
         # rather than falling back to self.librenms_api.server_key.
