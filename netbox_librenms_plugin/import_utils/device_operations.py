@@ -163,19 +163,14 @@ def _detect_oob_type_from_name(name):
 
 
 def _name_match(names) -> str:
-    """Return the first of *names* that a NetBox Device or VM carries, ignoring case; else the first name."""
+    """Return the first of *names* that a NetBox Device or VM carries by the database ``iexact``; else the first name."""
     names = [name for name in dict.fromkeys(names) if name]
-    if not names:
-        return ""
-    lookup = Q()
-    for name in names:
-        lookup |= Q(name__iexact=name)
-    held = {
-        name.lower()
-        for model in (Device, VirtualMachine)
-        for name in model.objects.filter(lookup).values_list("name", flat=True)
-    }
-    return next((name for name in names if name.lower() in held), names[0])
+    held = (
+        name
+        for name in names
+        if any(model.objects.filter(name__iexact=name).exists() for model in (Device, VirtualMachine))
+    )
+    return next(held, names[0] if names else "")
 
 
 def _describe_existing_librenms_link(obj, server_key):

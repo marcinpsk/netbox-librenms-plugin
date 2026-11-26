@@ -236,6 +236,20 @@ class TestNameMatches:
         assert cold["resolved_name"] == "a2-stripped"
         assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
 
+    def test_the_raw_hostname_matches_by_the_database_case_rule(self, librenms):
+        """The database folds a Greek final sigma that str.lower() keeps, and its match is the one that binds."""
+        from dcim.models import Device
+
+        host = make_device("\u03bf\u03c3.b8.example")
+        assert Device.objects.filter(name__iexact="\u03bf\u03c2.b8.example").get() == host
+        row = _row(5542, "\u03bf\u03c2.b8.example", sysName="b8-preferred-sysname", serial="-", ip="")
+        _serve(librenms, row)
+
+        validation = _search(librenms, clear_cache=True)[5542]
+
+        assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
+        assert validation["can_import"] is False
+
 
 class TestLibreNMSChanges:
     """A LibreNMS change that the next device list reports shows like a fresh search."""
