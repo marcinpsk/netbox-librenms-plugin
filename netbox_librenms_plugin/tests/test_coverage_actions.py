@@ -492,6 +492,42 @@ class TestBulkImportConfirmView:
         assert result.status_code == 200
         assert b"expired" in result.content.lower()
 
+    @pytest.mark.parametrize("expired", [False, True], ids=["all-refused", "some-expired"])
+    def test_a_response_without_importable_rows_lists_each_error_as_its_own_row(
+        self, settings, librenms_server, expired
+    ):
+        """The all-refused and the expiry alerts show one list row per refusal, as the confirm template does."""
+        server_key = "confirm-error-rows"
+        importable, _role = _importable_row()
+        for device_id in (1, 2):
+            librenms_server.device_info_response(
+                **importable, device_id=device_id, hostname=f"confirm-error-row-{device_id}", serial="-"
+            )
+        view = self._make_view(settings, librenms_server, server_key)
+        request = make_view_request(
+            "post",
+            {
+                "server_key": server_key,
+                "role_1": "999999",
+                "role_2": "999999",
+                # LibreNMS no longer reports device 3, so its cached row is gone.
+                "select": ["1", "2", "3"] if expired else ["1", "2"],
+                "enable_vc_detection": "false",
+            },
+            user=_import_user(f"confirm-error-rows-{expired}"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        content = post_view(view, request).content.decode()
+
+        errors = ["Device ID 1 has an unavailable role selection", "Device ID 2 has an unavailable role selection"]
+        if expired:
+            errors.append("Device ID 3 not found in LibreNMS")
+        assert ("Some device data has expired" in content) is expired
+        assert re.findall(r'<ul class="mb-0 ps-3">((?:<li>[^<]*</li>)*)</ul>', content) == [
+            "".join(f"<li>{error}</li>" for error in errors)
+        ]
+
     def test_valid_devices_renders_confirm_template(self, settings, librenms_server):
         server_key = "confirm-valid"
         importable, role = _importable_row()
