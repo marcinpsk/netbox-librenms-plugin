@@ -7824,6 +7824,7 @@ class TestRenderActionsPortIdentityFields:
         table.render_mode = "attributed"
         table.has_write_permission = True
         table.can_install_module = True
+        table.can_open_comparison = False
         table.can_replace_module = False
         table.can_move_module = False
         table.can_update_module_serial = False
@@ -7862,6 +7863,7 @@ class TestRenderActionsPortIdentityFields:
         table.server_key = "default"
         table.has_write_permission = True
         table.can_install_module = True
+        table.can_open_comparison = False
         table.can_replace_module = False
         table.can_move_module = False
         table.can_update_module_serial = False

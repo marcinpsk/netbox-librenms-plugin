@@ -1361,6 +1361,29 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
         assert written_state(device) == before
 
 
+@pytest.mark.parametrize("module_view", [True, False], ids=["module-view", "no-module-view"])
+def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, module_view):
+    """Update Serial Only needs no Module view, but the dialog that offers it does."""
+    from dcim.models import Device, Module
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import module_serial_permissions
+
+    device, entities = c8300
+    install_module(device, _bay_name(entities, REAL_NIM), entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
+    user = make_user_with_perms(f"comparison-view-{module_view}", [("view", Device)])
+    for action, model in {*module_serial_permissions(), *([("view", Module)] if module_view else [])}:
+        user = grant(user, action, model)
+    client.force_login(user)
+
+    html = render(client, device)
+
+    links = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link.get("hx-get", "")]
+    assert bool(links) is module_view
+    for link in links:
+        assert client.get(link["hx-get"], HTTP_HX_REQUEST="true").status_code == 200
+
+
 def test_a_user_who_may_only_move_gets_the_dialog_and_its_move(client, c8300):
     """The comparison dialog is the only Move into an occupied bay, so the Move permissions alone open it."""
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
@@ -3005,6 +3028,7 @@ def _rendered_actions(page, records, **flags):
                 "can_install_module",
                 "can_change_interface",
                 "can_review_interface_types",
+                "can_open_comparison",
                 "can_replace_module",
                 "can_move_module",
                 "can_update_module_serial",

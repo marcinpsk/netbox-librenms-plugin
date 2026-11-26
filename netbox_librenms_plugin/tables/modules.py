@@ -151,6 +151,7 @@ class LibreNMSModuleTable(tables.Table):
         can_install_module=False,
         can_change_interface=False,
         can_review_interface_types=False,
+        can_open_comparison=False,
         can_replace_module=False,
         can_move_module=False,
         can_update_module_serial=False,
@@ -177,6 +178,7 @@ class LibreNMSModuleTable(tables.Table):
         self.can_change_interface = can_change_interface
         self.can_review_interface_types = can_review_interface_types
         # Each action flag holds every object permission that the action's writer requires.
+        self.can_open_comparison = can_open_comparison
         self.can_replace_module = can_replace_module
         self.can_move_module = can_move_module
         self.can_update_module_serial = can_update_module_serial
@@ -1013,9 +1015,10 @@ class LibreNMSModuleTable(tables.Table):
             )
 
         # Replace button for type/serial mismatch rows: it opens the comparison dialog, which also offers Move and
-        # Update Serial Only, so a user who may run one of them gets it.
+        # Update Serial Only, so a user who may open the dialog and run one of them gets it.
         if (
-            (self.can_replace_module or self.can_move_module or self.can_update_module_serial)
+            self.can_open_comparison
+            and (self.can_replace_module or self.can_move_module or self.can_update_module_serial)
             and record.get("can_replace")
             and record.get("installed_module_id")
             and offered("replace")

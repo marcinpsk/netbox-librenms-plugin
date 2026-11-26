@@ -22,6 +22,7 @@ def _table(device=None, **overrides):
         "can_install_module": True,
         "can_change_interface": True,
         "can_review_interface_types": True,
+        "can_open_comparison": True,
         "can_replace_module": True,
         "can_move_module": True,
         "can_update_module_serial": True,
@@ -423,6 +424,8 @@ class TestActionRendering:
         assert "replace" not in _actions(str(_table(device, **none).render_actions(None, record)))
         for flag in flags:
             assert _actions(str(_table(device, **{**none, flag: True}).render_actions(None, record))) == ["replace"]
+        # The dialog has its own permissions, so a user who may not open it gets no control.
+        assert "replace" not in _actions(str(_table(device, can_open_comparison=False).render_actions(None, record)))
 
     def test_replace_opens_the_preview_through_an_htmx_swap(self):
         device = make_device("table-replace-preview")
