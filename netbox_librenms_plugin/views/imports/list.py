@@ -467,6 +467,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             "title": self.title,
             "filter_warning": filter_warning,
             "filters_submitted": filters_submitted,
+            # A search or a job result without rows shows the empty result; the page before a search does not.
+            "search_ran": filters_submitted or self._job_results_loaded,
             "show_filter_warning": bool(filter_warning),
             "settings": self._settings,
             "use_sysname": self._use_sysname,

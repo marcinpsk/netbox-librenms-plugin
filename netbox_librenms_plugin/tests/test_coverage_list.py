@@ -1139,6 +1139,21 @@ class TestImportListRequest:
         assert job.data["device_ids"] == []
         assert list(page.context["table"].data) == []
         assert message_texts(page.wsgi_request) == []
+        assert b"No Results Found" in page.content
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("searched", [True, False], ids=["empty-search", "no-search"])
+    def test_only_a_search_without_rows_shows_the_empty_result(
+        self, client, django_user_model, librenms_server, searched
+    ):
+        """An empty search shows the empty result alert; the page before any search shows the empty table."""
+        client.force_login(_create_user(django_user_model, f"empty-search-{searched}"))
+        _register_devices(librenms_server, [])
+
+        page = client.get(_import_url(), _search_params() if searched else {"server_key": SERVER_KEY})
+
+        assert (b"No Results Found" in page.content) is searched
+        assert (b'id="device-import-results"' in page.content) is (not searched)
 
     @pytest.mark.django_db
     def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
