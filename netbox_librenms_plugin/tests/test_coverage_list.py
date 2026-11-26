@@ -1072,6 +1072,45 @@ class TestImportListRequest:
         assert search["serial_rules"] == serial_rules_version(snapshot)
 
     @pytest.mark.django_db
+    def test_a_job_with_exclude_existing_keeps_every_row_for_its_results_page(
+        self, client, django_user_model, librenms_server
+    ):
+        """The page applies exclude_existing, so a row whose match is deleted later shows, and no job looks expired."""
+        from core.choices import JobStatusChoices
+        from core.models import Job
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+        user = _create_user(django_user_model, "job-exclude-existing-manifest")
+        client.force_login(user)
+        _register_devices(librenms_server, [_device(4131), _device(4132)])
+        matches = [
+            make_device(f"job-manifest-match-{device_id}", librenms_cf={SERVER_KEY: {"id": device_id}})
+            for device_id in (4131, 4132)
+        ]
+        job = Job.objects.create(name="Exclude existing search", user=user, job_id=uuid4(), data={})
+        FilterDevicesJob.handle(
+            job=job,
+            filters={"hostname": "edge"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=False,
+            exclude_existing=True,
+            server_key=SERVER_KEY,
+        )
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+
+        every_row_matched = client.get(_import_url(), {"job_id": job.pk})
+        matches[0].delete()
+        one_match_deleted = client.get(_import_url(), {"job_id": job.pk})
+
+        assert sorted(job.data["device_ids"]) == [4131, 4132]
+        assert list(every_row_matched.context["table"].data) == []
+        assert b"Job results have expired" not in every_row_matched.content
+        assert [row["device_id"] for row in one_match_deleted.context["table"].data] == [4131]
+
+    @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(
         self, client, django_user_model, librenms_server
     ):

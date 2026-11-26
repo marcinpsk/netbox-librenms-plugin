@@ -161,7 +161,8 @@ class TestShouldUseBackgroundJob:
 
 @pytest.mark.django_db
 class TestFilterDevicesJob:
-    def test_real_filter_run_persists_only_enabled_unlinked_rows_and_options(self, librenms_server):
+    def test_real_filter_run_persists_every_enabled_row_and_its_options(self, librenms_server):
+        """The results page applies exclude_existing, so the job keeps the linked row too."""
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         existing = make_device("background-existing", librenms_cf={SERVER_KEY: 6301})
@@ -208,8 +209,9 @@ class TestFilterDevicesJob:
         )
 
         job.refresh_from_db()
-        assert job.data["device_ids"] == [6303]
-        assert job.data["total_processed"] == 1
+        assert job.data["device_ids"] == [6301, 6303]
+        assert job.data["total_processed"] == 2
+        assert job.data["exclude_existing"] is True
         assert job.data["filters"] == {"hostname": ""}
         assert job.data["server_key"] == SERVER_KEY
         assert job.data["vc_detection_enabled"] is False

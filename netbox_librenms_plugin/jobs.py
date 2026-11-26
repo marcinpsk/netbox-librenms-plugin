@@ -114,7 +114,8 @@ class FilterDevicesJob(JobRunner):
             vc_detection_enabled=vc_detection_enabled,
             clear_cache=clear_cache,
             show_disabled=show_disabled,
-            exclude_existing=exclude_existing,
+            # The results page applies exclude_existing when it validates the rows again, so the job keeps every row.
+            exclude_existing=False,
             job=self,
             use_sysname=use_sysname,
             strip_domain=strip_domain,
