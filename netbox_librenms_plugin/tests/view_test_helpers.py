@@ -322,19 +322,25 @@ def rendered_preview_query(device, ent_index, *, user=None, server_key="default"
     return dict(parse_qsl(urlsplit(url).query))
 
 
-def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None):
+def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, page=None):
     """
     Return the fields that a Move offer signs: the *source* module, the target bay, the *occupant* tree, the serial.
 
-    *incoming* is the LibreNMS serial that the offer compared; None takes the source's stored serial.
+    *incoming* is the LibreNMS serial that the offer compared; None takes the source's stored serial. *page* is the
+    device whose Modules page offers the Move; None takes the device of the target bay.
     """
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
     from netbox_librenms_plugin.serial_identity import module_subtree_serials
     from netbox_librenms_plugin.views.base.modules_view import move_offer_token
 
     tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
     bay_id = target_bay_id if occupant is None else occupant.module_bay_id
     serial = source.serial if incoming is None else incoming
-    return {"move_token": str(move_offer_token(source, bay_id, tree, serial)), "incoming_serial": serial}
+    page_id = page.pk if page is not None else ModuleBay.objects.get(pk=bay_id).device_id
+    fingerprint = load_inventory_policy(page_id).fingerprint
+    return {"move_token": str(move_offer_token(source, bay_id, tree, serial, fingerprint)), "incoming_serial": serial}
 
 
 def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="default"):

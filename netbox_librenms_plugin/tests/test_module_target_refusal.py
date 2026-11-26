@@ -226,7 +226,9 @@ class TestMoveModule:
                     "selected_device_id": selected_device_id,
                     "conflict_module_id": str(world["moving"].pk),
                     "target_bay_id": str((target_bay or world["empty_bay"]).pk),
-                    **move_offer_fields(None, world["moving"], (target_bay or world["empty_bay"]).pk),
+                    **move_offer_fields(
+                        None, world["moving"], (target_bay or world["empty_bay"]).pk, page=world["page"]
+                    ),
                 },
             )
 
