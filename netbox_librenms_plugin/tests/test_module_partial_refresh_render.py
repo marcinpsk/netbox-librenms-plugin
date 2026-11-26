@@ -262,6 +262,7 @@ class TestSerialRuleEditStalesTheSnapshot:
         )
         from netbox_librenms_plugin.tests.conftest import make_module_bay, make_virtual_chassis_members
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
         from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
         _chassis, (owner, page) = make_virtual_chassis_members("masterless-context")
@@ -283,12 +284,17 @@ class TestSerialRuleEditStalesTheSnapshot:
         )
         # Only the owner's chain makes "S/N PARTIAL-1" the module's "PARTIAL-1", so the merge shows the context.
         transceivers = [{"entity_physical_index": 20, "serial": "S/N PARTIAL-1", "model": "SFP-RULE", "type": "sfp"}]
+        inventory = stack_inventory(INVENTORY, [owner, page], on_member={1: owner.vc_position})
         snapshot_key = sync_snapshot_key(owner, "inventory", SERVER_KEY)
         try:
-            _response, context, _request = _refresh(page, librenms_server, transceivers=(True, transceivers))
+            _response, context, _request = _refresh(
+                page, librenms_server, transceivers=(True, transceivers), inventory=(True, inventory)
+            )
             assert context.get("table") is not None
             cached = cached_module_inventory(cache.get(snapshot_key))
-            assert [item["entPhysicalIndex"] for item in cached] == [1], "the merge did not use the owner's context"
+            assert [item["entPhysicalIndex"] for item in cached] == [row["entPhysicalIndex"] for row in inventory], (
+                "the merge did not use the owner's context"
+            )
 
             for member in (page, owner, page):
                 status = SyncCacheConsistency(member).status(SERVER_KEY)[SyncTab.MODULES.value]
@@ -526,3 +532,71 @@ class TestASnapshotReaderKeepsAFreshSnapshot:
 
         assert snapshot is None
         assert stored == fresh
+
+
+@pytest.mark.django_db
+class TestARefusalAfterACompleteRefresh:
+    """A refusal of the table comes after a complete read, so the refresh keeps the snapshot and the ready state."""
+
+    @pytest.fixture(autouse=True)
+    def _configure_server(self, settings):
+        configure_default_librenms_server(settings)
+
+    def test_a_chassis_inventory_that_is_not_a_stack_keeps_its_refusal(self, librenms_server):
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        _chassis, (owner, page) = make_virtual_chassis_members("not-a-stack-refresh")
+        seed_stored_mapping(owner, {SERVER_KEY: 42}, save=True)
+        inventory = [{**INVENTORY[0], "entPhysicalParentRelPos": 2}]
+        snapshot_key = sync_snapshot_key(owner, "inventory", SERVER_KEY)
+        try:
+            _response, context, request = _refresh(page, librenms_server, inventory=(True, inventory))
+            status = SyncCacheConsistency(page).status(SERVER_KEY)[SyncTab.MODULES.value]
+            read_request = make_request("get", {"tab": "modules", "server_key": SERVER_KEY})
+            view = DeviceModuleTableView()
+            view.setup(read_request, pk=page.pk)
+            view.cache_only = True
+            # A page load reads the kept snapshot and refuses again.
+            read = view.get_context_data(read_request, page, server_key=SERVER_KEY)
+        finally:
+            cache.delete(snapshot_key)
+            cache.delete(SyncCacheConsistency(page).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        assert (context["table"], context["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
+        assert "Inventory data refreshed successfully." not in message_texts(request)
+        assert (status["state"], status["snapshot_available"]) == ("ready", True)
+        assert (read["table"], read["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
+
+    def test_a_rule_error_of_the_table_build_keeps_the_snapshot(self, librenms_server):
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+
+        device = make_device("rule-error-after-refresh", librenms_cf={SERVER_KEY: 42})
+        make_module_bay(device, "Bay 1")
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        (mapping,) = ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+        )
+        snapshot_key = sync_snapshot_key(device, "inventory", SERVER_KEY)
+        try:
+            _response, context, request = _refresh(device, librenms_server)
+            status = SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]
+            snapshot_kept = cache.get(snapshot_key) is not None
+        finally:
+            cache.delete(snapshot_key)
+            cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        assert context["table"] is None
+        assert context["inventory_rule_error"].rule_pk == mapping.pk
+        assert "Inventory data refreshed successfully." not in message_texts(request)
+        assert status["state"] == "ready"
+        assert snapshot_kept

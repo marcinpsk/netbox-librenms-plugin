@@ -13,6 +13,7 @@ import pytest
 
 from netbox_librenms_plugin.serial_identity import plain_context
 from netbox_librenms_plugin.tests.conftest import junos_vc_inventory, make_junos_vc_members
+from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -8334,7 +8335,9 @@ def test_a_chassis_page_without_member_serials_offers_no_module_action(client, s
         "entPhysicalModelName": module_type.model,
         "entPhysicalSerialNum": "CHASSIS-ROW-1",
     }
-    payload = trusted_module_inventory_payload(owner, [item], librenms_id=9305)
+    # The control needs a stack that names both members, so the row sits under the page's member row.
+    inventory = stack_inventory([item], [owner, page], on_member={84: page.vc_position})
+    payload = trusted_module_inventory_payload(owner, inventory, librenms_id=9305)
     cache.set(DeviceModuleTableView().get_cache_key(owner, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9305", (True, {"device_id": 9305, "hostname": owner.name}), 300)
     client.force_login(make_superuser(f"chassis-unavailable-user-{master_link_broken}"))
@@ -8400,6 +8403,9 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
                 "entPhysicalSerialNum": serial,
             }
         )
+    inventory = stack_inventory(
+        inventory, members, on_member={member.vc_position: member.vc_position for member in members}
+    )
     librenms_id = 9358
     librenms_server.inventory_response(librenms_id, inventory)
     payload = trusted_module_inventory_payload(owner, inventory, librenms_id=librenms_id)
@@ -8521,6 +8527,7 @@ def test_vc_inventory_ignore_rules_follow_each_attributed_member(client, setting
             "_source": "oob",
         },
     ]
+    inventory = stack_inventory(inventory, [page, member], on_member={91: 2, 92: 2})
     payload = trusted_module_inventory_payload(page, inventory, librenms_id=9302)
     cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9302", (True, {"device_id": 9302, "hostname": page.name}), 300)
@@ -8584,6 +8591,7 @@ def test_vc_model_matches_device_type_follows_the_attributed_member(client, sett
             "entPhysicalContainedIn": 0,
         },
     ]
+    inventory = stack_inventory(inventory, [page, member], on_member={161: 2, 162: 2})
     payload = trusted_module_inventory_payload(page, inventory, librenms_id=9303)
     cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9303", (True, {"device_id": 9303, "hostname": page.name}), 300)
@@ -8668,6 +8676,7 @@ def test_vc_install_checks_conflicts_on_the_row_target(client, live_librenms, ta
             "entPhysicalSerialNum": "ABC123",
         }
     ]
+    inventory = stack_inventory(inventory, [target, other], on_member={81: target.vc_position})
     seed_inventory(DeviceModuleTableView(), target, inventory, librenms_id=9312)
     client.force_login(make_superuser("install-conflict-user"))
 
@@ -8723,7 +8732,7 @@ def test_vc_carrier_rules_follow_the_attributed_members_manufacturer():
         }
     ]
 
-    rows = _run_build_context_real(_make_view(), inventory, page)
+    rows = _run_build_context_real(_make_view(), stack_inventory(inventory, [page, member], on_member={101: 2}), page)
 
     assert rows[0]["selected_device_id"] == member.pk
     assert rows[0]["carrier_install_options"][0]["module_type_id"] == carrier_type.pk
@@ -8773,6 +8782,13 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
             "entPhysicalClass": "stack",
             "entPhysicalName": "Switch stack",
             "entPhysicalContainedIn": 0,
+        },
+        {
+            "entPhysicalIndex": 143,
+            "entPhysicalClass": "chassis",
+            "entPhysicalName": "Chassis 1",
+            "entPhysicalParentRelPos": 1,
+            "entPhysicalContainedIn": 140,
         },
         {
             "entPhysicalIndex": 141,
@@ -8841,7 +8857,7 @@ def test_vc_descendants_use_their_own_member_context():
         },
     ]
 
-    rows = _run_build_context_real(_make_view(), inventory, page)
+    rows = _run_build_context_real(_make_view(), stack_inventory(inventory, [page, member]), page)
 
     assert {row["name"] for row in rows} == {"Page parent", "Visible member child"}
     visible_child = next(row for row in rows if row["name"] == "Visible member child")
@@ -8880,6 +8896,8 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
             "entPhysicalContainedIn": 120,
         },
     ]
+    # The stack is a second root, so the hardware parent and its child sit outside every member row.
+    inventory = [*stack_inventory([], [page, _member]), *inventory]
     payload = trusted_module_inventory_payload(page, inventory, librenms_id=9302)
     cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9302", (True, {"device_id": 9302, "hostname": page.name}), 300)
@@ -8894,7 +8912,7 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
     rows = list(response.context["module_sync"]["table"].data)
     child = next(row for row in rows if row["ent_physical_index"] == 121)
     assert child["selected_device_id"] == page.pk
-    assert child["member_resolution_source"] == "parent-context"
+    assert child["member_resolution_source"] == "default"
 
 
 @pytest.mark.django_db
