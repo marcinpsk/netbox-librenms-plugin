@@ -483,6 +483,11 @@ class BayDecision:
         return bool(self.shared)
 
 
+# A row below a row whose bay is ambiguous gets this warning and no bay.
+AMBIGUOUS_PARENT_WARNING = (
+    "The row above this row has an ambiguous bay, so this row has no bay either. Resolve the row above first."
+)
+
 _NO_BAY = BayDecision()
 _SHARED_NAME = BayDecision(shared="name")
 _SHARED_POSITION = BayDecision(shared="position")
@@ -2506,6 +2511,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # unmatched containers so deeply-nested items still show the right hint.
         scope_empty_installed_bays_init = bool(parent_module_id) and not child_bays
         scope_empty_installed_bays_by_depth = {0: scope_empty_installed_bays_init}
+        # Parallel state: is the scope empty because an ancestor row's bay is ambiguous?
+        scope_ambiguous_init = parent_ambiguous
+        scope_ambiguous_by_depth = {0: scope_ambiguous_init}
         # The row whose module brings the bays of a scope: the nearest ancestor with a matched, empty bay.
         provider_init = row.get("ent_physical_index") if parent_bay_matched_but_uninstalled else None
         provider_by_depth = {0: provider_init}
@@ -2520,6 +2528,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled_init,
                 scope_preserved_init,
                 scope_empty_installed_bays_init,
+                scope_ambiguous_init,
                 provider_init,
                 parent_row_init,
             )
@@ -2561,6 +2570,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_empty_installed_bays = scope_empty_installed_bays_by_depth.get(
                     depth, scope_empty_installed_bays_init
                 )
+                scope_ambiguous = scope_ambiguous_by_depth.get(depth, scope_ambiguous_init)
                 provider = provider_by_depth.get(depth, provider_init)
                 parent_row = parent_row_by_depth.get(depth, parent_row_init)
             else:
@@ -2568,6 +2578,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
+                scope_ambiguous = False
                 provider = parent_row = None
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
@@ -2581,6 +2592,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled=scope_uninstalled,
                 scope_preserved=scope_preserved,
                 scope_empty_installed_bays=scope_empty_installed_bays,
+                scope_ambiguous=scope_ambiguous,
             )
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
@@ -2612,17 +2624,20 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = False
                     provider_by_depth[depth + 1] = sub_row.get("ent_physical_index")
+                scope_ambiguous_by_depth[depth + 1] = False
             elif sub_row.get("status") == "Ambiguous Bay":
                 # A row whose bay is ambiguous has no module, so its children find no bay either.
                 bays_by_depth[depth + 1] = {}
                 scope_uninstalled_by_depth[depth + 1] = False
                 scope_preserved_by_depth[depth + 1] = False
                 scope_empty_installed_bays_by_depth[depth + 1] = False
+                scope_ambiguous_by_depth[depth + 1] = True
                 provider_by_depth[depth + 1] = None
             else:
                 # Preserve parent scope for unmatched intermediate containers
                 bays_by_depth[depth + 1] = scope_bays
                 scope_uninstalled_by_depth[depth + 1] = scope_uninstalled
+                scope_ambiguous_by_depth[depth + 1] = scope_ambiguous
                 provider_by_depth[depth + 1] = provider
                 # Integrated children (e.g. Nokia MDA fused into a XIOM) share
                 # the integrating ancestor's bay scope at the correct hierarchical
@@ -2643,6 +2658,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_uninstalled_by_depth[depth + 1],
                     scope_preserved_by_depth[depth + 1],
                     scope_empty_installed_bays_by_depth[depth + 1],
+                    scope_ambiguous_by_depth[depth + 1],
                     provider_by_depth[depth + 1],
                     parent_row_by_depth[depth + 1],
                 ) = integrating
@@ -2652,6 +2668,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_uninstalled_by_depth[depth + 1],
                 scope_preserved_by_depth[depth + 1],
                 scope_empty_installed_bays_by_depth[depth + 1],
+                scope_ambiguous_by_depth[depth + 1],
                 provider_by_depth[depth + 1],
                 parent_row_by_depth[depth + 1],
             )
@@ -3435,7 +3452,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             selected_device (Device): The selected NetBox device.
 
         """
-        if row.get("status") != "No Bay":
+        # A carrier fills an empty bay, which does not resolve the ambiguous bay of the row above.
+        if row.get("status") != "No Bay" or row.get("no_bay_reason") == "ambiguous_parent":
             return
         # OOB controller rows are stamped read-only in _build_row; never offer carrier
         # install options on them either (this runs after _build_row, so the central
@@ -3923,6 +3941,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scope_uninstalled=False,
         scope_preserved=False,
         scope_empty_installed_bays=False,
+        scope_ambiguous=False,
     ):
         """
         Build a single table row from a LibreNMS inventory item.
@@ -3957,6 +3976,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_preserved (bool): Whether the bay scope came from an unmatched ancestor.
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
+            scope_ambiguous (bool): Whether the scope is empty because an ancestor row's bay is ambiguous.
 
         Returns:
             dict: The table row for the inventory item.
@@ -4108,6 +4128,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             row["model_warning"] = (
                 AMBIGUOUS_BAY_POSITION_WARNING if decision.shared == "position" else AMBIGUOUS_BAY_NAME_WARNING
             )
+        elif status == "No Bay" and scope_ambiguous:
+            # No fix of this row helps while the row above it has no single bay.
+            row["no_bay_reason"] = "ambiguous_parent"
+            row["model_warning"] = AMBIGUOUS_PARENT_WARNING
         elif status == "No Bay":
             candidates = self._build_bay_candidate_names(
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
