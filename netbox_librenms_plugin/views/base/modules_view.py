@@ -1322,7 +1322,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "table": None,
                 "cache_expiry": None,
                 "server_key": server_key,
-                "inventory_rule_error": exc.shown_to(request.user),
+                # The rule that a page load names, so a refresh and a reload name the same rule.
+                "inventory_rule_error": (policy.rule_error or exc).shown_to(request.user),
             }
             return self.render_sync_partial(request, obj, server_key, {"module_sync": module_sync})
         for item in inventory_data:
