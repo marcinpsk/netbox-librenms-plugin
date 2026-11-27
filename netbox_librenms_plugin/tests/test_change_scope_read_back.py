@@ -25,7 +25,7 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_request, make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_request, make_user_with_perms, move_offer_fields
 from netbox_librenms_plugin.transactions import update_existing_row
 
 SERVER_KEY = "default"
@@ -304,6 +304,7 @@ def test_a_module_move_out_of_the_module_change_scope_is_rolled_back(client, set
         make_module_bay,
         make_module_type,
     )
+    from netbox_librenms_plugin.views.sync.modules import MOVE_SAVED_OUTSIDE_CHANGE_SCOPE
 
     configure_default_librenms_server(settings)
     page = make_device_with_module_bays("rb-move-page", ["Slot 1"])
@@ -314,14 +315,17 @@ def test_a_module_move_out_of_the_module_change_scope_is_rolled_back(client, set
     )
     user = make_user_with_perms("rb-move-user", [("view", Device), ("view", ModuleBay), ("delete", Module)])
     client.force_login(grant(user, "change", Module, constraints={"device__name": source.name}))
+    target_bay_id = ModuleBay.objects.get(device=page, name="Slot 1").pk
 
+    # A signed Move offer, so the writer saves the module and only its read-back refuses.
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": page.pk}),
         {
             "server_key": SERVER_KEY,
             "selected_device_id": "",
             "conflict_module_id": str(moving.pk),
-            "target_bay_id": str(ModuleBay.objects.get(device=page, name="Slot 1").pk),
+            "target_bay_id": str(target_bay_id),
+            **move_offer_fields(None, moving, target_bay_id),
         },
     )
 
@@ -329,7 +333,7 @@ def test_a_module_move_out_of_the_module_change_scope_is_rolled_back(client, set
     moving.refresh_from_db()
     assert (moving.device_id, moving.module_bay_id) == (source.pk, source_bay.pk)
     assert _changes(moving) == []
-    assert len(_errors(response)) == 1
+    assert _errors(response) == [MOVE_SAVED_OUTSIDE_CHANGE_SCOPE]
 
 
 @pytest.mark.django_db
