@@ -611,25 +611,54 @@ def test_a_cached_read_merges_transceivers_under_the_current_serial_context(clie
 
 
 @pytest.mark.django_db
-def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(client, live_librenms, monkeypatch):
-    """The refresh merges and renders under the policy it read; a type change after that read waits for the next read."""
+@pytest.mark.parametrize("changed", ["page-device", "chassis-master"])
+def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(
+    client, live_librenms, monkeypatch, changed
+):
+    """The refresh merges and renders under the policy it read; a type change after that read waits for the next read.
+
+    On a member page the master's DeviceType decides the serial rules, and the member owns the LibreNMS link.
+    """
     from dcim.models import Device, DeviceType, Manufacturer
     from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members, map_device_to_librenms
     from netbox_librenms_plugin.tests.source_snapshot_helpers import transceiver_row
     from netbox_librenms_plugin.views.base import modules_view
 
-    subject = device("module-tab-type-after-policy")
+    inventory = INVENTORY
+    if changed == "page-device":
+        subject = decider = device("module-tab-type-after-policy")
+    else:
+        _chassis, (decider, subject) = make_virtual_chassis_members("module-tab-type-after-policy", count=2)
+        Device.objects.filter(pk=decider.pk).update(serial="TYPE-AFTER-MASTER")
+        Device.objects.filter(pk=subject.pk).update(serial="TYPE-AFTER-MEMBER")
+        map_device_to_librenms(subject, HOST_ID, server_key="default")
+        # A stack with the card under the member's chassis row, so the member page shows the card.
+        inventory = [
+            {"entPhysicalIndex": 1, "entPhysicalContainedIn": 0, "entPhysicalClass": "stack"},
+            *(
+                {
+                    "entPhysicalIndex": index,
+                    "entPhysicalContainedIn": 1,
+                    "entPhysicalClass": "chassis",
+                    "entPhysicalSerialNum": serial,
+                    "entPhysicalParentRelPos": position,
+                }
+                for index, serial, position in ((10, "TYPE-AFTER-MASTER", 1), (11, "TYPE-AFTER-MEMBER", 2))
+            ),
+            {**INVENTORY[1], "entPhysicalContainedIn": 11},
+        ]
     client.force_login(make_superuser("module-tab-type-after-policy-user"))
     NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).delete()
     NormalizationRule.objects.create(
         scope="serial",
         match_pattern=r"^S/N\s+(.+)$",
         replacement=r"\1",
-        manufacturer=subject.device_type.manufacturer,
+        manufacturer=decider.device_type.manufacturer,
     )
     # Under the rule the transceiver's "S/N CARD-SERIAL" is the card's "CARD-SERIAL", so the merge drops it.
     transceivers = [transceiver_row(20, model="SFP-RULE", serial="S/N CARD-SERIAL", kind="sfp")]
-    serve(live_librenms.server, inventory=INVENTORY, transceivers=transceivers)
+    serve(live_librenms.server, inventory=inventory, transceivers=transceivers)
     other_maker = Manufacturer.objects.create(name="Type after policy maker", slug="type-after-policy-maker")
     other_type = DeviceType.objects.create(
         manufacturer=other_maker, model="Type after policy", slug="type-after-policy"
@@ -639,7 +668,7 @@ def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(cl
     def load_then_change_the_type(*args, **kwargs):
         policy = load(*args, **kwargs)
         # Another request changes the DeviceType after this request read its policy.
-        Device.objects.filter(pk=subject.pk).update(device_type=other_type)
+        Device.objects.filter(pk=decider.pk).update(device_type=other_type)
         return policy
 
     monkeypatch.setattr(modules_view, "load_inventory_policy", load_then_change_the_type)
