@@ -611,6 +611,47 @@ def test_a_cached_read_merges_transceivers_under_the_current_serial_context(clie
 
 
 @pytest.mark.django_db
+def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(client, live_librenms, monkeypatch):
+    """The refresh merges and renders under the policy it read; a type change after that read waits for the next read."""
+    from dcim.models import Device, DeviceType, Manufacturer
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import transceiver_row
+    from netbox_librenms_plugin.views.base import modules_view
+
+    subject = device("module-tab-type-after-policy")
+    client.force_login(make_superuser("module-tab-type-after-policy-user"))
+    NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).delete()
+    NormalizationRule.objects.create(
+        scope="serial",
+        match_pattern=r"^S/N\s+(.+)$",
+        replacement=r"\1",
+        manufacturer=subject.device_type.manufacturer,
+    )
+    # Under the rule the transceiver's "S/N CARD-SERIAL" is the card's "CARD-SERIAL", so the merge drops it.
+    transceivers = [transceiver_row(20, model="SFP-RULE", serial="S/N CARD-SERIAL", kind="sfp")]
+    serve(live_librenms.server, inventory=INVENTORY, transceivers=transceivers)
+    other_maker = Manufacturer.objects.create(name="Type after policy maker", slug="type-after-policy-maker")
+    other_type = DeviceType.objects.create(
+        manufacturer=other_maker, model="Type after policy", slug="type-after-policy"
+    )
+    load = modules_view.load_inventory_policy
+
+    def load_then_change_the_type(*args, **kwargs):
+        policy = load(*args, **kwargs)
+        # Another request changes the DeviceType after this request read its policy.
+        Device.objects.filter(pk=subject.pk).update(device_type=other_type)
+        return policy
+
+    monkeypatch.setattr(modules_view, "load_inventory_policy", load_then_change_the_type)
+
+    table = refresh(client, subject).context["module_sync"]["table"]
+
+    assert table is not None
+    # The card is the one module row; the transceiver merged into it under the policy's rule.
+    assert sorted(row["ent_physical_index"] for row in table.data if "ent_physical_index" in row) == [2]
+
+
+@pytest.mark.django_db
 def test_a_member_page_merges_transceivers_under_the_serial_rules_of_the_chassis_master(live_librenms):
     from dcim.models import DeviceType, Manufacturer
     from netbox_librenms_plugin.acquisition.coordinator import acquire
