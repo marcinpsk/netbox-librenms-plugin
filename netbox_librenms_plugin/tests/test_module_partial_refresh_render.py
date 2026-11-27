@@ -620,6 +620,39 @@ class TestARefusalAfterACompleteRefresh:
         assert 'id="module-inventory-rule-error"' in fragment.content.decode()
         assert f"(ID {mapping.pk})" in fragment.content.decode()
 
+    @pytest.mark.parametrize(
+        "failure,expected",
+        [
+            ({"ports": (False, "port fetch failed")}, "port metadata fetch failed"),
+            ({"transceivers": (False, "transceiver fetch failed")}, "transceiver fetch failed"),
+        ],
+        ids=["ports", "transceivers"],
+    )
+    def test_a_partial_refresh_names_the_broken_rule_beside_the_retry_message(self, librenms_server, failure, expected):
+        """A retry of the fetch does not fix the rule, so the tab names the rule with the retry message."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+
+        device = make_device(f"partial-rule-{'-'.join(failure)}", librenms_cf={SERVER_KEY: 42})
+        make_module_bay(device, "Bay 1")
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        (mapping,) = ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+        )
+        try:
+            response, context, request = _refresh(device, librenms_server, **failure)
+        finally:
+            cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
+            cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        assert context["table"] is None
+        assert context["inventory_rule_error"].rule_pk == mapping.pk
+        assert 'id="module-inventory-rule-error"' in response.content.decode()
+        assert any(expected in text for text in message_texts(request)), message_texts(request)
+
     def test_a_refresh_and_a_page_load_name_the_same_broken_rule(self, librenms_server):
         """An inventory rule and the owner's serial rule both fail; the refresh and the reload name the first one."""
         from django.core.cache import cache
