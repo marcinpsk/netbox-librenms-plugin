@@ -27,6 +27,7 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_request, make_user_with_perms, move_offer_fields
 from netbox_librenms_plugin.transactions import update_existing_row
+from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
 SERVER_KEY = "default"
 MANAGED = {"name__startswith": "managed-"}
@@ -296,6 +297,7 @@ def test_a_confirmed_ip_change_out_of_the_ip_change_scope_is_rolled_back(client,
 
 
 @pytest.mark.django_db
+@pytest.mark.skipif(not netbox_relocates_module_subtree(), reason="NetBox moves a module from 4.7.")
 def test_a_module_move_out_of_the_module_change_scope_is_rolled_back(client, settings):
     from dcim.models import Device, Module, ModuleBay
 
