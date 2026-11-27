@@ -628,30 +628,55 @@ class TestARefusalAfterACompleteRefresh:
         ],
         ids=["ports", "transceivers"],
     )
-    def test_a_partial_refresh_names_the_broken_rule_beside_the_retry_message(self, librenms_server, failure, expected):
-        """A retry of the fetch does not fix the rule, so the tab names the rule with the retry message."""
+    def test_a_partial_refresh_with_a_broken_rule_keeps_the_earlier_snapshot_and_state(
+        self, client, librenms_server, failure, expected
+    ):
+        """A retry does not fix the rule: the tab names it beside the retry message, and the cache stays as it was."""
         from django.core.cache import cache
+        from django.urls import reverse
 
         from netbox_librenms_plugin.models import ModuleBayMapping
         from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
-        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_superuser
 
         device = make_device(f"partial-rule-{'-'.join(failure)}", librenms_cf={SERVER_KEY: 42})
         make_module_bay(device, "Bay 1")
-        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
-        (mapping,) = ModuleBayMapping.objects.bulk_create(
-            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+        snapshot_key = sync_snapshot_key(device, "inventory", SERVER_KEY)
+        client.force_login(make_superuser(f"partial-rule-{'-'.join(failure)}-user"))
+        status_url = reverse(
+            "plugins:netbox_librenms_plugin:sync_cache_status", kwargs={"object_type": "device", "pk": device.pk}
         )
         try:
+            _refresh(device, librenms_server)
+            earlier_snapshot = cache.get(snapshot_key)
+            earlier = client.get(status_url, {"server_key": SERVER_KEY}).json()["tabs"]["modules"]
+            # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+            (mapping,) = ModuleBayMapping.objects.bulk_create(
+                [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+            )
             response, context, request = _refresh(device, librenms_server, **failure)
+            snapshot = cache.get(snapshot_key)
+            status = client.get(status_url, {"server_key": SERVER_KEY}).json()["tabs"]["modules"]
         finally:
-            cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
+            cache.delete(snapshot_key)
             cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
 
+        assert earlier_snapshot is not None
+        assert (earlier["state"], earlier["snapshot_available"]) == ("ready", True)
         assert context["table"] is None
-        assert context["inventory_rule_error"].rule_pk == mapping.pk
+        assert (context["inventory_rule_error"].rule_model, context["inventory_rule_error"].rule_pk) == (
+            ModuleBayMapping,
+            mapping.pk,
+        )
         assert 'id="module-inventory-rule-error"' in response.content.decode()
         assert any(expected in text for text in message_texts(request)), message_texts(request)
+        assert snapshot == earlier_snapshot
+        # The browser clears the tab only for an unavailable snapshot or a new revision, so the alert stays.
+        assert (status["state"], status["revision"], status["snapshot_available"]) == (
+            "ready",
+            earlier["revision"],
+            True,
+        )
 
     def test_a_refresh_and_a_page_load_name_the_same_broken_rule(self, librenms_server):
         """An inventory rule and the owner's serial rule both fail; the refresh and the reload name the first one."""

@@ -1392,19 +1392,21 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Persisting any of these would let get_context_data() accept the incomplete
         # snapshot as complete (it only fingerprints librenms_id/oob_librenms_id), silently
         # serving a degraded module list and hiding the warning until TTL/manual refresh.
-        if oob_failed or txr_error or ports_error:
+        refresh_incomplete = bool(oob_failed or txr_error or ports_error)
+        # A broken rule decides first, as when no serial context can be built: the earlier snapshot and state stay.
+        keeps_earlier = refresh_incomplete and policy.rule_error is not None
+        if refresh_incomplete and not keeps_earlier:
             cache.delete(self.get_cache_key(sync_device, "inventory", server_key=server_key))
-        else:
+        elif not refresh_incomplete:
             cache.set(
                 self.get_cache_key(sync_device, "inventory", server_key=server_key),
                 module_inventory_cache_payload(inventory_data, self.librenms_id, oob_id, serial_context=serial_context),
                 timeout=self.librenms_api.cache_timeout,
             )
 
-        refresh_incomplete = bool(oob_failed or txr_error or ports_error)
         if refresh_incomplete:
             context = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
-            if policy.rule_error is not None:
+            if keeps_earlier:
                 # A retry does not fix the rule, so the tab names it beside the retry message.
                 context["inventory_rule_error"] = policy.rule_error.shown_to(request.user)
         else:
@@ -1452,7 +1454,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     "Inventory data could not be cached. The rows shown come from this refresh only "
                     "and will not survive a reload. Refresh again before syncing; see server logs for details.",
                 )
-        else:
+        elif not keeps_earlier:
             SyncCacheConsistency(obj).mark_refresh_failure(
                 SyncTab.MODULES,
                 server_key,
