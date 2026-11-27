@@ -589,7 +589,7 @@ class TestHostSlotWrites:
         validation = _search(librenms, clear_cache=True)[5545]
         assert (validation["existing_device"], validation["existing_match_type"], validation.get("serial_action")) == (
             vm,
-            "librenms_id",
+            "librenms_oob",
             None,
         )
         client.force_login(make_superuser("a3-vm-create-platform"))
@@ -612,7 +612,7 @@ class TestHostSlotWrites:
 
     @pytest.mark.parametrize("action", ["link", "update", "sync_name", "sync_platform", "migrate_librenms_id"])
     def test_an_action_never_writes_the_controller_id_as_the_vm(self, librenms, client, action):
-        """A VM found through its OOB mapping has no OOB match type, so only the stored OOB ID refuses the row."""
+        """A VM found through its OOB mapping matches as its OOB link; the stored OOB ID refuses the row."""
         from dcim.models import Platform
         from django.urls import reverse
 
@@ -625,7 +625,7 @@ class TestHostSlotWrites:
         validation = _search(librenms, clear_cache=True)[5545]
         assert (validation["existing_device"], validation["existing_match_type"], validation.get("serial_action")) == (
             vm,
-            "librenms_id",
+            "librenms_oob",
             None,
         )
 
