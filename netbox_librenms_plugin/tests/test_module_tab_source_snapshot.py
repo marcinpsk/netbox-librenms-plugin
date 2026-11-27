@@ -211,6 +211,32 @@ def test_a_rule_edit_recovers_the_table_from_the_same_ready_source(client, live_
 
 
 @pytest.mark.django_db
+def test_a_bay_mapping_that_does_not_work_refuses_the_table_and_keeps_the_ready_source(client, live_librenms):
+    """The policy load checks the bay mappings too: each read names the mapping, and the source facts stay."""
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_module_bay
+
+    subject = device("module-tab-mapping-error")
+    make_module_bay(subject, "Bay 1")
+    client.force_login(make_superuser("module-tab-mapping-error-user"))
+    serve(live_librenms.server, inventory=INVENTORY, transceivers=[])
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    (mapping,) = ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+    )
+
+    refreshed = refresh(client, subject)
+
+    module_sync = refreshed.context["module_sync"]
+    assert (module_sync["table"], module_sync["inventory_rule_error"].rule_pk) == (None, mapping.pk)
+    assert [message for message in refreshed.context["messages"] if message.level == messages.SUCCESS] == []
+    status = SyncCacheConsistency(subject).status("default")["modules"]
+    assert (status["state"], status["snapshot_available"]) == ("ready", True)
+    read = fragment(client, subject).context["module_sync"]
+    assert (read["table"], read["inventory_rule_error"].rule_pk) == (None, mapping.pk)
+
+
+@pytest.mark.django_db
 def test_another_reader_sees_the_blocked_oob_source_on_the_cached_tab(client, live_librenms):
     from django.contrib.auth import get_user_model
     from django.test import Client
