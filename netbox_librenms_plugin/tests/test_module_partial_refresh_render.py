@@ -711,8 +711,9 @@ class TestARefusalAfterACompleteRefresh:
             cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
             cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
 
-        assert context["inventory_rule_error"].rule_pk == inventory_rule.pk
-        assert read["inventory_rule_error"].rule_pk == inventory_rule.pk
+        named = (InventoryIgnoreRule, inventory_rule.pk)
+        assert (context["inventory_rule_error"].rule_model, context["inventory_rule_error"].rule_pk) == named
+        assert (read["inventory_rule_error"].rule_model, read["inventory_rule_error"].rule_pk) == named
 
     def test_a_rule_that_does_not_work_keeps_the_refreshed_snapshot_and_names_the_rule(self, librenms_server):
         """The snapshot holds LibreNMS facts: the tab names the rule, and the fixed rule shows the table on a reload."""
