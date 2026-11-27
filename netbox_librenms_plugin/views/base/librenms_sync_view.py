@@ -552,9 +552,8 @@ class BaseLibreNMSSyncView(
                     # The page object's own mapping, not the owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": bool(primary_ips(librenms_sync_device)),
-                    "sync_device_has_librenms_id": (
-                        read_mapping(librenms_sync_device).own_id(self.librenms_api.server_key) is not None
-                    ),
+                    # The header resolved the ID of the master, stored or cached, so the banner says the same.
+                    "sync_device_has_librenms_id": self.librenms_id is not None,
                     # The field writers refuse the same members: one owner rule for both.
                     "chassis_member_refusal": chassis_member_refusal(is_sync_device=librenms_sync_device.pk == obj.pk),
                     # The only master the page names and links: one that the viewer may view or change.
