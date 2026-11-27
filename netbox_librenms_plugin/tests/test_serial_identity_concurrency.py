@@ -1076,6 +1076,7 @@ def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_not
     from dcim.models import Device, VirtualChassis
     from django.urls import reverse
 
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
     demoted = seed_mapping(make_device("demote-serial-master", serial="DEMOTE-OLD"), SERVER_KEY, own=9863)
@@ -1084,7 +1085,7 @@ def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_not
     librenms_server.device_info_response(device_id=9863, hostname=demoted.name, serial="DEMOTE-NEW")
     url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": demoted.pk})
 
-    status, sqlstates, _posted = _write_during_a_chassis_change(
+    status, sqlstates, posted = _write_during_a_chassis_change(
         make_superuser("demote-serial-user"), url, {"server_key": SERVER_KEY}, [_set_master(chassis, successor)]
     )
 
@@ -1092,6 +1093,8 @@ def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_not
     assert status == 302
     assert VirtualChassis.objects.get(pk=chassis.pk).master_id == successor.pk
     assert Device.objects.get(pk=demoted.pk).serial == "DEMOTE-OLD"
+    # The owner rule on the locked row refuses, not only the direct serial rule for a chassis member.
+    assert ("error", MISPLACED_MESSAGE) in posted, posted
 
 
 @transactional_db_with_all_apps()
