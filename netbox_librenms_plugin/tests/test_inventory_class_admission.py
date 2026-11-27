@@ -402,10 +402,12 @@ class TestInvalidStoredFilter:
         assert "No inventory data loaded" not in content
         assert "Inventory data refreshed successfully." not in content
         from django.core.cache import cache
-        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState, sync_snapshot_key
 
+        # The snapshot holds LibreNMS facts, so the refresh keeps it and the ready state; the tab names the rule.
         state = cache.get(SyncCacheConsistency(device).state_key(SyncTab.MODULES, server_key))
-        assert state["state"] == SyncTabState.REFRESH_FAILED.value
+        assert state["state"] == SyncTabState.READY.value
+        assert cache.get(sync_snapshot_key(device, "inventory", server_key)) is not None
 
     def test_the_rule_loader_raises_a_typed_error_naming_rule_and_field(self):
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy

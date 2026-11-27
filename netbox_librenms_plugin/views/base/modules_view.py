@@ -21,7 +21,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VCNumberingError,
     attribute_inventory,
 )
-from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
 from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, repair_dangling_parents
 from netbox_librenms_plugin.librenms_ids import (
     normalize_librenms_port_id,
@@ -1292,14 +1292,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         try:
             # One policy read: the merge groups serials under the snapshot owner's context, the snapshot records
-            # that context, and the table uses the policy.
-            policy = load_inventory_policy(obj.pk)
+            # that context, and the table uses the policy. The snapshot holds LibreNMS facts, so only a rule of
+            # that context stops it; the table names any other rule that does not work.
+            policy = read_inventory_policy(obj.pk)
             serial_context = module_snapshot_serial_context(policy, sync_device)
             inventory_data, txr_error = self._merge_transceiver_data(
                 inventory_data, ports_data=ports_data, serial_context=serial_context
             )
-        except (Device.DoesNotExist, RuleConfigurationError) as exc:
-            # The page device changed while the policy was read, or a rule does not work: no table and no snapshot.
+        except Device.DoesNotExist as exc:
+            # The page device changed while the policy was read: no table and no snapshot.
             cache.delete(self.get_cache_key(sync_device, "inventory", server_key=server_key))
             SyncCacheConsistency(obj).mark_refresh_failure(
                 SyncTab.MODULES,
@@ -1307,9 +1308,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 actor_id=request_actor_id(request),
             )
             logger.error("Module table for %s not built: %s", obj, exc)
-            module_sync = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
-            if isinstance(exc, RuleConfigurationError):
-                module_sync["inventory_rule_error"] = exc.shown_to(request.user)
+            return self.render_sync_partial(
+                request,
+                obj,
+                server_key,
+                {"module_sync": {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}},
+            )
+        except RuleConfigurationError as exc:
+            # No context to group the serials under: the earlier snapshot and its state stay, and the tab names it.
+            logger.error("Module table for %s not built: %s", obj, exc)
+            module_sync = {
+                "object": obj,
+                "table": None,
+                "cache_expiry": None,
+                "server_key": server_key,
+                "inventory_rule_error": exc.shown_to(request.user),
+            }
             return self.render_sync_partial(request, obj, server_key, {"module_sync": module_sync})
         for item in inventory_data:
             item.setdefault("_source", MAIN_INVENTORY_SOURCE)
@@ -1394,9 +1408,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
             )
         )
-        # A stack refusal comes after a complete read: the snapshot stays, and each render refuses again. The policy
-        # load above already refused a rule that does not work.
-        refused = bool(context.get("vc_numbering_error"))
+        # A stack or rule refusal comes after a complete read: the snapshot and the ready state stay, and each render
+        # refuses again.
+        refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
         refresh_incomplete = refresh_incomplete or (context.get("table") is None and not refused)
         if ports_error:
             logger.warning("Port metadata fetch failed for device %s: %s", self.librenms_id, ports_error)
@@ -1516,7 +1530,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     @staticmethod
     def _empty_context(request, obj, empty):
-        """Return the context of a tab without a snapshot; a refresh that met a broken rule keeps none, so name it."""
+        """Return the context of a tab without a snapshot; it still names a rule that does not work."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.models import RuleConfigurationError
@@ -1656,8 +1670,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         self, request, obj, inventory_data, sync_device, *, policy, pin_to, snapshot_serial_context=None
     ):
         """Build the module table context of ``_build_context``; raise RuleConfigurationError for a broken rule."""
-        if policy is None:
-            policy = load_inventory_policy(obj.pk)
+        policy = load_inventory_policy(obj.pk) if policy is None else policy.checked()
         # The refresh grouped transceiver serials under the owner's context; another context makes the snapshot stale.
         if (
             snapshot_serial_context is not None

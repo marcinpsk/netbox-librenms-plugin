@@ -8,7 +8,7 @@ for one policy cannot pass a writer that loads another.
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 # Change this when the fingerprint reads other inputs or the collector reads them differently.
@@ -69,6 +69,7 @@ class InventoryPolicy:
         serial_rules (tuple): Every serial-scope NormalizationRule, ordered by pk.
         fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above, of the module type and module
             bay NormalizationRules, and of every ModuleBayMapping, ModuleTypeMapping and CarrierAutoInstallRule.
+        rule_error (RuleConfigurationError | None): The error of the first rule that does not work, or None.
 
     """
 
@@ -78,6 +79,13 @@ class InventoryPolicy:
     inventory_rules: tuple
     serial_rules: tuple
     fingerprint: str
+    rule_error: Exception | None = field(default=None, compare=False)
+
+    def checked(self):
+        """Return this policy, or raise the RuleConfigurationError of the first rule that does not work."""
+        if self.rule_error is not None:
+            raise self.rule_error
+        return self
 
     def member(self, device_id):
         """Return the loaded device with pk *device_id* when it is the page device or one of its members."""
@@ -138,9 +146,29 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
 
     Raises:
         Device.DoesNotExist: When the page device no longer exists.
-        RuleConfigurationError: When an enabled InventoryIgnoreRule, a serial, module type or module bay
-            NormalizationRule, a ModuleBayMapping or a CarrierAutoInstallRule stores a pattern or replacement that
-            does not work.
+        RuleConfigurationError: When a rule that the table can apply does not work; see ``read_inventory_policy``.
+
+    """
+    return read_inventory_policy(page_device_id).checked()
+
+
+def read_inventory_policy(page_device_id) -> InventoryPolicy:
+    """
+    Load the inventory policy inputs of one Modules page and record the error of a rule that does not work.
+
+    The module snapshot holds LibreNMS facts, and only its serial context reads the rules. So the refresh and the
+    snapshot status read the policy here, and a rule that does not work stops only the table and the writers.
+
+    Args:
+        page_device_id (int): The pk of the device whose Modules page is rendered or written.
+
+    Returns:
+        InventoryPolicy: The loaded inputs and their fingerprint. Its ``rule_error`` holds the error when an enabled
+            InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping or a
+            CarrierAutoInstallRule stores a pattern or replacement that does not work.
+
+    Raises:
+        Device.DoesNotExist: When the page device no longer exists.
 
     """
     from dcim.models import Device
@@ -151,6 +179,7 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         ModuleBayMapping,
         ModuleTypeMapping,
         NormalizationRule,
+        RuleConfigurationError,
     )
 
     page = Device.objects.select_related("virtual_chassis").get(pk=page_device_id)
@@ -171,7 +200,12 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
     module_rules = tuple(NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk"))
     bay_mappings = tuple(ModuleBayMapping.objects.order_by("pk"))
     carrier_rules = tuple(CarrierAutoInstallRule.objects.order_by("pk"))
-    _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules)
+    try:
+        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules)
+    except RuleConfigurationError as exc:
+        rule_error = exc
+    else:
+        rule_error = None
     canonical = {
         "version": INVENTORY_POLICY_VERSION,
         "page": {"id": page.pk, "virtual_chassis_id": page.virtual_chassis_id, "master_id": master_id},
@@ -192,4 +226,5 @@ def load_inventory_policy(page_device_id) -> InventoryPolicy:
         inventory_rules=inventory_rules,
         serial_rules=serial_rules,
         fingerprint=hashlib.sha256(serialized.encode()).hexdigest(),
+        rule_error=rule_error,
     )

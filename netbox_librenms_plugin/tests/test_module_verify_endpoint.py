@@ -212,8 +212,8 @@ class TestSingleModuleVerifyRow:
         assert "Traceback" not in response.json()["message"]
         assert "unterminated subpattern" not in response.json()["message"]
 
-    def test_a_rule_that_refused_the_refresh_is_named_in_the_verify_answer(self, client, librenms_server):
-        """A refresh that meets the broken rule keeps no snapshot, but the verify answer still names the rule."""
+    def test_a_broken_rule_without_a_snapshot_is_named_in_the_verify_answer(self, client, librenms_server):
+        """Without a snapshot, the verify answer still names the broken rule."""
         from django.core.cache import cache
 
         from netbox_librenms_plugin.models import ModuleBayMapping, RuleConfigurationError
@@ -232,7 +232,7 @@ class TestSingleModuleVerifyRow:
         (mapping,) = ModuleBayMapping.objects.bulk_create(
             [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
         )
-        # The refresh that meets the rule drops the snapshot.
+        # The snapshot expires, as its cache timeout makes it.
         cache.delete(CacheMixin().get_cache_key(device, "inventory", SERVER_KEY))
 
         response = _verify_module(
