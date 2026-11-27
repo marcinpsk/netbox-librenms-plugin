@@ -799,6 +799,16 @@ class TestLinkOfAChassisMember:
         assert mapping_summary(_fresh(master)) == {"default": {"own": 9701}}
         assert mapping_summary(_fresh(member)) == {}
 
+    def test_a_member_page_proposes_the_master_match_only_to_a_viewer_of_the_master(self, client, server):
+        """The match carries the master's LibreNMS hostname, so a viewer of the member alone gets no proposal."""
+        master, member = _chassis_master("vc-hidden-master", server, "198.18.10.18", 9706)
+        client.force_login(make_user_with_perms("vc-hidden-master-viewer", PERMISSIONS, constraints={"pk": member.pk}))
+
+        html = sync_page(client, _fresh(member)).content.decode()
+
+        assert rendered_link_form(client, _fresh(member)) is None
+        assert master.name not in html
+
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")
         chassis = make_virtual_chassis("vc-no-match-vc", master, member)
