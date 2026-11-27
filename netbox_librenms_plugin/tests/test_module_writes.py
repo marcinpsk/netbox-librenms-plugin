@@ -687,11 +687,14 @@ def test_a_creation_scope_refuses_unplanned_or_incremental_type_claims():
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("writer", ["interface-types", "module-bays"])
-def test_a_writer_that_keeps_module_serials_does_not_read_a_broken_serial_rule(writer, settings):
-    """A legacy serial rule that does not work blocks serial decisions, not a write that changes no serial."""
+def test_a_broken_serial_rule_refuses_the_interface_types_but_not_a_bay_template(writer, settings):
+    """A serial rule that does not work stops every module writer, but not a bay template, which writes no module."""
     from dcim.models import Interface, InterfaceTemplate, ModuleBay
+    from django.contrib.messages import get_messages
     from django.test import Client
     from django.urls import reverse
+
+    from netbox_librenms_plugin.module_grants import GrantRefusal
 
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_superuser
@@ -719,7 +722,10 @@ def test_a_writer_that_keeps_module_serials_does_not_read_a_broken_serial_rule(w
     assert response.status_code == 302
     if writer == "interface-types":
         interface.refresh_from_db()
-        assert interface.type == "10gbase-x-sfpp"
+        assert interface.type == "1000base-t"
+        assert GrantRefusal.RULE_ERROR.message in [
+            str(message.message) for message in get_messages(response.wsgi_request)
+        ]
     else:
         assert ModuleBay.objects.filter(module=module, name="Additional Bay").exists()
 

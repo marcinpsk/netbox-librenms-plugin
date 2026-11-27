@@ -431,6 +431,29 @@ def _require_posted_module(authorized):
         raise _ModuleActionRefused(MODULE_GONE)
 
 
+def _working_policy(page_device, action):
+    """
+    Return the inventory policy of the Modules page of *page_device*, or raise GrantRefused.
+
+    Every module writer calls it, also a writer that signs no row, so no module action runs under a broken rule.
+
+    Raises:
+        GrantRefused: RULE_ERROR when a rule does not work, DESTINATION when the page device changed.
+
+    """
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import RuleConfigurationError
+
+    try:
+        return load_inventory_policy(page_device.pk)
+    except Device.DoesNotExist as exc:
+        raise GrantRefused(GrantRefusal.DESTINATION) from exc
+    except RuleConfigurationError as exc:
+        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
+        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
+
+
 def _authorize_module_grant(view, page_device, server_key, action, token):
     """
     Return the posted grant of *action* with the current snapshot and policy, or raise GrantRefused.
@@ -451,22 +474,17 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     """
     from dcim.models import Device
 
-    from netbox_librenms_plugin.models import RuleConfigurationError
-
     try:
         page_device = Device.objects.select_related("virtual_chassis").get(pk=page_device.pk)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
     # A rule error outranks a missing snapshot, so the rule is checked first and named.
+    policy = _working_policy(page_device, action)
     try:
-        policy = load_inventory_policy(page_device.pk)
         serial_context = module_snapshot_serial_context(policy, sync_device)
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
-    except RuleConfigurationError as exc:
-        logger.error("Module action %s on %s refused: %s", action, page_device, exc)
-        raise GrantRefused(GrantRefusal.RULE_ERROR) from exc
     snapshot = _get_cached_module_snapshot(sync_device, server_key, view.get_cache_key)
     if snapshot is None:
         raise GrantRefused(GrantRefusal.CACHE_MISSING)
@@ -1218,6 +1236,9 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     granted = _authorize_module_grant(
                         self, page_device, server_key, ACTION_INSTALL_MODULE, request.POST.get("inventory_binding")
                     )
+                else:
+                    # A carrier signs no row, but a broken rule still stops it.
+                    _working_policy(page_device, "install carrier")
                 # Re-fetch bay under lock to prevent TOCTOU race with concurrent installs.
                 locked_bay = (
                     self.restricted_queryset(ModuleBay)
@@ -2514,6 +2535,7 @@ class ApplyModuleInterfaceTypesView(
             with atomic_with_events():
                 scope = lock_module_write(observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]))
                 target_device = scope.devices[target_device.pk]
+                _working_policy(page_device, "apply module interface types")
                 module.refresh_from_db()
                 if module.device_id != target_device.pk:
                     raise ValidationError("The module changed devices. Refresh Modules and try again.")
@@ -2550,6 +2572,9 @@ class ApplyModuleInterfaceTypesView(
                 request,
                 f"No interface types were changed. The updated interface is outside your change permission scope: {exc}.",
             )
+            return _modules_action_response(request, page_device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
             return _modules_action_response(request, page_device, server_key)
 
         updated_names = outcomes["updated"]

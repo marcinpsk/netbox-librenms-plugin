@@ -6151,3 +6151,49 @@ def test_add_mapping_suggests_no_bay_that_refuses_the_row_module_type(settings, 
 
     (row,) = re.findall(r'<tr[^>]*data-ent-index="3".*?</tr>', html, flags=re.S)
     assert ('data-action="add-bay-mapping"' in row) is (bay_type == "sfp-plus")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("broken", [False, True], ids=["working-rules", "broken-mapping"])
+def test_an_open_carrier_form_refuses_under_a_broken_rule(client, settings, broken):
+    """Install Carrier signs no row, but a bay mapping that breaks after the render still stops it."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule, ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"carrier-rule-{broken}", ["Spare"])
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays(f"CARRIER-RULE-{broken}-HOLDER", manufacturer=manufacturer)
+    optic = make_module_type_with_bays(f"CARRIER-RULE-{broken}-OPTIC", manufacturer=manufacturer)
+    CarrierAutoInstallRule.objects.create(
+        librenms_child_class="module",
+        librenms_child_name_pattern="Cage",
+        netbox_bay_name_pattern="Spare",
+        carrier_module_type=carrier,
+    )
+    rows = [_placement_row(2, 0, "Cage", optic.model, f"CARRIER-RULE-{broken}-SN")]
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    user = make_superuser(f"carrier-rule-{broken}-user")
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="2".*?</tr>', render_module_tab(device, user=user), flags=re.S)
+    (form,) = [form for form in module_tab_forms(row).forms if "/install-module/" in form["action"]]
+    if broken:
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Spare", is_regex=True)]
+        )
+    client.force_login(user)
+
+    response = client.post(form["action"], form["fields"])
+
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert "ent_index" not in form["fields"]
+    assert Module.objects.filter(device=device, module_type=carrier).exists() is (not broken)
+    assert (GrantRefusal.RULE_ERROR.message in texts) is broken
