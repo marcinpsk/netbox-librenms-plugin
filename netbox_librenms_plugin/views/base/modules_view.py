@@ -26,7 +26,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     numbering_refusal_text,
     presentation_copy,
 )
-from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
 from netbox_librenms_plugin.inventory_tree import (
     DANGLING_PARENT_KEY,
     entity_index,
@@ -1312,7 +1312,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if result.error is not None:
             coordinator.mark_refresh_failure(SyncTab.MODULES, server_key, actor_id=request_actor_id(request))
             messages.error(request, result.error)
-            return self.render_sync_partial(request, obj, server_key, {"module_sync": empty})
+            # A retry does not fix a broken rule, so the tab names the rule beside the retry message.
+            return self.render_sync_partial(
+                request, obj, server_key, {"module_sync": {**empty, **self._rule_refusal(request, pk)}}
+            )
         # Publish with the write: a later failure, such as the TTL read, must not leave the old state.
         snapshot_cached = coordinator.mark_refresh_outcome(
             SyncTab.MODULES, server_key, actor_id=request_actor_id(request)
@@ -1331,7 +1334,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 snapshot_cached = False
                 coordinator.mark_refresh_failure(SyncTab.MODULES, server_key, actor_id=request_actor_id(request))
         final = self.get_object(pk)
-        refused = bool(context and (context.get("vc_numbering_error") or context.get("inventory_rule_error")))
+        refused = bool(
+            context
+            and (
+                context.get("vc_numbering_error")
+                or context.get("inventory_rule_error")
+                or context.get("vc_master_error")
+            )
+        )
         if (
             context is None
             or (context.get("table") is None and not refused)
@@ -1353,6 +1363,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         elif not refused:
             messages.success(request, "Inventory data refreshed successfully.")
         return self.render_sync_partial(request, page, server_key, {"module_sync": context})
+
+    @staticmethod
+    def _rule_refusal(request, pk):
+        """Return the ``inventory_rule_error`` context of a rule of the page policy that does not work, or {}."""
+        from dcim.models import Device
+
+        try:
+            rule_error = read_inventory_policy(pk).rule_error
+        except Device.DoesNotExist:
+            return {}
+        return {} if rule_error is None else {"inventory_rule_error": rule_error.shown_to(request.user)}
 
     def _page_policy(self, pk):
         """
@@ -1549,7 +1570,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if policy.vc_members and (unavailable := policy.chassis_serial_context().unavailable):
             # Without member serials a row has no owner, and the page device must not take it.
             messages.warning(request, f"{unavailable} The Modules tab shows no rows and runs no module action.")
-            return {"table": None, "object": obj, "cache_expiry": None, "server_key": self._active_server_key}
+            # A refusal of a complete read: the refresh keeps the snapshot and its ready state.
+            return {
+                "table": None,
+                "object": obj,
+                "cache_expiry": None,
+                "server_key": self._active_server_key,
+                "vc_master_error": unavailable,
+            }
         # The collector reads devices from the policy load, so the fingerprint covers what it read.
         self._inventory_policy = policy
         owner = policy.page_device if pin_to is None else policy.member(pin_to.pk)

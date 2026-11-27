@@ -681,6 +681,57 @@ def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("part", ["ports", "transceivers"])
+def test_a_failed_refresh_names_a_broken_rule_beside_the_failed_part(client, live_librenms, part):
+    """A retry does not fix the rule, so the tab names the rule beside the retry message."""
+    from netbox_librenms_plugin.models import ModuleBayMapping
+
+    subject = device(f"module-tab-failed-rule-{part}")
+    client.force_login(make_superuser(f"module-tab-failed-rule-{part}-user"))
+    serve(live_librenms.server, inventory=INVENTORY)
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/{part}", {"status": "error"}, status=500)
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    (broken,) = ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 1", is_regex=True)]
+    )
+
+    response = refresh(client, subject)
+
+    module_sync = response.context["module_sync"]
+    assert module_sync["table"] is None
+    assert module_sync["inventory_rule_error"].rule_pk == broken.pk
+    assert any(f"devices/{HOST_ID}/{part}" in str(message) for message in response.context["messages"])
+
+
+@pytest.mark.django_db
+def test_a_refresh_under_a_master_outside_the_chassis_keeps_the_stored_snapshot_ready(client, live_librenms):
+    """The read is complete, and only the member serials cannot be compared, so the tab refuses as for a rule error."""
+    from dcim.models import Device, VirtualChassis
+    from django.contrib.messages import get_messages
+    from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+    from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members, map_device_to_librenms
+
+    chassis, (subject,) = make_virtual_chassis_members("module-tab-stray-master", count=1)
+    map_device_to_librenms(subject, HOST_ID, server_key="default")
+    stray = make_device("module-tab-stray-master-elsewhere")
+    other = VirtualChassis.objects.create(name="module-tab-stray-other")
+    # The master link names a device of another chassis, so no member serial can be compared.
+    Device.objects.filter(pk=stray.pk).update(virtual_chassis=other, vc_position=1)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=stray)
+    serve(live_librenms.server, inventory=INVENTORY)
+    client.force_login(make_superuser("module-tab-stray-master-user"))
+
+    response = refresh(client, subject)
+
+    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
+    assert response.context["module_sync"]["table"] is None
+    assert any(UNAVAILABLE_MASTER_LINK in text for text in texts), texts
+    assert not any("could not be cached" in text for text in texts), texts
+    status = SyncCacheConsistency(subject).status("default")["modules"]
+    assert (status["state"], status["snapshot_available"]) == ("ready", True)
+
+
+@pytest.mark.django_db
 def test_a_member_page_merges_transceivers_under_the_serial_rules_of_the_chassis_master(live_librenms):
     from dcim.models import DeviceType, Manufacturer
     from netbox_librenms_plugin.acquisition.coordinator import acquire
