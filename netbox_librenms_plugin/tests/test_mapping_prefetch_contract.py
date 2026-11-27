@@ -1061,6 +1061,27 @@ def test_preloaded_serial_matches_keep_the_related_device_types():
 
 
 @pytest.mark.django_db
+def test_a_device_renamed_after_the_preload_is_matched_by_its_current_name():
+    """Another row preloaded the device under its old name; the rename gives this row the device as it is now."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    device = make_device("imp-renamed-old")
+    rows = [_import_row(7290, "imp-renamed-old"), _import_row(7291, "imp-renamed-new")]
+    loaded = preload_import_objects(rows, SERVER_KEY)
+    Device.objects.filter(pk=device.pk).update(name="imp-renamed-new")
+
+    validation = validate_device_for_import(rows[1], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["existing_device"] == device
+    assert validation["existing_device"].name == "imp-renamed-new"
+
+
+@pytest.mark.django_db
 def test_the_import_preload_runs_a_fixed_number_of_queries():
     from netbox_librenms_plugin.import_utils.device_operations import preload_import_objects
 
