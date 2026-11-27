@@ -2756,6 +2756,26 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_the_misplaced_m
 
 
 @pytest.mark.django_db
+def test_the_member_banner_reads_the_cached_id_of_the_master(logged_in_client, librenms_server):
+    """Without the mapping field the master's ID lives in the cache; the banner names it, as the header does."""
+    from django.core.cache import cache
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+    CustomField.objects.filter(name="librenms_id").delete()
+    _chassis, (master, member) = make_virtual_chassis_members("banner-cached-id")
+    cache.set(librenms_id_cache_key(master, SERVER_KEY), 6702, 300)
+    _register_device(librenms_server, 6702, master.name)
+
+    # Without a stored mapping the page reads the default server.
+    response = logged_in_client.get(_sync_url(member))
+
+    assert response.context["has_librenms_id"] is True
+    assert response.context["sync_device_has_librenms_id"] is True
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("may_view_sync_member", [True, False], ids=["viewable", "hidden"])
 def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
     client, librenms_server, may_view_sync_member
