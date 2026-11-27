@@ -380,8 +380,8 @@ def test_module_cache_status_reads_the_inventory_snapshot_like_the_tab(client, s
 
 
 @pytest.mark.django_db
-def test_module_cache_status_reports_tab_states_when_an_applicable_serial_rule_is_broken(client, settings):
-    """A broken serial rule makes the Modules snapshot unreadable, and the other tab states still answer."""
+def test_module_cache_status_keeps_the_module_snapshot_when_an_applicable_serial_rule_is_broken(client, settings):
+    """The tab names a broken serial rule over the snapshot of LibreNMS facts, so the status keeps that snapshot."""
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -411,37 +411,36 @@ def test_module_cache_status_reports_tab_states_when_an_applicable_serial_rule_i
     assert response.status_code == 200
     tabs = response.json()["tabs"]
     assert set(tabs) == {tab.value for tab in SyncCacheConsistency(device).applicable_tabs()}
-    assert tabs["modules"]["snapshot_available"] is False
+    assert (tabs["modules"]["state"], tabs["modules"]["snapshot_available"]) == ("ready", True)
     assert (tabs["interfaces"]["state"], tabs["interfaces"]["snapshot_available"]) == ("ready", True)
 
 
 @pytest.mark.django_db
-def test_module_cache_status_refuses_a_current_snapshot_under_a_broken_serial_rule(client, settings):
-    """The stamp signs the current host, OOB, schema and rule rows, so only the rule check refuses the snapshot."""
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.serial_identity import SerialContext, SerialRules
-
-    def chain_context(manufacturer_id):
-        # The chain that SerialRules.context builds, without its rule check.
-        rows = sorted(NormalizationRule.objects.filter(scope="serial"), key=lambda rule: (rule.priority, rule.pk))
-        own = [rule for rule in rows if rule.manufacturer_id == manufacturer_id]
-        return SerialContext(manufacturer_id, (*own, *(rule for rule in rows if rule.manufacturer_id is None)))
+@pytest.mark.parametrize("stamp", ["current", "stale"])
+def test_module_cache_status_compares_the_serial_stamp_while_another_rule_is_broken(client, settings, stamp):
+    """A broken bay mapping keeps the snapshot, but a snapshot stamped under another serial context stays stale."""
+    from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
+    from netbox_librenms_plugin.serial_identity import SerialRules
 
     _configure_servers(settings)
-    device = make_device("cache-status-module-current-broken-rule", librenms_cf={"primary": {"id": 6413}})
-    manufacturer_id = device.device_type.manufacturer_id
+    device = make_device(f"cache-status-module-stamp-{stamp}", librenms_cf={"primary": {"id": 6413}})
     _seed_snapshot("ports", device, "primary")
-    rule = NormalizationRule.objects.create(
-        scope="serial", manufacturer_id=manufacturer_id, match_pattern=r"^S/N\s+(.+)$", replacement=r"\1"
+    stale = SerialRules.load().for_device(device)
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=device.device_type.manufacturer, match_pattern=r"^S/N\s+(.+)$", replacement=r"\1"
     )
-    assert chain_context(manufacturer_id).fingerprint == SerialRules.load().for_device(device).fingerprint
-    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"invalid-\1")
+    current = SerialRules.load().for_device(device)
+    assert current.fingerprint != stale.fingerprint
     cache.set(
         _cache_key("inventory", device, "primary"),
-        module_inventory_cache_payload([], 6413, None, serial_context=chain_context(manufacturer_id)),
+        module_inventory_cache_payload([], 6413, None, serial_context=current if stamp == "current" else stale),
         timeout=300,
     )
-    client.force_login(make_superuser("cache-status-module-current-broken-rule-user"))
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    ModuleBayMapping.objects.bulk_create(
+        [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+    )
+    client.force_login(make_superuser(f"cache-status-module-stamp-{stamp}-user"))
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_cache_status",
         kwargs={"object_type": "device", "pk": device.pk},
@@ -450,9 +449,7 @@ def test_module_cache_status_refuses_a_current_snapshot_under_a_broken_serial_ru
     response = client.get(url, {"server_key": "primary"})
 
     assert response.status_code == 200
-    tabs = response.json()["tabs"]
-    assert tabs["modules"]["snapshot_available"] is False
-    assert (tabs["interfaces"]["state"], tabs["interfaces"]["snapshot_available"]) == ("ready", True)
+    assert response.json()["tabs"]["modules"]["snapshot_available"] is (stamp == "current")
 
 
 @pytest.mark.django_db

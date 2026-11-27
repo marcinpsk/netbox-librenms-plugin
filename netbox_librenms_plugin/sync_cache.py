@@ -802,7 +802,7 @@ class SyncCacheConsistency:
         if tab == SyncTab.MODULES:
             from dcim.models import Device
 
-            from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+            from netbox_librenms_plugin.inventory_policy import read_inventory_policy
             from netbox_librenms_plugin.models import RuleConfigurationError
 
             payload = cache.get(key)
@@ -812,10 +812,12 @@ class SyncCacheConsistency:
             ):
                 return False
             try:
-                # The table policy validates every rule, so a rule that empties the table also empties the status.
-                context = module_snapshot_serial_context(load_inventory_policy(self.subject.pk), owner)
-            except (Device.DoesNotExist, RuleConfigurationError):
+                context = module_snapshot_serial_context(read_inventory_policy(self.subject.pk), owner)
+            except Device.DoesNotExist:
                 return False
+            except RuleConfigurationError:
+                # The snapshot holds LibreNMS facts: the tab names the rule over it, and the status must keep that tab.
+                return True
             # The table refuses every row under an Unavailable context, so the status offers no snapshot.
             return not context.unavailable and payload.get("serial_context") == context.fingerprint
         return cache.has_key(key)

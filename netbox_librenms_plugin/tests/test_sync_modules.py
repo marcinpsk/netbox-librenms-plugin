@@ -5946,8 +5946,8 @@ def test_a_mapping_to_one_bay_that_refuses_the_module_places_the_row_nowhere_els
 
 
 @pytest.mark.django_db
-def test_an_open_form_after_a_refresh_refused_by_a_rule_names_the_rule(client, settings):
-    """The refused refresh kept no snapshot, but the open form tells the user to fix the rule, not to refresh."""
+def test_an_open_form_without_a_snapshot_names_a_broken_rule(client, settings):
+    """Without a snapshot, the open form tells the user to fix the rule, not to refresh."""
     from dcim.models import Module
     from django.contrib.messages import get_messages
 
@@ -5962,7 +5962,7 @@ def test_an_open_form_after_a_refresh_refused_by_a_rule_names_the_rule(client, s
     ModuleBayMapping.objects.bulk_create(
         [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Slot 3", is_regex=True)]
     )
-    # A refresh that meets the rule drops the snapshot.
+    # The snapshot expires, as its cache timeout makes it.
     cache.delete(key)
     client.force_login(make_superuser("rule-after-refresh-user"))
 

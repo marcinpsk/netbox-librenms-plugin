@@ -458,7 +458,7 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     except Device.DoesNotExist as exc:
         raise GrantRefused(GrantRefusal.DESTINATION) from exc
     sync_device = _get_sync_device_for_inventory(page_device, server_key)
-    # A refresh that met a broken rule keeps no snapshot, so the rule is checked first and named.
+    # A rule error outranks a missing snapshot, so the rule is checked first and named.
     try:
         policy = load_inventory_policy(page_device.pk)
         serial_context = module_snapshot_serial_context(policy, sync_device)

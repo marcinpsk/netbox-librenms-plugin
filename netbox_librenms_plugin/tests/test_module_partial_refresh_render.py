@@ -311,8 +311,8 @@ class TestSerialRuleEditStalesTheSnapshot:
             cache.delete(snapshot_key)
             cache.delete(SyncCacheConsistency(page).state_key(SyncTab.MODULES, SERVER_KEY))
 
-    def test_status_rejects_a_snapshot_when_another_makers_serial_rule_breaks(self, librenms_server):
-        """The table validates every serial chain, so the status must not call its snapshot available."""
+    def test_status_keeps_a_snapshot_when_another_makers_serial_rule_breaks(self, librenms_server):
+        """The table names the broken chain over the snapshot of LibreNMS facts, so the status keeps the snapshot."""
         from dcim.models import Manufacturer
         from django.core.cache import cache
 
@@ -341,8 +341,8 @@ class TestSerialRuleEditStalesTheSnapshot:
             view.cache_only = True
             read = view.get_context_data(request, device, server_key=SERVER_KEY)
 
-            assert read["table"] is None
-            assert status["snapshot_available"] is False
+            assert (read["table"], read["inventory_rule_error"].rule_pk) == (None, rule.pk)
+            assert (status["state"], status["snapshot_available"]) == ("ready", True)
         finally:
             cache.delete(snapshot_key)
             cache.delete(state_key)
@@ -370,14 +370,14 @@ class TestSerialRuleEditStalesTheSnapshot:
             scope="serial", match_pattern=r"^S/N\s+(.+)$", replacement=r"\1", manufacturer=new_maker
         )
         transceivers = [{"entity_physical_index": 20, "serial": "S/N PARTIAL-1", "model": "SFP-RULE", "type": "sfp"}]
-        original = modules_view.load_inventory_policy
+        original = modules_view.read_inventory_policy
 
         def retype_before_the_policy_read(page_device_id):
             # The refresh read its sync device before the LibreNMS fetch; the type changes during the fetch.
             Device.objects.filter(pk=device.pk).update(device_type=new_type)
             return original(page_device_id)
 
-        monkeypatch.setattr(modules_view, "load_inventory_policy", retype_before_the_policy_read)
+        monkeypatch.setattr(modules_view, "read_inventory_policy", retype_before_the_policy_read)
         snapshot_key = sync_snapshot_key(device, "inventory", SERVER_KEY)
         try:
             _response, context, _request = _refresh(device, librenms_server, transceivers=(True, transceivers))
@@ -419,7 +419,7 @@ class TestSerialRuleEditStalesTheSnapshot:
         )
         observed = SerialRules.load().for_device(Device.objects.get(pk=owner.pk)).fingerprint
         transceivers = [{"entity_physical_index": 20, "serial": "S/N PARTIAL-1", "model": "SFP-RULE", "type": "sfp"}]
-        original = modules_view.load_inventory_policy
+        original = modules_view.read_inventory_policy
         loads = []
 
         def retype_the_master_after_the_first_load(page_device_id):
@@ -430,7 +430,7 @@ class TestSerialRuleEditStalesTheSnapshot:
             loads.append(policy)
             return policy
 
-        monkeypatch.setattr(modules_view, "load_inventory_policy", retype_the_master_after_the_first_load)
+        monkeypatch.setattr(modules_view, "read_inventory_policy", retype_the_master_after_the_first_load)
         snapshot_key = sync_snapshot_key(owner, "inventory", SERVER_KEY)
         try:
             _refresh(owner, librenms_server, transceivers=(True, transceivers))
@@ -536,7 +536,7 @@ class TestASnapshotReaderKeepsAFreshSnapshot:
 
 @pytest.mark.django_db
 class TestARefusalAfterACompleteRefresh:
-    """A stack refusal comes after a complete read and keeps the snapshot; a broken rule refuses at the policy load."""
+    """A stack or rule refusal comes after a complete read, so the snapshot and the ready state stay."""
 
     @pytest.fixture(autouse=True)
     def _configure_server(self, settings):
@@ -573,8 +573,55 @@ class TestARefusalAfterACompleteRefresh:
         assert (status["state"], status["snapshot_available"]) == ("ready", True)
         assert (read["table"], read["vc_numbering_error"]) == (None, VC_NUMBERING_UNRECOGNIZED)
 
-    def test_a_rule_that_does_not_work_refuses_the_refresh_at_the_policy_load(self, librenms_server):
-        """The policy load checks every rule that the table applies, so the refresh keeps no snapshot."""
+    def test_the_rule_alert_survives_the_status_check_after_the_refresh(self, client, librenms_server):
+        """The browser checks the status after a refresh and clears a tab without a snapshot; this tab keeps its alert."""
+        from django.core.cache import cache
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_superuser
+
+        device = make_device("rule-alert-status-check", librenms_cf={SERVER_KEY: 42})
+        make_module_bay(device, "Bay 1")
+        # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+        (mapping,) = ModuleBayMapping.objects.bulk_create(
+            [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
+        )
+        _register_refresh(librenms_server)
+        client.force_login(make_superuser("rule-alert-status-check-user"))
+        page = {"object_type": "device", "pk": device.pk}
+        try:
+            with _server_settings(SERVER_KEY, librenms_server):
+                refreshed = client.post(
+                    reverse("plugins:netbox_librenms_plugin:device_module_sync", kwargs={"pk": device.pk}),
+                    {"server_key": SERVER_KEY},
+                    HTTP_HX_REQUEST="true",
+                )
+                status = client.get(
+                    reverse("plugins:netbox_librenms_plugin:sync_cache_status", kwargs=page), {"server_key": SERVER_KEY}
+                )
+                fragment = client.get(
+                    reverse(
+                        "plugins:netbox_librenms_plugin:sync_cache_fragment",
+                        kwargs={**page, "tab": SyncTab.MODULES.value},
+                    ),
+                    {"server_key": SERVER_KEY},
+                )
+        finally:
+            cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
+            cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        modules = status.json()["tabs"]["modules"]
+        assert 'id="module-inventory-rule-error"' in refreshed.content.decode()
+        assert (modules["state"], modules["snapshot_available"]) == ("ready", True)
+        # A new ready revision makes the browser load this fragment in place of the tab, and it names the rule again.
+        assert fragment.status_code == 200
+        assert 'id="module-inventory-rule-error"' in fragment.content.decode()
+        assert f"(ID {mapping.pk})" in fragment.content.decode()
+
+    def test_a_rule_that_does_not_work_keeps_the_refreshed_snapshot_and_names_the_rule(self, librenms_server):
+        """The snapshot holds LibreNMS facts: the tab names the rule, and the fixed rule shows the table on a reload."""
         from django.core.cache import cache
 
         from netbox_librenms_plugin.models import ModuleBayMapping
@@ -589,16 +636,22 @@ class TestARefusalAfterACompleteRefresh:
             [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
         )
         snapshot_key = sync_snapshot_key(device, "inventory", SERVER_KEY)
-        try:
-            _response, context, request = _refresh(device, librenms_server)
-            status = SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]
-            snapshot_kept = cache.get(snapshot_key) is not None
+
+        def page_load():
             read_request = make_request("get", {"tab": "modules", "server_key": SERVER_KEY})
             view = DeviceModuleTableView()
             view.setup(read_request, pk=device.pk)
             view.cache_only = True
-            # A page load after the refused refresh has no snapshot, and it still names the rule.
-            read = view.get_context_data(read_request, device, server_key=SERVER_KEY)
+            return view.get_context_data(read_request, device, server_key=SERVER_KEY)
+
+        try:
+            _response, context, request = _refresh(device, librenms_server)
+            status = SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]
+            snapshot_kept = cache.get(snapshot_key) is not None
+            read = page_load()
+            requests_before_the_fix = len(librenms_server.requests)
+            ModuleBayMapping.objects.filter(pk=mapping.pk).update(librenms_name="Bay 1", is_regex=False)
+            fixed = page_load()
         finally:
             cache.delete(snapshot_key)
             cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
@@ -606,6 +659,9 @@ class TestARefusalAfterACompleteRefresh:
         assert context["table"] is None
         assert context["inventory_rule_error"].rule_pk == mapping.pk
         assert "Inventory data refreshed successfully." not in message_texts(request)
-        assert status["state"] == "refresh_failed"
-        assert not snapshot_kept
+        assert (status["state"], status["snapshot_available"]) == ("ready", True)
+        assert snapshot_kept
         assert (read["table"], read["inventory_rule_error"].rule_pk) == (None, mapping.pk)
+        # The fixed rule shows the table from the kept snapshot, with no new LibreNMS request.
+        assert fixed["table"] is not None and "inventory_rule_error" not in fixed
+        assert len(librenms_server.requests) == requests_before_the_fix

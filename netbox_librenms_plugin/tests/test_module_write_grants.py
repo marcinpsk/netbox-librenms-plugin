@@ -1955,14 +1955,16 @@ def test_a_rule_that_does_not_work_renders_no_table_and_no_grant(ui, c8300, brea
     assert "inventory_binding" not in content
 
 
-def test_a_broken_optic_serial_rule_discards_the_old_snapshot_and_names_the_rule(ui, c8300):
+def test_a_broken_optic_serial_rule_keeps_the_old_snapshot_and_names_the_rule(ui, c8300):
+    """No serial context groups the new rows, so the refresh keeps the earlier snapshot and its ready state."""
     from django.core.cache import cache
 
     from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
 
     device, _entities = c8300
     render(ui, device)
-    assert cache.get(cache_key(device)) is not None
+    earlier = cache.get(cache_key(device))
+    assert earlier is not None
     rule, field = _break_serial_replacement()
 
     content = render(ui, device)
@@ -1971,9 +1973,9 @@ def test_a_broken_optic_serial_rule_discards_the_old_snapshot_and_names_the_rule
     assert rule.get_absolute_url() in content and f"<code>{field}</code>" in content
     assert "inventory_binding" not in content
     assert "Inventory data refreshed successfully." not in content
-    assert cache.get(cache_key(device)) is None
+    assert cache.get(cache_key(device)) == earlier
     state = cache.get(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
-    assert state["state"] == SyncTabState.REFRESH_FAILED.value
+    assert state["state"] == SyncTabState.READY.value
 
 
 @pytest.mark.parametrize("breakage", list(BREAKAGES))
