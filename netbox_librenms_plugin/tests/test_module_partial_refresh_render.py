@@ -620,6 +620,42 @@ class TestARefusalAfterACompleteRefresh:
         assert 'id="module-inventory-rule-error"' in fragment.content.decode()
         assert f"(ID {mapping.pk})" in fragment.content.decode()
 
+    def test_a_refresh_and_a_page_load_name_the_same_broken_rule(self, librenms_server):
+        """An inventory rule and the owner's serial rule both fail; the refresh and the reload name the first one."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.models import InventoryIgnoreRule, NormalizationRule
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        device = make_device("two-broken-rules", librenms_cf={SERVER_KEY: 42})
+        make_module_bay(device, "Bay 1")
+        # The updates skip clean(), so the stored patterns do not work, as old data or an import can leave them.
+        inventory_rule = InventoryIgnoreRule.objects.create(
+            name="Broken skip",
+            match_type="regex",
+            pattern="^nothing$",
+            action="skip",
+            require_serial_match_parent=False,
+        )
+        InventoryIgnoreRule.objects.filter(pk=inventory_rule.pk).update(pattern="[")
+        serial_rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N (\S+)$", replacement=r"\1")
+        NormalizationRule.objects.filter(pk=serial_rule.pk).update(replacement=r"\2")
+        try:
+            _response, context, _request = _refresh(device, librenms_server)
+            read_request = make_request("get", {"tab": "modules", "server_key": SERVER_KEY})
+            view = DeviceModuleTableView()
+            view.setup(read_request, pk=device.pk)
+            view.cache_only = True
+            read = view.get_context_data(read_request, device, server_key=SERVER_KEY)
+        finally:
+            cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
+            cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        assert context["inventory_rule_error"].rule_pk == inventory_rule.pk
+        assert read["inventory_rule_error"].rule_pk == inventory_rule.pk
+
     def test_a_rule_that_does_not_work_keeps_the_refreshed_snapshot_and_names_the_rule(self, librenms_server):
         """The snapshot holds LibreNMS facts: the tab names the rule, and the fixed rule shows the table on a reload."""
         from django.core.cache import cache
