@@ -397,7 +397,8 @@ class BaseLibreNMSSyncView(
     def _link_context(self, request, owner):
         """Return the match that the page proposes for the mapping *owner* without a stored link, or None."""
         assessment = getattr(self, "_link_assessment", None)
-        if assessment is None:
+        # A match names the LibreNMS device of the owner, so only a viewer of the owner sees the proposal.
+        if assessment is None or visible_object_label(owner, request.user) is None:
             return None
         server_key = assessment.server_key
         match = assessment.match
