@@ -1402,13 +1402,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
 
         refresh_incomplete = bool(oob_failed or txr_error or ports_error)
-        context = (
-            {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
-            if refresh_incomplete
-            else self._build_context(
+        if refresh_incomplete:
+            context = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
+            if policy.rule_error is not None:
+                # A retry does not fix the rule, so the tab names it beside the retry message.
+                context["inventory_rule_error"] = policy.rule_error.shown_to(request.user)
+        else:
+            context = self._build_context(
                 request, obj, inventory_data, server_key=server_key, sync_device=sync_device, policy=policy
             )
-        )
         # A stack or rule refusal comes after a complete read: the snapshot and the ready state stay, and each render
         # refuses again.
         refused = bool(context.get("vc_numbering_error") or context.get("inventory_rule_error"))
