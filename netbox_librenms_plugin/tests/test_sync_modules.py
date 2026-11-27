@@ -2051,30 +2051,6 @@ class TestModuleBindLockConflicts:
         assert ("interface", primary.pk) in events
         assert not {("interface", pk) for pk in standalone_pks} & events
 
-
-@pytest.mark.parametrize("scope", ["in-scope", "out-of-scope"])
-def test_an_interface_type_update_sends_events_only_for_the_types_it_keeps(settings, scope):
-    """A saved type outside the change scope rolls the update back, so its event must not be sent."""
-    from dcim.models import Device, Interface, Module
-
-    from netbox_librenms_plugin.tests.test_module_interface_types import (
-        TestApplyModuleInterfaceTypes,
-        _vc_member_type_mismatch,
-    )
-    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-
-    page_device, member, module, interface = _vc_member_type_mismatch(f"type-events-{scope}")
-    user = make_user_with_perms(f"type-events-{scope}-user", [("view", Device), ("view", Module)])
-    user = grant(user, "change", Interface, constraints={"type": "1000base-t"} if scope == "out-of-scope" else None)
-
-    with queued_events(user) as queued:
-        TestApplyModuleInterfaceTypes._post(settings, user, page_device, member, module, interface)
-        events = queued()
-
-    interface.refresh_from_db()
-    assert interface.type == ("10gbase-x-sfpp" if scope == "in-scope" else "1000base-t")
-    assert (("interface", interface.pk) in events) is (scope == "in-scope")
-
     @transactional_db_with_all_apps()
     def test_an_unlink_cascade_waits_for_a_bind_and_adopt_that_holds_the_device(
         self, client, live_librenms, flushed_events
@@ -2163,6 +2139,30 @@ def test_an_interface_type_update_sends_events_only_for_the_types_it_keeps(setti
         assert "default" in mapping_summary(device)
         assert ("device", device.pk) not in flushed_events
         assert {("interface", primary.pk), ("interface", standalone.pk)} <= set(flushed_events)
+
+
+@pytest.mark.parametrize("scope", ["in-scope", "out-of-scope"])
+def test_an_interface_type_update_sends_events_only_for_the_types_it_keeps(settings, scope):
+    """A saved type outside the change scope rolls the update back, so its event must not be sent."""
+    from dcim.models import Device, Interface, Module
+
+    from netbox_librenms_plugin.tests.test_module_interface_types import (
+        TestApplyModuleInterfaceTypes,
+        _vc_member_type_mismatch,
+    )
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    page_device, member, module, interface = _vc_member_type_mismatch(f"type-events-{scope}")
+    user = make_user_with_perms(f"type-events-{scope}-user", [("view", Device), ("view", Module)])
+    user = grant(user, "change", Interface, constraints={"type": "1000base-t"} if scope == "out-of-scope" else None)
+
+    with queued_events(user) as queued:
+        TestApplyModuleInterfaceTypes._post(settings, user, page_device, member, module, interface)
+        events = queued()
+
+    interface.refresh_from_db()
+    assert interface.type == ("10gbase-x-sfpp" if scope == "in-scope" else "1000base-t")
+    assert (("interface", interface.pk) in events) is (scope == "in-scope")
 
 
 def _leave_world(tag):
