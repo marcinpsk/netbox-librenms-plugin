@@ -799,6 +799,15 @@ class TestLinkOfAChassisMember:
         assert mapping_summary(_fresh(master)) == {"default": {"own": 9701}}
         assert mapping_summary(_fresh(member)) == {}
 
+    def test_a_member_page_shows_the_link_form_and_the_field_refusal(self, linker, server):
+        """The member page offers the master's Link and still says why it syncs no field of the member."""
+        _master, member = _chassis_master("vc-link-refusal", server, "198.18.10.19", 9707)
+
+        html = sync_page(linker, _fresh(member)).content.decode()
+
+        assert rendered_link_form(linker, _fresh(member)) is not None
+        assert "data-chassis-member-refusal" in html
+
     def test_a_member_page_proposes_the_master_match_only_to_a_viewer_of_the_master(self, client, server):
         """The match carries the master's LibreNMS hostname, so a viewer of the member alone gets no proposal."""
         master, member = _chassis_master("vc-hidden-master", server, "198.18.10.18", 9706)
