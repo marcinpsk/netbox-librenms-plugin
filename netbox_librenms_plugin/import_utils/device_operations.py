@@ -1381,11 +1381,15 @@ def validate_device_for_import(  # noqa: C901
     }
 
     def known(obj):
-        # A batch reads the preloaded instance, whose mapping it prefetched; a row renamed after the preload is live.
+        # A batch reads the preloaded instance, whose mapping it prefetched; a row changed after the preload is live.
         if obj is None or known_objects is None:
             return obj
         preloaded = known_objects.by_pk.get((type(obj), obj.pk))
-        return preloaded if preloaded is not None and preloaded.name == obj.name else obj
+        if preloaded is None or any(
+            getattr(preloaded, field.attname) != getattr(obj, field.attname) for field in obj._meta.concrete_fields
+        ):
+            return obj
+        return preloaded
 
     with _recorded_errors(result, libre_device):
         serial_rules = serial_rules or SerialRules.load()

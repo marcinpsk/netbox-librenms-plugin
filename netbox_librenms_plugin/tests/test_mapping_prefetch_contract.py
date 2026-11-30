@@ -1082,6 +1082,28 @@ def test_a_device_renamed_after_the_preload_is_matched_by_its_current_name():
 
 
 @pytest.mark.django_db
+def test_a_serial_stored_after_the_preload_offers_no_serial_update():
+    """The preload read the old serial; the hostname match reads the stored serial, which equals LibreNMS now."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    device = make_device("imp-reserialed", serial="IMP-OLD-7292")
+    rows = [_import_row(7292, "imp-reserialed", serial="IMP-NEW-7292")]
+    loaded = preload_import_objects(rows, SERVER_KEY)
+    Device.objects.filter(pk=device.pk).update(serial="IMP-NEW-7292")
+
+    validation = validate_device_for_import(rows[0], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["existing_match_type"] == "hostname"
+    assert validation["serial_action"] != "update_serial"
+    assert validation["existing_device"].serial == "IMP-NEW-7292"
+
+
+@pytest.mark.django_db
 def test_the_import_preload_runs_a_fixed_number_of_queries():
     from netbox_librenms_plugin.import_utils.device_operations import preload_import_objects
 
