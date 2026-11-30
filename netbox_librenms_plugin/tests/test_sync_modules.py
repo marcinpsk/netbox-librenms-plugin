@@ -2068,9 +2068,15 @@ class TestModuleBindLockConflicts:
         from django.test import Client
 
         from netbox_librenms_plugin import confirmation_intent as intent
-        from netbox_librenms_plugin.tests.link_intent_helpers import lifecycle_url, offered_token, unlink_page
+        from netbox_librenms_plugin.tests.link_intent_helpers import (
+            lifecycle_url,
+            offered_token,
+            stale_paths,
+            unlink_page,
+        )
         from netbox_librenms_plugin.tests.lock_conflict_helpers import backend_pid, raised_sqlstates, wait_for_lock_wait
         from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+        from netbox_librenms_plugin.transactions import CONFLICT_SQLSTATES
 
         device = seed_mapping(make_device("cascade-contract"), "default", own=85)
         bay = make_module_bay(device, "Contract Bay")
@@ -2099,7 +2105,12 @@ class TestModuleBindLockConflicts:
             pids.put(backend_pid(connection))
             with raised_sqlstates() as sqlstates:
                 response = unlink_client.post(lifecycle_url(device), {"server_key": "default", intent.FIELD: [token]})
-            return response.status_code, messages_on(response.wsgi_request), sqlstates
+            return (
+                response.status_code,
+                messages_on(response.wsgi_request),
+                sqlstates,
+                stale_paths(response, device.name),
+            )
 
         with bounded_executor(max_workers=1) as executor:
 
@@ -2118,7 +2129,7 @@ class TestModuleBindLockConflicts:
                 raised_sqlstates() as module_states,
             ):
                 module_response = client.post(action, data=fields)
-            unlink_status, unlink_messages, unlink_states = unlinks[0].result(timeout=30)
+            unlink_status, unlink_messages, unlink_states, unlink_stale = unlinks[0].result(timeout=30)
 
         for status, answers in (
             (module_response.status_code, messages_on(module_response.wsgi_request)),
@@ -2126,7 +2137,10 @@ class TestModuleBindLockConflicts:
         ):
             assert status != 500
             assert not any("deadlock" in text.lower() for _level, text in answers)
-        assert "40P01" not in module_states + unlink_states
+        # A lock timeout also leaves the mapping and sends no event, so the unlink must report the stale cascade.
+        assert not CONFLICT_SQLSTATES & {*module_states, *unlink_states}
+        assert unlink_status == 302
+        assert "effects.interfaces.count" in unlink_stale, unlink_messages
         primary.refresh_from_db()
         standalone.refresh_from_db()
         device.refresh_from_db()
