@@ -817,6 +817,8 @@ class TestLinkOfAChassisMember:
 
         assert rendered_link_form(client, _fresh(member)) is None
         assert master.name not in html
+        # The page shows no match to this viewer, so it must not wait for the LibreNMS lookup either.
+        assert not any("198.18.10.18" in request["path"] for request in server.requests)
 
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")
