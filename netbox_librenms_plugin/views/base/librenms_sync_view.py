@@ -305,9 +305,15 @@ class BaseLibreNMSSyncView(
             self._host_row = checked_host_row(self.librenms_api, librenms_lookup_device, live=False)
             self._oob_row = checked_oob_row(self.librenms_api, librenms_lookup_device, live=False)
         self._link_assessment = None
-        if self.librenms_id is None and not unresolved and not migrated_context["migrated_to_marker"]:
-            # A chassis member page matches and links the chassis master, which holds the chassis mappings.
-            owner = librenms_lookup_device
+        # A chassis member page matches and links the chassis master, which holds the chassis mappings.
+        owner = librenms_lookup_device
+        # A match names the LibreNMS device of the owner, so only a viewer of the owner gets a match.
+        if (
+            self.librenms_id is None
+            and not unresolved
+            and not migrated_context["migrated_to_marker"]
+            and visible_object_label(owner, request.user) is not None
+        ):
             self._link_assessment = read_link_assessment(
                 owner,
                 self.librenms_api,
@@ -397,8 +403,7 @@ class BaseLibreNMSSyncView(
     def _link_context(self, request, owner):
         """Return the match that the page proposes for the mapping *owner* without a stored link, or None."""
         assessment = getattr(self, "_link_assessment", None)
-        # A match names the LibreNMS device of the owner, so only a viewer of the owner sees the proposal.
-        if assessment is None or visible_object_label(owner, request.user) is None:
+        if assessment is None:
             return None
         server_key = assessment.server_key
         match = assessment.match
