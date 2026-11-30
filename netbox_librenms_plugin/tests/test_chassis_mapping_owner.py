@@ -243,6 +243,28 @@ def test_discovery_never_stores_an_id_on_a_member_that_is_not_the_master(client,
     assert escape(NOT_OWNER_MESSAGE) in response.content.decode()
 
 
+@pytest.mark.django_db
+def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers):
+    """A merge marked the master as a donor; its primary IP now names an unclaimed LibreNMS device."""
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    _vc, (master, member) = _chassis("owner-migrated-master")
+    winner = make_device("owner-migrated-winner")
+    master.primary_ip4 = ip_on(master, "198.18.71.3/24", "mgmt0")
+    master.save()
+    seed_mapping(master, PRIMARY, migrated_to=winner.pk)
+    servers.primary.register("/api/v0/devices/198.18.71.3", {"status": "ok", "devices": [{"device_id": 7024}]})
+    client.force_login(make_superuser("owner-migrated-master"))
+
+    response = client.get(_sync_url(member))
+
+    assert response.status_code == 200
+    stored = read_mapping(_fresh(master))
+    assert stored.own_id(PRIMARY) is None
+    assert stored.migrated_to(PRIMARY).device_id == winner.pk
+
+
 @transactional_db_with_all_apps()
 def test_move_puts_every_mapping_on_the_master_and_clears_each_holder(client, servers, flushed_events):
     _vc, (master, first, second) = _chassis("owner-move", count=3)
