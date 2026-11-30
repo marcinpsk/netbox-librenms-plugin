@@ -1098,6 +1098,38 @@ def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_not
 
 
 @transactional_db_with_all_apps()
+def test_a_master_that_loses_the_chassis_while_its_rename_waits_writes_nothing(librenms_server):
+    """The chassis edit changes the master, then a member row, in NetBox order; the rename reads the new owner."""
+    from dcim.models import Device, VirtualChassis
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    demoted = seed_mapping(make_device("demote-name-master"), SERVER_KEY, own=9864)
+    successor = make_device("demote-name-successor")
+    chassis = make_virtual_chassis("demote-name-chassis", demoted, successor)
+    librenms_server.device_info_response(device_id=9864, hostname="demote-name-renamed")
+    url = reverse("plugins:netbox_librenms_plugin:update_device_name", kwargs={"pk": demoted.pk})
+
+    status, sqlstates, posted = _write_during_a_chassis_change(
+        make_superuser("demote-name-user"),
+        url,
+        {"server_key": SERVER_KEY},
+        [
+            _set_master(chassis, successor),
+            (f'UPDATE "{Device._meta.db_table}" SET vc_priority = %s WHERE id = %s', [9, demoted.pk]),
+        ],
+    )
+
+    assert {"40P01", "55P03"}.isdisjoint(sqlstates), sqlstates
+    assert status == 302
+    assert VirtualChassis.objects.get(pk=chassis.pk).master_id == successor.pk
+    assert Device.objects.get(pk=demoted.pk).name == "demote-name-master"
+    assert ("error", MISPLACED_MESSAGE) in posted, posted
+
+
+@transactional_db_with_all_apps()
 def test_a_vc_serial_assignment_and_a_chassis_edit_in_netbox_order_both_commit(librenms_server):
     """NetBox's chassis edit updates the chassis row, then the member rows, in one transaction."""
     from dcim.models import Device, VirtualChassis

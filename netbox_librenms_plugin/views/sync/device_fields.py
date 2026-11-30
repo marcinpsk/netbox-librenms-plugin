@@ -638,17 +638,20 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             _report_refusal(request, refusal, messages.WARNING)
             return _name_sync_redirect(request, pk, server_key)
 
-        old_name, failed = _write_device_field(
-            self,
-            request,
-            pk,
-            server_key,
-            "name",
-            resolved_name,
-            f"update device name to '{resolved_name}'",
-            checked=checked,
-            redirect=_name_sync_redirect,
-        )
+        with atomic_with_events():
+            chassis_id = lock_owner_chassis(Device, pk)
+            old_name, failed = _write_device_field(
+                self,
+                request,
+                pk,
+                server_key,
+                "name",
+                resolved_name,
+                f"update device name to '{resolved_name}'",
+                checked=checked,
+                check=lambda row: ensure_locked_mapping_owner(row, chassis_id),
+                redirect=_name_sync_redirect,
+            )
         if failed is not None:
             return failed
 
