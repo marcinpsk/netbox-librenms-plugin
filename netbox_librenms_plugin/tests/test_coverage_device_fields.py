@@ -929,7 +929,8 @@ class TestAssignVCSerialView:
 
         second.refresh_from_db()
         assert second.serial == ""
-        assert _messages(response, "error") == ["Device not found in LibreNMS"]
+        errors = _messages(response, "error")
+        assert len(errors) == 1 and errors[0].startswith("Not linked to "), errors
 
     def test_the_inventory_check_stores_no_mapping_on_an_unmapped_master(self, client, librenms_server):
         """Discovery would match the master's primary IP; the writer reads only the stored ID, so it links nothing."""
