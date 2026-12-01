@@ -3,6 +3,8 @@
 from netbox_librenms_plugin.acquisition.coordinator import plan_acquisition
 from netbox_librenms_plugin.data_shapes.capture import CAPTURE_RESOURCES
 
+import re
+
 import pytest
 
 from netbox_librenms_plugin.acquisition.coordinator import acquire
@@ -201,6 +203,33 @@ def test_capture_requires_success_envelopes_for_its_structural_sources(live_libr
     live_librenms.server.register(f"/api/v0/{path}", body)
     with pytest.raises(RuntimeError, match=path):
         capture(subject)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("fan_index", [None, 11], ids=["unique-indices", "fan-repeats-member-index"])
+def test_capture_refuses_a_child_fallback_that_live_detection_refuses(live_librenms, fan_index):
+    from netbox_librenms_plugin.acquisition.responses import INVENTORY_INDEX_REPEATED
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+
+    subject = seed_mapping(make_device("capture-child-fallback"), "default", own=5501)
+    serve(live_librenms.server)
+    # The root query answers the stack and the child query answers [], so the children come from /all.
+    live_librenms.server.register(
+        "/api/v0/inventory/5501?entPhysicalContainedIn=0", {"status": "ok", "inventory": [ROOT]}
+    )
+    inventory = [ROOT, MEMBER]
+    if fan_index is not None:
+        inventory.append({"entPhysicalIndex": fan_index, "entPhysicalContainedIn": 11, "entPhysicalClass": "fan"})
+    live_librenms.server.register("/api/v0/inventory/5501/all", {"status": "ok", "inventory": inventory})
+
+    if fan_index is None:
+        recording = capture(subject)
+        assert recording["responses"]["GET /api/v0/inventory/5501?entPhysicalContainedIn=10"]["inventory"] == [MEMBER]
+        return
+    with pytest.raises(RuntimeError, match=re.escape(INVENTORY_INDEX_REPEATED)):
+        capture(subject)
+    detection = get_virtual_chassis_data(live_librenms.api, 5501, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
 
 
 @pytest.mark.django_db
