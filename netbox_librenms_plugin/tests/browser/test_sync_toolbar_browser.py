@@ -517,8 +517,18 @@ def test_filter_settle_preserves_an_untouched_tab_without_a_snapshot(page):
     ("tab", "key", "content_id"),
     [("interface", "interface_sync", "interface-sync-content"), ("ipaddress", "ip_sync", "ipaddress-sync-content")],
 )
-@pytest.mark.parametrize("prior", ["ready", "invalidated"])
-@pytest.mark.parametrize("announced", [True, False], ids=["own-failure", "unannounced-failure"])
+@pytest.mark.parametrize(
+    ("prior", "announced"),
+    [
+        ("ready", "own"),
+        ("ready", None),
+        ("invalidated", "own"),
+        ("invalidated", None),
+        # Another page failed later on the same invalidation revision, so the status names that later failure.
+        ("invalidated", "earlier"),
+    ],
+    ids=["ready-own", "ready-unannounced", "invalidated-own", "invalidated-unannounced", "invalidated-earlier-own"],
+)
 def test_a_failed_refresh_keeps_its_error_after_the_status_check(page, tab, key, content_id, prior, announced):
     """The status of the page's own failed refresh keeps the rendered error; another failure clears the tab."""
     from test_sync_cache_browser import _page_html, _state
@@ -548,6 +558,8 @@ def test_a_failed_refresh_keeps_its_error_after_the_status_check(page, tab, key,
             reason="Cached data is unavailable because your latest LibreNMS refresh failed.",
         )
     failure = {"revision": failed_state["revision"], "refresh_error_timestamp": failed_state["refresh_error_timestamp"]}
+    if announced == "earlier":
+        failure["refresh_error_timestamp"] = (NOW - timedelta(minutes=1)).isoformat()
     error = (
         '<div class="alert alert-danger" role="alert" id="refresh-error"><div>Rule "Optics" (ID 7) stores an '
         "invalid <code>pattern</code>: <code>(</code>. Fix the rule, then click Refresh.</div></div>"
@@ -570,8 +582,9 @@ def test_a_failed_refresh_keeps_its_error_after_the_status_check(page, tab, key,
     )
 
     content = page.locator(f"#{content_id}")
-    expect(content.locator("#refresh-error")).to_have_count(1 if announced else 0)
-    assert ("Refresh this tab to try again" in content.inner_text()) is not announced
+    own = announced == "own"
+    expect(content.locator("#refresh-error")).to_have_count(1 if own else 0)
+    assert ("Refresh this tab to try again" in content.inner_text()) is (not own)
     assert content.get_attribute("data-cache-empty") == "true"
     expect(content.locator(".sync-tab-refresh-toolbar button")).to_be_enabled()
 
