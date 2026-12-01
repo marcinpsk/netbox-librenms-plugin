@@ -21,6 +21,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     make_request,
     make_user_with_perms,
+    message_texts,
     render_module_tab,
     rendered_module_form,
 )
@@ -206,6 +207,46 @@ class TestModuleComponentAdoption:
         assert not _updates(standalone).exists()
         assert ("interface", standalone.pk) not in queued
         assert messages.ERROR in _levels(request)
+
+    @pytest.mark.parametrize("action", ["install-branch", "install-selected"])
+    def test_a_later_row_that_moves_an_adopted_component_out_of_the_change_scope_rolls_back_both_rows(
+        self, live_librenms, action
+    ):
+        from dcim.models import ConsolePort, ConsolePortTemplate, Module, ModuleBayTemplate
+
+        from netbox_librenms_plugin.views.sync.modules import (
+            COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE,
+            InstallBranchView,
+            InstallSelectedView,
+        )
+
+        device = make_device_with_module_bays(f"rb-{action}", ["Slot 1"])
+        seed_mapping(device, "default", own=86)
+        card = make_module_type(f"RB-{action}-CARD".upper())
+        ConsolePortTemplate.objects.create(module_type=card, name="Con1")
+        ModuleBayTemplate.objects.create(module_type=card, name="Sub 1")
+        sub = make_module_type(f"RB-{action}-SUB".upper())
+        console = ConsolePort.objects.create(device=device, name="Con1")
+        child = _row(sub.model, "Sub 1", entPhysicalIndex=ENT_INDEX + 1, entPhysicalContainedIn=ENT_INDEX)
+        seed_module_rows(device, [_row(card.model, "Slot 1"), child], librenms_id=86)
+        html = render_module_tab(device)
+        if action == "install-branch":
+            view_class, (_action, fields) = InstallBranchView, rendered_module_form(html, action, ENT_INDEX)
+        else:
+            _action, fields = rendered_module_form(html, action)
+            view_class, fields = InstallSelectedView, {**fields, "select": [str(ENT_INDEX), str(ENT_INDEX + 1)]}
+        user = _install_user(f"rb-{action}", None)
+        # The console port only while its module has an empty bay: the install of the child row fills that bay.
+        user = grant(user, "change", ConsolePort, constraints={"module__modulebays__installed_module__isnull": True})
+
+        request, queued = _post(view_class, device, fields, user, live_librenms)
+
+        console.refresh_from_db()
+        assert console.module_id is None
+        assert not Module.objects.filter(device=device).exists()
+        assert not _updates(console).exists()
+        assert ("consoleport", console.pk) not in queued
+        assert message_texts(request, "error") == [COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE]
 
 
 def _row(model, name, **extra):
