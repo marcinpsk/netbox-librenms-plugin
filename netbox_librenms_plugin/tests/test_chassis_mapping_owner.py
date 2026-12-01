@@ -264,6 +264,8 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
     assert response.context["sync_device_migrated"] is True
     assert response.context["sync_device_has_librenms_id"] is False
     assert "data-sync-device-migrated" in response.content.decode()
+    # The fields of a merged master have no sync, so no paragraph points the member to them.
+    assert "data-chassis-member-refusal" not in response.content.decode()
     stored = read_mapping(_fresh(master))
     assert stored.own_id(PRIMARY) is None
     assert stored.migrated_to(PRIMARY).device_id == winner.pk
