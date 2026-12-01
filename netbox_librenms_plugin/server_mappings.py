@@ -13,6 +13,7 @@ mapping, puts the change on the row, and calls the writer's own save once.
 """
 
 import copy
+import itertools
 import logging
 from collections.abc import Callable, Iterable
 from contextvars import ContextVar
@@ -525,9 +526,11 @@ def _legacy_text_holders(model, identity: int):
     rows = model.objects.annotate(_librenms_id_type=stored_type).filter(_librenms_id_type="string")
     # The lookup finds a plain number, so only the other texts need the decoder.
     rows = rows.exclude(**{f"{_STORAGE_FIELD}__{_MAPPING_KEY}__regex": LIBRENMS_ID_TEXT_PATTERN})
-    for row in rows.iterator(chunk_size=LEGACY_SCAN_BATCH):
-        if read_mapping(row).legacy.readable_id == identity:
-            yield row
+    found = rows.iterator(chunk_size=LEGACY_SCAN_BATCH)
+    while batch := list(itertools.islice(found, LEGACY_SCAN_BATCH)):
+        for row in prefetch_mappings(batch):
+            if read_mapping(row).legacy.readable_id == identity:
+                yield row
 
 
 def identity_owners(server: str, device_id, *, exclude: Iterable = ()) -> list:
@@ -610,7 +613,7 @@ def _records_migration(mapping: MappingState, server: str) -> bool:
 def link_holders(rows, server: str) -> ChassisLinks:
     """Return which of *rows* hold a link or a migration marker on *server*; the one reader of the chassis links."""
     server = require_server_key(server)
-    mappings = [(row.pk, read_mapping(row)) for row in rows]
+    mappings = [(row.pk, read_mapping(row)) for row in prefetch_mappings(rows)]
     return ChassisLinks(
         host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
         oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
@@ -626,16 +629,20 @@ def chassis_links(obj, server: str) -> ChassisLinks:
 
 def merged_pks(objs, server: str) -> frozenset:
     """Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members."""
+    server = require_server_key(server)
     objs = list(objs)
-    rows_of = {obj.pk: [obj] for obj in objs}
+    members = {}
     if chassis := {obj.virtual_chassis_id for obj in objs if getattr(obj, "virtual_chassis_id", None) is not None}:
-        members = {}
         found = type(objs[0]).objects.filter(virtual_chassis_id__in=chassis)
         for member in found.only("pk", "virtual_chassis_id", _STORAGE_FIELD):
             members.setdefault(member.virtual_chassis_id, []).append(member)
-        for obj in objs:
-            rows_of[obj.pk] += members.get(obj.virtual_chassis_id, [])
-    return frozenset(pk for pk, rows in rows_of.items() if link_holders(rows, server).is_merged)
+    rows = prefetch_mappings([*objs, *(member for group in members.values() for member in group)])
+    retired = {row.pk for row in rows if _records_migration(read_mapping(row), server)}
+    return frozenset(
+        obj.pk
+        for obj in objs
+        if any(row.pk in retired for row in (obj, *members.get(getattr(obj, "virtual_chassis_id", None), ())))
+    )
 
 
 # It names no device, because the viewer may not see the member that holds the link.
@@ -656,7 +663,7 @@ def retired_donor_pks(pks: Iterable[int], server: str) -> frozenset[int]:
 
     winners = frozenset(pks)
     path = f"{_STORAGE_FIELD}__{_MAPPING_KEY}__{require_server_key(server)}__{MIGRATED_TO_FIELD}__device_id__in"
-    donors = Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD)
+    donors = prefetch_mappings(Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD))
     # The query finds each recorded marker; a live link beside it makes the marker ineffective.
     return frozenset(donor.pk for donor in donors if read_mapping(donor).migrated_to(server) is not None)
 
