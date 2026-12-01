@@ -7,6 +7,7 @@ from time import monotonic, sleep
 
 import pytest
 from dcim.models import Module
+from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, close_old_connections, connection
 from django.test import Client
@@ -28,7 +29,12 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.link_intent_helpers import lifecycle_url, offered_token, unlink_page
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_mapped_modules
-from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form, stack_inventory
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    move_offer_fields,
+    render_module_tab,
+    rendered_module_form,
+    stack_inventory,
+)
 from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
 
@@ -110,6 +116,8 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
         "server_key": "default",
         "conflict_module_id": str(moving.pk),
         "target_bay_id": str(destination.pk),
+        # The page signs the Move offer; a post without the token relocates nothing.
+        **move_offer_fields(None, moving, destination.pk),
     }
     client.force_login(user)
     unlink_fields = {
@@ -160,7 +168,7 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
 
             with connection.execute_wrapper(record_real_statement):
                 response = request_client.post(url, fields)
-            return response.status_code, [str(message) for message in response.wsgi_request._messages]
+            return response.status_code, [(message.level, str(message)) for message in response.wsgi_request._messages]
         finally:
             connection.close()
 
@@ -201,18 +209,16 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
     module_type = updated.module_type
     module_type.refresh_from_db()
     assert Module.objects.filter(module_type=module_type).count() == module_type.module_count == 2
-    assert updated.serial in {"OLD-SERIAL", "SHARED-SERIAL"}
-    assert moving.serial == "SHARED-SERIAL"
-    assert moving.device_id in {lower.pk, higher.pk}
-    assert moving.module_bay_id == (
-        destination.pk if moving.device_id == higher.pk else lower.modulebays.get(name="Source").pk
-    )
-    assert not (updated.serial == "SHARED-SERIAL" and moving.device_id == higher.pk)
+    # The move holds the serial claim first, so it relocates the module and the update refuses the held serial.
+    assert (moving.device_id, moving.module_bay_id, moving.serial) == (higher.pk, destination.pk, "SHARED-SERIAL")
+    assert updated.serial == "OLD-SERIAL"
+    assert [level for level, _text in outcomes["move"][1]] == [messages.SUCCESS], outcomes
+    assert [level for level, _text in outcomes["update"][1]] == [messages.ERROR], outcomes
     unlinked = read_mapping(higher).own_id("default") is None
     assert [read_mapping(port).own_id("default") for port in ports] == ([None, None] if unlinked else [7101, 7102])
     changed = set(flushed_events)
-    assert (("module", updated.pk) in changed) == (updated.serial != "OLD-SERIAL")
-    assert (("module", moving.pk) in changed) == (moving.device_id != lower.pk)
+    assert ("module", updated.pk) not in changed
+    assert ("module", moving.pk) in changed
     assert (("device", higher.pk) in changed) == unlinked
     assert all((("interface", port.pk) in changed) == unlinked for port in ports)
     assert all(status == 302 for status, _messages in outcomes.values()), outcomes
