@@ -951,6 +951,48 @@ class TestLinkOfAChassisMember:
         if not sees_master:
             assert master.name not in response.content.decode()
 
+    @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
+    @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
+    def test_a_member_page_shows_the_master_mappings_only_to_a_viewer_of_the_master(
+        self, client, server, sees_master, query
+    ):
+        """The Connections card holds the stored IDs of the master and the pk that its forms post to."""
+        master, member = _chassis_master(f"vc-cards-{sees_master}-{bool(query)}", server, "198.18.10.23", 9711)
+        seed_mapping(master, "default", own=9711)
+        seed_mapping(master, "other", own=9712)
+        seed_mapping(master, "gone", own=9713)
+        constraints = None if sees_master else {"pk": member.pk}
+        client.force_login(
+            make_user_with_perms(f"vc-cards-{sees_master}-{bool(query)}", PERMISSIONS, constraints=constraints)
+        )
+
+        response = sync_page(client, _fresh(member), **query)
+
+        html = response.content.decode()
+        rows = response.context["all_server_mappings"]
+        assert {row.server_key for row in rows} == ({"default", "other", "gone"} if sees_master else set())
+        for librenms_id in (9711, 9712, 9713):
+            assert (f"ID {librenms_id}" in html) is sees_master
+        for librenms_id in (9711, 9712):
+            assert (f"/device/device={librenms_id}/" in html) is sees_master
+        remove_url = reverse("plugins:netbox_librenms_plugin:remove_server_mapping", kwargs={"pk": master.pk})
+        assert (remove_url in html) is sees_master
+
+    @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
+    def test_a_member_page_links_the_master_without_a_usable_mapping_only_for_a_viewer_of_the_master(
+        self, client, server, sees_master
+    ):
+        master, member = _chassis_master(f"vc-recovery-{sees_master}", server, "198.18.10.24", 9714)
+        seed_mapping(master, "gone", own=9714)
+        constraints = None if sees_master else {"pk": member.pk}
+        client.force_login(make_user_with_perms(f"vc-recovery-{sees_master}", PERMISSIONS, constraints=constraints))
+
+        html = sync_page(client, _fresh(member)).content.decode()
+
+        assert "librenms-server-selection-recovery" in html
+        master_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": master.pk})
+        assert (master_page in html) is sees_master
+
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")
         chassis = make_virtual_chassis("vc-no-match-vc", master, member)
