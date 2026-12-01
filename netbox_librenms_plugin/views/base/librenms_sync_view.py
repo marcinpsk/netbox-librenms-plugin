@@ -554,6 +554,12 @@ class BaseLibreNMSSyncView(
                     "sync_device_has_primary_ip": bool(primary_ips(librenms_sync_device)),
                     # The header resolved the ID of the master, stored or cached, so the banner says the same.
                     "sync_device_has_librenms_id": self.librenms_id is not None,
+                    # A merge marks the master, so the member banner reads the marker of the master.
+                    "sync_device_migrated": bool(
+                        self._build_migrated_context(
+                            librenms_sync_device, self._scoped_render_server_key or self.active_server_key
+                        )["migrated_to_marker"]
+                    ),
                     # The field writers refuse the same members: one owner rule for both.
                     "chassis_member_refusal": chassis_member_refusal(is_sync_device=librenms_sync_device.pk == obj.pk),
                     # The only master the page names and links: one that the viewer may view or change.
