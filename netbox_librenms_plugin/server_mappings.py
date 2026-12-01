@@ -257,6 +257,11 @@ class MappingState:
         entry = self.server(require_server_key(server_key))
         return entry.migration.effective if entry is not None else None
 
+    def merged(self, server_key) -> bool:
+        """Return whether *server_key* records a migration marker; an OOB link beside it does not undo the merge."""
+        entry = self.server(server_key)
+        return entry is not None and entry.migration.recorded
+
 
 @dataclass(frozen=True)
 class MappedRecord:

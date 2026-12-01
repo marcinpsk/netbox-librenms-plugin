@@ -278,6 +278,45 @@ class TestSyncPageRouting:
         assert (sync_device.name in html) is sync_device_visible
         assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
 
+    @pytest.mark.parametrize("oob_link", [True, False], ids=["oob-link", "marker-only"])
+    def test_merged_donor_offers_no_add_and_the_add_post_refuses(self, logged_in_client, librenms_server, oob_link):
+        from netbox_librenms_plugin.server_mappings import read_mapping
+        from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+
+        winner = seed_mapping(make_device(f"add-merge-winner-{oob_link}"), SERVER_KEY, own=6640)
+        donor = seed_mapping(make_device(f"add-merged-donor-{oob_link}"), SERVER_KEY, migrated_to=winner.pk)
+        if oob_link:
+            seed_mapping(donor, SERVER_KEY, oob=6641, oob_type="idrac")
+        mapping_before = read_mapping(donor)
+
+        response = logged_in_client.get(_sync_url(donor))
+
+        assert response.status_code == 200
+        assert response.context["show_add_device"] is False
+        assert response.context["v1v2form"] is None
+        html = response.content.decode()
+        assert 'id="add-device-modal"' not in html
+        assert 'data-bs-target="#add-device-modal"' not in html
+        assert not [request for request in librenms_server.requests if request["path"] == "/api/v0/poller_group"]
+
+        librenms_server.requests.clear()
+        response = logged_in_client.post(
+            reverse("plugins:netbox_librenms_plugin:add_device_to_librenms", args=[donor.pk]),
+            {
+                "object_type": "device",
+                "server_key": SERVER_KEY,
+                "v1v2-snmp_version": "v2c",
+                "v1v2-hostname": "merged-donor.example.test",
+                "v1v2-community": "test-community",
+            },
+        )
+
+        assert response.status_code == 302
+        assert [level for level, _text in messages_on(response.wsgi_request)] == ["error"]
+        assert not [request for request in librenms_server.requests if request["method"] == "POST"]
+        donor.refresh_from_db()
+        assert read_mapping(donor) == mapping_before
+
     def test_vm_page_uses_the_vm_mapping_and_vm_tabs(self, logged_in_client, librenms_server):
         vm = make_vm("sync-page-vm")
         seed_mapping(vm, SERVER_KEY, own=6608)

@@ -610,7 +610,12 @@ class BaseLibreNMSSyncView(
             else (librenms_id_is_legacy, "")
         )
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
-        show_add_device = not librenms_info["found_in_librenms"] and not device_info_unavailable
+        # A merged device has no own link on the server, also beside an OOB link: its host link went to the winner.
+        show_add_device = (
+            not librenms_info["found_in_librenms"]
+            and not device_info_unavailable
+            and not read_mapping(_lookup_device or obj).merged(render_server_key)
+        )
         selection = getattr(self, "_server_selection", None)
         lookup_device_shown = self._visible_mapping_owner_pk(obj, _lookup_device or obj) is not None
         if not lookup_device_shown:
@@ -645,6 +650,7 @@ class BaseLibreNMSSyncView(
                 "v3form": AddToLIbreSNMPV3(prefix="v3", server_key=render_server_key) if show_add_device else None,
                 # None also for a link of a chassis member that the viewer may not see.
                 "librenms_device_id": self.librenms_id if lookup_device_shown else None,
+                "show_add_device": show_add_device,
                 **self._identity_context(_lookup_device or obj),
                 "found_in_librenms": librenms_info.get("found_in_librenms"),
                 "device_info_unavailable": device_info_unavailable,
