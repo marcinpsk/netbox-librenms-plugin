@@ -414,7 +414,7 @@ def test_an_absent_host_and_invalid_oob_mapping_keep_distinct_response_outcomes(
     snapshot = _acquire(_device("acq-cable-absent-invalid", own=None, oob={"id": "bad-id", "type": "idrac"}))
 
     assert snapshot.resources[Resource.CABLES].host is None
-    assert snapshot.to_payload()["schema"] == 2
+    assert snapshot.to_payload()["schema"] == 3
     for part in ("links", "ports"):
         oob = snapshot.record(Resource.CABLES, part, MappingRole.OOB)
         assert oob.outcome is Outcome.FAILED
