@@ -303,6 +303,26 @@ class TestLinkWritesOnTheStoredMapping:
             "other": {"own": 9802},
         }
 
+    def test_a_merge_marker_beside_an_oob_id_refuses_the_link(self, linker, server):
+        """An OOB link after a merge makes the marker not effective, but a Link would still drop it."""
+        winner = make_device("link-merged-oob-winner")
+        device = _matched("device", "link-merged-oob", server, "203.0.113.121", 9803)
+        seed_mapping(_fresh(device), "default", oob=9804, oob_type="idrac")
+        token = page_token(linker, device)
+        merged = seed_mapping(Device(), "default", migrated_to=winner.pk, save=False)
+        seed_mapping(merged, "default", oob=9804, oob_type="idrac", save=False)
+        seed_mapping_row(_fresh(device), merged)
+        server.requests.clear()
+        before = domain_state()
+
+        proposal = page_link(linker, _fresh(device))
+        response = link(linker, device, [token])
+
+        assert (proposal["state"], proposal["token"]) == ("refused", None)
+        assert not any("203.0.113.121" in request["path"] for request in server.requests)
+        assert domain_state() == before
+        assert "assumptions.migrated" in stale_paths(response, device.name)
+
 
 # A change grant that admits only objects without a stored mapping: a Link moves its object out of it.
 _UNMAPPED_ONLY = unmapped_only_constraint()

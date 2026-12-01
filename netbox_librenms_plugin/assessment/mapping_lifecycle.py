@@ -187,7 +187,7 @@ def build_link(obj, server_key, *, choices, inputs, owned):
         assumptions=LinkAssumptions(
             linkable=mapping.container in _LINKABLE,
             own_id=mapping.own_id(server_key),
-            migrated=mapping.migrated_to(server_key) is not None,
+            migrated=_merged(mapping, server_key),
             owned=owned,
             chassis=_chassis(obj),
             inputs=bound_inputs(inputs, choices.matched_by),
@@ -211,12 +211,18 @@ class LinkAssessment:
 _UNMATCHED_STATES = {NoMatch: LinkState.NO_MATCH, Unreachable: LinkState.UNREACHABLE, NotChecked: LinkState.NOT_CHECKED}
 
 
+def _merged(mapping, server_key):
+    """Return whether the entry on the server records a migration marker; a marker beside an OOB ID counts too."""
+    entry = mapping.server(server_key)
+    return entry is not None and entry.migration.recorded
+
+
 def link_state_without_matching(obj, server_key):
     """Return LINKED or REFUSED when the stored mapping decides the state, else None; this sends no request."""
     mapping = read_mapping(obj)
     if mapping.own_id(server_key) is not None:
         return LinkState.LINKED
-    if mapping.container not in _LINKABLE or mapping.migrated_to(server_key) is not None:
+    if mapping.container not in _LINKABLE or _merged(mapping, server_key):
         return LinkState.REFUSED
     return None
 
