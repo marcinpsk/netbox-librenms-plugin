@@ -58,6 +58,7 @@ class TestInstallSerialRulePreloading:
         # Each row carries the bay that the table placed it in, so no bay matcher runs.
         from dcim.models import Interface, Module, ModuleBay
 
+        from netbox_librenms_plugin.interface_sync import collect_component_writes
         from netbox_librenms_plugin.module_grants import Placement
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
@@ -79,27 +80,29 @@ class TestInstallSerialRulePreloading:
             rules=kwargs.get("serial_rules"),
         ).lock_module_types([module_type.pk])
         results = []
-        for item, bay in zip(items, bays, strict=True):
-            result = InstallBranchView._install_single(
-                device,
-                item,
-                module_type,
-                write_scope=scope,
-                placement=Placement(bay.pk),
-                installed_for={},
-                naming_map=index_map,
-                ancestry_map=index_map,
-                module_bays=ModuleBay.objects.all(),
-                changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-                changeable_interfaces=Interface.objects.all(),
-                deletable_interfaces=Interface.objects.all(),
-                nameable=Module.objects.all(),
-                exact_mappings=[],
-                regex_mappings=[],
-                norm_rules_bay={},
-                **kwargs,
-            )
-            results.append(result["status"])
+        # The views run the installer in the final write check; these tests read the installer only.
+        with collect_component_writes(None):
+            for item, bay in zip(items, bays, strict=True):
+                result = InstallBranchView._install_single(
+                    device,
+                    item,
+                    module_type,
+                    write_scope=scope,
+                    placement=Placement(bay.pk),
+                    installed_for={},
+                    naming_map=index_map,
+                    ancestry_map=index_map,
+                    module_bays=ModuleBay.objects.all(),
+                    changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+                    changeable_interfaces=Interface.objects.all(),
+                    deletable_interfaces=Interface.objects.all(),
+                    nameable=Module.objects.all(),
+                    exact_mappings=[],
+                    regex_mappings=[],
+                    norm_rules_bay={},
+                    **kwargs,
+                )
+                results.append(result["status"])
         return results
 
     @staticmethod
@@ -251,6 +254,7 @@ def _run_install_single(device, item, index_map, module_types):
     """Run the shared installer against unrestricted real model querysets, placed in the bay named like the item."""
     from dcim.models import Interface, Module, ModuleBay
 
+    from netbox_librenms_plugin.interface_sync import collect_component_writes
     from netbox_librenms_plugin.module_grants import Placement
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
     from netbox_librenms_plugin.views.sync.modules import (
@@ -264,24 +268,26 @@ def _run_install_single(device, item, index_map, module_types):
     ).lock_module_types(module_type.pk for module_type in module_types.values())
     bay = ModuleBay.objects.filter(device=device, name=item["entPhysicalName"]).first()
     allowed = {module_type.pk for module_type in module_types.values()}
-    return InstallBranchView._install_single(
-        device,
-        item,
-        _resolve_install_module_type(device, item, module_types, allowed),
-        write_scope=scope,
-        placement=Placement(bay.pk if bay else None),
-        installed_for={},
-        naming_map=index_map,
-        ancestry_map=index_map,
-        module_bays=ModuleBay.objects.all(),
-        changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-        changeable_interfaces=Interface.objects.all(),
-        deletable_interfaces=Interface.objects.all(),
-        nameable=Module.objects.all(),
-        exact_mappings=[],
-        regex_mappings=[],
-        norm_rules_bay={},
-    )
+    # The views run the installer in the final write check; this test reads the installer only.
+    with collect_component_writes(None):
+        return InstallBranchView._install_single(
+            device,
+            item,
+            _resolve_install_module_type(device, item, module_types, allowed),
+            write_scope=scope,
+            placement=Placement(bay.pk if bay else None),
+            installed_for={},
+            naming_map=index_map,
+            ancestry_map=index_map,
+            module_bays=ModuleBay.objects.all(),
+            changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+            changeable_interfaces=Interface.objects.all(),
+            deletable_interfaces=Interface.objects.all(),
+            nameable=Module.objects.all(),
+            exact_mappings=[],
+            regex_mappings=[],
+            norm_rules_bay={},
+        )
 
 
 class TestInventoryCacheContract:

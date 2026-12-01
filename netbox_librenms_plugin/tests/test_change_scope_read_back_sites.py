@@ -148,6 +148,27 @@ class TestModuleComponentAdoption:
         assert ("interface", standalone.pk) not in queued
         assert messages.ERROR in _levels(request)
 
+    def test_an_install_does_not_check_the_interfaces_that_netbox_creates_and_bridges(self, live_librenms):
+        from dcim.models import Interface, InterfaceTemplate, Module
+
+        device = make_device_with_module_bays("rb-bridge", ["Slot 1"])
+        module_type = _template_type("RB-BRIDGE-CARD", "br0")
+        InterfaceTemplate.objects.create(
+            module_type=module_type,
+            name="Gi1/0/1",
+            type="1000base-t",
+            bridge=InterfaceTemplate.objects.get(module_type=module_type, name="br0"),
+        )
+        # No interface of a module: NetBox saves the bridged interface again while the install creates it.
+        user = _install_user("rb-bridge", {"module__isnull": True})
+
+        request, _queued = _carrier_install(device, module_type, user, live_librenms)
+
+        module = Module.objects.get(device=device)
+        port = Interface.objects.get(module=module, name="Gi1/0/1")
+        assert port.bridge == Interface.objects.get(module=module, name="br0")
+        assert messages.ERROR not in _levels(request)
+
     def test_a_replace_that_adopts_a_component_out_of_the_change_scope_is_refused(self, live_librenms):
         from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
@@ -262,6 +283,75 @@ class TestVirtualChassisNormalization:
         assert not _updates(lag).exists()
         assert not _updates(port).exists()
         assert not {("interface", lag.pk), ("interface", port.pk)} & queued
+        assert messages.ERROR in _levels(request)
+        assert messages.SUCCESS not in _levels(request)
+
+    def test_a_rename_that_moves_an_adopted_console_port_out_of_the_change_scope_refuses_the_install(
+        self, live_librenms
+    ):
+        from dcim.models import ConsolePort, ConsolePortTemplate, Module
+
+        device = self._member("rb-vc-console")
+        module_type = _template_type("RB-VC-CONSOLE-CARD", "Te1/1/1")
+        ConsolePortTemplate.objects.create(module_type=module_type, name="Con1")
+        standalone = make_interface(device, "Te1/1/1")
+        console = ConsolePort.objects.create(device=device, name="Con1")
+        user = _install_user("rb-vc-console", None)
+        # The console port only while its device has Te1/1/1: the rename of the adopted interface ends that.
+        user = grant(user, "change", ConsolePort, constraints={"device__interfaces__name": "Te1/1/1"})
+
+        request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        standalone.refresh_from_db()
+        console.refresh_from_db()
+        assert (standalone.name, standalone.module_id, console.module_id) == ("Te1/1/1", None, None)
+        assert not Module.objects.filter(device=device).exists()
+        assert not _updates(console).exists()
+        assert not {("interface", standalone.pk), ("consoleport", console.pk)} & queued
+        assert messages.ERROR in _levels(request)
+        assert messages.SUCCESS not in _levels(request)
+
+    def test_a_rename_of_a_generated_interface_is_checked_at_the_end_of_the_install(self, live_librenms):
+        from dcim.models import Interface, Module
+
+        device = self._member("rb-vc-generated")
+        module_type = _template_type("RB-VC-GENERATED-CARD", "Te1/1/1", "Te1/1/2")
+        # Te1/1/1 only while its device has Te1/1/2: the rename of Te1/1/2 after Te1/1/1 ends that.
+        user = _install_user("rb-vc-generated", [{"name": "Te2/1/2"}, {"device__interfaces__name": "Te1/1/2"}])
+
+        request, _queued = _carrier_install(device, module_type, user, live_librenms)
+
+        assert not Module.objects.filter(device=device).exists()
+        assert not Interface.objects.filter(device=device).exists()
+        assert messages.ERROR in _levels(request)
+        assert messages.SUCCESS not in _levels(request)
+
+    def test_a_rename_that_makes_netbox_rename_a_channel_child_out_of_the_change_scope_refuses_the_install(
+        self, live_librenms, django_capture_on_commit_callbacks
+    ):
+        from dcim.models import Interface, Module
+
+        if not hasattr(Interface, "channels"):
+            pytest.skip("NetBox before 4.7 has no channelized interfaces")
+        device = self._member("rb-vc-channels")
+        module_type = _template_type("RB-VC-CHANNELS-CARD", "Te1/1/1")
+        parent = make_interface(device, "Te1/1/1")
+        parent.channels = 4
+        parent.save()
+        child = Interface.objects.create(
+            device=device, name="Te1/1/1:1", parent=parent, channel_id=1, type="1000base-t"
+        )
+        # Every interface but a channel child: NetBox renames the child of the renamed parent after the commit.
+        user = _install_user("rb-vc-channels", {"channel_id__isnull": True})
+
+        with django_capture_on_commit_callbacks(execute=True):
+            request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        parent.refresh_from_db()
+        child.refresh_from_db()
+        assert (parent.name, parent.module_id, child.name) == ("Te1/1/1", None, "Te1/1/1:1")
+        assert not Module.objects.filter(device=device).exists()
+        assert not {("interface", parent.pk), ("interface", child.pk)} & queued
         assert messages.ERROR in _levels(request)
         assert messages.SUCCESS not in _levels(request)
 
