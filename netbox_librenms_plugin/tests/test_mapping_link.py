@@ -318,7 +318,7 @@ class TestLinkWritesOnTheStoredMapping:
         proposal = page_link(linker, _fresh(device))
         response = link(linker, device, [token])
 
-        assert (proposal["state"], proposal["token"]) == ("refused", None)
+        assert (proposal["state"], proposal["token"]) == ("merged", None)
         assert not any("203.0.113.121" in request["path"] for request in server.requests)
         assert domain_state() == before
         assert "assumptions.migrated" in stale_paths(response, device.name)
@@ -470,6 +470,37 @@ class TestSyncPageAnswers:
         assert 'data-link-branch="no_match"' not in body
         assert [record.librenms_status for record in listed.context["table"].data.data] == ["refused"]
         assert server.requests == []
+
+    def test_a_merged_donor_with_an_oob_link_is_merged_and_makes_no_lookup(self, linker, server):
+        """The marker beside a live OOB link is no unreadable value, so the page does not ask for a repair."""
+        winner = make_device("winner-of-the-merged-page")
+        device = _matched("device", "link-merged-page", server, "203.0.113.141", 9951)
+        seed_mapping(_fresh(device), "default", migrated_to=winner.pk)
+        seed_mapping(_fresh(device), "default", oob=9952, oob_type="idrac")
+        server.requests.clear()
+
+        page = sync_page(linker, _fresh(device))
+        listed = status_list(linker, "device", q=device.name)
+
+        body = page.content.decode()
+        assert (page.context["link"]["state"], page.context["link"]["token"]) == ("merged", None)
+        assert page.context["show_add_device"] is False
+        assert body.count('data-link-branch="merged"') == 2
+        assert 'data-link-branch="refused"' not in body
+        assert [record.librenms_status for record in listed.context["table"].data.data] == ["merged"]
+        assert server.requests == []
+        assert mapping_summary(_fresh(device))["default"]["oob"] == 9952
+
+    def test_an_unnamed_owner_of_the_match_is_not_named(self, linker, server):
+        device = _matched("device", "link-unnamed-owner", server, "203.0.113.142", 9953)
+        seed_mapping(make_device("link-unnamed-owner-holder"), "default", own=9953)
+        Device.objects.filter(name="link-unnamed-owner-holder").update(name=None)
+
+        proposal = page_link(linker, device)
+        rows = _status_rows(status_list(linker, "device", q=device.name))
+
+        assert (proposal["state"], proposal["owner_label"]) == ("owned", None)
+        assert (rows[device.pk].state, rows[device.pk].owner_label) == ("owned", None)
 
     def test_a_viewer_without_change_permission_sees_the_match_without_a_token(self, client, server):
         device = _matched("device", "link-read-only", server, "203.0.113.70", 8700)
@@ -818,6 +849,20 @@ class TestLinkOfAChassisMember:
         assert action == lifecycle_url(master)
         assert mapping_summary(_fresh(master)) == {"default": {"own": 9701}}
         assert mapping_summary(_fresh(member)) == {}
+
+    def test_the_link_of_each_chassis_page_names_the_master_as_its_target(self, linker, server):
+        master, member = _chassis_master("vc-link-target", server, "198.18.10.21", 9709)
+
+        assert page_link(linker, _fresh(master))["target"] == "this object"
+        assert page_link(linker, _fresh(member))["target"] == f"the chassis master '{master.name}'"
+
+    def test_the_link_of_a_member_page_names_no_unnamed_master(self, linker, server):
+        master, member = _chassis_master("vc-link-unnamed", server, "198.18.10.22", 9710)
+        Device.objects.filter(pk=master.pk).update(name=None)
+
+        proposal = page_link(linker, _fresh(member))
+
+        assert (proposal["state"], proposal["target"]) == ("match", "the chassis master")
 
     def test_a_member_page_shows_the_link_form_and_the_field_refusal(self, linker, server):
         """The member page offers the master's Link and still says why it syncs no field of the member."""

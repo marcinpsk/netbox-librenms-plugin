@@ -1015,6 +1015,10 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
             The stored LibreNMS mapping of this object cannot be read, so no match was looked up. Repair the
             <code>librenms_id</code> custom field value, or clear it and set the IDs in the mapping editor.
         </span>
+        {% elif link.state == "merged" %}
+        <span data-link-branch="merged">
+            This device was merged into another NetBox device on this server, so no match is looked up.
+        </span>
         {% else %}
         <span data-link-branch="no_match">
             No LibreNMS device matches the primary IP address, its DNS name or the name of this object.

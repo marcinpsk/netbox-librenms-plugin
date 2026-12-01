@@ -44,6 +44,8 @@ class LinkState(StrEnum):
 
     LINKED = "linked"
     REFUSED = "refused"
+    # The entry records a merge marker: the links of the object went to the winner.
+    MERGED = "merged"
     MATCH = "match"
     OWNED = "owned"
     # The two probes of one candidate pair found two different devices.
@@ -218,12 +220,14 @@ def _merged(mapping, server_key):
 
 
 def link_state_without_matching(obj, server_key):
-    """Return LINKED or REFUSED when the stored mapping decides the state, else None; this sends no request."""
+    """Return LINKED, REFUSED or MERGED when the stored mapping decides the state, else None; this sends no request."""
     mapping = read_mapping(obj)
     if mapping.own_id(server_key) is not None:
         return LinkState.LINKED
-    if mapping.container not in _LINKABLE or _merged(mapping, server_key):
+    if mapping.container not in _LINKABLE:
         return LinkState.REFUSED
+    if _merged(mapping, server_key):
+        return LinkState.MERGED
     return None
 
 
