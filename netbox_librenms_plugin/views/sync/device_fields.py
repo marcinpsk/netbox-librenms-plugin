@@ -1044,7 +1044,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
             return LIBRENMS_SERVER_UNCONFIGURED, None
-        # The dialog reads the inventory of the chassis sync device; a read check must not store a discovered ID.
+        # The dialog reads the inventory of the mapping owner; a read check must not store a discovered ID.
         source = mapping_owner(device)
         checked = self.live_host_row(source, discovery=Discovery.NONE)
         if refusal := self.host_row_refusal(source, checked):
