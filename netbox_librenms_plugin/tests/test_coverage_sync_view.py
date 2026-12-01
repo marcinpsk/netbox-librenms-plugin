@@ -271,6 +271,7 @@ class TestSyncPageRouting:
         assert response.status_code == 200
         assert response.context["sync_device_has_librenms_id"] is (banner == "managed")
         assert response.context["sync_device_has_primary_ip"] is (banner == "configure")
+        assert response.context["sync_device_migrated"] is False
         html = response.content.decode()
         assert (f'href="{sync_device.get_absolute_url()}"' in html) is sync_device_visible
         assert (sync_device.get_absolute_url() in html) is sync_device_visible

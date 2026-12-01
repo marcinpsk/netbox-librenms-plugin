@@ -260,6 +260,10 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
     response = client.get(_sync_url(member))
 
     assert response.status_code == 200
+    # The member banner shows the merge of the master, not a prompt to configure it.
+    assert response.context["sync_device_migrated"] is True
+    assert response.context["sync_device_has_librenms_id"] is False
+    assert "data-sync-device-migrated" in response.content.decode()
     stored = read_mapping(_fresh(master))
     assert stored.own_id(PRIMARY) is None
     assert stored.migrated_to(PRIMARY).device_id == winner.pk
