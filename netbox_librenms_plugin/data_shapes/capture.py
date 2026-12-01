@@ -96,7 +96,10 @@ def _export_responses(snapshot):
             params=record.request.params,
             http_status=record.http_status,
         )
-        if not record.value and rows.outcome is Outcome.OBTAINED and rows.value:
+        # Live detection refuses a failed fallback, so the recording must not keep the empty query answer.
+        if rows.outcome is not Outcome.OBTAINED:
+            raise RuntimeError(f"Capture failed for {record.request.path!r}: {rows.reason}")
+        if not record.value and rows.value:
             exported[record.request.route_key] = {"status": "ok", "inventory": rows.value}
     return exported
 
