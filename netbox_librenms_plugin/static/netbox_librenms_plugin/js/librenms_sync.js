@@ -420,6 +420,7 @@ function syncCacheController() {
         invalidatedLocally: new Set(),
         failClosedTabs: new Set(),
         ownRevisions: new Set(),
+        ownRefreshFailures: new Map(),
         pendingRestores: new Set(),
         requiredSourceFragments: new Set(),
         notifiedRevisions: new Set(),
@@ -867,6 +868,12 @@ function reconcileSyncCacheStatus(nextStatus, statusGeneration = null, signal = 
 
         if (unavailable && (revisionChanged || prior.snapshot_available || refreshChanged)) {
             controller.invalidatedLocally.add(tab);
+            if (isOwnRefreshFailure(controller, tab, state)) {
+                // The tab shows what the server rendered for this failure, for example the rule to fix.
+                const content = syncCacheContent(tab);
+                if (content) content.dataset.cacheEmpty = 'true';
+                return;
+            }
             let reason = syncCacheUnavailableReason(tab, state);
             if (state.refresh_error && state.state !== 'refresh_failed') {
                 reason = `${reason} ${state.refresh_error} Refresh this tab to try again.`;
@@ -921,6 +928,23 @@ function reconcileSyncCacheStatus(nextStatus, statusGeneration = null, signal = 
     controller.status = nextStatus || {};
     if (notice) showSyncCacheNotice(notice.message, notice.revision);
     return Promise.all(fragmentLoads);
+}
+
+/**
+ * Tell whether a status names the tab state that this page's own failed refresh published and rendered.
+ *
+ * @param {Object} controller - The sync cache controller.
+ * @param {string} tab - The tab id.
+ * @param {Object} state - The tab state of a status response.
+ * @returns {boolean} True when the state is the one the refresh response named.
+ */
+function isOwnRefreshFailure(controller, tab, state) {
+    const own = controller.ownRefreshFailures.get(tab);
+    return Boolean(
+        own &&
+        own.revision === state.revision &&
+        (own.refresh_error_timestamp || null) === (state.refresh_error_timestamp || null)
+    );
 }
 
 function isValidSyncCacheStatusPayload(payload, expectedTabs, validStates) {
@@ -1058,6 +1082,15 @@ function initializeSyncCacheConsistency() {
             controller.lostFocus = false;
             checkSyncCacheStatus();
         }
+    });
+    document.addEventListener('librenmsRefreshFailed', event => {
+        const controller = syncCacheController();
+        if (!controller) return;
+        const failures = event.detail?.value || event.detail || {};
+        Object.keys(controller.contract || {}).forEach(tab => {
+            const failure = failures[tab];
+            if (failure && typeof failure.revision === 'string') controller.ownRefreshFailures.set(tab, failure);
+        });
     });
     document.addEventListener('librenmsCacheChanged', event => {
         const controller = syncCacheController();

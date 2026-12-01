@@ -827,6 +827,7 @@ class LibreNMSAPIMixin:
             HttpResponse: The rendered partial.
 
         """
+        from netbox_librenms_plugin.sync_cache import apply_refresh_failures_to_response
         from netbox_librenms_plugin.utils import build_migrated_context
 
         # has_write_permission gates the migrated-donor "Move to winner" controls in the shared
@@ -839,7 +840,8 @@ class LibreNMSAPIMixin:
         merged = {"has_write_permission": self.has_write_permission(), **context}
         # Only the partial response renders the messages; the full page renders them once in base.html.
         merged["sync_partial_response"] = True
-        return render(request, self.partial_template_name, {**merged, **build_migrated_context(obj, server_key)})
+        response = render(request, self.partial_template_name, {**merged, **build_migrated_context(obj, server_key)})
+        return apply_refresh_failures_to_response(request, response)
 
     def rebind_api_for_posted_server(self, data):
         """

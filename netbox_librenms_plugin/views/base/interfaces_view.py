@@ -276,7 +276,7 @@ class BaseInterfaceTableView(
 
         # Every Virtual Chassis member shares the snapshot of the VC sync device, so discovery runs on it.
         plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.INTERFACES])
-        coordinator = SyncCacheConsistency.for_refresh(plan)
+        coordinator = SyncCacheConsistency.for_refresh(plan, request)
         sync_device = plan.owner(Resource.INTERFACES)
         # Discovery may find the LibreNMS device by IP or hostname and store the mapping; acquisition
         # then reads that mapping and never writes.

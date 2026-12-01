@@ -1,5 +1,6 @@
 """Render the tab templates and check their toolbar geometry and cache lifetime."""
 
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -512,37 +513,67 @@ def test_filter_settle_preserves_an_untouched_tab_without_a_snapshot(page):
     assert page.evaluate("syncCacheController().status.ipaddresses.state") == "missing"
 
 
-def test_a_failed_refresh_keeps_its_error_instead_of_expiring_the_tab(page):
+@pytest.mark.parametrize(
+    ("tab", "key", "content_id"),
+    [("interface", "interface_sync", "interface-sync-content"), ("ipaddress", "ip_sync", "ipaddress-sync-content")],
+)
+@pytest.mark.parametrize("prior", ["ready", "invalidated"])
+@pytest.mark.parametrize("announced", [True, False], ids=["own-failure", "unannounced-failure"])
+def test_a_failed_refresh_keeps_its_error_after_the_status_check(page, tab, key, content_id, prior, announced):
+    """The status of the page's own failed refresh keeps the rendered error; another failure clears the tab."""
     from test_sync_cache_browser import _page_html, _state
 
+    tab_id = f"{tab}es" if tab == "ipaddress" else f"{tab}s"
     page.clock.install(time=NOW)
-    initial = {"interfaces": _state("ready"), "ipaddresses": _state("ready-ip")}
-    page.route("**/status?*", lambda route: route.fulfill(json={"tabs": initial}))
-    page.set_content(f"<style>{CSS}</style>" + _page_html(initial))
-    page.locator("#interface-sync-content").evaluate(
-        "(e, html) => e.innerHTML = html", render_tab("interface", "interface_sync", partial=True)
+    status = {"tabs": {"interfaces": _state("ready"), "ipaddresses": _state("ready-ip")}}
+    if prior == "invalidated":
+        status["tabs"][tab_id] = _state("cleared", state="invalidated", source_tab="interfaces", available=False)
+    page.route("**/status?*", lambda route: route.fulfill(json=status))
+    page.set_content(f"<style>{CSS}</style>" + _page_html(status["tabs"], active_tab=tab_id))
+    page.locator(f"#{content_id}").evaluate(
+        "(e, html) => e.innerHTML = html", render_tab(tab, key, partial=True, cached=prior == "ready")
     )
+    page.add_style_tag(path=str(STYLE_PATH))
     _add_page_scripts(page)
     page.evaluate("initializeScripts()")
-    failed = '<div class="alert alert-danger" id="refresh-error">Device not found in LibreNMS.</div>'
-    page.route(
-        "**/endpoint/device_interface_sync/**",
-        lambda route: route.fulfill(
-            body=failed + render_tab("interface", "interface_sync", partial=True, cached=False)
-        ),
+    if prior == "invalidated":
+        failed_state = {**status["tabs"][tab_id], "refresh_error": "The latest LibreNMS refresh failed."}
+        failed_state["refresh_error_timestamp"] = NOW.isoformat()
+    else:
+        failed_state = _state(
+            "failed",
+            state="refresh_failed",
+            available=False,
+            same_user=True,
+            reason="Cached data is unavailable because your latest LibreNMS refresh failed.",
+        )
+    failure = {"revision": failed_state["revision"], "refresh_error_timestamp": failed_state["refresh_error_timestamp"]}
+    error = (
+        '<div class="alert alert-danger" role="alert" id="refresh-error"><div>Rule "Optics" (ID 7) stores an '
+        "invalid <code>pattern</code>: <code>(</code>. Fix the rule, then click Refresh.</div></div>"
     )
 
-    page.evaluate("""() => {
-        window.refreshSettled = false;
-        document.addEventListener('htmx:afterSettle', () => { window.refreshSettled = true; }, {once: true});
-    }""")
-    page.locator("#interface-sync-content .sync-tab-refresh-toolbar button").click()
-    page.clock.run_for(100)
-    page.wait_for_function("window.refreshSettled")
+    def answer(route):
+        status["tabs"] = {**status["tabs"], tab_id: failed_state}
+        headers = {"HX-Trigger": json.dumps({"librenmsRefreshFailed": {tab_id: failure}})} if announced else {}
+        route.fulfill(body=error + render_tab(tab, key, partial=True, cached=False), headers=headers)
 
-    expect(page.locator("#interface-sync-content #refresh-error")).to_have_count(1)
-    assert "cache expired" not in page.locator("#interface-sync-content").inner_text()
-    assert page.evaluate("[...syncCacheController().invalidatedLocally]") == []
+    page.route("**/endpoint/**", answer)
+    page.locator(f"#{content_id} .sync-tab-refresh-toolbar button").click()
+    page.clock.run_for(100)
+    page.wait_for_function(
+        "([tab, revision, timestamp]) => {"
+        " const controller = syncCacheController(); const state = controller.status[tab];"
+        " return !controller.checking && state.revision === revision"
+        " && (state.refresh_error_timestamp || null) === timestamp; }",
+        arg=[tab_id, failed_state["revision"], failed_state["refresh_error_timestamp"]],
+    )
+
+    content = page.locator(f"#{content_id}")
+    expect(content.locator("#refresh-error")).to_have_count(1 if announced else 0)
+    assert ("Refresh this tab to try again" in content.inner_text()) is not announced
+    assert content.get_attribute("data-cache-empty") == "true"
+    expect(content.locator(".sync-tab-refresh-toolbar button")).to_be_enabled()
 
 
 @pytest.mark.parametrize(("width", "wrapping"), [(1440, "nowrap"), (390, "wrap")])
