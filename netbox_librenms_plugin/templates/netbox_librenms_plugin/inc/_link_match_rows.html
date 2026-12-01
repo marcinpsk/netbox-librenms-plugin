@@ -37,7 +37,7 @@
             <input type="hidden" name="tab" value="{{ active_sync_tab|default:'' }}">
             <input type="hidden" name="confirmation_intent" value="{{ link.token }}">
             <button type="submit" class="btn btn-primary btn-sm"
-                    title="Store LibreNMS ID {{ link.librenms_id }} as the link of this object">
+                    title="Store LibreNMS ID {{ link.librenms_id }} as the link of {{ link.target }}">
                 <i class="mdi mdi-link-variant"></i> Link
             </button>
         </form>
