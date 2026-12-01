@@ -4899,7 +4899,7 @@ class TestPositionalMatchClassAware:
             "entPhysicalParentRelPos": 0,
         }
         inventory.append(item)
-        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+        from netbox_librenms_plugin.inventory_identity import inventory_parents
 
         return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 
@@ -4944,7 +4944,7 @@ class TestPositionalMatchClassAware:
             "_librenms_ifdescr": ifdescr,
         }
         inventory.append(item)
-        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+        from netbox_librenms_plugin.inventory_identity import inventory_parents
 
         return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 

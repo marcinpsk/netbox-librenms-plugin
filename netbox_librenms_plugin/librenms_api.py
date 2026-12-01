@@ -229,16 +229,6 @@ class _TokenScopedSession(requests.Session):
 _session = _TokenScopedSession()
 
 
-def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
-    """
-    Return the inventory rows without any field whose name starts with an underscore.
-
-    The plugin marks its own inventory row fields with a leading underscore (for example the row key, the
-    transceiver API marker and the LibreNMS port id). LibreNMS reports no such field, so a response cannot set one.
-    """
-    return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
-
-
 class LibreNMSAPI:
     """Client to interact with the LibreNMS API and retrieve interface data for devices."""
 

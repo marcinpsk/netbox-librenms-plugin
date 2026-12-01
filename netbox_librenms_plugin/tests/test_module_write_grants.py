@@ -3835,9 +3835,7 @@ def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowh
 
 
 @pytest.mark.parametrize(
-    ("port_id", "if_index", "linked"),
-    [(9, 509, True), (9.5, 509, False), (True, 509, False), (9, 0, False)],
-    ids=["port-id", "fractional-port-id", "bool-port-id", "ifindex-0"],
+    ("port_id", "if_index", "linked"), [(9, 509, True), (9, 0, False)], ids=["port-id", "ifindex-0"]
 )
 def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
     ui, vc_grants, port_id, if_index, linked
@@ -3856,14 +3854,37 @@ def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
     page, _member = vc_grants(
         rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
         transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id}],
-        # int(True) is 1, so the bool case serves port 1.
-        ports=[{"port_id": 1 if port_id is True else 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
     )
     content = render(ui, page)
 
     # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
     rows = re.findall(r'<tr[^>]*data-ent-index="40".*?</tr>', content, flags=re.S)
     assert any("SN-OPTIC-9" in row for row in rows) is linked
+
+
+@pytest.mark.parametrize("port_id", [9.5, True], ids=["fractional-port-id", "bool-port-id"])
+def test_a_transceiver_port_id_that_is_no_librenms_id_refuses_the_refresh(ui, vc_grants, port_id):
+    """int() made 9.5 port 9 and true port 1; the refresh refuses the transceiver rows and links no optic."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 509, "Port 9")],
+        transceivers=[
+            {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id},
+            {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
+        ],
+        ports=[
+            {"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501},
+            {"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509},
+        ],
+    )
+    content = render(ui, page)
+
+    assert source_cache.read(page, Resource.MODULES, SERVER_KEY) is None
+    assert "SN-OPTIC-9" not in content
+    assert "SN-OPTIC-ONE" not in content
 
 
 def _empty_port(index, parent, if_index, name):
@@ -3877,13 +3898,6 @@ def _empty_port(index, parent, if_index, name):
         "entPhysicalModelName": "",
         "ifIndex": if_index,
     }
-
-
-def _rows_with_serial(content, index, serial):
-    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
-    return [
-        row for row in re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S) if serial in row
-    ]
 
 
 @pytest.mark.parametrize(
@@ -3909,9 +3923,10 @@ def test_a_marker_field_in_the_inventory_response_changes_no_member(ui, vc_grant
 
 def _inventory_markers():
     """Return every field that the plugin writes on an inventory row and reads back."""
+    from netbox_librenms_plugin.assessment.modules import TRANSCEIVER_API_MATCH
     from netbox_librenms_plugin.import_utils.virtual_chassis import _ROW_KEY_FIELD
     from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, TRANSCEIVER_API_ROW_KEY
-    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION, _TRANSCEIVER_API_MATCH
+    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION
 
     return [
         _ROW_KEY_FIELD,
@@ -3919,7 +3934,7 @@ def _inventory_markers():
         REPORTED_PARENT_KEY,
         TRANSCEIVER_API_ROW_KEY,
         _PREFER_DESCRIPTION,
-        _TRANSCEIVER_API_MATCH,
+        TRANSCEIVER_API_MATCH,
         "_librenms_port_id",
         "_librenms_ifname",
         "_librenms_ifdescr",
@@ -3928,7 +3943,7 @@ def _inventory_markers():
 
 
 def test_the_inventory_api_strips_every_marker_that_the_plugin_reads_back():
-    from netbox_librenms_plugin.librenms_api import librenms_inventory_rows
+    from netbox_librenms_plugin.acquisition.responses import librenms_inventory_rows
 
     reported = {"entPhysicalIndex": 5, "entPhysicalName": "Card", "ifIndex": 7}
 
@@ -3940,11 +3955,15 @@ _INVENTORY_ROW_NAMES = {
     "inventory_tree": {"row", "item"},
     "import_utils.virtual_chassis": {"row", "item"},
     "views.base.modules_view": {"item", "it", "existing", "synthetic"},
+    "assessment.modules": {"item", "it", "existing", "synthetic"},
 }
 
 
 def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_librenms_field():
-    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy."""
+    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy.
+
+    A key is a constant, a module constant, or the variable of a `for` loop over a tuple or list of constants.
+    """
     import ast
     import importlib
     import inspect
@@ -3952,7 +3971,18 @@ def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_libre
     stray = []
     for module_name, names in _INVENTORY_ROW_NAMES.items():
         module = importlib.import_module(f"netbox_librenms_plugin.{module_name}")
-        for node in ast.walk(ast.parse(inspect.getsource(module))):
+        tree = ast.parse(inspect.getsource(module))
+        # A loop variable reads the constants of every loop that binds its name.
+        loop_fields = {}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and isinstance(node.iter, (ast.Tuple, ast.List))
+                and all(isinstance(element, ast.Constant) for element in node.iter.elts)
+            ):
+                loop_fields.setdefault(node.target.id, []).extend(element.value for element in node.iter.elts)
+        for node in ast.walk(tree):
             if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                 target, key = node.value, node.slice
             elif (
@@ -3966,8 +3996,15 @@ def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_libre
                 continue
             if not (isinstance(target, ast.Name) and target.id in names):
                 continue
-            field = key.value if isinstance(key, ast.Constant) else getattr(module, getattr(key, "id", ""), None)
-            if not (isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")):
+            if isinstance(key, ast.Constant):
+                fields = [key.value]
+            else:
+                key_name = getattr(key, "id", "")
+                fields = loop_fields.get(key_name, [getattr(module, key_name, None)])
+            if not all(
+                isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")
+                for field in fields
+            ):
                 stray.append(f"{module_name}:{node.lineno} {ast.unparse(node)[:60]}")
 
     assert stray == []
@@ -4032,7 +4069,7 @@ def _standalone(settings, recording_server, bays, rows, transceivers=(), ports=(
 @pytest.mark.parametrize("reverse", [False, True], ids=["mda-1-1-first", "mda-1-2-first"])
 def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings, recording_server, reverse):
     """MDA 1/1 and MDA 1/2 both report index 40, so the new row of optic 1/1/c1 gets no parent in either order."""
-    from django.core.cache import cache
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
     def mda(name):
         return {
@@ -4056,25 +4093,9 @@ def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings
     )
     content = render(ui, device)
 
-    (optic,) = [row for row in cache.get(cache_key(device))["inventory"] if row.get("entPhysicalIndex") == 77]
+    (optic,) = [row for row in module_inventory(device, SERVER_KEY) if row.get("entPhysicalIndex") == 77]
     assert optic["entPhysicalContainedIn"] == 0
     assert re.search(r'<tr data-ent-index="77"[^>]*data-depth="0"', content)
-
-
-@pytest.mark.parametrize("order", ["bool-first", "int-first"])
-def test_a_bool_port_id_drops_no_valid_port_id_of_another_optic(ui, vc_grants, order):
-    """A set of raw ids keeps True and drops the 1 it equals; port 1 must still name its port."""
-    optics = [
-        {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-BOOL", "port_id": True},
-        {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
-    ]
-    page, _member = vc_grants(
-        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 501, "Port 1")],
-        transceivers=optics if order == "bool-first" else optics[::-1],
-        ports=[{"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501}],
-    )
-
-    assert _rows_with_serial(render(ui, page), 40, "SN-OPTIC-ONE")
 
 
 def _verify_body(content, page, member, index, ent_physical_index):
@@ -4105,17 +4126,23 @@ def test_verify_refuses_an_index_that_is_no_entity_index(ui, vc_grants, ent_phys
 
 
 def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_index(ui, vc_grants):
-    """The snapshot exists, but a refresh cached two rows at one index; Verify names that refusal, not a cache miss."""
-    from django.core.cache import cache
-
+    """The snapshot exists, but a refresh stored two rows at one index; Verify names that refusal, not a cache miss."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     page, member = vc_grants()
     content = render(ui, page)
-    payload = cache.get(cache_key(page))
-    card = next(row for row in payload["inventory"] if row["entPhysicalIndex"] == CARD)
-    payload["inventory"].append({**card, "entPhysicalName": "Repeated card"})
-    cache.set(cache_key(page), payload, 300)
+    snapshot = source_cache.read(page, Resource.MODULES, SERVER_KEY)
+    inventory = snapshot.value(Resource.MODULES, "inventory")
+    card = next(row for row in inventory if row["entPhysicalIndex"] == CARD)
+    seed_modules_snapshot(
+        page,
+        [*inventory, {**card, "entPhysicalName": "Repeated card"}],
+        ports=snapshot.value(Resource.MODULES, "ports"),
+        transceivers=snapshot.value(Resource.MODULES, "transceivers"),
+        server_key=SERVER_KEY,
+    )
     url, body = _verify_body(content, page, member, CARD, CARD)
 
     response = ui.post(url, data=body, content_type="application/json")
@@ -4126,6 +4153,9 @@ def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_inde
 @pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
 def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, reported_index):
     """The optic reports index 40.5; int() made it port 40 of member B, which then took the optic's serial."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
     port = {
         "entPhysicalIndex": 40,
         "entPhysicalContainedIn": 3,
@@ -4142,6 +4172,8 @@ def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, re
     content = render(ui, page)
 
     assert ("SN-OPTIC-40" in content) is (reported_index == 40)
+    # The fraction is no LibreNMS index, so the refresh refuses the transceiver rows.
+    assert (source_cache.read(page, Resource.MODULES, SERVER_KEY) is None) is (reported_index != 40)
 
 
 def test_two_rows_at_entity_index_0_refuse_the_stack_table(ui, vc_grants):

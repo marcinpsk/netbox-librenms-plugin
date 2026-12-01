@@ -94,6 +94,45 @@ def test_offsets_and_transceiver_synthesis_exist_only_in_the_assessment(client, 
 
 
 @pytest.mark.django_db
+def test_a_host_row_never_takes_a_controller_row_as_its_parent(client, live_librenms):
+    """The card names missing parent 1002; the controller's "Slot 2" at 2 must not land on that index."""
+    from netbox_librenms_plugin.assessment.modules import assess
+    from netbox_librenms_plugin.tests.conftest import make_module_bay, make_module_type
+
+    subject = device("module-tab-split-sources", oob={"id": OOB_ID, "type": "idrac"})
+    make_module_bay(subject, "Slot 2")
+    make_module_type("HOST-CARD", manufacturer=subject.device_type.manufacturer)
+    client.force_login(make_superuser("module-tab-split-sources-user"))
+    card = {
+        "entPhysicalIndex": 5,
+        "entPhysicalName": "Host card",
+        "entPhysicalClass": "module",
+        "entPhysicalModelName": "HOST-CARD",
+        "entPhysicalSerialNum": "SN-HOST-CARD",
+        "entPhysicalContainedIn": 1002,
+    }
+    slot = {
+        "entPhysicalIndex": 2,
+        "entPhysicalName": "Slot 2",
+        "entPhysicalClass": "container",
+        "entPhysicalContainedIn": 0,
+    }
+    serve(live_librenms.server, inventory=[card], ports=[], transceivers=[])
+    live_librenms.server.register(f"/api/v0/inventory/{OOB_ID}/all", {"status": "ok", "inventory": [slot]})
+
+    response = refresh(client, subject)
+
+    snapshot = source_cache.read(subject, Resource.MODULES, "default")
+    assessed = assess(snapshot, subject=subject, serial_context=module_serial_context(subject))["inventory"]
+    controller = {row["entPhysicalIndex"] for row in assessed if row["_source"] == OOB_INVENTORY_SOURCE}
+    assert controller
+    assert 1002 not in controller
+    # The controller's "Slot 2" names no bay of the host card.
+    rows = list(response.context["module_sync"]["table"].data)
+    assert next(row for row in rows if row["name"] == "Host card")["module_bay"] == "-"
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     "part,path",
     [

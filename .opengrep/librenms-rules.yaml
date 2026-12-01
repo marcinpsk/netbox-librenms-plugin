@@ -23,7 +23,7 @@ rules:
   - id: inventory-fallback-normalizes-indices
     languages: [python]
     severity: ERROR
-    message: Compare inventory containment through inventory_index. Keep physical class matching exact.
+    message: Compare inventory containment through entity_number. Keep physical class matching exact.
     patterns:
       - pattern-inside: |
           def effective_inventory(...):
