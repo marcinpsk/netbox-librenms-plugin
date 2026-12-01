@@ -187,7 +187,7 @@ def build_link(obj, server_key, *, choices, inputs, owned):
         identity=LinkIdentity(obj._meta.label_lower, obj.pk, server_key),
         choices=choices,
         assumptions=LinkAssumptions(
-            linkable=mapping.container in _LINKABLE,
+            linkable=_linkable(mapping, server_key),
             own_id=mapping.own_id(server_key),
             migrated=_merged(mapping, server_key),
             owned=owned,
@@ -213,6 +213,12 @@ class LinkAssessment:
 _UNMATCHED_STATES = {NoMatch: LinkState.NO_MATCH, Unreachable: LinkState.UNREACHABLE, NotChecked: LinkState.NOT_CHECKED}
 
 
+def _linkable(mapping, server_key):
+    """Return whether a link can store an own ID: a usable mapping, and no unreadable entry on the server."""
+    entry = mapping.server(server_key)
+    return mapping.container in _LINKABLE and not (entry is not None and entry.malformed)
+
+
 def _merged(mapping, server_key):
     """Return whether the entry on the server records a migration marker; a marker beside an OOB ID counts too."""
     entry = mapping.server(server_key)
@@ -224,7 +230,7 @@ def link_state_without_matching(obj, server_key):
     mapping = read_mapping(obj)
     if mapping.own_id(server_key) is not None:
         return LinkState.LINKED
-    if mapping.container not in _LINKABLE:
+    if not _linkable(mapping, server_key):
         return LinkState.REFUSED
     if _merged(mapping, server_key):
         return LinkState.MERGED
@@ -625,7 +631,7 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
     # Every other refusal names the object, so an object outside the view scope refuses first.
     if not _may_see([obj], user):
         return answer(HostChangeState.SCOPE)
-    if mapping.container not in _LINKABLE or (stored is not None and stored.malformed):
+    if not _linkable(mapping, server_key):
         return answer(HostChangeState.REFUSED)
     if stored is not None and stored.migration.recorded:
         return answer(HostChangeState.MIGRATED)

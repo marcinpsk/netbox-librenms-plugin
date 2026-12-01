@@ -40,6 +40,7 @@ from netbox_librenms_plugin.tests.link_intent_helpers import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
+    seed_malformed_entry,
     seed_mapping,
     seed_mapping_row,
     unmapped_only_constraint,
@@ -323,6 +324,22 @@ class TestLinkWritesOnTheStoredMapping:
         assert domain_state() == before
         assert "assumptions.migrated" in stale_paths(response, device.name)
 
+    def test_an_unreadable_own_id_refuses_the_link(self, linker, server):
+        """A Link would replace the unreadable entry, which the operator must repair first."""
+        device = _matched("device", "link-unreadable-entry", server, "203.0.113.122", 9805)
+        token = page_token(linker, device)
+        seed_malformed_entry(_fresh(device), "default", {"id": "broken"})
+        server.requests.clear()
+        before = domain_state()
+
+        proposal = page_link(linker, _fresh(device))
+        response = link(linker, device, [token])
+
+        assert (proposal["state"], proposal["token"]) == ("refused", None)
+        assert server.requests == []
+        assert domain_state() == before
+        assert "assumptions.linkable" in stale_paths(response, device.name)
+
 
 # A change grant that admits only objects without a stored mapping: a Link moves its object out of it.
 _UNMAPPED_ONLY = unmapped_only_constraint()
@@ -468,6 +485,21 @@ class TestSyncPageAnswers:
         # The card and the guidance each take the repair branch; neither takes the branch of a lookup without a match.
         assert body.count('data-link-branch="refused"') == 2
         assert 'data-link-branch="no_match"' not in body
+        assert [record.librenms_status for record in listed.context["table"].data.data] == ["refused"]
+        assert server.requests == []
+
+    def test_an_unreadable_own_id_asks_for_repair_and_makes_no_lookup(self, linker, server):
+        device = _matched("device", "link-unreadable-page", server, "203.0.113.143", 9954)
+        seed_malformed_entry(_fresh(device), "default", {"id": "broken"})
+        server.requests.clear()
+
+        page = sync_page(linker, _fresh(device))
+        listed = status_list(linker, "device", q=device.name)
+
+        body = page.content.decode()
+        assert (page.context["link"]["state"], page.context["link"]["token"]) == ("refused", None)
+        assert page.context["show_add_device"] is False
+        assert body.count('data-link-branch="refused"') == 2
         assert [record.librenms_status for record in listed.context["table"].data.data] == ["refused"]
         assert server.requests == []
 
