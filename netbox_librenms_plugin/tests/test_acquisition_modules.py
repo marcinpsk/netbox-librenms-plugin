@@ -397,6 +397,30 @@ def test_optic_serial_comparison_uses_the_owner_manufacturers_rules(live_librenm
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("empty_ifindex", [{"ifIndex": 0}, {"ifIndex": None}, {}], ids=["zero", "null", "absent"])
+def test_an_entity_row_without_an_ifindex_does_not_take_the_optic_from_the_matching_port(live_librenms, empty_ifindex):
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import inventory_row, transceiver_row
+
+    subject = _optic_subject("module-optic-index-collision")
+    serve(
+        live_librenms.server,
+        inventory=[
+            inventory_row(509, "Member A port", physical_class="port", **empty_ifindex),
+            inventory_row(1509, "Member B port", physical_class="port", ifIndex=509),
+        ],
+        transceivers=[transceiver_row(509, port_id=42, model="SFP-10G-LR", serial="OPTIC-7", kind="SFP+")],
+        ports=[{"port_id": 42, "ifIndex": 509, "ifName": "xe-1/0/0"}],
+    )
+
+    by_index = {item["entPhysicalIndex"]: item for item in _assessed_optics(subject)}
+
+    assert by_index[1509]["_librenms_port_id"] == 42
+    assert by_index[1509]["entPhysicalSerialNum"] == "OPTIC-7"
+    assert "_librenms_port_id" not in by_index[509]
+    assert by_index[509]["entPhysicalSerialNum"] == ""
+
+
+@pytest.mark.django_db
 def test_optic_deduplication_uses_the_owner_manufacturers_rules(live_librenms):
     from netbox_librenms_plugin.tests.source_snapshot_helpers import inventory_row, transceiver_row
 
