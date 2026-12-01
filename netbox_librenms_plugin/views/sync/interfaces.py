@@ -38,7 +38,7 @@ from netbox_librenms_plugin.interface_rules import (
 )
 from netbox_librenms_plugin.interface_sync import (
     changed_fields,
-    collect_interface_writes,
+    collect_component_writes,
     copy_before_change,
     interface_owner_platform_id,
     keep_change_log_before_state,
@@ -467,7 +467,7 @@ class SyncInterfacesView(
         self._attempt_warnings = []
         # The attribute pass reads the selection under its owner locks.
         self._selection = None
-        with collect_interface_writes(self.request.user) as writes:
+        with collect_component_writes(self.request.user) as writes:
             try:
                 self.sync_selected_interfaces(
                     self.object,
@@ -3014,7 +3014,7 @@ class _BaseRelationshipSyncView(
         # _prepare_related (e.g. the aggregate's type=lag, persisted only on success), and
         # saves with update_fields.
         relationship_changed = False
-        with collect_interface_writes(request.user) as writes:
+        with collect_component_writes(request.user) as writes:
             try:
                 if (
                     getattr(source_iface, f"{self.relation_field}_id") != related_iface.pk
