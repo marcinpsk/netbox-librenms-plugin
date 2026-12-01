@@ -289,7 +289,8 @@ class BaseLibreNMSSyncView(
 
         from netbox_librenms_plugin.utils import build_migrated_context
 
-        migrated_context = build_migrated_context(obj, _scoped_key)
+        # A merge marks the mapping owner, so a member page reads the marker of the master.
+        migrated_context = build_migrated_context(librenms_lookup_device, _scoped_key)
         if unresolved or migrated_context["migrated_to_marker"]:
             # ?server_key named a server that no longer resolves; the rebind declined and left the
             # default/session client bound. Fail closed — render the header with no mapping rather
