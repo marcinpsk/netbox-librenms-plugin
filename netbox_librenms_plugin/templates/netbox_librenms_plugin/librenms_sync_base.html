@@ -769,8 +769,8 @@
     {% endif %}
 </div> <!-- End Device Status and Sync Cards Row -->
 {% endif %}
-{% if chassis_member_refusal %}
-<!-- The field writers refuse this member with the same text, so the page states it whatever the chassis banner shows. -->
+{% if chassis_member_refusal and not sync_device_migrated %}
+<!-- The field writers refuse this member with the same text; the merge banner replaces it when the master was merged. -->
 <p class="text-muted mb-3" data-chassis-member-refusal>
     <i class="mdi mdi-information-outline"></i> {{ chassis_member_refusal }}
     {% if viewable_sync_device %}<a href="{{ viewable_sync_device.get_absolute_url }}">{{ viewable_sync_device }}</a>{% endif %}
