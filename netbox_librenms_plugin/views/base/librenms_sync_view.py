@@ -401,8 +401,8 @@ class BaseLibreNMSSyncView(
         """Return whether the user may link *obj*: plugin write, and change on the object."""
         return self.has_write_permission() and self.restricted_queryset(type(obj), "change").filter(pk=obj.pk).exists()
 
-    def _link_context(self, request, owner):
-        """Return the match that the page proposes for the mapping *owner* without a stored link, or None."""
+    def _link_context(self, request, obj, owner):
+        """Return the match that the page of *obj* proposes for the mapping *owner* without a stored link, or None."""
         assessment = getattr(self, "_link_assessment", None)
         if assessment is None:
             return None
@@ -411,6 +411,14 @@ class BaseLibreNMSSyncView(
         owner_label = None
         if assessment.owner is not None and (visible := visible_object_label(assessment.owner, request.user)):
             owner_label = f"{visible[0]} '{visible[1]}'"
+        # On a member page, Link writes the mapping of the chassis master.
+        target = "this object"
+        if owner.pk != obj.pk:
+            target = (
+                f"the chassis master '{shown[1]}'"
+                if (shown := visible_object_label(owner, request.user))
+                else "the chassis master"
+            )
         return {
             "state": assessment.state.value,
             "server_key": server_key,
@@ -420,6 +428,7 @@ class BaseLibreNMSSyncView(
             "sysname": match.sysname if match is not None else None,
             "matched_by": CANDIDATE_LABELS[match.candidate] if match is not None else None,
             "owner_label": owner_label,
+            "target": target,
             "conflict_ids": assessment.conflict_ids,
             "token": assessment.offer.token if assessment.offer is not None else None,
             "action_url": reverse(
@@ -662,7 +671,7 @@ class BaseLibreNMSSyncView(
             else (librenms_id_is_legacy, "")
         )
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
-        link = self._link_context(request, _lookup_device)
+        link = self._link_context(request, obj, _lookup_device)
         # A device that LibreNMS already has is linked, not added; an unanswered lookup proposes neither.
         # A chassis member is never added: the master holds the mapping of the chassis.
         show_add_device = (
