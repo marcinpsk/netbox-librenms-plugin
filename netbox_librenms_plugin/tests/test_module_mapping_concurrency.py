@@ -209,18 +209,21 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
     module_type = updated.module_type
     module_type.refresh_from_db()
     assert Module.objects.filter(module_type=module_type).count() == module_type.module_count == 2
-    # The move holds the serial claim first, so it relocates the module and the update refuses the held serial.
+    # The move holds the serial claim first and relocates the module, so the locked update sees a changed topology.
     assert (moving.device_id, moving.module_bay_id, moving.serial) == (higher.pk, destination.pk, "SHARED-SERIAL")
     assert updated.serial == "OLD-SERIAL"
     assert [level for level, _text in outcomes["move"][1]] == [messages.SUCCESS], outcomes
     assert [level for level, _text in outcomes["update"][1]] == [messages.ERROR], outcomes
-    unlinked = read_mapping(higher).own_id("default") is None
-    assert [read_mapping(port).own_id("default") for port in ports] == ([None, None] if unlinked else [7101, 7102])
+    assert module_writes._CHANGED in outcomes["update"][1][0][1], outcomes
+    # Both module writers were paused when the unlink started, so its confirmation is still current.
+    assert [level for level, _text in outcomes["unlink"][1]] == [messages.SUCCESS], outcomes
+    assert read_mapping(higher).own_id("default") is None
+    assert [read_mapping(port).own_id("default") for port in ports] == [None, None]
     changed = set(flushed_events)
     assert ("module", updated.pk) not in changed
     assert ("module", moving.pk) in changed
-    assert (("device", higher.pk) in changed) == unlinked
-    assert all((("interface", port.pk) in changed) == unlinked for port in ports)
+    assert ("device", higher.pk) in changed
+    assert all(("interface", port.pk) in changed for port in ports)
     assert all(status == 302 for status, _messages in outcomes.values()), outcomes
     diagnostic = {
         "backends": pids,
@@ -230,6 +233,5 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
         "events": flushed_events,
         "modules": [(updated.pk, updated.device_id, updated.serial), (moving.pk, moving.device_id, moving.serial)],
         "module_type_count": module_type.module_count,
-        "unlinked": unlinked,
     }
     assert not sqlstates, json.dumps(diagnostic, indent=2)
