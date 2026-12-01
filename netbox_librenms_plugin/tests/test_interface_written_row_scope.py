@@ -766,7 +766,7 @@ def test_a_model_with_channels_but_without_the_channel_rename_of_netbox_fails_th
 
 @pytest.mark.django_db
 def test_the_collection_records_a_change_of_the_tagged_vlans_from_the_vlan_side():
-    from netbox_librenms_plugin.interface_sync import collect_interface_writes
+    from netbox_librenms_plugin.interface_sync import collect_component_writes
 
     device = make_device("written-scope-reverse")
     added, cleared = make_interface(device, "eth0"), make_interface(device, "eth1")
@@ -774,9 +774,9 @@ def test_the_collection_records_a_change_of_the_tagged_vlans_from_the_vlan_side(
     vlan.interfaces_as_tagged.add(cleared)
 
     user = make_user_with_perms("written-scope-reverse-user", [])
-    with collect_interface_writes(user) as writes:
+    with collect_component_writes(user) as writes:
         vlan.interfaces_as_tagged.add(added)
-    with collect_interface_writes(user) as clear_writes:
+    with collect_component_writes(user) as clear_writes:
         vlan.interfaces_as_tagged.clear()
 
     assert (writes.written, writes.created) == ({Interface: {added.pk}}, {})
