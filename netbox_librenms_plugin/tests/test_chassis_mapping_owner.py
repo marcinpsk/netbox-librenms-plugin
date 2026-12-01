@@ -269,6 +269,30 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
     assert stored.migrated_to(PRIMARY).device_id == winner.pk
 
 
+@pytest.mark.django_db
+def test_a_page_load_keeps_a_migration_marker_beside_an_oob_id(client, servers):
+    """An OOB link after the merge makes the marker not effective, but the marker stays recorded."""
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    winner = make_device("owner-migrated-oob-winner")
+    donor = make_device("owner-migrated-oob-donor")
+    donor.primary_ip4 = ip_on(donor, "198.18.71.4/24", "mgmt0")
+    donor.save()
+    seed_mapping(donor, PRIMARY, migrated_to=winner.pk)
+    seed_mapping(donor, PRIMARY, oob=7025, oob_type="ilo")
+    assert read_mapping(_fresh(donor)).server(PRIMARY).migration.recorded
+    servers.primary.register("/api/v0/devices/198.18.71.4", {"status": "ok", "devices": [{"device_id": 7026}]})
+    client.force_login(make_superuser("owner-migrated-oob"))
+
+    response = client.get(_sync_url(donor))
+
+    assert response.status_code == 200
+    entry = read_mapping(_fresh(donor)).server(PRIMARY)
+    assert (entry.own_id, entry.oob_id, entry.migration.recorded) == (None, 7025, True)
+    assert "/api/v0/devices/198.18.71.4" not in [request["path"] for request in _requests(servers)]
+
+
 @transactional_db_with_all_apps()
 def test_move_puts_every_mapping_on_the_master_and_clears_each_holder(client, servers, flushed_events):
     _vc, (master, first, second) = _chassis("owner-move", count=3)
