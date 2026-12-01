@@ -431,6 +431,8 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
     stored = read_mapping(_fresh(master))
     assert stored.own_id(PRIMARY) is None
     assert stored.migrated_to(PRIMARY).device_id == winner.pk
+    # The marker of the master is a merge, not a stored mapping that needs repair.
+    assert response.context["link"] is None
 
 
 @pytest.mark.django_db
