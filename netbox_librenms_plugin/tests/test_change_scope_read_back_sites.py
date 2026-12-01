@@ -149,7 +149,7 @@ class TestModuleComponentAdoption:
         assert messages.ERROR in _levels(request)
 
     def test_a_replace_that_adopts_a_component_out_of_the_change_scope_is_refused(self, live_librenms):
-        from dcim.models import Device, Interface, Module, ModuleType
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
         from netbox_librenms_plugin.tests.view_test_helpers import rendered_modal_form
         from netbox_librenms_plugin.views.sync.modules import ReplaceModuleView
@@ -165,6 +165,7 @@ class TestModuleComponentAdoption:
             "rb-replace-user",
             [
                 ("view", Device),
+                ("view", ModuleBay),
                 ("view", ModuleType),
                 ("add", Module),
                 ("change", Module),
