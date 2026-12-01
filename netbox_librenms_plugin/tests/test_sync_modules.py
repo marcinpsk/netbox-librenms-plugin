@@ -5135,7 +5135,6 @@ def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(cl
 @pytest.mark.parametrize("in_chassis", [True, False], ids=["virtual-chassis", "standalone"])
 def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_tab(settings, in_chassis):
     """The linked controller reports one index twice; on a virtual chassis that hides the member of a row too."""
-    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -5147,13 +5146,15 @@ def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_
         "entPhysicalClass": "module",
         "entPhysicalName": "Controller card",
         "entPhysicalModelName": "CONTROLLER-CARD",
-        "_source": OOB_INVENTORY_SOURCE,
     }
     rows = stack_inventory([row], [page, member], on_member={2: 1}) if in_chassis else [row]
-    rows += [{**controller, "entPhysicalSerialNum": "CTRL-A"}, {**controller, "entPhysicalSerialNum": "CTRL-B"}]
+    controller_rows = [
+        {**controller, "entPhysicalSerialNum": "CTRL-A"},
+        {**controller, "entPhysicalSerialNum": "CTRL-B"},
+    ]
     cache.set(
         DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"),
-        trusted_module_inventory_payload(page, rows),
+        trusted_module_inventory_payload(page, rows, oob_inventory=controller_rows),
         300,
     )
 
@@ -5163,14 +5164,14 @@ def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_
     assert ("data-ent-index" in html) is (not in_chassis)
 
 
-def _module_tab_rows(device, rows, tag):
-    """Cache *rows* for *device*, build its Modules tab context as a page load does, and return the table rows."""
+def _module_tab_rows(device, rows, tag, *, oob_rows=None):
+    """Cache *rows* (and the OOB controller's *oob_rows*) for *device*; return the Modules tab rows of a page load."""
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     cache.set(
         DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"),
-        trusted_module_inventory_payload(device, rows),
+        trusted_module_inventory_payload(device, rows, oob_inventory=oob_rows),
         300,
     )
     view = DeviceModuleTableView()
@@ -5218,7 +5219,6 @@ def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(set
 @pytest.mark.django_db
 def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(settings):
     """The include rule copies the row to mark it; the copy keeps the row's key, so its context is found."""
-    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.models import InventoryIgnoreRule
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
 
@@ -5234,11 +5234,12 @@ def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(se
         require_serial_match_parent=False,
         prefer_description=True,
     )
-    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD", _source=OOB_INVENTORY_SOURCE)
+    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD")
     board["entPhysicalDescr"] = "Controller management board"
-    rows = [_entity(1, 0, "Chassis", entity_class="chassis"), board]
 
-    shown = _module_tab_rows(device, rows, "controller-description")
+    shown = _module_tab_rows(
+        device, [_entity(1, 0, "Chassis", entity_class="chassis")], "controller-description", oob_rows=[board]
+    )
 
     assert "Controller management board" in [row["name"] for row in shown]
 
