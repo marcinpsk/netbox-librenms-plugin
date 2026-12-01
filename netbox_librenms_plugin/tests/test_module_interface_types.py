@@ -1159,7 +1159,8 @@ def test_the_type_update_locks_its_interfaces_in_pk_order(client, settings):
             with second_connection() as probe:
                 try:
                     with probe.cursor() as cursor:
-                        cursor.execute('SELECT 1 FROM "dcim_interface" WHERE id = %s FOR KEY SHARE NOWAIT', [second.pk])
+                        # FOR UPDATE, as the cascade takes it: a writer's FOR NO KEY UPDATE admits a KEY SHARE probe.
+                        cursor.execute('SELECT 1 FROM "dcim_interface" WHERE id = %s FOR UPDATE NOWAIT', [second.pk])
                 except DatabaseError:
                     return True
             return False
