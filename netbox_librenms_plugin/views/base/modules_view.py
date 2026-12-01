@@ -21,11 +21,11 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VC_NUMBERING_UNRECOGNIZED,
     VCNumberingError,
     attribute_inventory,
-    inventory_parents,
     inventory_row_key,
     numbering_refusal_text,
     presentation_copy,
 )
+from netbox_librenms_plugin.inventory_identity import inventory_parents
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
 from netbox_librenms_plugin.inventory_tree import (
     DANGLING_PARENT_KEY,

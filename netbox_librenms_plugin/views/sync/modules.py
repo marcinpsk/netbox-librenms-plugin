@@ -28,7 +28,8 @@ from netbox_librenms_plugin.interface_sync import (
     component_row_savepoint,
     record_renamed_channel_children,
 )
-from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
+from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_row_key
+from netbox_librenms_plugin.inventory_identity import inventory_parents
 from netbox_librenms_plugin.inventory_tree import entity_number, is_entity_index
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
 from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
