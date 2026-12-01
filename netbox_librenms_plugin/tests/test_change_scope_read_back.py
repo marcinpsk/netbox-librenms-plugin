@@ -704,3 +704,34 @@ def test_a_refused_built_in_mark_leaves_no_event_for_its_rolled_back_rows():
     assert written(device) == before
     assert _changes(device.device_type) == []
     assert [m.level for m in messages.get_messages(request)] == [messages.ERROR]
+
+
+@pytest.mark.django_db
+def test_a_built_in_rule_that_moves_the_device_type_out_of_the_change_scope_rolls_back_the_mark():
+    from dcim.models import DeviceType
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.test_fixed_platform_built_in_units import (
+        SLOT_1,
+        ixr_device,
+        mark,
+        modal_form,
+        user_with,
+        written,
+    )
+
+    device = ixr_device("rb-mark-rule-scope", part_number="")
+    # The device type may change only while its manufacturer has no rule; the rule that the mark adds ends that.
+    scope = {"manufacturer__inventory_ignore_rules__isnull": True}
+    user = grant(user_with("rb-mark-rule-scope"), "change", DeviceType, constraints=scope)
+    user = grant(user, "add", InventoryIgnoreRule)
+    fields = modal_form(device, SLOT_1, user=user)
+    before = written(device)
+
+    with _netbox_request(user) as queue:
+        request = mark(device, fields, user=user)
+        assert queue == {}
+
+    assert written(device) == before
+    assert _changes(device.device_type) == []
+    assert [m.level for m in messages.get_messages(request)] == [messages.ERROR]
