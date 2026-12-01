@@ -13,7 +13,7 @@ from netbox_librenms_plugin.constants import (
     LIBRENMS_PORTS_COLUMNS,
 )
 from netbox_librenms_plugin.ip_addressing import parse_librenms_ip_entry
-from netbox_librenms_plugin.inventory_identity import inventory_index
+from netbox_librenms_plugin.inventory_tree import entity_number
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.utils import is_list_of_dicts
 
@@ -252,7 +252,7 @@ def links(device_id):
 def _is_non_negative_inventory_index(value):
     if type(value) is int:
         return value >= 0
-    return isinstance(value, str) and value.isascii() and value.isdigit() and inventory_index(value) is not None
+    return isinstance(value, str) and value.isascii() and value.isdigit() and entity_number(value) is not None
 
 
 def _inventory_contract(status, body, *, missing_is_empty=False, validate_serials=True):
@@ -274,7 +274,19 @@ def _inventory_contract(status, body, *, missing_is_empty=False, validate_serial
         _optional_index(row.get("ifIndex")) and _optional_scalar(row, text_fields) for row in decoded.value
     ):
         return Decoded(Outcome.FAILED, reason="Inventory rows contain an invalid index or text field.")
+    if decoded.outcome is Outcome.OBTAINED:
+        return Decoded(Outcome.OBTAINED, value=librenms_inventory_rows(decoded.value))
     return decoded
+
+
+def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
+    """
+    Return the inventory rows without any field whose name starts with an underscore.
+
+    The plugin marks its own inventory row fields with a leading underscore (for example the row key, the
+    transceiver API marker and the LibreNMS port id). LibreNMS reports no such field, so a response cannot set one.
+    """
+    return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
 
 
 def inventory(device_id, *, missing_is_empty=False, validate_serials=True):
@@ -314,8 +326,8 @@ def effective_inventory(filtered, full, *, params, http_status):
     rows = full.value
     for field, value in params:
         if field == "entPhysicalContainedIn":
-            parent = inventory_index(value)
-            rows = [row for row in rows if parent is not None and inventory_index(row.get(field)) == parent]
+            parent = entity_number(value)
+            rows = [row for row in rows if parent is not None and entity_number(row.get(field)) == parent]
         else:
             rows = [row for row in rows if row.get(field) == value]
     return rows

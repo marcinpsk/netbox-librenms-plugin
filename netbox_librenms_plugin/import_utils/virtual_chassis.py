@@ -17,9 +17,9 @@ from ..constants import (
     JUNOS_FPC_MEMBER_DESCR_RE,
     JUNOS_VC_ROOT_DESCR_MARKER,
 )
-from ..inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, entity_number, is_entity_index
+from ..inventory_tree import entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
-from ..inventory_identity import select_vc_parent_index
+from ..inventory_identity import inventory_parents, select_vc_parent_index
 from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -1202,38 +1202,6 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
         )
 
     return vc_data
-
-
-class InventoryParents(dict):
-    """
-    ``{index: row}`` of the inventory rows that can hold another row; ``children`` lists the rows below each one.
-
-    ENTITY-MIB indexes start at 1, so a parent index 0 means no parent. A transceiver API row holds
-    no row: its index comes from the transceiver API, so an ENTITY-MIB row that names it names
-    another, missing row. An index that two rows report names no row: it is in ``repeated``, not in
-    the map. ``children`` keeps every row that names a parent of the map, also a row without a valid
-    index of its own.
-    """
-
-    def __init__(self, rows):
-        rows = list(rows)
-        self.repeated = duplicate_inventory_indices(rows)
-        super().__init__(
-            (index, row)
-            for row in rows
-            if (index := entity_index(row.get("entPhysicalIndex"))) is not None
-            and index not in self.repeated
-            and not row.get(TRANSCEIVER_API_ROW_KEY)
-        )
-        self.children = {}
-        for row in rows:
-            if (parent := entity_index(row.get("entPhysicalContainedIn"))) in self:
-                self.children.setdefault(parent, []).append(row)
-
-
-def inventory_parents(rows) -> InventoryParents:
-    """Return the :class:`InventoryParents` of *rows*: the one parent lookup of every inventory walk."""
-    return InventoryParents(rows)
 
 
 # A presentation copy of a row keeps the key of the row it copies in this field.
