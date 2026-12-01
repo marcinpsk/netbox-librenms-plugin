@@ -348,6 +348,34 @@ def test_a_version_change_requires_a_new_source_snapshot(client, live_librenms, 
 
 
 @pytest.mark.django_db
+def test_a_snapshot_that_an_older_decoder_stored_is_not_served(client, live_librenms):
+    """Schema 2 stored inventory rows before the decoder dropped underscore fields, so a row can carry a list key."""
+    from django.core.cache import cache
+
+    subject = device("module-tab-old-decoder")
+    client.force_login(make_superuser("module-tab-old-decoder-user"))
+    serve(live_librenms.server, inventory=INVENTORY, transceivers=[])
+    assert refresh(client, subject).context["module_sync"]["table"] is not None
+    key = source_cache.snapshot_key(subject, Resource.MODULES, "default")
+    payload = cache.get(key)
+    payload["schema"] = 2
+    for record in payload["responses"]:
+        if record["path"] == f"inventory/{HOST_ID}/all":
+            record["value"] = [{**row, "_row_key": ["forged", index]} for index, row in enumerate(record["value"])]
+    cache.set(key, payload, 300)
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[subject.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    assert response.status_code == 200
+    assert response.context["module_sync"]["table"] is None
+    assert source_cache.read(subject, Resource.MODULES, "default") is None
+    assert fragment(client, subject).status_code == 404
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("changed_version", ["plugin", "netbox"])
 def test_failed_refresh_of_another_version_preserves_this_versions_state(
     client, live_librenms, monkeypatch, settings, changed_version
