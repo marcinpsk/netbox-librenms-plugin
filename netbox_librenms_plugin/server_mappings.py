@@ -29,6 +29,7 @@ from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.lookups import Regex
 
 from netbox_librenms_plugin.constants import OOB_TYPE_PATTERN, OOB_TYPES, normalize_oob_type
+from netbox_librenms_plugin.mapping_classifier import entry_shape_reasons
 from netbox_librenms_plugin.librenms_ids import (
     LIBRENMS_ID_TEXT_PATTERN,
     coerce_librenms_id,
@@ -206,7 +207,7 @@ class ServerState:
     # An OOB value that is no dict: the entry holds something, and the decoder cannot read it.
     oob_malformed: bool = False
     migration: MigrationState = MigrationState()
-    # The entry records an ID, an OOB entry or a marker that the decoder cannot read.
+    # The cutover classifier refuses the shape of the entry, so a writer would drop a part of it.
     malformed: bool = False
 
     @property
@@ -271,25 +272,15 @@ class MappedRecord:
     mapping: MappingState
 
 
-def _unreadable_id(raw) -> bool:
-    # A blank value records no ID, as the OOB builder reads it.
-    return raw is not None and coerce_librenms_id(raw) is None and not (isinstance(raw, str) and not raw.strip())
-
-
 def _decode_entry(server_key: str, entry) -> ServerState:
+    malformed = bool(entry_shape_reasons(server_key, entry))
     if not isinstance(entry, dict):
         own_id = coerce_librenms_id(entry)
-        return ServerState(server=server_key, own_id=own_id, malformed=_unreadable_id(entry))
+        return ServerState(server=server_key, own_id=own_id, malformed=malformed)
     own_id = coerce_librenms_id(entry.get("id"))
     oob = entry.get("oob")
     oob_id = coerce_librenms_id(oob.get("id")) if isinstance(oob, dict) else None
     marker = entry.get(MIGRATED_TO_FIELD)
-    malformed = (
-        _unreadable_id(entry.get("id"))
-        or (oob is not None and not isinstance(oob, dict))
-        or (isinstance(oob, dict) and _unreadable_id(oob.get("id")))
-        or (marker is not None and not isinstance(marker, dict))
-    )
     effective = None
     # A live own or OOB link wins over a stale marker, and a marker names its own server.
     if isinstance(marker, dict) and own_id is None and oob_id is None and marker.get("server_key") == server_key:

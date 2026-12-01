@@ -5,7 +5,7 @@ import copy
 import os
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
@@ -706,7 +706,12 @@ def _decoder_shows(found, state, raw, obj):
         "invalid_id": lambda: (entry.oob_id if found.path[1:] == ("oob", "id") else entry.own_id) is None,
         "invalid_oob": lambda: entry.oob_id is None and not entry.oob_recorded,
         "invalid_oob_type": lambda: not isinstance(entry.oob_type, (str, type(None))),
-        "unknown_key": lambda: _decode(obj, _without(raw, found.path)).server(found.path[0]) == entry,
+        # The decoder reads the rest of the entry as without the key, and refuses the entry for a writer.
+        "unknown_key": lambda: (
+            entry.malformed
+            and replace(entry, malformed=False)
+            == replace(_decode(obj, _without(raw, found.path)).server(found.path[0]), malformed=False)
+        ),
         # The decoder has no upper bound on the winner pk, and the bigint column has.
         "invalid_marker": lambda: (
             entry.display_id is None
@@ -744,6 +749,14 @@ def test_classifier_and_decoder_agree_on_each_shape(settings, shape):
     else:
         assert _classifier_meaning(result) == _decoder_meaning(state, legacy_server=shape.servers[0])
     assert {(claim.server_key, claim.identity) for claim in result.claims} == _decoder_claims(state, shape.servers)
+    # A writer refuses each server entry that the classifier quarantines, apart from the space rule.
+    entry_reasons = {
+        entry.server: {found for found in result.reasons if found.path[:1] == (entry.server,)}
+        for entry in state.servers
+    }
+    assert {entry.server: entry.malformed for entry in state.servers} == {
+        server: any(found.code != "oob_in_port_space" for found in reasons) for server, reasons in entry_reasons.items()
+    }
 
 
 @pytest.mark.parametrize(
