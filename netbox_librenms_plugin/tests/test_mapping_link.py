@@ -840,6 +840,25 @@ class TestLinkOfAChassisMember:
         # The page shows no match to this viewer, so it must not wait for the LibreNMS lookup either.
         assert not any("198.18.10.18" in request["path"] for request in server.requests)
 
+    @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
+    def test_a_member_page_shows_the_linked_master_details_only_to_a_viewer_of_the_master(
+        self, client, server, sees_master
+    ):
+        """The master's LibreNMS hostname differs from the member, so the page finds a mismatch."""
+        master, member = _chassis_master(f"vc-linked-{sees_master}", server, "198.18.10.20", 9708)
+        seed_mapping(master, "default", own=9708)
+        constraints = None if sees_master else {"pk": member.pk}
+        client.force_login(make_user_with_perms(f"vc-linked-{sees_master}", PERMISSIONS, constraints=constraints))
+        server.requests.clear()
+
+        response = sync_page(client, _fresh(member))
+
+        assert any(request["path"] == "/api/v0/devices/9708" for request in server.requests) is sees_master
+        assert response.context["mismatched_device"] is sees_master
+        assert (response.context.get("sysName") == master.name) is sees_master
+        if not sees_master:
+            assert master.name not in response.content.decode()
+
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")
         chassis = make_virtual_chassis("vc-no-match-vc", master, member)
