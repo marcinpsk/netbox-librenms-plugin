@@ -195,6 +195,21 @@ class TestUpdateDeviceNameView:
         assert device.name == "name-without-mapping"
         assert any("not found in LibreNMS" in text for text in _messages(response, "error"))
 
+    def test_merged_donor_ignores_an_id_cached_before_the_merge(self, logged_in_client, librenms_server):
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        winner = _linked_device("merge-winner", 6508)
+        donor = seed_mapping(make_device("merged-donor"), SERVER_KEY, migrated_to=winner.pk)
+        cache.set(librenms_id_cache_key(donor, SERVER_KEY), 6508, 300)
+        librenms_server.device_info_response(device_id=6508, hostname="name-of-the-winner-host")
+
+        response = _post(logged_in_client, "update_device_name", donor)
+
+        donor.refresh_from_db()
+        assert response.status_code == 302
+        assert donor.name == "merged-donor"
+        assert not _messages(response, "success")
+
     def test_live_response_without_a_name_is_informational(self, logged_in_client, librenms_server):
         device = _linked_device("name-without-live-value", 6502)
         librenms_server.register_device_row(6502, 6502, hostname="", sysName="")
