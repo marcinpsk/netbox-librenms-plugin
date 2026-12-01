@@ -241,6 +241,29 @@ class TestVirtualChassisNormalization:
         assert ("interface", standalone.pk) not in queued
         assert messages.WARNING in _levels(request)
 
+    def test_a_rename_that_moves_an_adopted_interface_out_of_the_change_scope_refuses_the_install(self, live_librenms):
+        from dcim.models import Interface, InterfaceTemplate, Module
+
+        device = self._member("rb-vc-lag")
+        module_type = _template_type("RB-VC-LAG-CARD", "Te1/1/2")
+        InterfaceTemplate.objects.create(module_type=module_type, name="Te1/1/1", type="lag")
+        lag = make_interface(device, "Te1/1/1", iface_type="lag")
+        port = Interface.objects.create(device=device, name="Te1/1/2", type="1000base-t", lag=lag)
+        # Each LAG, and a port only while its LAG keeps its name: the rename of the adopted LAG ends that.
+        user = _install_user("rb-vc-lag", [{"type": "lag"}, {"lag__name": "Te1/1/1"}])
+
+        request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        lag.refresh_from_db()
+        port.refresh_from_db()
+        assert (lag.name, lag.module_id, port.module_id) == ("Te1/1/1", None, None)
+        assert not Module.objects.filter(device=device).exists()
+        assert not _updates(lag).exists()
+        assert not _updates(port).exists()
+        assert not {("interface", lag.pk), ("interface", port.pk)} & queued
+        assert messages.ERROR in _levels(request)
+        assert messages.SUCCESS not in _levels(request)
+
 
 class TestUpdateModuleInterface:
     """The Update Interface action binds the row's port and adopts the standalone template interfaces."""
@@ -309,6 +332,36 @@ class TestUpdateModuleInterface:
         assert ("interface", standalone.pk) not in queued
         assert sorted(_levels(request)) == [messages.SUCCESS, messages.WARNING]
 
+    def test_an_adoption_that_moves_the_bound_port_out_of_the_change_scope_rolls_back_the_bind(self, live_librenms):
+        from dcim.models import Device, Interface, InterfaceTemplate, Module
+
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
+
+        device = make_device_with_module_bays("rb-lag-adopt", ["Slot 1"])
+        seed_mapping(device, "default", own=85)
+        module = install_module(device, "Slot 1", "RB-LAG-ADOPT-CARD")
+        InterfaceTemplate.objects.create(module_type=module.module_type, name="Gi0/1", type="1000base-t")
+        InterfaceTemplate.objects.create(module_type=module.module_type, name="Po1", type="lag")
+        lag = Interface.objects.create(device=device, name="Po1", type="lag")
+        port = Interface.objects.create(device=device, module=module, name="Gi0/1", type="1000base-t", lag=lag)
+        rows = [_row(module.module_type.model, "Slot 1")]
+        seed_module_rows(device, rows, librenms_id=85, bound_ports=[(ENT_INDEX, 8501, "Gi0/1")])
+        _action, fields = rendered_module_form(render_module_tab(device), "update-module-interface", ENT_INDEX)
+        user = make_user_with_perms("rb-lag-adopt-user", [("view", Device), ("view", Module)])
+        # The LAG by its pk, and a port only while its LAG is standalone: the adoption of the LAG ends that.
+        user = grant(user, "change", Interface, constraints=[{"pk": lag.pk}, {"lag__module__isnull": True}])
+
+        request, queued = _post(UpdateModuleInterfaceView, device, fields, user, live_librenms)
+
+        lag.refresh_from_db()
+        port.refresh_from_db()
+        assert lag.module_id is None
+        assert "default" not in (stored_mapping_for_test(port) or {})
+        assert not _updates(port).exists()
+        assert not _updates(lag).exists()
+        assert not {("interface", port.pk), ("interface", lag.pk)} & queued
+        assert _levels(request) == [messages.ERROR]
+
     def test_an_adoption_out_of_the_change_scope_is_rolled_back(self, live_librenms):
         request, queued, interface, _mapping = self._update("rb-template-adopt", live_librenms)
 
@@ -367,6 +420,40 @@ def test_an_interface_type_change_out_of_the_change_scope_drops_its_event(live_l
     assert not _updates(interface).exists()
     assert ("interface", interface.pk) not in queued
     assert messages.ERROR in _levels(request)
+
+
+def test_a_type_change_that_moves_an_updated_interface_out_of_the_change_scope_is_refused(live_librenms):
+    from dcim.models import Device, Interface, InterfaceTemplate, Module
+
+    from netbox_librenms_plugin.views.sync.modules import ApplyModuleInterfaceTypesView
+
+    device = make_device_with_module_bays("rb-type-bridge", ["Slot 1"])
+    module = install_module(device, "Slot 1", "RB-TYPE-BRIDGE-CARD")
+    for name in ("Gi0/1", "Gi0/2"):
+        InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="10gbase-x-sfpp")
+    bridge = Interface.objects.create(device=device, module=module, name="Gi0/2", type="1000base-t")
+    port = Interface.objects.create(device=device, module=module, name="Gi0/1", type="1000base-t", bridge=bridge)
+    user = make_user_with_perms("rb-type-bridge-user", [("view", Device), ("view", Module)])
+    # The bridge by its pk, and the port only while its bridge keeps its type: the bridge's later write ends that.
+    user = grant(user, "change", Interface, constraints=[{"pk": bridge.pk}, {"bridge__type": "1000base-t"}])
+    data = {
+        "server_key": "default",
+        "module_id": str(module.pk),
+        "interface_id": [str(port.pk), str(bridge.pk)],
+    }
+    for interface in (port, bridge):
+        data[f"current_type_{interface.pk}"] = "1000base-t"
+        data[f"template_type_{interface.pk}"] = "10gbase-x-sfpp"
+
+    request, queued = _post(ApplyModuleInterfaceTypesView, device, data, user, live_librenms)
+
+    port.refresh_from_db()
+    bridge.refresh_from_db()
+    assert (port.type, bridge.type) == ("1000base-t", "1000base-t")
+    assert not _updates(port).exists()
+    assert not _updates(bridge).exists()
+    assert not {("interface", port.pk), ("interface", bridge.pk)} & queued
+    assert _levels(request) == [messages.ERROR]
 
 
 def _changes(obj):
