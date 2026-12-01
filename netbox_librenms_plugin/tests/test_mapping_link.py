@@ -523,6 +523,21 @@ class TestSyncPageAnswers:
         assert server.requests == []
         assert mapping_summary(_fresh(device))["default"]["oob"] == 9952
 
+    def test_a_merged_donor_builds_no_add_form_and_asks_librenms_nothing(self, linker, server):
+        winner = make_device("winner-of-the-merged-add")
+        device = _matched("device", "link-merged-add", server, "203.0.113.144", 9955)
+        seed_mapping(_fresh(device), "default", migrated_to=winner.pk)
+        server.requests.clear()
+
+        page = sync_page(linker, _fresh(device))
+
+        body = page.content.decode()
+        assert page.context["show_add_device"] is False
+        assert (page.context["v1v2form"], page.context["v3form"]) == (None, None)
+        assert 'id="add-device-modal"' not in body
+        assert 'data-bs-target="#add-device-modal"' not in body
+        assert server.requests == []
+
     def test_an_unnamed_owner_of_the_match_is_not_named(self, linker, server):
         device = _matched("device", "link-unnamed-owner", server, "203.0.113.142", 9953)
         seed_mapping(make_device("link-unnamed-owner-holder"), "default", own=9953)

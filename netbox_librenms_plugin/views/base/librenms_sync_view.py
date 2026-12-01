@@ -669,6 +669,7 @@ class BaseLibreNMSSyncView(
         link = self._link_context(request, obj, _lookup_device)
         # A device that LibreNMS already has is linked, not added; an unanswered lookup proposes neither.
         # A chassis member is never added: the master holds the mapping of the chassis.
+        # A merged device has no own link on the server, also beside an OOB link: its host link went to the winner.
         show_add_device = (
             (_lookup_device is None or _lookup_device.pk == obj.pk)
             and not librenms_info["found_in_librenms"]
