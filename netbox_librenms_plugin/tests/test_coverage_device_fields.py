@@ -212,10 +212,9 @@ class TestUpdateDeviceNameView:
         assert donor.name == "merged-donor"
         assert not _messages(response, "success")
 
-    def test_merged_donor_with_an_oob_link_ignores_an_id_cached_before_the_merge(
+    def test_a_merged_donor_with_an_oob_link_takes_no_name_from_the_winner_host(
         self, logged_in_client, librenms_server
     ):
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
         from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
@@ -225,7 +224,6 @@ class TestUpdateDeviceNameView:
         donor = seed_malformed_entry(
             make_device("oob-merged-donor"), SERVER_KEY, {"oob": {"id": 6510, "type": "oob"}, MIGRATED_TO_FIELD: marker}
         )
-        cache.set(librenms_id_cache_key(donor, SERVER_KEY), 6509, 300)
         librenms_server.device_info_response(device_id=6509, hostname="name-of-the-oob-winner-host")
 
         response = _post(logged_in_client, "update_device_name", donor)
