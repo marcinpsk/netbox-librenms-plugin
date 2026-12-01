@@ -42,6 +42,7 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import (
     seed_ip_snapshot,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    announced_refresh_failure,
     with_shown,
     assert_update_logged,
     grant,
@@ -619,6 +620,7 @@ def test_refresh_rejects_conflicting_embedded_and_separate_prefixes(client, sett
     state = cache.get(SyncCacheConsistency(device).state_key(SyncTab.IP_ADDRESSES, "default"))
     assert state is not None
     assert state["state"] == "refresh_failed"
+    announced_refresh_failure(response, device, SyncTab.IP_ADDRESSES, "default")
     assert not IPAddress.objects.filter(address="198.18.1.10/25").exists()
 
 

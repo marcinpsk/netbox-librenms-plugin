@@ -688,6 +688,20 @@ def stack_inventory(rows, members, *, on_member=None):
     return [stack_root_row(), *rows, *extra]
 
 
+def announced_refresh_failure(response, subject, tab, server_key):
+    """Return the tab state that a refresh response announces, after a check that the status shows that state."""
+    import json
+
+    from netbox_librenms_plugin.sync_cache import SyncCacheConsistency
+
+    announced = json.loads(response["HX-Trigger"])["librenmsRefreshFailed"]
+    state = SyncCacheConsistency(subject).status(server_key)[tab.value]
+    assert announced == {
+        tab.value: {"revision": state["revision"], "refresh_error_timestamp": state["refresh_error_timestamp"]}
+    }
+    return announced[tab.value]
+
+
 def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1, oob_inventory=None):
     """
     Build a source snapshot payload bound to the device's current LibreNMS mapping.
