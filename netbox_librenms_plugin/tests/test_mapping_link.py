@@ -55,6 +55,10 @@ PERMISSIONS = [
     ("change", VirtualMachine),
 ]
 KINDS = pytest.mark.parametrize("kind", ["device", "virtualmachine"])
+# Entries that the mapping editor refuses: an unreadable own ID, and a key that no writer stores.
+UNREADABLE_ENTRIES = pytest.mark.parametrize(
+    "entry", [{"id": "broken"}, {"note": "hand edit"}], ids=["unreadable-id", "unknown-key"]
+)
 
 
 @pytest.fixture
@@ -324,11 +328,12 @@ class TestLinkWritesOnTheStoredMapping:
         assert domain_state() == before
         assert "assumptions.migrated" in stale_paths(response, device.name)
 
-    def test_an_unreadable_own_id_refuses_the_link(self, linker, server):
+    @UNREADABLE_ENTRIES
+    def test_an_unreadable_entry_refuses_the_link(self, linker, server, entry):
         """A Link would replace the unreadable entry, which the operator must repair first."""
         device = _matched("device", "link-unreadable-entry", server, "203.0.113.122", 9805)
         token = page_token(linker, device)
-        seed_malformed_entry(_fresh(device), "default", {"id": "broken"})
+        seed_malformed_entry(_fresh(device), "default", entry)
         server.requests.clear()
         before = domain_state()
 
@@ -488,9 +493,10 @@ class TestSyncPageAnswers:
         assert [record.librenms_status for record in listed.context["table"].data.data] == ["refused"]
         assert server.requests == []
 
-    def test_an_unreadable_own_id_asks_for_repair_and_makes_no_lookup(self, linker, server):
+    @UNREADABLE_ENTRIES
+    def test_an_unreadable_entry_asks_for_repair_and_makes_no_lookup(self, linker, server, entry):
         device = _matched("device", "link-unreadable-page", server, "203.0.113.143", 9954)
-        seed_malformed_entry(_fresh(device), "default", {"id": "broken"})
+        seed_malformed_entry(_fresh(device), "default", entry)
         server.requests.clear()
 
         page = sync_page(linker, _fresh(device))
