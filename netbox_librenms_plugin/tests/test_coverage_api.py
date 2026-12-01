@@ -719,23 +719,25 @@ class TestUpdateDeviceFieldErrors:
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("stored", [0, 42.0, True], ids=["zero", "float", "bool"])
-def test_a_stored_id_that_the_reader_refuses_is_no_link_and_the_link_replaces_it(
+def test_a_stored_id_that_the_reader_refuses_asks_for_repair_and_is_not_replaced(
     client, settings, librenms_server, stored
 ):
-    """Python finds 42.0 == 42 and True == 1, but the reader refuses them, so the page proposes a match to link."""
+    """Python finds 42.0 == 42 and True == 1, but the reader refuses them, so the page asks for a repair, not a Link."""
     from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
-    from netbox_librenms_plugin.tests.link_intent_helpers import link, page_token, register_match
+    from netbox_librenms_plugin.tests.link_intent_helpers import page_link, register_match
     from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_stored_mapping
 
     api = api_for(settings, librenms_server.url)
     device = seed_stored_mapping(make_device(f"link-bad-stored-{stored!r}"), {api.server_key: stored}, save=True)
     register_match(librenms_server, device.name, 9700, hostname=device.name)
+    before = mapping_summary(device)
     client.force_login(make_superuser("link-bad-stored-user"))
 
-    link(client, device, [page_token(client, device)], server_key=api.server_key)
+    proposal = page_link(client, device)
 
     device.refresh_from_db()
-    assert mapping_summary(device) == {api.server_key: {"own": 9700}}
+    assert (proposal["state"], proposal["token"]) == ("refused", None)
+    assert mapping_summary(device) == before
 
 
 @pytest.mark.django_db(transaction=True)
