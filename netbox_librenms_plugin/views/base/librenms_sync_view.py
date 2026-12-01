@@ -15,7 +15,7 @@ from netbox_librenms_plugin.assessment.mapping_lifecycle import LinkState, read_
 from netbox_librenms_plugin.confirmation_intent import context_for
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row
-from netbox_librenms_plugin.import_utils.disclosure import visible_object_label, visible_pks
+from netbox_librenms_plugin.import_utils.disclosure import visible_named_label, visible_object_label, visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VCNumberingError,
     extract_vc_members,
@@ -408,17 +408,12 @@ class BaseLibreNMSSyncView(
             return None
         server_key = assessment.server_key
         match = assessment.match
-        owner_label = None
-        if assessment.owner is not None and (visible := visible_object_label(assessment.owner, request.user)):
-            owner_label = f"{visible[0]} '{visible[1]}'"
+        owner_label = visible_named_label(assessment.owner, request.user) if assessment.owner is not None else None
         # On a member page, Link writes the mapping of the chassis master.
         target = "this object"
         if owner.pk != obj.pk:
-            target = (
-                f"the chassis master '{shown[1]}'"
-                if (shown := visible_object_label(owner, request.user))
-                else "the chassis master"
-            )
+            named = visible_named_label(owner, request.user) is not None
+            target = f"the chassis master '{owner.name}'" if named else "the chassis master"
         return {
             "state": assessment.state.value,
             "server_key": server_key,

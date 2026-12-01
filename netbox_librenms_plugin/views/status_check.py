@@ -22,7 +22,7 @@ from netbox_librenms_plugin.forms import (
     DeviceStatusFilterForm,
     VirtualMachineStatusFilterForm,
 )
-from netbox_librenms_plugin.import_utils.disclosure import visible_object_label
+from netbox_librenms_plugin.import_utils.disclosure import visible_named_label
 from netbox_librenms_plugin.mapping_owner import chassis_members, chassis_ownership
 from netbox_librenms_plugin.matching import CANDIDATE_LABELS, Deadline
 from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, prefetch_mappings, read_mapping
@@ -82,7 +82,7 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
             librenms_status=Case(
                 *(
                     When(pk__in=[pk for pk, found in states.items() if found is state], then=Value(state.value))
-                    for state in (LinkState.LINKED, LinkState.REFUSED)
+                    for state in (LinkState.LINKED, LinkState.REFUSED, LinkState.MERGED)
                 ),
                 default=Value(None),
                 output_field=CharField(),
@@ -143,9 +143,7 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
         state, token = assessment.state.value, assessment.offer.token if assessment.offer is not None else None
         if assessment.state is LinkState.MATCH and matched[match.librenms_id] > 1:
             state, token = AMBIGUOUS, None
-        owner_label = None
-        if assessment.owner is not None and (visible := visible_object_label(assessment.owner, request.user)):
-            owner_label = f"{visible[0]} '{visible[1]}'"
+        owner_label = visible_named_label(assessment.owner, request.user) if assessment.owner is not None else None
         return LinkRow(
             state=state,
             librenms_id=match.librenms_id,

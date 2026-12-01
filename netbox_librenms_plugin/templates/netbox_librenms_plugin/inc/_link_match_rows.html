@@ -22,6 +22,8 @@
         <span class="text-warning" data-link-branch="conflict"><i class="mdi mdi-alert-circle-outline"></i> Primary addresses match different devices: LibreNMS IDs {{ link.conflict_ids|join:", " }}</span>
         {% elif link.state == "refused" %}
         <span class="text-warning" data-link-branch="refused"><i class="mdi mdi-alert-outline"></i> Stored mapping needs repair</span>
+        {% elif link.state == "merged" %}
+        <span class="text-secondary" data-link-branch="merged"><i class="mdi mdi-call-merge"></i> Merged into another device</span>
         {% else %}
         <span class="text-danger" data-link-branch="no_match"><i class="mdi mdi-close-circle"></i> Not found</span>
         {% endif %}
