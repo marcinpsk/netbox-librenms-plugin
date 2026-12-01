@@ -99,7 +99,7 @@ def test_a_host_row_never_takes_a_controller_row_as_its_parent(client, live_libr
     from netbox_librenms_plugin.assessment.modules import assess
     from netbox_librenms_plugin.tests.conftest import make_module_bay, make_module_type
 
-    subject = device("module-tab-split-sources", oob={"id": OOB_ID, "type": "idrac"})
+    subject = device("module-tab-split-sources", oob=OOB_ID)
     make_module_bay(subject, "Slot 2")
     make_module_type("HOST-CARD", manufacturer=subject.device_type.manufacturer)
     client.force_login(make_superuser("module-tab-split-sources-user"))
