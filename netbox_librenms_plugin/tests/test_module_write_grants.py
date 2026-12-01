@@ -5235,3 +5235,19 @@ def test_same_source_and_inventory_keep_availability_and_a_rendered_grant_across
     post(ui, action, fields)
 
     assert Module.objects.filter(device=device).count() == 1
+
+
+def test_an_optic_that_its_entity_row_matches_keeps_its_serial_and_port_on_that_row(ui, c8300):
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+
+    device, entities = c8300
+    optic, port = entities[1131], entities[1132]
+    assert (optic["entPhysicalSerialNum"], optic.get("ifIndex"), port["ifIndex"]) == ("SN-878715", None, 5)
+
+    rows = re.findall(r'(<tr[^>]*data-ent-index="(\d+)".*?</tr>)', render(ui, device), flags=re.S)
+
+    # The empty child port 1132 has the port's ifIndex, but the optic row 1131 matches by index and serial.
+    assert [index for row, index in rows if "SN-878715" in row] == ["1131"]
+    assessed = {row["entPhysicalIndex"]: row for row in module_inventory(device, SERVER_KEY)}
+    assert assessed[1131]["_librenms_port_id"] == 396431270
+    assert "_librenms_port_id" not in assessed[1132]
