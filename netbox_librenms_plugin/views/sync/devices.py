@@ -9,6 +9,7 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import Discovery
 from netbox_librenms_plugin.mapping_owner import ensure_mapping_owner
+from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.views.mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
@@ -86,6 +87,13 @@ class AddDeviceToLibreNMSView(
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, "Selected LibreNMS server is no longer configured.")
+            return redirect(self.object.get_absolute_url())
+        # The host link of a merged device went to the winner, also when the device has an OOB link.
+        if read_mapping(self.object).merged(server_key):
+            messages.error(
+                request,
+                f"This object was merged into another device on server '{server_key}'. Add the winner device instead.",
+            )
             return redirect(self.object.get_absolute_url())
 
         form_class = self.get_form_class()
