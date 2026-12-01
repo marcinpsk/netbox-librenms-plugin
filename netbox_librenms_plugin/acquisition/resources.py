@@ -144,9 +144,9 @@ def _modules(fetch, librenms_id, *, inventory_probes=False):
         roots = responses.effective_inventory(
             root, parts["inventory"], params=root.request.params, http_status=root.http_status
         )
-        parent = select_vc_parent_index(roots) if roots is not None else None
+        parent = select_vc_parent_index(roots.value) if roots.outcome is Outcome.OBTAINED else None
         children = responses.inventory_filtered(librenms_id, parent)
-        if roots is None:
+        if roots.outcome is not Outcome.OBTAINED:
             parts["inventory_children"] = fetch.skip(
                 children, Outcome.NOT_REQUESTED, "The effective root was not obtained."
             )

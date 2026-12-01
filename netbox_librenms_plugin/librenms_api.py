@@ -1048,7 +1048,10 @@ class LibreNMSAPI:
             full = all_endpoint.decode(full_status, full_body)
             if full.outcome is not Outcome.OBTAINED:
                 return False, full.reason
-        return True, responses.effective_inventory(filtered, full, params=endpoint.request.params, http_status=status)
+        rows = responses.effective_inventory(filtered, full, params=endpoint.request.params, http_status=status)
+        if rows.outcome is not Outcome.OBTAINED:
+            return False, rows.reason
+        return True, rows.value
 
     def list_devices(self, filters=None):
         """
