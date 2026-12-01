@@ -692,16 +692,27 @@ def stack_inventory(rows, members, *, on_member=None):
     return [stack_root_row(), *rows, *extra]
 
 
-def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1):
-    """Build a source snapshot payload bound to the device's current LibreNMS mapping."""
+def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1, oob_inventory=None):
+    """
+    Build a source snapshot payload bound to the device's current LibreNMS mapping.
+
+    With *oob_inventory*, the device links an OOB controller and the snapshot holds its inventory as acquired.
+    """
     from netbox_librenms_plugin.acquisition.registry import Resource
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
     from netbox_librenms_plugin.tests.source_snapshot_helpers import build_source_snapshot
 
-    seed_mapping(device, server_key, own=librenms_id)
+    oob_id = None if oob_inventory is None else librenms_id + 1
+    seed_mapping(device, server_key, own=librenms_id, oob=oob_id)
     device.__dict__.pop("cf", None)
     return build_source_snapshot(
-        device, Resource.MODULES, server_key, inventory=inventory, ports=[], transceivers=[]
+        device,
+        Resource.MODULES,
+        server_key,
+        oob=None if oob_inventory is None else {"inventory": oob_inventory},
+        inventory=inventory,
+        ports=[],
+        transceivers=[],
     ).to_payload()
 
 
