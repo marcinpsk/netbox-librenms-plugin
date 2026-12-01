@@ -154,13 +154,15 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
 
         existing = inv_by_index.get(ent_idx)
         index_taken = existing is not None
+        existing_ifindex = entity_index(existing.get("ifIndex")) if index_taken else None
         if existing is not None and (
             _never_an_optic(existing)
             or _names_another_part(existing, txr, serial_context)
-            or (port_ifindex is not None and entity_index(existing.get("ifIndex")) not in {None, port_ifindex})
+            or (port_ifindex is not None and existing_ifindex not in {None, port_ifindex})
         ):
             existing = None
-        if existing is None and port_ifindex is not None:
+        # An entity without an ifIndex yields to the entity whose ifIndex is the port's.
+        if port_ifindex is not None and (existing is None or existing_ifindex is None):
             by_ifindex = inv_by_ifindex.get(port_ifindex)
             if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context):
                 existing = by_ifindex
