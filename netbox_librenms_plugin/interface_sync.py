@@ -136,6 +136,20 @@ class InterfaceWrites:
             refused += [(model, pk, actions) for pk, actions in outside.items()]
         return refused
 
+    def changed_outside_change_scope(self):
+        """
+        Return the model and pk of each recorded row that is outside the user's change scope now, one query per model.
+
+        Only the rows that the block changed and that still exist count: NetBox does not check the
+        components that a new module creates, so a module write does not check them either.
+        """
+        refused = []
+        for model, written in self.written.items():
+            changed = model.objects.filter(pk__in=written - self.created[model])
+            outside = changed.exclude(pk__in=model.objects.restrict(self.user, "change").values("pk"))
+            refused += [(model, pk) for pk in outside.values_list("pk", flat=True)]
+        return refused
+
 
 # The writes of the sync that runs now; None outside ``collect_interface_writes``.
 _active_writes = ContextVar("librenms_interface_writes", default=None)

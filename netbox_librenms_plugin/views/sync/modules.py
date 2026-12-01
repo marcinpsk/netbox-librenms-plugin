@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from collections import ChainMap, Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
@@ -22,6 +23,7 @@ from utilities.exceptions import AbortRequest, PermissionsViolation
 
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
+from netbox_librenms_plugin.interface_sync import collect_interface_writes
 from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
 from netbox_librenms_plugin.inventory_tree import entity_number, is_entity_index
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
@@ -1240,6 +1242,21 @@ class _ModuleActionRefused(Exception):
         messages.add_message(request, self.level, self.message)
 
 
+INTERFACES_SAVED_OUTSIDE_CHANGE_SCOPE = (
+    "Nothing was changed: a changed interface is outside your change permission constraints."
+)
+
+
+@contextmanager
+def _changed_interfaces_stay_in_scope(user):
+    """Refuse the block when an interface that it changed is outside *user*'s change scope at its end."""
+    with collect_interface_writes(user) as writes:
+        yield
+        # The final write check: a later write can move an interface out of the scope after its own check.
+        if writes.changed_outside_change_scope():
+            raise _ModuleActionRefused(INTERFACES_SAVED_OUTSIDE_CHANGE_SCOPE)
+
+
 class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a NetBox Module into a ModuleBay from LibreNMS inventory data."""
 
@@ -1301,7 +1318,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         indexed = bool(request.POST.get("ent_index"))
 
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _changed_interfaces_stay_in_scope(request.user):
                 bind_item = None
                 incoming = None
                 serial = ""
@@ -1459,6 +1476,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             self._install_branch(request, page_device, server_key, parent_index)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
+        except _ModuleActionRefused as exc:
+            exc.report(request)
         except ValidationError as exc:
             if classify_conflict(exc):
                 raise
@@ -1553,7 +1572,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         installed_for = {}
 
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _changed_interfaces_stay_in_scope(request.user):
                 holder_of_by_device = {}
                 for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True):
                     target_device = targets[target_id]
@@ -2004,7 +2023,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         installed, skipped, failed = [], [], []
         bound_any = False
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _changed_interfaces_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
                 )
@@ -2348,8 +2367,8 @@ class UpdateModuleInterfaceView(
         bind_result = None
         adoption_warning = None
         try:
-            # One transaction: a lock conflict in the bind or the adoption rolls back both, and their events.
-            with atomic_with_events():
+            # One transaction: a lock conflict or a final scope refusal rolls back the bind and the adoption.
+            with atomic_with_events(), _changed_interfaces_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
                 )
@@ -2617,9 +2636,11 @@ class ApplyModuleInterfaceTypesView(
 ):
     """Apply selected module interface-template types after checking preview state."""
 
-    def _assert_updated_interface_change_scope(self, interface, outcome):
-        if outcome == "updated" and not saved_in_scope(interface, self.request.user, "change"):
-            raise _InterfaceChangeScopeViolation(interface.name)
+    def _assert_updated_interfaces_change_scope(self, interfaces):
+        """Refuse the update when an updated interface is outside the change scope; call it after the last write."""
+        for interface in interfaces:
+            if not saved_in_scope(interface, self.request.user, "change"):
+                raise _InterfaceChangeScopeViolation(interface.name)
 
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Interface, Module
@@ -2674,6 +2695,7 @@ class ApplyModuleInterfaceTypesView(
                     .order_by("name", "pk")
                 )
                 unavailable_count = len(interface_ids) - len(interfaces)
+                updated = []
                 for interface in interfaces:
                     template_type = template_types.get(interface.name)
                     outcome, reason = _apply_module_interface_type(
@@ -2682,11 +2704,14 @@ class ApplyModuleInterfaceTypesView(
                         request.POST.get(f"current_type_{interface.pk}"),
                         request.POST.get(f"template_type_{interface.pk}"),
                     )
-                    self._assert_updated_interface_change_scope(interface, outcome)
+                    if outcome == "updated":
+                        updated.append(interface)
                     if reason is not None:
                         validation_failures.append((interface.name, reason))
                     else:
                         outcomes[outcome].append(interface.name)
+                # A later type change can move an interface out of the scope after its own write.
+                self._assert_updated_interfaces_change_scope(updated)
         except ValidationError as exc:
             if classify_conflict(exc):
                 raise
@@ -3260,7 +3285,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             bind_result = None
             adopted_components = 0
             vc_adjustments = {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 0}
-            with atomic_with_events():
+            with atomic_with_events(), _changed_interfaces_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
                 )
@@ -4476,8 +4501,6 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         """Lock the target and its device type, write the plan in the caller's transaction, and return the rule."""
         from dcim.models import Device, DeviceType
 
-        from netbox_librenms_plugin.models import BUILT_IN_UNITS_RULE, InventoryIgnoreRule
-
         # A device type reassignment locks only the device row, so lock it first and check it still has the type.
         target = self.relock_scoped_row(Device, pk=plan.target.pk)
         if target is None or target.device_type_id != plan.device_type.pk:
@@ -4496,6 +4519,16 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             except PermissionsViolation:
                 # A constrained grant decides on the saved row; a denial rolls the whole mark back.
                 raise _MarkBuiltInOutOfScope from None
+        rule = self._write_rule(plan)
+        # The final write check: a new rule for the manufacturer can move the device type out of its change scope.
+        if plan.records_part_number and not saved_in_scope(locked, self.request.user, "change"):
+            raise _MarkBuiltInOutOfScope
+        return rule
+
+    def _write_rule(self, plan):
+        """Lock the plan's rule, or create the built-in rule of the manufacturer, and return it."""
+        from netbox_librenms_plugin.models import BUILT_IN_UNITS_RULE, InventoryIgnoreRule
+
         if plan.rule is not None:
             # A rule edit after the policy read must not leave a mark that no rule covers.
             rule = (
