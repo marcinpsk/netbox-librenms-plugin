@@ -724,7 +724,7 @@ def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(
 ):
     """The refresh merges and renders under the policy it read; a type change after that read waits for the next read.
 
-    On a member page the master's DeviceType decides the serial rules, and the member owns the LibreNMS link.
+    On a member page the master's DeviceType decides the serial rules, and the master owns the LibreNMS link.
     """
     from dcim.models import Device, DeviceType, Manufacturer
     from netbox_librenms_plugin.models import NormalizationRule
@@ -739,7 +739,7 @@ def test_a_type_change_after_the_policy_load_does_not_reach_the_refresh_merge(
         _chassis, (decider, subject) = make_virtual_chassis_members("module-tab-type-after-policy", count=2)
         Device.objects.filter(pk=decider.pk).update(serial="TYPE-AFTER-MASTER")
         Device.objects.filter(pk=subject.pk).update(serial="TYPE-AFTER-MEMBER")
-        map_device_to_librenms(subject, HOST_ID, server_key="default")
+        map_device_to_librenms(decider, HOST_ID, server_key="default")
         # A stack with the card under the member's chassis row, so the member page shows the card.
         inventory = [
             {"entPhysicalIndex": 1, "entPhysicalContainedIn": 0, "entPhysicalClass": "stack"},
@@ -811,31 +811,27 @@ def test_a_failed_refresh_names_a_broken_rule_beside_the_failed_part(client, liv
 
 
 @pytest.mark.django_db
-def test_a_refresh_under_a_master_outside_the_chassis_keeps_the_stored_snapshot_ready(client, live_librenms):
-    """The read is complete, and only the member serials cannot be compared, so the tab refuses as for a rule error."""
+def test_a_refresh_under_a_master_outside_the_chassis_reads_nothing(client, live_librenms):
+    """A master outside the chassis holds no mapping of the chassis, so the refresh refuses before any read."""
     from dcim.models import Device, VirtualChassis
-    from django.contrib.messages import get_messages
-    from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+    from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
     from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members, map_device_to_librenms
 
     chassis, (subject,) = make_virtual_chassis_members("module-tab-stray-master", count=1)
     map_device_to_librenms(subject, HOST_ID, server_key="default")
     stray = make_device("module-tab-stray-master-elsewhere")
     other = VirtualChassis.objects.create(name="module-tab-stray-other")
-    # The master link names a device of another chassis, so no member serial can be compared.
+    # The master link names a device of another chassis.
     Device.objects.filter(pk=stray.pk).update(virtual_chassis=other, vc_position=1)
     VirtualChassis.objects.filter(pk=chassis.pk).update(master=stray)
     serve(live_librenms.server, inventory=INVENTORY)
     client.force_login(make_superuser("module-tab-stray-master-user"))
+    requests = list(live_librenms.server.requests)
 
     response = refresh(client, subject)
 
-    texts = [str(message.message) for message in get_messages(response.wsgi_request)]
-    assert response.context["module_sync"]["table"] is None
-    assert any(UNAVAILABLE_MASTER_LINK in text for text in texts), texts
-    assert not any("could not be cached" in text for text in texts), texts
-    status = SyncCacheConsistency(subject).status("default")["modules"]
-    assert (status["state"], status["snapshot_available"]) == ("ready", True)
+    assert NO_MASTER_MESSAGE in response.content.decode()
+    assert live_librenms.server.requests == requests
 
 
 @pytest.mark.django_db
