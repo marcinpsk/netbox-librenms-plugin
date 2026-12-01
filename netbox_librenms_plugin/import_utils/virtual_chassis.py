@@ -12,6 +12,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
+from ..acquisition.responses import INVENTORY_INDEX_REPEATED
 from ..constants import (
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_MEMBER_DESCR_RE,
@@ -915,6 +916,13 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
     return [attribution.owner(row) for row in rows]
 
 
+def _failed_inventory_read(reason: str, request_failed: str) -> dict:
+    """Return the failed detection of an inventory read; an /all fallback that repeats an index is a stack refusal."""
+    if reason == INVENTORY_INDEX_REPEATED:
+        return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
+    return _failed_virtual_chassis_data(request_failed)
+
+
 def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, serial_rules=None) -> dict | None:
     """
     Detect a stack or Virtual Chassis from ENTITY-MIB inventory.
@@ -949,7 +957,7 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         )
         if not success:
             logger.warning(f"Could not read root inventory items for device {device_id}")
-            return _failed_virtual_chassis_data("LibreNMS root inventory request failed")
+            return _failed_inventory_read(root_items, "LibreNMS root inventory request failed")
 
         root_items = root_items or []
         # A repeated root row or a stack root without an index is no proof of a non-stack: refuse it, and cache nothing.
@@ -964,7 +972,7 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         )
         if not success:
             logger.warning(f"Could not read child inventory for device {device_id}")
-            return _failed_virtual_chassis_data("LibreNMS child inventory request failed")
+            return _failed_inventory_read(child_items, "LibreNMS child inventory request failed")
 
         # The DeviceType is not known yet, so every candidate context may explain the stack.
         # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.

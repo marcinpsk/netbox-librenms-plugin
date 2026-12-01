@@ -293,7 +293,7 @@ def test_empty_filtered_inventory_uses_padded_root_for_child_probe(live_librenms
                 snapshot.record(Resource.MODULES, "inventory"),
                 params=record.request.params,
                 http_status=record.http_status,
-            )
+            ).value
             == expected
         )
     assert snapshot.value(Resource.MODULES, "inventory") == padded_inventory

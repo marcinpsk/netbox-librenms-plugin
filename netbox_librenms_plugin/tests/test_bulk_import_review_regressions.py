@@ -690,6 +690,56 @@ def test_a_stack_with_a_nul_in_a_member_serial_is_blocked_at_validation(live_lib
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("fan_index", [None, 2], ids=["unique-indices", "fan-repeats-member-index"])
+def test_an_all_fallback_that_repeats_an_index_refuses_the_stack_import(live_librenms, fan_index):
+    """LibreNMS answers each filtered query with [], so detection reads /all, where a fan under 3 also reports 2."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    device_id = 96351 if fan_index is None else 96352
+    serials = [f"SN-ALL-FALLBACK-{device_id}-A", f"SN-ALL-FALLBACK-{device_id}-B"]
+    members = [
+        {**_chassis(index, serial, position=position), "entPhysicalContainedIn": 1}
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"all-fallback-{device_id}", members=members)
+    inventory = [_stack_root(1), *members]
+    if fan_index is not None:
+        inventory.append({"entPhysicalIndex": fan_index, "entPhysicalClass": "fan", "entPhysicalContainedIn": 3})
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": []}, method="GET")
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": inventory}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"all-fallback-{device_id}-user"),
+    )
+
+    chassis = VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}")
+    if fan_index is None:
+        assert [entry["device_id"] for entry in result["success"]] == [device_id]
+        assert set(chassis.get().members.values_list("serial", flat=True)) == set(serials)
+        return
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not chassis.exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    # The stack error dialog names the repeated index, not a failed request.
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("htmx", [False, True], ids=["plain", "htmx"])
 def test_the_import_answer_fails_a_stack_row_whose_chassis_create_failed(client, live_librenms, htmx):
     """The failed chassis rolls the device back, so the answer reports a failed row and no import."""

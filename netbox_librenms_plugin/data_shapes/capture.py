@@ -96,8 +96,8 @@ def _export_responses(snapshot):
             params=record.request.params,
             http_status=record.http_status,
         )
-        if not record.value and rows:
-            exported[record.request.route_key] = {"status": "ok", "inventory": rows}
+        if not record.value and rows.outcome is Outcome.OBTAINED and rows.value:
+            exported[record.request.route_key] = {"status": "ok", "inventory": rows.value}
     return exported
 
 

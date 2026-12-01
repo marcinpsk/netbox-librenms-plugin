@@ -15,10 +15,14 @@ from netbox_librenms_plugin.constants import (
 from netbox_librenms_plugin.ip_addressing import parse_librenms_ip_entry
 from netbox_librenms_plugin.inventory_tree import entity_number
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
+from netbox_librenms_plugin.module_grants import duplicate_inventory_indices
 from netbox_librenms_plugin.utils import is_list_of_dicts
 
 HTTP_NOT_FOUND = 404
 _DEVICE_FIELDS = ("device_id", "ip", "os", "serial", "poller_group")
+INVENTORY_INDEX_REPEATED = (
+    "The LibreNMS inventory repeats an ENTITY index, so the rows of a containment query are unknown."
+)
 
 
 @dataclass(frozen=True)
@@ -315,22 +319,27 @@ def inventory_fallback_required(filtered, params, http_status):
     return _is_success(http_status) and filtered.outcome is Outcome.OBTAINED and not filtered.value and bool(params)
 
 
-def effective_inventory(filtered, full, *, params, http_status):
-    """Return query rows or apply the same filters to an obtained full-inventory fallback."""
+def effective_inventory(filtered, full, *, params, http_status) -> Decoded:
+    """Return the query rows, or the rows of an obtained full-inventory fallback under the same filters."""
     if filtered.outcome is not Outcome.OBTAINED:
-        return None
+        return Decoded(filtered.outcome, reason=filtered.reason)
     if not inventory_fallback_required(filtered, params, http_status):
-        return filtered.value
-    if full is None or full.outcome is not Outcome.OBTAINED:
-        return None
+        return Decoded(Outcome.OBTAINED, value=filtered.value)
+    if full is None:
+        return Decoded(Outcome.NOT_REQUESTED, reason="The full inventory was not requested.")
+    if full.outcome is not Outcome.OBTAINED:
+        return Decoded(full.outcome, reason=full.reason)
     rows = full.value
+    # The fallback response is the whole inventory: a repeated index in it makes each containment query ambiguous.
+    if any(field == "entPhysicalContainedIn" for field, _value in params) and duplicate_inventory_indices(rows):
+        return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
     for field, value in params:
         if field == "entPhysicalContainedIn":
             parent = entity_number(value)
             rows = [row for row in rows if parent is not None and entity_number(row.get(field)) == parent]
         else:
             rows = [row for row in rows if row.get(field) == value]
-    return rows
+    return Decoded(Outcome.OBTAINED, value=rows)
 
 
 def transceivers(device_id):
