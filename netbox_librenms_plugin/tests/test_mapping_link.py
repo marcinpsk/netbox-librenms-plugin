@@ -127,6 +127,12 @@ def test_the_primary_ip_helper_keeps_the_address_type_that_netbox_loads():
     assert isinstance(ip.address, netaddr.IPNetwork)
 
 
+@pytest.mark.parametrize("separator", ["\f", "\r", "\v", "\x1c", "\u2028"])
+def test_the_element_helper_reads_lines_as_the_html_parser_does(separator):
+    """A line break that is not a newline must not move the element offsets onto a sibling."""
+    assert element_html(f"x{separator}<span>outside</span>\n<div id=x>inside</div>", "x") == "<div id=x>inside</div>"
+
+
 @pytest.mark.django_db
 @KINDS
 class TestLinkOnTheSyncPage:
