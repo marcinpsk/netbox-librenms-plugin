@@ -9122,6 +9122,31 @@ class TestPromoteToHostViewPost:
             "oob_type": "oob",
         }
 
+    def test_an_unreadable_entry_refuses_the_promotion(self):
+        """The promotion replaces the host entry, so a part that the reader cannot read would be lost."""
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+        from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+        view = self._make_view()
+        existing_device = seed_malformed_entry(
+            make_device("promote-unreadable", serial="PROMOTE-UNREADABLE-SERIAL"),
+            self.server_key,
+            {"id": 10, "note": "hand edit"},
+        )
+        self._register_host_device(17, "promote-unreadable-host", serial=existing_device.serial)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
+            user=self._device_writer("promote-unreadable-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        before = domain_state()
+
+        response = post_view(view, request, device_id=17)
+
+        assert response["HX-Reswap"] == "none"
+        assert domain_state() == before
+
     @pytest.mark.parametrize("change", ["hidden-duplicate", "target-serial-changed"])
     def test_a_serial_match_that_no_longer_holds_under_the_lock_refuses_the_promotion(self, change):
         from dcim.models import Device

@@ -1161,8 +1161,8 @@ def link_import(
     sole mapping becomes preferred. A refused *verdict* comes before the offer to replace a host ID.
 
     Raises:
-        ValueError: The identity is not a positive ID, the stored value is legacy or invalid, or *verdict*
-            does not allow this binding.
+        ValueError: The identity is not a positive ID, the stored value is legacy or invalid, the server entry is
+            malformed, or *verdict* does not allow this binding.
         SameServerIdentityConflict: An unconfirmed change would replace a different host ID.
         StaleIdentityReplacement: *confirmed_replacement_of* is not the current host ID.
 
@@ -1179,6 +1179,7 @@ def link_import(
         raise ValueError("The existing LibreNMS mapping has an invalid format.")
 
     existing_entry = current.server(server)
+    _refuse_malformed(existing_entry, server)
     existing_host_id = existing_entry.own_id if existing_entry is not None else None
     # The confirmation carries the host ID the user was shown, so a replay or a later change fails.
     if confirmed_replacement_of is not None and existing_host_id != confirmed_replacement_of:
@@ -1191,6 +1192,12 @@ def link_import(
     if confirmed_replacement_of is None and existing_host_id not in (None, normalized_id):
         raise SameServerIdentityConflict(server, existing_host_id, normalized_id)
     return change
+
+
+def _refuse_malformed(entry: ServerState | None, server: str) -> None:
+    """Raise ValueError when *entry* is malformed: a writer that replaces it would drop the parts it cannot read."""
+    if entry is not None and entry.malformed:
+        raise ValueError(f"The stored LibreNMS mapping on server '{server}' has an invalid format.")
 
 
 def _keep_established_choice(current: MappingState, value: dict, server: str, configured_servers) -> None:
@@ -1393,9 +1400,7 @@ def edit_server(
     entry = current.server(server)
     if current.merged(server):
         raise ValueError(f"This object was merged into another device on server '{server}'.")
-    # The form shows only the readable parts of an entry, so a save would drop the rest.
-    if entry is not None and entry.malformed:
-        raise ValueError(f"The stored LibreNMS mapping on server '{server}' has an invalid format.")
+    _refuse_malformed(entry, server)
     if _edited_fields(entry) != _edited_fields(shown):
         raise recorded_conflict(
             MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
@@ -1462,8 +1467,8 @@ def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str,
 
     Raises:
         StaleIdentityReplacement: The host on *server* is not *expected_host*.
-        ValueError: The server already has an OOB entry, the stored value is legacy, the OOB data is invalid, or
-            *verdicts* does not allow both bindings.
+        ValueError: The server entry is malformed or already has an OOB entry, the stored value is legacy, the OOB
+            data is invalid, or *verdicts* does not allow both bindings.
 
     """
     server = require_server_key(server)
@@ -1472,6 +1477,7 @@ def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str,
     expected_id = coerce_librenms_id(expected_host)
     if current.own_id(server) != expected_id:
         raise StaleIdentityReplacement(server, current.own_id(server), expected_id)
+    _refuse_malformed(current.server(server), server)
     if current.has_oob(server):
         raise ValueError("The server already has an OOB link.")
     value, _outcome = _with_own_id(stored, server, new_host, obj)
