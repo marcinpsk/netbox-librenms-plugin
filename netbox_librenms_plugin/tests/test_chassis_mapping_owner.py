@@ -661,6 +661,40 @@ def test_an_oob_link_refuses_a_member_that_left_the_chassis_after_the_chassis_lo
     assert mapping_summary(_fresh(member)) == {}
 
 
+@pytest.mark.django_db
+def test_an_oob_link_refuses_a_hostname_match_whose_serial_peer_is_in_a_chassis_without_an_owner(client, servers):
+    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    _vc, (master, holder, member) = _chassis("owner-split-peer", count=3)
+    seed_mapping(master, PRIMARY, own=7136)
+    seed_mapping(holder, PRIMARY, oob=7137)
+    member.serial = "OWNER-SPLIT-PEER"
+    member.save()
+    named = make_device("owner-split-peer-bmc")
+    servers.primary.device_info_response(
+        device_id=7138, hostname=named.name, hardware="Test chassis", os="idrac", serial=member.serial, ip=""
+    )
+    servers.primary.vc_inventory_callable(7138, [], {})
+    api = LibreNMSAPI(server_key=PRIMARY)
+
+    validation = validate_device_for_import(api.get_device_info(7138)[1], api=api, server_key=PRIMARY)
+    client.force_login(make_superuser("owner-split-peer"))
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7138]),
+        {"server_key": PRIMARY, "existing_device_id": named.pk},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert mapping_summary(_fresh(named)) == {}
+    assert response["HX-Reswap"] == "none"
+    assert validation["oob_candidate"] is None
+    assert MISPLACED_MESSAGE in validation["issues"]
+    assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7136}}
+    assert mapping_summary(_fresh(holder)) == {PRIMARY: {"oob": 7137, "oob_type": "oob"}}
+
+
 @transactional_db_with_all_apps()
 def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothing(servers):
     """The merge share-locks the donor's chassis, so a promotion waits, and the merge then sees a misplaced mapping."""
