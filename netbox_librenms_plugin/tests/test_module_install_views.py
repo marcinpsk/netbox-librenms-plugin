@@ -1001,8 +1001,6 @@ def test_install_selected_binds_no_port_to_an_installed_module_the_user_may_not_
             "HIDDEN-OCCUPANT-CARD",
             "Slot 1",
             entPhysicalSerialNum="SN-HIDDEN",
-            _librenms_port_id=7501,
-            _librenms_ifname=interface.name,
         )
     ]
     user = make_user_with_perms(f"hidden-occupant-{hidden}", install_permissions())
@@ -1010,7 +1008,13 @@ def test_install_selected_binds_no_port_to_an_installed_module_the_user_may_not_
     user = grant(user, "view", Module, name=name, constraints=None if hidden == "after-render" else {"pk": 0})
     view = InstallSelectedView()
     view._librenms_api = live_librenms.api
-    seed_inventory(view, device, rows, librenms_id=75)
+    seed_inventory(
+        device,
+        rows,
+        librenms_id=75,
+        ports=[{"port_id": 7501, "ifName": interface.name}],
+        transceivers=[transceiver_row(10, port_id=7501, model="HIDDEN-OCCUPANT-CARD")],
+    )
     _action, fields = rendered_module_form(render_module_tab(device, user=user), "install-selected")
     if hidden == "after-render":
         ObjectPermission.objects.filter(name=name).update(constraints={"pk": 0})
