@@ -57,7 +57,7 @@ PINNED = {
     "test_coverage_utils.py": (8, f"{LEGACY}; {SHAPE}"),
     "test_data_shapes_capture.py": (1, SHAPE),
     "test_data_shapes_view.py": (1, SHAPE),
-    "test_import_identity_replacement.py": (2, SHAPE),
+    "test_import_identity_replacement.py": (3, SHAPE),
     "test_import_server_mapping_link.py": (4, SHAPE),
     "test_import_server_selection.py": (1, PENDING),
     "test_import_utils.py": (5, f"{LEGACY}; {SHAPE}"),
