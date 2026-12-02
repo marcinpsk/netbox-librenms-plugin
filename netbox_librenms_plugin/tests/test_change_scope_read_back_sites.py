@@ -131,8 +131,8 @@ def _template_type(model, *names):
     return module_type
 
 
-def _module_add_user(tag):
-    """Return a user who may install a module, whose Module add grant covers only another device."""
+def _module_add_user(tag, add_scope=None):
+    """Return a user who may install a module, whose Module add grant covers *add_scope* (default: another device)."""
     from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
     user = make_user_with_perms(
@@ -148,7 +148,7 @@ def _module_add_user(tag):
             ("delete", Interface),
         ],
     )
-    return grant(user, "add", Module, constraints={"device__name": f"{tag}-other-device"})
+    return grant(user, "add", Module, constraints=add_scope or {"device__name": f"{tag}-other-device"})
 
 
 class TestModuleAddScope:
@@ -170,8 +170,9 @@ class TestModuleAddScope:
         assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
         assert messages.SUCCESS not in _levels(request)
 
+    @pytest.mark.parametrize("parent_in_scope", [False, True], ids=["both-outside", "child-outside"])
     @pytest.mark.parametrize("action", ["install-branch", "install-selected"])
-    def test_a_row_install_outside_the_module_add_scope_is_refused(self, live_librenms, action):
+    def test_a_row_install_outside_the_module_add_scope_is_refused(self, live_librenms, action, parent_in_scope):
         from dcim.models import Module, ModuleBayTemplate
 
         from netbox_librenms_plugin.views.sync.modules import (
@@ -194,7 +195,11 @@ class TestModuleAddScope:
             _action, fields = rendered_module_form(html, action)
             view_class, fields = InstallSelectedView, {**fields, "select": [str(ENT_INDEX), str(ENT_INDEX + 1)]}
 
-        request, queued = _post(view_class, device, fields, _module_add_user(f"rb-add-{action}"), live_librenms)
+        # The grant can cover the parent's bay only, so that only the child is outside the add scope.
+        add_scope = {"device__name": device.name, "module_bay__name": "Slot 1"} if parent_in_scope else None
+        user = _module_add_user(f"rb-add-{action}", add_scope)
+
+        request, queued = _post(view_class, device, fields, user, live_librenms)
 
         assert not Module.objects.filter(device=device).exists()
         assert not {model for model, _pk in queued} & {"module"}
