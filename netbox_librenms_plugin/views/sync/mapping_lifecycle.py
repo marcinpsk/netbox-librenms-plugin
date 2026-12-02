@@ -336,6 +336,8 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
                 messages.ERROR,
                 f"'{row.name}': the link was not saved: {exception_text_for(exc, type(row), request.user)}",
             )
+        except ValueError as exc:
+            return messages.ERROR, f"'{row.name}': the link was not saved: {exc}"
         return messages.SUCCESS, f"Linked '{row.name}' to LibreNMS ID {own_id} on {server_name}."
 
     def _apply(self, request, tokens, *, policy, context, model, server_key):

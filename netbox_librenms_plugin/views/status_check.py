@@ -53,6 +53,7 @@ class LinkRow:
     matched_by: str | None = None
     owner_label: str | None = None
     token: str | None = None
+    refusal: str | None = None
 
 
 class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
@@ -151,6 +152,7 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
             matched_by=CANDIDATE_LABELS[match.candidate],
             owner_label=owner_label,
             token=token,
+            refusal=assessment.refusal,
         )
 
     def get_extra_context(self, request):

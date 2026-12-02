@@ -1002,6 +1002,8 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
         LibreNMS has a device that matches this object. Check the match under LibreNMS Status, then click <strong>Link</strong> to store it.
         {% elif link.state == "owned" %}
         The matching LibreNMS device is already linked to another object. Fix that link first.
+        {% elif link.state == "own_oob" %}
+        <span data-link-branch="own_oob">{{ link.refusal }}</span>
         {% elif link.state == "unreachable" or link.state == "not_checked" %}
         LibreNMS could not be reached, so no match was checked. Reload the page to try again.
         {% elif link.state == "conflict" %}
