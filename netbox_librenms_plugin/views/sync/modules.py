@@ -2647,7 +2647,7 @@ class ApplyModuleInterfaceTypesView(
         """Refuse the update when an updated interface is outside the change scope; call it after the last write."""
         for interface in interfaces:
             if not saved_in_scope(interface, self.request.user, "change"):
-                raise _InterfaceChangeScopeViolation(interface.name)
+                raise _InterfaceChangeScopeViolation(interface)
 
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Interface, Module
@@ -2727,10 +2727,13 @@ class ApplyModuleInterfaceTypesView(
             messages.error(request, _module_write_failure(exc, Module, request.user))
             return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
-            messages.error(
-                request,
-                f"No interface types were changed. The updated interface is outside your change permission scope: {exc}.",
-            )
+            (interface,) = exc.args
+            # The change scope does not include view scope, so name the interface only when the viewer may see it.
+            if self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
+                detail = f"The updated interface {interface.name} is outside your change permission scope."
+            else:
+                detail = "An updated interface is outside your change permission scope."
+            messages.error(request, f"No interface types were changed. {detail}")
             return _modules_action_response(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
