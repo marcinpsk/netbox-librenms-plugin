@@ -121,13 +121,6 @@ def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialC
     return not clean_librenms_value(item.get("entPhysicalModelName"))
 
 
-def _names_no_part(item: dict) -> bool:
-    """Return whether an entity has no serial, no model and no module class, so that it is not the optic itself."""
-    if librenms_text(item.get("entPhysicalClass")) == "module" or display(item.get("entPhysicalSerialNum")):
-        return False
-    return not clean_librenms_value(item.get("entPhysicalModelName"))
-
-
 def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_context: SerialContext):  # noqa: C901
     """Merge transceiver facts into copied entity inventory."""
     if not transceivers:
@@ -161,15 +154,18 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
 
         existing = inv_by_index.get(ent_idx)
         index_taken = existing is not None
-        existing_ifindex = entity_index(existing.get("ifIndex")) if index_taken else None
         if existing is not None and (
             _never_an_optic(existing)
             or _names_another_part(existing, txr, serial_context)
-            or (port_ifindex is not None and existing_ifindex not in {None, port_ifindex})
+            # Only a null or absent ifIndex matches any port; 0 or an unreadable value is another ifIndex.
+            or (
+                port_ifindex is not None
+                and existing.get("ifIndex") is not None
+                and entity_index(existing["ifIndex"]) != port_ifindex
+            )
         ):
             existing = None
-        # An empty entity without an ifIndex yields to the entity whose ifIndex is the port's.
-        if port_ifindex is not None and (existing is None or (existing_ifindex is None and _names_no_part(existing))):
+        if existing is None and port_ifindex is not None:
             by_ifindex = inv_by_ifindex.get(port_ifindex)
             if by_ifindex is not None and _ifindex_entity_is_the_optic(by_ifindex, txr, serial_context):
                 existing = by_ifindex
