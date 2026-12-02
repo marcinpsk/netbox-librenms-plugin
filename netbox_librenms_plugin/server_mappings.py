@@ -1210,21 +1210,6 @@ def _refuse_merged(entry: ServerState | None, server: str) -> None:
         raise ValueError(f"This object was merged into another device on server '{server}'.")
 
 
-def _refuse_oob_attach(entry: ServerState | None, server: str) -> None:
-    """Raise ValueError when :func:`attach_oob` must not write *entry*; the import preview reads the same check."""
-    # An OOB ID beside a marker makes the marker ineffective, so the move actions of a donor lose the winner.
-    _refuse_merged(entry, server)
-
-
-def accepts_oob_attach(mapping: MappingState, server: str) -> bool:
-    """Return whether :func:`attach_oob` accepts the entry of *mapping* on *server*; the import preview offers Add as OOB only then."""
-    try:
-        _refuse_oob_attach(mapping.server(require_server_key(server)), server)
-    except ValueError:
-        return False
-    return True
-
-
 def _keep_established_choice(current: MappingState, value: dict, server: str, configured_servers) -> None:
     """Store the previous sole usable mapping as preferred when *value* adds a second one and holds no preference."""
     configured_keys = set(configured_servers)
