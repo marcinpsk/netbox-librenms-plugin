@@ -578,7 +578,7 @@ class TestVirtualChassisNormalization:
         device.serial = "RB-VC-REPLACE-2"
         device.save()
         make_virtual_chassis("rb-vc-replace-vc", first, device)
-        seed_mapping(device, "default", own=87)
+        seed_mapping(first, "default", own=87)
         installed = install_module(device, "Slot 1", "RB-VC-REPLACE-OLD")
         new_type = _template_type("RB-VC-REPLACE-NEW", "Te1/1/1")
         ConsolePortTemplate.objects.create(module_type=new_type, name="Con1")
