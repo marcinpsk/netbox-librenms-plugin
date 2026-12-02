@@ -8876,6 +8876,57 @@ class TestAddAsOOBViewPost:
         assert b"has an invalid format" in response.content
         assert domain_state() == before
 
+    @pytest.mark.parametrize("invalid", [0, [], "not-a-mapping"], ids=["zero", "list", "text"])
+    def test_an_invalid_stored_value_gets_no_add_as_oob_and_stays(self, invalid):
+        """A stored value that is not a mapping has no server entry: the preview offers no attach and the POST writes nothing."""
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
+        from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+        view = self._make_view()
+        host = seed_quarantined(make_device("oob-invalid-host"), value=invalid)
+        self._register_oob_device(17, host.name, serial="")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("oob-invalid-host-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        before = domain_state()
+
+        response = post_view(view, request, device_id=17)
+
+        assert b"No OOB candidate" in response.content
+        assert domain_state() == before
+
+    @pytest.mark.parametrize("invalid", [0, [], "not-a-mapping"], ids=["zero", "list", "text"])
+    def test_an_invalid_value_written_after_the_preview_refuses_the_attach(self, invalid):
+        """The stored value turns invalid after the preview offered the attach; the writer refuses and keeps it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
+        from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+        view = self._make_view()
+        host = seed_mapping(make_device("oob-late-invalid-host"), self.server_key, own=10)
+        self._register_oob_device(17, host.name, serial="")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("oob-late-invalid-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        before = {}
+
+        def store_an_invalid_value():
+            seed_mapping_row(host, seed_quarantined(Device(), value=invalid, save=False))
+            before.update(domain_state())
+
+        response = self._post_after_validation(view, request, 17, store_an_invalid_value)
+
+        assert response["HX-Reswap"] == "none"
+        assert b"has an invalid format" in response.content
+        assert domain_state() == before
+
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
         """Another request attached the same controller with a different type to the link holder of the chassis."""
         from dcim.models import Device

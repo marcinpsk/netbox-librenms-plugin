@@ -244,13 +244,13 @@ def seed_unmapped(obj, server="default", *, save=True):
     return obj
 
 
-def seed_quarantined(obj, *, save=True):
+def seed_quarantined(obj, *, value="not-a-mapping", save=True):
     """
-    Seed a mapping on *obj* that no reader can use, as a hand-edited or corrupt value; return *obj*.
+    Seed the mapping *value* on *obj* that no reader can use, as a hand-edited or corrupt value; return *obj*.
 
     Every path that refuses an invalid mapping refuses it. With *save*, save *obj*.
     """
-    fields = _put_stored_value(obj, "not-a-mapping")
+    fields = _put_stored_value(obj, value)
     if read_mapping(obj).container is not ContainerStatus.INVALID:
         raise AssertionError("The quarantine seed must read as an invalid mapping.")
     if save:
