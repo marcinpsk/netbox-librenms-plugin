@@ -11,7 +11,7 @@ from netbox_librenms_plugin.acquisition.snapshot import IncompleteSource, Mappin
 from netbox_librenms_plugin.server_mappings import MappingRole
 from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members, map_device_to_librenms
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
+from netbox_librenms_plugin.tests.source_snapshot_helpers import inventory_row, module_serial_context, transceiver_row
 
 HOST_ID = 5301
 OOB_ID = 5302
@@ -396,28 +396,74 @@ def test_optic_serial_comparison_uses_the_owner_manufacturers_rules(live_librenm
     assert optic["entPhysicalSerialNum"] == "TAG OPTIC-7"
 
 
-@pytest.mark.django_db
-@pytest.mark.parametrize("empty_ifindex", [{"ifIndex": 0}, {"ifIndex": None}, {}], ids=["zero", "null", "absent"])
-def test_an_entity_row_without_an_ifindex_does_not_take_the_optic_from_the_matching_port(live_librenms, empty_ifindex):
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import inventory_row, transceiver_row
+def _member_rows(member_a, member_b_serial=""):
+    """Member A's row at the optic's ENTITY index 509, and member B's port row with the port ifIndex 509."""
+    return [member_a, inventory_row(1509, "Member B port", serial=member_b_serial, physical_class="port", ifIndex=509)]
 
-    subject = _optic_subject("module-optic-index-collision")
+
+def _c8300_rows(serial):
+    """The C8300 optic module 1131 without an ifIndex, and its empty child port 1132 with the port ifIndex 5."""
+    return [
+        inventory_row(1131, "subslot 0/0 transceiver 0", model="SFP-10G-SR", serial=serial),
+        inventory_row(1132, "GigabitEthernet0/0/0", physical_class="port", parent=1131, ifIndex=5),
+    ]
+
+
+# Each expected binding is the decision of the reviewed baseline merge for the shape.
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("inventory", "optic_index", "optic_serial", "port_ifindex", "bound", "unbound"),
+    [
+        (
+            _member_rows(inventory_row(509, "Member A port", physical_class="port", ifIndex=0)),
+            509,
+            "OPTIC-7",
+            509,
+            1509,
+            509,
+        ),
+        (
+            _member_rows(inventory_row(509, "Member A port", physical_class="port", ifIndex=None)),
+            509,
+            "OPTIC-7",
+            509,
+            509,
+            1509,
+        ),
+        (_member_rows(inventory_row(509, "Member A port", physical_class="port")), 509, "OPTIC-7", 509, 509, 1509),
+        (_c8300_rows("SN-878715"), 1131, "SN-878715", 5, 1131, 1132),
+        (_c8300_rows(""), 1131, "SN-878715", 5, 1131, 1132),
+        (_c8300_rows("SN-878715"), 1131, "", 5, 1131, 1132),
+        (_member_rows(inventory_row(509, "Member A module", ifIndex=0), "OPTIC-7"), 509, "OPTIC-7", 509, 1509, 509),
+    ],
+    ids=[
+        "member-port-ifindex-zero",
+        "member-port-ifindex-null",
+        "member-port-ifindex-absent",
+        "c8300-both-serials",
+        "c8300-entity-serial-missing",
+        "c8300-transceiver-serial-missing",
+        "member-module-ifindex-zero-optic-serial-on-member-b",
+    ],
+)
+def test_an_optic_binds_its_port_to_the_entity_row_of_the_baseline_merge(
+    live_librenms, inventory, optic_index, optic_serial, port_ifindex, bound, unbound
+):
+    subject = _optic_subject("module-optic-ifindex-fallback")
     serve(
         live_librenms.server,
-        inventory=[
-            inventory_row(509, "Member A port", physical_class="port", **empty_ifindex),
-            inventory_row(1509, "Member B port", physical_class="port", ifIndex=509),
-        ],
-        transceivers=[transceiver_row(509, port_id=42, model="SFP-10G-LR", serial="OPTIC-7", kind="SFP+")],
-        ports=[{"port_id": 42, "ifIndex": 509, "ifName": "xe-1/0/0"}],
+        inventory=inventory,
+        transceivers=[transceiver_row(optic_index, port_id=42, model="SFP-10G-LR", serial=optic_serial, kind="SFP+")],
+        ports=[{"port_id": 42, "ifIndex": port_ifindex, "ifName": "xe-1/0/0"}],
     )
 
     by_index = {item["entPhysicalIndex"]: item for item in _assessed_optics(subject)}
 
-    assert by_index[1509]["_librenms_port_id"] == 42
-    assert by_index[1509]["entPhysicalSerialNum"] == "OPTIC-7"
-    assert "_librenms_port_id" not in by_index[509]
-    assert by_index[509]["entPhysicalSerialNum"] == ""
+    assert by_index[bound]["_librenms_port_id"] == 42
+    assert "_librenms_port_id" not in by_index[unbound]
+    serials = {row["entPhysicalSerialNum"] for row in inventory} | {optic_serial}
+    (serial,) = serials - {""}
+    assert [index for index, row in by_index.items() if row["entPhysicalSerialNum"] == serial] == [bound]
 
 
 @pytest.mark.django_db
