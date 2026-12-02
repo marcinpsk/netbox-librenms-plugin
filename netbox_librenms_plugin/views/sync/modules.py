@@ -1249,19 +1249,19 @@ class _ModuleActionRefused(Exception):
         messages.add_message(request, self.level, self.message)
 
 
-COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE = (
-    "Nothing was changed: a changed component is outside your change permission constraints."
+MODULE_WRITE_OUTSIDE_SCOPE = (
+    "Nothing was changed: a module or a component that this write saved is outside your permission constraints."
 )
 
 
 @contextmanager
-def _changed_components_stay_in_scope(user):
-    """Refuse the block when a component that it changed is outside *user*'s change scope at its end."""
+def _module_writes_stay_in_scope(user):
+    """Refuse the block when a module or a component that it wrote is outside *user*'s scope at its end."""
     with collect_component_writes(user) as writes:
         yield
-        # The final write check: a later write can move a component out of the scope after its own check.
-        if writes.changed_outside_change_scope():
-            raise _ModuleActionRefused(COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE)
+        # The final write check: a later write can move a row out of the scope after its own check.
+        if writes.module_write_outside_scope():
+            raise _ModuleActionRefused(MODULE_WRITE_OUTSIDE_SCOPE)
 
 
 class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
@@ -1325,7 +1325,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         indexed = bool(request.POST.get("ent_index"))
 
         try:
-            with atomic_with_events(), _changed_components_stay_in_scope(request.user):
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 bind_item = None
                 incoming = None
                 serial = ""
@@ -1579,7 +1579,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         installed_for = {}
 
         try:
-            with atomic_with_events(), _changed_components_stay_in_scope(request.user):
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 holder_of_by_device = {}
                 for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True):
                     target_device = targets[target_id]
@@ -2030,7 +2030,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         installed, skipped, failed = [], [], []
         bound_any = False
         try:
-            with atomic_with_events(), _changed_components_stay_in_scope(request.user):
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
                 )
@@ -2375,7 +2375,7 @@ class UpdateModuleInterfaceView(
         adoption_warning = None
         try:
             # One transaction: a lock conflict or a final scope refusal rolls back the bind and the adoption.
-            with atomic_with_events(), _changed_components_stay_in_scope(request.user):
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
                 )
@@ -3295,7 +3295,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             bind_result = None
             adopted_components = 0
             vc_adjustments = {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 0}
-            with atomic_with_events(), _changed_components_stay_in_scope(request.user):
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
                 )

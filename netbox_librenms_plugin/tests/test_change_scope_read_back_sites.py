@@ -131,6 +131,96 @@ def _template_type(model, *names):
     return module_type
 
 
+def _module_add_user(tag):
+    """Return a user who may install a module, whose Module add grant covers only another device."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    user = make_user_with_perms(
+        f"{tag}-user",
+        [
+            ("view", Device),
+            ("view", ModuleBay),
+            ("view", ModuleType),
+            ("change", Module),
+            ("delete", Module),
+            ("add", Interface),
+            ("change", Interface),
+            ("delete", Interface),
+        ],
+    )
+    return grant(user, "add", Module, constraints={"device__name": f"{tag}-other-device"})
+
+
+class TestModuleAddScope:
+    """The final write check reads each Module that the write created against the add scope of the user."""
+
+    def test_a_carrier_install_outside_the_module_add_scope_is_refused(self, live_librenms):
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.views.sync.modules import MODULE_WRITE_OUTSIDE_SCOPE
+
+        device = make_device_with_module_bays("rb-add-carrier", ["Slot 1"])
+        # A carrier has no component templates, so no component check reads the new Module.
+        carrier = make_module_type("RB-ADD-CARRIER")
+
+        request, queued = _carrier_install(device, carrier, _module_add_user("rb-add-carrier"), live_librenms)
+
+        assert not Module.objects.filter(device=device).exists()
+        assert not {model for model, _pk in queued} & {"module"}
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
+        assert messages.SUCCESS not in _levels(request)
+
+    @pytest.mark.parametrize("action", ["install-branch", "install-selected"])
+    def test_a_row_install_outside_the_module_add_scope_is_refused(self, live_librenms, action):
+        from dcim.models import Module, ModuleBayTemplate
+
+        from netbox_librenms_plugin.views.sync.modules import (
+            MODULE_WRITE_OUTSIDE_SCOPE,
+            InstallBranchView,
+            InstallSelectedView,
+        )
+
+        device = make_device_with_module_bays(f"rb-add-{action}", ["Slot 1"])
+        seed_mapping(device, "default", own=88)
+        card = make_module_type(f"RB-ADD-{action}-CARD".upper())
+        ModuleBayTemplate.objects.create(module_type=card, name="Sub 1")
+        sub = make_module_type(f"RB-ADD-{action}-SUB".upper())
+        child = _row(sub.model, "Sub 1", entPhysicalIndex=ENT_INDEX + 1, entPhysicalContainedIn=ENT_INDEX)
+        seed_module_rows(device, [_row(card.model, "Slot 1"), child], librenms_id=88)
+        html = render_module_tab(device)
+        if action == "install-branch":
+            view_class, (_action, fields) = InstallBranchView, rendered_module_form(html, action, ENT_INDEX)
+        else:
+            _action, fields = rendered_module_form(html, action)
+            view_class, fields = InstallSelectedView, {**fields, "select": [str(ENT_INDEX), str(ENT_INDEX + 1)]}
+
+        request, queued = _post(view_class, device, fields, _module_add_user(f"rb-add-{action}"), live_librenms)
+
+        assert not Module.objects.filter(device=device).exists()
+        assert not {model for model, _pk in queued} & {"module"}
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
+
+    def test_a_replace_outside_the_module_add_scope_is_refused(self, live_librenms):
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.tests.view_test_helpers import rendered_modal_form
+        from netbox_librenms_plugin.views.sync.modules import MODULE_WRITE_OUTSIDE_SCOPE, ReplaceModuleView
+
+        device = make_device_with_module_bays("rb-add-replace", ["Slot 1"])
+        seed_mapping(device, "default", own=89)
+        installed = install_module(device, "Slot 1", "RB-ADD-REPLACE-OLD")
+        new_type = make_module_type("RB-ADD-REPLACE-NEW")
+        seed_module_rows(device, [_row(new_type.model, "Slot 1")], librenms_id=89)
+        _action, fields = rendered_modal_form(device, ENT_INDEX, "replace-module")
+
+        request, queued = _post(ReplaceModuleView, device, fields, _module_add_user("rb-add-replace"), live_librenms)
+
+        assert Module.objects.filter(pk=installed.pk).exists()
+        assert not Module.objects.filter(module_type=new_type).exists()
+        assert not {model for model, _pk in queued} & {"module"}
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
+
+
 class TestModuleComponentAdoption:
     def test_an_install_that_adopts_a_component_out_of_the_change_scope_is_refused(self, live_librenms):
         from dcim.models import Module
@@ -215,7 +305,7 @@ class TestModuleComponentAdoption:
         from dcim.models import ConsolePort, ConsolePortTemplate, Module, ModuleBayTemplate
 
         from netbox_librenms_plugin.views.sync.modules import (
-            COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE,
+            MODULE_WRITE_OUTSIDE_SCOPE,
             InstallBranchView,
             InstallSelectedView,
         )
@@ -246,7 +336,7 @@ class TestModuleComponentAdoption:
         assert not Module.objects.filter(device=device).exists()
         assert not _updates(console).exists()
         assert ("consoleport", console.pk) not in queued
-        assert message_texts(request, "error") == [COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE]
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
 
 
 def _row(model, name, **extra):
@@ -358,7 +448,7 @@ class TestVirtualChassisNormalization:
         from dcim.models import ConsolePort, ConsolePortTemplate, Device, Interface, Module, ModuleBay, ModuleType
 
         from netbox_librenms_plugin.tests.view_test_helpers import rendered_modal_form, stack_inventory
-        from netbox_librenms_plugin.views.sync.modules import COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE, ReplaceModuleView
+        from netbox_librenms_plugin.views.sync.modules import MODULE_WRITE_OUTSIDE_SCOPE, ReplaceModuleView
 
         first = make_device("rb-vc-replace-first", serial="RB-VC-REPLACE-1")
         device = make_device_with_module_bays("rb-vc-replace-second", ["Slot 1"])
@@ -400,7 +490,7 @@ class TestVirtualChassisNormalization:
         assert not Module.objects.filter(module_type=new_type).exists()
         assert not _updates(console).exists()
         assert not {("interface", standalone.pk), ("consoleport", console.pk)} & queued
-        assert message_texts(request, "error") == [COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE]
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
 
     def test_a_rename_of_a_generated_interface_is_checked_at_the_end_of_the_install(self, live_librenms):
         from dcim.models import Interface, Module

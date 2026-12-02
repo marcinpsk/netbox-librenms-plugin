@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from typing import NamedTuple
 
-from dcim.models import Device, Interface, MACAddress
+from dcim.models import Device, Interface, MACAddress, Module
 from django.db import transaction
 from virtualization.models import VirtualMachine, VMInterface
 
@@ -92,17 +92,17 @@ def interface_rows_outside_scope(written, created, *, addable_queryset, changeab
 
 
 def recorded_component_models():
-    """Return the models whose writes ``collect_component_writes`` records: every component that a module can carry, and VMInterface."""
+    """Return the models whose writes ``collect_component_writes`` records: Module, each component that a module can carry, and VMInterface."""
     from dcim.models.device_components import ModularComponentModel
     from django.apps import apps
 
     modular = [model for model in apps.get_app_config("dcim").get_models() if issubclass(model, ModularComponentModel)]
-    return (*modular, VMInterface)
+    return (Module, *modular, VMInterface)
 
 
 class ComponentWrites:
     """
-    The component rows that one write of *user* created or changed while ``collect_component_writes`` runs.
+    The module and component rows that one write of *user* created or changed while ``collect_component_writes`` runs.
 
     The receivers ``record_component_save`` (``post_save``) and ``record_tagged_vlan_change``
     (``m2m_changed``) record the rows of ``recorded_component_models``, so every save and every
@@ -178,18 +178,22 @@ class ComponentWrites:
             refused += [(model, pk, actions) for pk, actions in outside.items()]
         return refused
 
-    def changed_outside_change_scope(self):
+    def module_write_outside_scope(self):
         """
-        Return the model and pk of each changed row that is outside the user's change scope now, one query per model.
+        Return the model and pk of each row that a module write left outside the user's scope now, one query per check.
 
-        A row that the block only created is not checked, as NetBox does not check the components
-        that a new module creates. A row that the block created and then changed is checked. A row
-        that the block deleted is not checked.
+        A changed row must be in the change scope, and a created Module in the add scope. A row that
+        the block only created as a component of a new module is not checked, as NetBox does not
+        check the components that a new module creates. A row that the block deleted is not checked.
         """
+        checks = [(model, changed, "change") for model, changed in self.changed.items()]
+        checks.append((Module, self.created.get(Module, set()), "add"))
         refused = []
-        for model, changed in self.changed.items():
-            outside = model.objects.filter(pk__in=changed).exclude(
-                pk__in=model.objects.restrict(self.user, "change").values("pk")
+        for model, pks, action in checks:
+            if not pks:
+                continue
+            outside = model.objects.filter(pk__in=pks).exclude(
+                pk__in=model.objects.restrict(self.user, action).values("pk")
             )
             refused += [(model, pk) for pk in outside.values_list("pk", flat=True)]
         return refused
