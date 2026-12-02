@@ -7,7 +7,12 @@ from netbox_librenms_plugin.acquisition.resources import blocked_scopes
 from netbox_librenms_plugin.acquisition.snapshot import Outcome
 from netbox_librenms_plugin.constants import MAIN_INVENTORY_SOURCE, OOB_INVENTORY_SOURCE, is_librenms_placeholder
 from netbox_librenms_plugin.inventory_identity import inventory_parents
-from netbox_librenms_plugin.inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, repair_dangling_parents
+from netbox_librenms_plugin.inventory_tree import (
+    TRANSCEIVER_API_ROW_KEY,
+    entity_index,
+    entity_number,
+    repair_dangling_parents,
+)
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.serial_identity import Comparison, SerialContext, compare, display, group, is_identity
 from netbox_librenms_plugin.server_mappings import MappingRole
@@ -121,6 +126,12 @@ def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialC
     return not clean_librenms_value(item.get("entPhysicalModelName"))
 
 
+def _same_ifindex(entity_value, port_value) -> bool:
+    """Return whether two reported ifIndex values are one readable number; 0 is a number, as in the reviewed merge."""
+    number = entity_number(entity_value)
+    return number is not None and number == entity_number(port_value)
+
+
 def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_context: SerialContext):  # noqa: C901
     """Merge transceiver facts into copied entity inventory."""
     if not transceivers:
@@ -157,11 +168,11 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
         if existing is not None and (
             _never_an_optic(existing)
             or _names_another_part(existing, txr, serial_context)
-            # Only a null or absent ifIndex matches any port; 0 or an unreadable value is another ifIndex.
+            # Only a null or absent ifIndex on either side skips the check; an unreadable value matches no ifIndex.
             or (
-                port_ifindex is not None
+                port_meta.get("ifIndex") is not None
                 and existing.get("ifIndex") is not None
-                and entity_index(existing["ifIndex"]) != port_ifindex
+                and not _same_ifindex(existing["ifIndex"], port_meta["ifIndex"])
             )
         ):
             existing = None

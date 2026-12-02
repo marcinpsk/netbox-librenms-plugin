@@ -435,6 +435,22 @@ def _c8300_rows(serial):
         (_c8300_rows(""), 1131, "SN-878715", 5, 1131, 1132),
         (_c8300_rows("SN-878715"), 1131, "", 5, 1131, 1132),
         (_member_rows(inventory_row(509, "Member A module", ifIndex=0), "OPTIC-7"), 509, "OPTIC-7", 509, 1509, 509),
+        (
+            _member_rows(inventory_row(509, "Member A card", physical_class="module", ifIndex=7)),
+            509,
+            "OPTIC-7",
+            0,
+            None,
+            509,
+        ),
+        (
+            _member_rows(inventory_row(509, "Member A card", physical_class="module", ifIndex=0)),
+            509,
+            "OPTIC-7",
+            0,
+            509,
+            1509,
+        ),
     ],
     ids=[
         "member-port-ifindex-zero",
@@ -444,6 +460,8 @@ def _c8300_rows(serial):
         "c8300-entity-serial-missing",
         "c8300-transceiver-serial-missing",
         "member-module-ifindex-zero-optic-serial-on-member-b",
+        "member-card-ifindex-seven-port-ifindex-zero",
+        "member-card-ifindex-zero-port-ifindex-zero",
     ],
 )
 def test_an_optic_binds_its_port_to_the_entity_row_of_the_baseline_merge(
@@ -459,11 +477,13 @@ def test_an_optic_binds_its_port_to_the_entity_row_of_the_baseline_merge(
 
     by_index = {item["entPhysicalIndex"]: item for item in _assessed_optics(subject)}
 
-    assert by_index[bound]["_librenms_port_id"] == 42
+    # A None *bound* is the baseline decision that no row takes the optic.
+    expected = [] if bound is None else [bound]
+    assert [index for index, row in by_index.items() if row.get("_librenms_port_id") == 42] == expected
     assert "_librenms_port_id" not in by_index[unbound]
     serials = {row["entPhysicalSerialNum"] for row in inventory} | {optic_serial}
     (serial,) = serials - {""}
-    assert [index for index, row in by_index.items() if row["entPhysicalSerialNum"] == serial] == [bound]
+    assert [index for index, row in by_index.items() if row["entPhysicalSerialNum"] == serial] == expected
 
 
 @pytest.mark.django_db
