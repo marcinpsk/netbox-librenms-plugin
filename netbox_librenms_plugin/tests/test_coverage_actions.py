@@ -2024,6 +2024,39 @@ class TestDeviceValidationDetailsView:
             not in content
         )
 
+    def test_the_same_name_serial_warning_names_no_link_of_a_hidden_owner(self):
+        """A member and a VM share the row's hostname, so the member's serial binds it; the hidden master holds the links."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+        from netbox_librenms_plugin.views.imports.actions import DeviceValidationDetailsView
+
+        master = make_device("details-warning-hidden-master")
+        member = make_device("details-warning-member", serial="DETAILS-WARNING-HIDDEN-OWNER")
+        make_virtual_chassis("details-warning-chassis", master, member)
+        seed_mapping(master, "default", own=7260, oob=7261, oob_type="idrac")
+        make_vm(member.name)
+        self.primary_server.device_info_response(
+            device_id=1, hostname=member.name, hardware="Server", os="linux", serial=member.serial, ip=""
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+        user = make_view_user(
+            "details-warning-hidden-user",
+            [("view", Device), ("change", Device)],
+            constraints={"pk__in": [member.pk]},
+        )
+        request = make_view_request("get", {"server_key": "default"}, user=user, HTTP_HX_REQUEST="true")
+
+        response = get_view(DeviceValidationDetailsView(), request, device_id=1)
+        _view, unrestricted = self._get("default")
+
+        content = response.content.decode()
+        assert "A device with this serial and hostname already exists in NetBox" in content
+        assert "7260" not in content
+        assert "7261" not in content
+        assert "LibreNMS links held by a device outside your view scope" in content
+        assert "currently linked to LibreNMS device #7260 (OOB #7261, idrac)" in unrestricted.content.decode()
+
     def test_a_serial_that_cannot_be_compared_shows_the_reason_not_a_match(self):
         from dcim.models import Device, VirtualChassis
         from django.utils.html import escape
