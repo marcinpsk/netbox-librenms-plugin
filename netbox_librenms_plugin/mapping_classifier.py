@@ -316,34 +316,37 @@ def _add_server_state(target, space, server_key, state, found) -> None:
         found.identities.append(Identity(server_key, space, oob_id, is_own=False, is_oob=True))
 
 
-def _read_entry_shape(server_key, entry, found):
-    """Return ``(own id, OOB id, OOB recorded, OOB type, marker)`` of one server entry, in any identity space."""
+def _read_entry_shape(server_key, entry, space, found):
+    """Return ``(own id, OOB id, OOB recorded, OOB type, marker)`` of one server entry in the identity *space*."""
     path = (server_key,)
     if not isinstance(entry, dict):
         return _read_id(entry, path, found), None, False, None, None
     _read_unknown_keys(entry, ENTRY_KEYS, path, found)
     own_id = _read_id(entry.get("id"), (*path, "id"), found)
     oob_recorded, oob_id, oob_type = _read_oob(entry.get("oob"), (*path, "oob"), found)
+    if oob_recorded and space == SPACE_PORT:
+        found.reasons.append(Reason("oob_in_port_space", (*path, "oob")))
+    raw_marker = entry.get(MIGRATED_TO_FIELD)
     marker = None
-    # A marker beside a live id has no effect, so it is dropped.
-    if own_id is None and oob_id is None:
-        marker = _read_marker(entry.get(MIGRATED_TO_FIELD), server_key, (*path, MIGRATED_TO_FIELD), found)
+    # A marker beside an own id has no effect, so it is dropped; a merged donor with an OOB link keeps it.
+    if own_id is None:
+        marker = _read_marker(raw_marker, server_key, (*path, MIGRATED_TO_FIELD), found)
+    elif raw_marker is not None and not isinstance(raw_marker, dict):
+        # The runtime reads only a dict marker, so a writer would drop any other value.
+        found.reasons.append(Reason("invalid_marker", (*path, MIGRATED_TO_FIELD)))
     return own_id, oob_id, oob_recorded, oob_type, marker
 
 
-def entry_shape_reasons(server_key, entry) -> tuple:
-    """Return why one server entry does not convert, apart from its identity space; a valid entry gives ()."""
+def entry_shape_reasons(server_key, entry, space) -> tuple:
+    """Return why one server entry in the identity *space* does not convert; a valid entry gives ()."""
     found = _Found()
-    _read_entry_shape(server_key, entry, found)
+    _read_entry_shape(server_key, entry, space, found)
     return tuple(sorted(found.reasons))
 
 
 def _read_entry(target, space, server_key, entry, found) -> None:
     """Read one server entry: a bare id, or a dict with an own id, an OOB entry and a migration marker."""
-    state = _read_entry_shape(server_key, entry, found)
-    if state[2] and space == SPACE_PORT:
-        found.reasons.append(Reason("oob_in_port_space", (server_key, "oob")))
-    _add_server_state(target, space, server_key, state, found)
+    _add_server_state(target, space, server_key, _read_entry_shape(server_key, entry, space, found), found)
 
 
 def _read_scoped(target, space, value, found) -> None:

@@ -57,7 +57,9 @@ PERMISSIONS = [
 KINDS = pytest.mark.parametrize("kind", ["device", "virtualmachine"])
 # Entries that the mapping editor refuses: an unreadable own ID, and a key that no writer stores.
 UNREADABLE_ENTRIES = pytest.mark.parametrize(
-    "entry", [{"id": "broken"}, {"note": "hand edit"}], ids=["unreadable-id", "unknown-key"]
+    "entry",
+    [{"id": "broken"}, {"note": "hand edit"}, {"oob": {"id": 9990, "type": "ilo"}, "_migrated_to": 5}],
+    ids=["unreadable-id", "unknown-key", "marker-not-a-dict-beside-an-oob-id"],
 )
 
 

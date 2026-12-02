@@ -272,8 +272,8 @@ class MappedRecord:
     mapping: MappingState
 
 
-def _decode_entry(server_key: str, entry) -> ServerState:
-    malformed = bool(entry_shape_reasons(server_key, entry))
+def _decode_entry(server_key: str, entry, space: IdentitySpace) -> ServerState:
+    malformed = bool(entry_shape_reasons(server_key, entry, space))
     if not isinstance(entry, dict):
         own_id = coerce_librenms_id(entry)
         return ServerState(server=server_key, own_id=own_id, malformed=malformed)
@@ -308,9 +308,9 @@ def _decode_preference(value: dict) -> PreferenceState:
     return PreferenceState(status=PreferenceStatus.MALFORMED)
 
 
-def _decode_stored_mapping(value) -> MappingState:
+def _decode_stored_mapping(value, space: IdentitySpace) -> MappingState:
     """
-    Decode one stored mapping value into a snapshot.
+    Decode one stored mapping value of an object in the identity *space* into a snapshot.
 
     The readers and the builders below use it, so every reader and writer classifies a value with
     the same rules.
@@ -318,7 +318,7 @@ def _decode_stored_mapping(value) -> MappingState:
     if isinstance(value, dict):
         # Hand-edited data can hold a key the validator rejects; every lookup would raise on it.
         servers = tuple(
-            _decode_entry(server_key, entry) for server_key, entry in value.items() if is_server_key(server_key)
+            _decode_entry(server_key, entry, space) for server_key, entry in value.items() if is_server_key(server_key)
         )
         return MappingState(
             container=ContainerStatus.SCOPED,
@@ -343,6 +343,11 @@ def _decode_stored_mapping(value) -> MappingState:
     )
 
 
+def _decode_for(obj, value) -> MappingState:
+    """Decode the stored mapping *value* of *obj* in the identity space of its model."""
+    return _decode_stored_mapping(value, _space_of(type(obj)))
+
+
 def read_mapping(obj) -> MappingState:
     """
     Return a snapshot of the mapping *obj* holds now.
@@ -355,7 +360,7 @@ def read_mapping(obj) -> MappingState:
         MalformedCustomFieldData: If the record's custom fields are not a JSON object.
 
     """
-    return _decode_stored_mapping(_stored_value(obj))
+    return _decode_for(obj, _stored_value(obj))
 
 
 def prefetch_mappings(objects: Iterable) -> list:
@@ -386,14 +391,14 @@ def read_mappings(queryset, *, fields: Iterable[str]) -> tuple[MappedRecord, ...
     filters and order stay as the caller built them. The module adds the storage it needs, so
     *fields* names only the caller's own fields.
     """
-    _space_of(queryset.model)
+    space = _space_of(queryset.model)
     fields = tuple(fields)
     if _STORAGE_FIELD in fields:
         raise ValueError(f"{_STORAGE_FIELD!r} is mapping storage; read_mappings() loads it.")
     records = []
     for row in queryset.values(*fields, _STORAGE_FIELD):
         stored = row.pop(_STORAGE_FIELD)
-        mapping = _decode_stored_mapping(stored.get(_MAPPING_KEY) if isinstance(stored, dict) else None)
+        mapping = _decode_stored_mapping(stored.get(_MAPPING_KEY) if isinstance(stored, dict) else None, space)
         records.append(MappedRecord(values=row, mapping=mapping))
     return tuple(records)
 
@@ -1020,8 +1025,8 @@ def _change(obj, stored_after, outcome=None, *, claims=(), group=None) -> Mappin
     if outcome is None:
         outcome = ChangeOutcome.APPLIED if changed else ChangeOutcome.UNCHANGED
     return MappingChange(
-        before=_decode_stored_mapping(stored_before),
-        after=_decode_stored_mapping(stored_after),
+        before=_decode_for(obj, stored_before),
+        after=_decode_for(obj, stored_after),
         outcome=outcome,
         changed=changed,
         _model=type(obj),
@@ -1167,7 +1172,7 @@ def link_import(
     if normalized_id is None:
         raise ValueError("LibreNMS device ID must be a positive integer.")
     stored = _stored_value(obj)
-    current = _decode_stored_mapping(stored)
+    current = _decode_for(obj, stored)
     if current.container is ContainerStatus.LEGACY:
         raise ValueError("Convert the legacy LibreNMS mapping before adding another server.")
     if current.container is ContainerStatus.INVALID:
@@ -1316,18 +1321,6 @@ def _named_id(raw, label):
     return identity
 
 
-def _entry_is_malformed(obj, server: str, entry) -> bool:
-    """Return whether the stored *entry* of *obj* on *server* holds a marker, or the cutover classifier quarantines it."""
-    from netbox_librenms_plugin import mapping_classifier
-
-    # The classifier skips a marker beside a live ID, but the merge workflow owns every stored marker.
-    if isinstance(entry, dict) and entry.get(MIGRATED_TO_FIELD) is not None:
-        return True
-    target = mapping_classifier.Target(obj._meta.label_lower, obj.pk)
-    (result,) = mapping_classifier.classify([(target, {server: entry})], {server}).objects
-    return bool(result.reasons)
-
-
 def _with_edited_oob(stored, server: str, entry, oob: int | None, oob_type) -> dict:
     """Return the *stored* value with only the OOB part of the edited entry on *server*."""
     value = copy.deepcopy(stored) if isinstance(stored, dict) else {}
@@ -1392,7 +1385,7 @@ def edit_server(
     """
     server = require_server_key(server)
     stored = _stored_value(obj)
-    current = _decode_stored_mapping(stored)
+    current = _decode_for(obj, stored)
     if current.container is ContainerStatus.LEGACY:
         raise ValueError("The LibreNMS mapping has the legacy format. Convert it before you edit it.")
     if current.container is ContainerStatus.INVALID:
@@ -1401,7 +1394,7 @@ def edit_server(
     if current.merged(server):
         raise ValueError(f"This object was merged into another device on server '{server}'.")
     # The form shows only the readable parts of an entry, so a save would drop the rest.
-    if entry is not None and _entry_is_malformed(obj, server, stored[server]):
+    if entry is not None and entry.malformed:
         raise ValueError(f"The stored LibreNMS mapping on server '{server}' has an invalid format.")
     if _edited_fields(entry) != _edited_fields(shown):
         raise recorded_conflict(
@@ -1475,7 +1468,7 @@ def promote_to_host(obj, server: str, new_host, *, expected_host, oob_type: str,
     """
     server = require_server_key(server)
     stored = _stored_value(obj)
-    current = _decode_stored_mapping(stored)
+    current = _decode_for(obj, stored)
     expected_id = coerce_librenms_id(expected_host)
     if current.own_id(server) != expected_id:
         raise StaleIdentityReplacement(server, current.own_id(server), expected_id)
@@ -1825,7 +1818,7 @@ MARKER_MOVE_REFUSAL = (
 
 def _with_member_mapping(merged, stored):
     """Return *merged*, the value for the chassis master, with the stored value of one member added."""
-    if _decode_stored_mapping(stored).container is ContainerStatus.INVALID:
+    if _decode_stored_mapping(stored, IdentitySpace.DEVICE).container is ContainerStatus.INVALID:
         raise MappingMoveRefused("A member stores a LibreNMS mapping with an invalid format. Repair it first.")
     if not merged:
         return copy.deepcopy(stored)
@@ -1856,7 +1849,7 @@ def move_to_master(master, members) -> ChassisMove:
 
     """
     merged = copy.deepcopy(_stored_value(master))
-    if _decode_stored_mapping(merged).container is ContainerStatus.INVALID:
+    if _decode_for(master, merged).container is ContainerStatus.INVALID:
         raise MappingMoveRefused("The master stores a LibreNMS mapping with an invalid format. Repair it first.")
     for member in members:
         stored = _stored_value(member)
@@ -2052,16 +2045,12 @@ def host_change_scope(obj, server: str, new_entry: ServerState | None, *, lock: 
         except MalformedCustomFieldData:
             refused.append(interface)
             continue
-        mapping = _decode_stored_mapping(stored)
+        mapping = _decode_for(interface, stored)
         if mapping.container in (ContainerStatus.LEGACY, ContainerStatus.INVALID):
             refused.append(interface)
         elif mapping.container is ContainerStatus.SCOPED and server in stored:
-            # An entry that holds no port ID, or that the decoder or the classifier refuses, is hand-edited or corrupt.
-            if (
-                mapping.own_id(server) is None
-                or mapping.server(server).malformed
-                or _entry_is_malformed(interface, server, stored[server])
-            ):
+            # An entry that holds no port ID, or that the classifier refuses, is hand-edited or corrupt.
+            if mapping.own_id(server) is None or mapping.server(server).malformed:
                 refused.append(interface)
             else:
                 cascade.append(CascadeInterface(interface, copy.deepcopy(stored[server])))
