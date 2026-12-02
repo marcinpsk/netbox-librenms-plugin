@@ -23,11 +23,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import (
-    retire_into,
-    seed_mapping,
-    stored_mapping_for_test,
-)
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, retire_into, seed_mapping
 
 ABSENT_DEVICE_ID = 4041
 ERRORING_DEVICE_ID = 1255
