@@ -1354,7 +1354,7 @@ class TestOOBHelpers:
 
         for bad in (0, -5):
             dev = _dev({"primary": bad})
-            with pytest.raises(ValueError, match="not a valid id"):
+            with pytest.raises(ValueError, match="has an invalid format"):
                 apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_rejects_unknown_type(self):
@@ -1368,14 +1368,14 @@ class TestOOBHelpers:
         """A non-empty, unparseable stored host id must raise rather than be collapsed to {}."""
 
         dev = _dev({"primary": "not-an-id"})
-        with pytest.raises(ValueError, match="not a valid id"):
+        with pytest.raises(ValueError, match="has an invalid format"):
             apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_fails_closed_on_corrupt_dict_host_id(self):
         """A dict-form entry with a non-empty unparseable host id (e.g. {"id": "abc"}) must raise."""
 
         dev = _dev({"primary": {"id": "abc"}})
-        with pytest.raises(ValueError, match="not a valid id"):
+        with pytest.raises(ValueError, match="has an invalid format"):
             apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_lenient_on_dict_without_host_id(self):
