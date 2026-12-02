@@ -352,6 +352,56 @@ class TestVirtualChassisNormalization:
         assert messages.ERROR in _levels(request)
         assert messages.SUCCESS not in _levels(request)
 
+    def test_a_rename_that_moves_an_adopted_console_port_out_of_the_change_scope_refuses_the_replace(
+        self, live_librenms
+    ):
+        from dcim.models import ConsolePort, ConsolePortTemplate, Device, Interface, Module, ModuleBay, ModuleType
+
+        from netbox_librenms_plugin.tests.view_test_helpers import rendered_modal_form, stack_inventory
+        from netbox_librenms_plugin.views.sync.modules import COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE, ReplaceModuleView
+
+        first = make_device("rb-vc-replace-first", serial="RB-VC-REPLACE-1")
+        device = make_device_with_module_bays("rb-vc-replace-second", ["Slot 1"])
+        device.serial = "RB-VC-REPLACE-2"
+        device.save()
+        make_virtual_chassis("rb-vc-replace-vc", first, device)
+        seed_mapping(device, "default", own=87)
+        installed = install_module(device, "Slot 1", "RB-VC-REPLACE-OLD")
+        new_type = _template_type("RB-VC-REPLACE-NEW", "Te1/1/1")
+        ConsolePortTemplate.objects.create(module_type=new_type, name="Con1")
+        standalone = make_interface(device, "Te1/1/1")
+        console = ConsolePort.objects.create(device=device, name="Con1")
+        inventory = stack_inventory([_row(new_type.model, "Slot 1")], [first, device], on_member={ENT_INDEX: 2})
+        seed_module_rows(device, inventory, librenms_id=87)
+        _action, fields = rendered_modal_form(device, ENT_INDEX, "replace-module")
+        user = make_user_with_perms(
+            "rb-vc-replace-user",
+            [
+                ("view", Device),
+                ("view", ModuleBay),
+                ("view", ModuleType),
+                ("add", Module),
+                ("change", Module),
+                ("delete", Module),
+                ("add", Interface),
+                ("change", Interface),
+                ("delete", Interface),
+            ],
+        )
+        # The console port only while its device has Te1/1/1: the rename of the adopted interface ends that.
+        user = grant(user, "change", ConsolePort, constraints={"device__interfaces__name": "Te1/1/1"})
+
+        request, queued = _post(ReplaceModuleView, device, fields, user, live_librenms)
+
+        standalone.refresh_from_db()
+        console.refresh_from_db()
+        assert (standalone.name, standalone.module_id, console.module_id) == ("Te1/1/1", None, None)
+        assert Module.objects.filter(pk=installed.pk).exists()
+        assert not Module.objects.filter(module_type=new_type).exists()
+        assert not _updates(console).exists()
+        assert not {("interface", standalone.pk), ("consoleport", console.pk)} & queued
+        assert message_texts(request, "error") == [COMPONENTS_SAVED_OUTSIDE_CHANGE_SCOPE]
+
     def test_a_rename_of_a_generated_interface_is_checked_at_the_end_of_the_install(self, live_librenms):
         from dcim.models import Interface, Module
 
