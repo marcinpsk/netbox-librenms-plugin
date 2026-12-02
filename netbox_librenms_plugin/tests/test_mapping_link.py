@@ -17,6 +17,7 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE, NO_MASTER_MESSAGE
 
+from netbox_librenms_plugin.tests._html_helpers import element_html
 from netbox_librenms_plugin.tests.claim_race_helpers import run_librenms_id_claim_race
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
@@ -1415,9 +1416,10 @@ class TestLinkOfAChassisMember:
 
         html = sync_page(client, _fresh(member), server_key="gone").content.decode()
 
-        recovery = html[html.index('id="librenms-server-selection-recovery"') :]
+        recovery = element_html(html, "librenms-server-selection-recovery")
         owner = "visible" if sees_master else "restricted"
         assert f'data-mapping-owner="{owner}"' in recovery
+        assert (master.name in recovery) is sees_master
         master_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": master.pk})
         assert (master_page in html) is sees_master
         assert (lifecycle_url(master) in html) is sees_master
