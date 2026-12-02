@@ -273,16 +273,18 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
 
 @pytest.mark.django_db
 def test_a_page_load_keeps_a_migration_marker_beside_an_oob_id(client, servers):
-    """An OOB link after the merge makes the marker not effective, but the marker stays recorded."""
-    from netbox_librenms_plugin.server_mappings import read_mapping
+    """An OOB link beside a marker makes the marker not effective, but the marker stays recorded."""
+    from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD, read_mapping
     from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
     winner = make_device("owner-migrated-oob-winner")
     donor = make_device("owner-migrated-oob-donor")
     donor.primary_ip4 = ip_on(donor, "198.18.71.4/24", "mgmt0")
     donor.save()
-    seed_mapping(donor, PRIMARY, migrated_to=winner.pk)
-    seed_mapping(donor, PRIMARY, oob=7025, oob_type="ilo")
+    # The OOB attach refuses a merged donor, so only a hand edit stores this entry.
+    marker = {"device_id": winner.pk, "server_key": PRIMARY, "at": "2026-11-01T00:00:00Z"}
+    seed_malformed_entry(donor, PRIMARY, {"oob": {"id": 7025, "type": "ilo"}, MIGRATED_TO_FIELD: marker})
     assert read_mapping(_fresh(donor)).server(PRIMARY).migration.recorded
     servers.primary.register("/api/v0/devices/198.18.71.4", {"status": "ok", "devices": [{"device_id": 7026}]})
     client.force_login(make_superuser("owner-migrated-oob"))
