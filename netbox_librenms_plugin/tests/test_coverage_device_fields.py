@@ -902,7 +902,7 @@ class TestAssignVCSerialView:
 
         master.refresh_from_db()
         member.refresh_from_db()
-        assert stored_mapping_for_test(master) is None
+        assert mapping_summary(master) == {}
         assert member.serial == ""
         assert _messages(response, "error") == ["Device not found in LibreNMS"]
 
