@@ -8826,6 +8826,56 @@ class TestAddAsOOBViewPost:
         assert REFUSALS[Reason.MERGED] in response.content.decode()
         assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
+    def test_a_malformed_entry_gets_no_add_as_oob_and_stays(self):
+        """The decoder quarantines the stored OOB value 23: the preview offers no attach and the POST writes nothing."""
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+        from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+        view = self._make_view()
+        host = seed_malformed_entry(make_device("oob-malformed-host"), self.server_key, {"id": 10, "oob": 23})
+        self._register_oob_device(17, host.name, serial="")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("oob-malformed-host-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        before = domain_state()
+
+        response = post_view(view, request, device_id=17)
+
+        assert b"No OOB candidate" in response.content
+        assert domain_state() == before
+
+    def test_a_malformed_entry_written_after_the_preview_refuses_the_attach(self):
+        """The entry turns malformed after the preview offered the attach; the writer refuses and keeps it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+        from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+        view = self._make_view()
+        host = seed_mapping(make_device("oob-late-malformed-host"), self.server_key, own=10)
+        self._register_oob_device(17, host.name, serial="")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(host.pk)},
+            user=self._device_writer("oob-late-malformed-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        before = {}
+
+        def quarantine_the_oob_value():
+            malformed = seed_malformed_entry(Device(), self.server_key, {"id": 10, "oob": 23}, save=False)
+            seed_mapping_row(host, malformed)
+            before.update(domain_state())
+
+        response = self._post_after_validation(view, request, 17, quarantine_the_oob_value)
+
+        assert response["HX-Reswap"] == "none"
+        assert b"has an invalid format" in response.content
+        assert domain_state() == before
+
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
         """Another request attached the same controller with a different type to the link holder of the chassis."""
         from dcim.models import Device

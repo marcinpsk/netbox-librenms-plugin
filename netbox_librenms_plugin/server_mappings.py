@@ -1235,27 +1235,10 @@ def _with_oob(stored, server_key, oob_id, oob_type):
         value = {}
 
     entry = value.get(server_key)
-    if isinstance(entry, int) and not isinstance(entry, bool):
-        coerced = coerce_librenms_id(entry)
-        if coerced is None:
-            raise ValueError(f"Cannot attach OOB: stored librenms_id for {server_key!r} is not a valid id: {entry!r}")
-        entry = {"id": coerced}
-    elif isinstance(entry, str):
-        coerced = coerce_librenms_id(entry)
-        if coerced:
-            entry = {"id": coerced}
-        elif entry.strip():
-            raise ValueError(f"Cannot attach OOB: stored librenms_id for {server_key!r} is not a valid id: {entry!r}")
-        else:
-            entry = {}
-    elif isinstance(entry, dict):
-        host_id = entry.get("id")
-        if host_id is not None and coerce_librenms_id(host_id) is None and str(host_id).strip():
-            raise ValueError(
-                f"Cannot attach OOB: stored librenms_id host id for {server_key!r} is not a valid id: {host_id!r}"
-            )
-    else:
-        entry = {}
+    # Each caller refuses a malformed entry first, so a stored host ID here is readable or blank.
+    if not isinstance(entry, dict):
+        host_id = coerce_librenms_id(entry)
+        entry = {} if host_id is None else {"id": host_id}
 
     # Only the identity essentials: the controller's IP and version belong to NetBox and LibreNMS.
     entry["oob"] = {"id": coerce_librenms_id(oob_id), "type": normalized_type}
@@ -1270,12 +1253,14 @@ def attach_oob(owner, server: str, identity, *, oob_type: str, verdict) -> Mappi
     *oob_type* is a known OOB type or the generic ``"oob"``. The scoped host ID of *owner* stays.
 
     Raises:
-        ValueError: The type or the ID is invalid, the stored host ID is legacy or corrupt, or *verdict* does
-            not allow this binding.
+        ValueError: The type or the ID is invalid, the stored host ID is legacy or corrupt, the server entry is
+            malformed, or *verdict* does not allow this binding.
 
     """
     server = require_server_key(server)
-    value = _with_oob(_stored_value(owner), server, identity, oob_type)
+    stored = _stored_value(owner)
+    _refuse_malformed(_decode_for(owner, stored).server(server), server)
+    value = _with_oob(stored, server, identity, oob_type)
     change = _change(owner, value, claims=_claim_for(owner, server, identity))
     _require_verdict([verdict], owner, server, identity, MappingRole.OOB, change.after)
     return change
