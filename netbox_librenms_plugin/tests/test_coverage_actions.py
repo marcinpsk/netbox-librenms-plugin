@@ -2031,7 +2031,7 @@ class TestDeviceValidationDetailsView:
         from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
-        existing = make_device("details-stray-member", serial="STRAY-NETBOX", librenms_cf={"default": {"id": 1}})
+        existing = seed_mapping(make_device("details-stray-member", serial="STRAY-NETBOX"), "default", own=1)
         chassis = make_virtual_chassis("details-stray-chassis", existing)
         master = make_device("details-stray-master")
         other = VirtualChassis.objects.create(name="details-stray-other")
@@ -5438,8 +5438,8 @@ class TestDeviceConflictActionBranches:
         from netbox_librenms_plugin.import_utils import device_operations
         from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
 
-        target = make_device(
-            "branches-stopped-serial-target", serial="BRANCHES-STOPPED-OLD", librenms_cf={self.server_key: 42}
+        target = seed_mapping(
+            make_device("branches-stopped-serial-target", serial="BRANCHES-STOPPED-OLD"), self.server_key, own=42
         )
         reported_type = DeviceType.objects.create(
             manufacturer=target.device_type.manufacturer,
@@ -6300,7 +6300,7 @@ class TestDeviceConflictActionBranches:
         self._assert_success(response)
         reloaded = Device.objects.get(pk=target.pk)
         assert (reloaded.serial, reloaded.device_type_id) == ("YABC123", reported_type.pk)
-        assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
+        assert mapping_summary(reloaded) == {self.server_key: {"own": 42}}
 
     @pytest.mark.parametrize(("member_serial", "linked"), [("PREFIX-OTHER123", True), ("PREFIX-ABC123", False)])
     def test_a_forced_link_checks_member_serials_under_the_new_master_type(self, member_serial, linked):
@@ -7601,8 +7601,8 @@ class TestCreatePlatformAssignmentIndependence:
             holder = make_device("platform-shared-serial-a", serial=serial)
             make_device("platform-shared-serial-b", serial=serial)
         else:
-            holder = make_device("platform-shared-id-a", librenms_cf={self.server_key: {"id": 42}})
-            make_device("platform-shared-id-b", librenms_cf={self.server_key: {"id": 42}})
+            holder = seed_mapping(make_device("platform-shared-id-a"), self.server_key, own=42)
+            seed_mapping(make_device("platform-shared-id-b"), self.server_key, own=42)
         self.librenms_server.device_info_response(
             device_id=42, hostname=f"platform-{refusal}-row", os="test-os", serial=serial, ip=""
         )
@@ -8223,7 +8223,7 @@ class TestAddAsOOBViewPost:
         from netbox_librenms_plugin.import_utils import device_operations
 
         view = self._make_view()
-        host = make_device("merge-peer-fail-host", librenms_cf={self.server_key: {"id": 10}})
+        host = seed_mapping(make_device("merge-peer-fail-host"), self.server_key, own=10)
         make_device("merge-peer-fail-peer", serial="MERGE-PEER-FAIL-SN")
         self._register_oob_device(96, host.name, serial="MERGE-PEER-FAIL-SN")
         resolve_device = device_operations.resolve_device
@@ -8259,7 +8259,7 @@ class TestAddAsOOBViewPost:
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
 
         view = self._make_view()
-        host = make_device("merge-peer-unavailable-host", librenms_cf={self.server_key: {"id": 10}})
+        host = seed_mapping(make_device("merge-peer-unavailable-host"), self.server_key, own=10)
         _stray_chassis_member("merge-peer-unavailable", "MERGE-PEER-UNAVAILABLE-SN")
         self._register_oob_device(97, host.name, serial="MERGE-PEER-UNAVAILABLE-SN")
         request = make_view_request(
@@ -8289,7 +8289,7 @@ class TestAddAsOOBViewPost:
 
         view = self._make_view()
         host = make_device("merge-owner-link-host")
-        master = make_device("merge-owner-link-master", librenms_cf={self.server_key: {"id": 10}})
+        master = seed_mapping(make_device("merge-owner-link-master"), self.server_key, own=10)
         member = make_device("merge-owner-link-member", serial="MERGE-OWNER-LINK-SN")
         make_virtual_chassis("merge-owner-link-chassis", master, member)
         self._register_oob_device(98, host.name, serial="MERGE-OWNER-LINK-SN")
