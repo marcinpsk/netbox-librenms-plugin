@@ -1357,6 +1357,22 @@ class TestOOBHelpers:
             with pytest.raises(ValueError, match="has an invalid format"):
                 apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
+    @pytest.mark.parametrize("invalid", [0, False, [], "not-a-mapping"])
+    @pytest.mark.parametrize("writer", ["attach_oob", "link_import", "promote_to_host"])
+    def test_a_writer_refuses_a_stored_value_that_is_not_a_mapping(self, writer, invalid):
+        """A stored value that is not a mapping has no server entry; each writer refuses it and does not replace it."""
+        from netbox_librenms_plugin.server_mappings import link_import, promote_to_host
+
+        dev = _dev(invalid)
+        build = {
+            "attach_oob": lambda: attach_oob(dev, "primary", 17, oob_type="idrac"),
+            "link_import": lambda: link_import(dev, "primary", 17, configured_servers=["primary"]),
+            "promote_to_host": lambda: promote_to_host(dev, "primary", 17, expected_host=10, oob_type="idrac"),
+        }[writer]
+
+        with pytest.raises(ValueError, match="existing LibreNMS mapping has an invalid format"):
+            build()
+
     def test_set_oob_rejects_unknown_type(self):
         """attach_oob raises ValueError for a type that doesn't match OOB_TYPE_PATTERN."""
 

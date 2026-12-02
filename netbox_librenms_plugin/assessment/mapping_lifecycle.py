@@ -31,6 +31,7 @@ from netbox_librenms_plugin.server_mappings import (
     device_identity_owner,
     host_change_scope,
     host_entry,
+    is_writable,
     read_mapping,
     stored_entry_digest,
 )
@@ -215,8 +216,7 @@ _UNMATCHED_STATES = {NoMatch: LinkState.NO_MATCH, Unreachable: LinkState.UNREACH
 
 def _linkable(mapping, server_key):
     """Return whether a link can store an own ID: a usable mapping, and no unreadable entry on the server."""
-    entry = mapping.server(server_key)
-    return mapping.container in _LINKABLE and not (entry is not None and entry.malformed)
+    return mapping.container in _LINKABLE and is_writable(mapping, server_key)
 
 
 def _merged(mapping, server_key):
