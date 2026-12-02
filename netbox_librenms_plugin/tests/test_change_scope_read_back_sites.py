@@ -604,20 +604,25 @@ def test_an_interface_type_change_out_of_the_change_scope_drops_its_event(live_l
     assert messages.ERROR in _levels(request)
 
 
-def test_a_type_change_that_moves_an_updated_interface_out_of_the_change_scope_is_refused(live_librenms):
+@pytest.mark.parametrize("interface_view", [False, True], ids=["no-interface-view", "interface-view"])
+def test_a_type_change_that_moves_an_updated_interface_out_of_the_change_scope_is_refused(
+    live_librenms, interface_view
+):
     from dcim.models import Device, Interface, InterfaceTemplate, Module
 
     from netbox_librenms_plugin.views.sync.modules import ApplyModuleInterfaceTypesView
 
-    device = make_device_with_module_bays("rb-type-bridge", ["Slot 1"])
-    module = install_module(device, "Slot 1", "RB-TYPE-BRIDGE-CARD")
+    device = make_device_with_module_bays(f"rb-type-bridge-{interface_view}", ["Slot 1"])
+    module = install_module(device, "Slot 1", f"RB-TYPE-BRIDGE-CARD-{interface_view}")
     for name in ("Gi0/1", "Gi0/2"):
         InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="10gbase-x-sfpp")
     bridge = Interface.objects.create(device=device, module=module, name="Gi0/2", type="1000base-t")
     port = Interface.objects.create(device=device, module=module, name="Gi0/1", type="1000base-t", bridge=bridge)
-    user = make_user_with_perms("rb-type-bridge-user", [("view", Device), ("view", Module)])
+    user = make_user_with_perms(f"rb-type-bridge-user-{interface_view}", [("view", Device), ("view", Module)])
     # The bridge by its pk, and the port only while its bridge keeps its type: the bridge's later write ends that.
     user = grant(user, "change", Interface, constraints=[{"pk": bridge.pk}, {"bridge__type": "1000base-t"}])
+    if interface_view:
+        user = grant(user, "view", Interface)
     data = {
         "server_key": "default",
         "module_id": str(module.pk),
@@ -636,6 +641,9 @@ def test_a_type_change_that_moves_an_updated_interface_out_of_the_change_scope_i
     assert not _updates(bridge).exists()
     assert not {("interface", port.pk), ("interface", bridge.pk)} & queued
     assert _levels(request) == [messages.ERROR]
+    # The refusal names the port only to a user who may view it.
+    (text,) = [str(message.message) for message in messages.get_messages(request)]
+    assert (port.name in text) is interface_view, text
 
 
 def _changes(obj):
