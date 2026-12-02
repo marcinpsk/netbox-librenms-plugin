@@ -1984,6 +1984,33 @@ class TestDeviceValidationDetailsView:
             hostname="details-owner-linked-row",
             hardware="Test chassis",
             os="ios",
+
+    def test_a_serial_match_on_a_member_reads_the_link_of_the_chassis_owner(self):
+        """A plain row matches a member by serial; the owner holds another host ID, so the row is its OOB candidate."""
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        owner = make_device("details-serial-owner")
+        member = make_device("details-serial-member", serial="DETAILS-SERIAL-MEMBER")
+        make_virtual_chassis("details-serial-chassis", owner, member)
+        seed_mapping(owner, "default", own=7193)
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname="details-serial-plain-node",
+            hardware="Server",
+            os="linux",
+            serial=member.serial,
+            ip="",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert f"Add as OOB to {owner.name}" in content
+        assert f"Add as OOB to {member.name}" not in content
+        # Promote to Host writes the matched member, which holds no host link to demote.
+        assert url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 1}) not in content
+
             serial=member.serial,
             ip="198.18.31.9",
         )
@@ -8770,6 +8797,31 @@ class TestAddAsOOBViewPost:
         assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
         # No oob sub-block was written, and the host id is untouched.
         assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 17}
+
+
+    def test_a_serial_match_on_a_merged_donor_gets_no_add_as_oob(self):
+        """A plain row with another hostname matches a merged donor by serial: the serial role offers no attach."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        winner = make_device("oob-serial-merge-winner")
+        donor = seed_mapping(
+            make_device("oob-serial-merge-idrac", serial="OOB-SERIAL-MERGED-DONOR"),
+            self.server_key,
+            migrated_to=winner.pk,
+        )
+        self._register_oob_device(17, "serial-merge-plain-node", serial=donor.serial, generic=True)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(donor.pk)},
+            user=self._device_writer("oob-serial-merge-user"),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request, device_id=17)
+
+        assert b"No OOB candidate" in response.content
+        assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
         """Another request attached the same controller with a different type to the link holder of the chassis."""

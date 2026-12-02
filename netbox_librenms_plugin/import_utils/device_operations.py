@@ -1730,7 +1730,10 @@ def validate_device_for_import(  # noqa: C901
                     if existing_by_serial:
                         # Capture existing device's current LibreNMS linkage so the UI can
                         # present accurate state (NOT just "not linked to LibreNMS").
-                        existing_link = _describe_existing_librenms_link(existing_by_serial, server_key)
+                        # A chassis member holds no links: its mapping owner holds them.
+                        existing_link = _describe_existing_librenms_link(
+                            librenms_link_owner(existing_by_serial), server_key
+                        )
                         # Decide OOB-candidate / promote-to-host / link / hostname-differs role
                         # for the incoming device (pure: reads state, doesn't mutate result).
                         role = _detect_serial_match_role(
