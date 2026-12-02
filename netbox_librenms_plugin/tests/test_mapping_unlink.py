@@ -323,7 +323,7 @@ class TestRefusals:
             ("not-a-port", "text"),
             ({"id": 0}, "zero-id"),
             ({"id": 5110, "oob": {"id": "abc"}}, "port-with-unreadable-oob"),
-            ({"id": 5110, "oob": {"id": 5111}}, "port-with-oob"),
+            ({"id": 5110, "oob": {"id": 5111, "type": "ilo"}}, "port-with-oob"),
             ({"id": 5110, "note": "hand edit"}, "port-with-unknown-key"),
             (None, "no-json-object"),
         ],

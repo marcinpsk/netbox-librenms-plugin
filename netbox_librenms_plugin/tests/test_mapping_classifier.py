@@ -115,6 +115,12 @@ CONVERTING = (
         links=(link("primary", oob_recorded=True, oob_type="ilo", migrated_to_pk=9, migrated_at=MARKER["at"]),),
     ),
     Shape(
+        "marker beside an oob id",
+        {"primary": {"oob": {"id": 7, "type": "ilo"}, "_migrated_to": MARKER}},
+        links=(link("primary", oob_recorded=True, oob_type="ilo", migrated_to_pk=9, migrated_at=MARKER["at"]),),
+        identities=(oob("primary", 7),),
+    ),
+    Shape(
         "marker beside a live id is dropped",
         {"primary": {"id": 5, "_migrated_to": {"device_id": "bad"}}},
         links=(link("primary"),),
@@ -224,6 +230,21 @@ QUARANTINED = (
     Shape(
         "marker not a dict",
         {"primary": {"_migrated_to": "x"}},
+        reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
+    ),
+    Shape(
+        "marker not a dict beside an oob id",
+        {"primary": {"oob": {"id": 7, "type": "ilo"}, "_migrated_to": 5}},
+        reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
+    ),
+    Shape(
+        "marker not a dict beside an own id",
+        {"primary": {"id": 5, "_migrated_to": 5}},
+        reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
+    ),
+    Shape(
+        "marker names another server beside an oob id",
+        {"primary": {"oob": {"id": 7, "type": "ilo"}, "_migrated_to": {**MARKER, "server_key": "secondary"}}},
         reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
     ),
     Shape(
@@ -661,23 +682,27 @@ def _classifier_meaning(result):
     for row in result.links:
         own_id = next((i.identity for i in result.identities if i.server_key == row.server_key and i.is_own), None)
         oob_id = next((i.identity for i in result.identities if i.server_key == row.server_key and i.is_oob), None)
-        marker = (row.migrated_to_pk, row.migrated_at) if row.migrated_to_pk is not None else None
-        servers[row.server_key] = (own_id, oob_id, row.oob_type, row.oob_recorded, marker)
+        recorded = row.migrated_to_pk is not None
+        # A live OOB link wins over the marker, which stays recorded.
+        marker = (row.migrated_to_pk, row.migrated_at) if recorded and oob_id is None else None
+        servers[row.server_key] = (own_id, oob_id, row.oob_type, row.oob_recorded, recorded, marker)
     container = "scoped" if isinstance(result.original, dict) else "legacy"
     return container, _preference_state(result.preference_recorded, result.preference_value), servers
 
 
 def _decoder_meaning(state, *, legacy_server):
     if state.container is ContainerStatus.LEGACY:
-        servers = {legacy_server: (state.legacy.queryable_id, None, None, False, None)}
+        servers = {legacy_server: (state.legacy.queryable_id, None, None, False, False, None)}
         return "legacy", (state.preference.status, state.preference.server), servers
     servers = {}
     for entry in state.servers:
         effective = entry.migration.effective
         marker = (effective.device_id, effective.at) if effective is not None else None
-        if entry.own_id is None and entry.oob_id is None and not entry.oob_recorded and marker is None:
+        # A marker beside an own id has no effect.
+        recorded = entry.migration.recorded and entry.own_id is None
+        if entry.own_id is None and entry.oob_id is None and not entry.oob_recorded and not recorded:
             continue
-        servers[entry.server] = (entry.own_id, entry.oob_id, entry.oob_type, entry.oob_recorded, marker)
+        servers[entry.server] = (entry.own_id, entry.oob_id, entry.oob_type, entry.oob_recorded, recorded, marker)
     return state.container.value, (state.preference.status, state.preference.server), servers
 
 
@@ -714,8 +739,7 @@ def _decoder_shows(found, state, raw, obj):
         ),
         # The decoder has no upper bound on the winner pk, and the bigint column has.
         "invalid_marker": lambda: (
-            entry.display_id is None
-            and (entry.migration.effective is None or entry.migration.effective.device_id > BIGINT_MAX)
+            entry.malformed and (entry.migration.effective is None or entry.migration.effective.device_id > BIGINT_MAX)
         ),
         "oob_in_port_space": lambda: entry.oob_recorded and _target(obj).model in mapping_classifier.PORT_MODELS,
     }
@@ -749,13 +773,9 @@ def test_classifier_and_decoder_agree_on_each_shape(settings, shape):
     else:
         assert _classifier_meaning(result) == _decoder_meaning(state, legacy_server=shape.servers[0])
     assert {(claim.server_key, claim.identity) for claim in result.claims} == _decoder_claims(state, shape.servers)
-    # A writer refuses each server entry that the classifier quarantines, apart from the space rule.
-    entry_reasons = {
-        entry.server: {found for found in result.reasons if found.path[:1] == (entry.server,)}
-        for entry in state.servers
-    }
+    # A writer refuses each server entry that the classifier quarantines.
     assert {entry.server: entry.malformed for entry in state.servers} == {
-        server: any(found.code != "oob_in_port_space" for found in reasons) for server, reasons in entry_reasons.items()
+        entry.server: any(found.path[:1] == (entry.server,) for found in result.reasons) for entry in state.servers
     }
 
 
