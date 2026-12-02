@@ -8761,7 +8761,8 @@ class TestAddAsOOBViewPost:
         from dcim.models import Device
 
         view = self._make_view()
-        _vc, holder, existing_device = _two_member_vc("oob-type-race", m1_cf={self.server_key: {"id": 10}})
+        _vc, holder, existing_device = _two_member_vc("oob-type-race")
+        seed_mapping(holder, self.server_key, own=10)
         Device.objects.filter(pk=existing_device.pk).update(serial="OOB-TYPE-RACE-SERIAL")
         self._register_oob_device(17, "controller-node", serial="OOB-TYPE-RACE-SERIAL", generic=True)
         request = make_view_request(
@@ -9645,14 +9646,15 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
     def _merged_chassis(self, name):
         """Return the winner, the master and the member of a chassis after the merge of the member with the link."""
-        vc, m1, m2 = _two_member_vc(name, m1_cf=None, m2_cf={self.server_key: {"id": 31}})
+        vc, m1, m2 = _two_member_vc(name)
+        seed_mapping(m2, self.server_key, own=31)
         m1.primary_ip4 = make_ip("198.18.61.1/32", assigned_object=make_interface(m1, "mgmt0"))
         m1.save()
         vc.master = m1
         vc.save()
-        winner = make_device(f"{name}-winner", librenms_cf={self.server_key: {"id": 51}})
+        winner = seed_mapping(make_device(f"{name}-winner"), self.server_key, own=51)
         self._run_merge(winner=winner, donor=m2)
-        assert self._entry(m2).get("_migrated_to", {}).get("device_id") == winner.pk
+        assert self._entry(m2).get("migrated_to") == winner.pk
         assert self._entry(m1) == {}
         return winner, m1, m2
 
@@ -9758,9 +9760,9 @@ class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
             response = self._post_merge(winner, donor)
 
         assert REFUSALS[Reason.IDENTITY_CHANGED] in response.content.decode()
-        for device, entry in ((winner, {"id": 20}), (donor, {"id": 31})):
+        for device, own in ((winner, 20), (donor, 31)):
             device.refresh_from_db()
-            assert mapping_summary(device) == {self.server_key: {"own": entry}}
+            assert mapping_summary(device) == {self.server_key: {"own": own}}
 
     """Merge preparation failures must return a toast and leave the donor unmigrated."""
 
