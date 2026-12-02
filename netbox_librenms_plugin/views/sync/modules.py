@@ -927,7 +927,11 @@ def _normalize_module_interface_names_for_vc_member(
 
 
 def _bind_written_module(device, item, module, server_key, interfaces, verb):
-    """Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*; a failure is a note."""
+    """
+    Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*.
+
+    A refusal or a lock conflict rolls back the write; another failure becomes a note.
+    """
     try:
         return _bind_interface_librenms_id(device, item, module.pk, server_key, interfaces)
     except _ModuleActionRefused:
