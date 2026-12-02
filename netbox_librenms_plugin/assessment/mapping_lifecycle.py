@@ -32,6 +32,7 @@ from netbox_librenms_plugin.server_mappings import (
     host_change_scope,
     host_entry,
     is_writable,
+    own_id_refusal,
     read_mapping,
     stored_entry_digest,
 )
@@ -49,6 +50,8 @@ class LinkState(StrEnum):
     MERGED = "merged"
     MATCH = "match"
     OWNED = "owned"
+    # The match is the OOB controller of the object, which cannot also be its own ID.
+    OWN_OOB = "own_oob"
     # The two probes of one candidate pair found two different devices.
     CONFLICT = "conflict"
     NO_MATCH = "no_match"
@@ -201,7 +204,7 @@ def build_link(obj, server_key, *, choices, inputs, owned):
 
 @dataclass(frozen=True)
 class LinkAssessment:
-    """The link state of one object on one server, the match, the owner of a matched ID, and the offer."""
+    """The link state of one object on one server, the match, the owner of a matched ID, the refusal, and the offer."""
 
     state: LinkState
     server_key: str
@@ -209,6 +212,7 @@ class LinkAssessment:
     owner: object = None
     offer: intent.Offer | None = None
     conflict_ids: tuple = ()
+    refusal: str | None = None
 
 
 _UNMATCHED_STATES = {NoMatch: LinkState.NO_MATCH, Unreachable: LinkState.UNREACHABLE, NotChecked: LinkState.NOT_CHECKED}
@@ -262,6 +266,9 @@ def read_link_assessment(obj, server, context, *, deadline=None):
         return LinkAssessment(LinkState.CONFLICT, server_key, conflict_ids=result.librenms_ids)
     if not isinstance(result, Match):
         return LinkAssessment(_UNMATCHED_STATES[type(result)], server_key)
+    # The writer refuses the same ID, so the page offers no Link for it.
+    if (refusal := own_id_refusal(read_mapping(obj), server_key, result.librenms_id)) is not None:
+        return LinkAssessment(LinkState.OWN_OOB, server_key, match=result, refusal=refusal)
     try:
         owner = device_identity_owner(server_key, result.librenms_id, exclude_model=type(obj), exclude_pk=obj.pk)
     except AmbiguousLibreNMSIdError:

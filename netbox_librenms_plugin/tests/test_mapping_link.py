@@ -4,6 +4,7 @@ Link through the real routes: the sync page and the status lists propose a match
 Each test mints its token through the page that offers it, posts it over HTTP, and reads the real database.
 """
 
+from html import unescape
 from urllib.parse import quote
 
 import netaddr
@@ -514,6 +515,25 @@ class TestSyncPageAnswers:
         # An unanswered primary IP probe makes a later name match untrustworthy, so the name is not asked.
         assert [request["path"] for request in server.requests] == ["/api/v0/devices/203.0.113.60"]
 
+    @KINDS
+    def test_a_match_of_the_own_oob_controller_is_refused_and_offers_no_link(self, linker, server, kind):
+        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID
+
+        obj = _matched(kind, f"link-own-oob-{kind}", server, "203.0.113.141", 9960)
+        seed_mapping(_fresh(obj), "default", oob=9960, oob_type="idrac")
+        refusal = OWN_ID_IS_THE_OOB_ID.format(identity=9960)
+
+        page = sync_page(linker, obj)
+
+        proposal = page.context["link"]
+        assert (proposal["state"], proposal["token"], proposal["refusal"]) == ("own_oob", None, refusal)
+        assert rendered_link_form(linker, obj) is None
+        assert refusal in unescape(page.content.decode())
+        if kind == "device":
+            row = _status_rows(status_list(linker, "device", q=obj.name))[obj.pk]
+            assert (row.state, row.token, row.refusal) == ("own_oob", None, refusal)
+        assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9960, "oob_type": "idrac"}}
+
     def test_a_refused_stored_value_asks_for_repair_and_makes_no_lookup(self, linker, server):
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
 
@@ -823,6 +843,29 @@ class TestLinkSelected:
         assert "claims.shared" in stale_paths(response, first.name)
         assert "claims.shared" in stale_paths(response, second.name)
         assert f"Linked '{third.name}' to LibreNMS ID 9201 on Default LibreNMS." in message_texts(response)
+
+    def test_the_own_oob_controller_id_refuses_its_row_and_the_other_row_links(self, linker, server, kind):
+        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID
+
+        cluster = make_cluster(f"own-oob-{kind}")
+        alone = _matched(kind, f"own-oob-alone-{kind}", server, "198.18.7.1", 9500, cluster=cluster)
+        first = _matched(kind, f"own-oob-first-{kind}", server, "198.18.7.2", 9501, cluster=cluster)
+        second = _matched(kind, f"own-oob-second-{kind}", server, "198.18.7.3", 9502, cluster=cluster)
+        tokens = [page_token(linker, obj) for obj in (alone, first, second)]
+        # The OOB link that arrives after the offer is not a link assumption, so only the writer refuses it.
+        for obj, oob in ((alone, 9500), (first, 9501)):
+            seed_mapping(_fresh(obj), "default", oob=oob, oob_type="idrac")
+
+        single = link(linker, alone, tokens[:1])
+        bulk = link_selected(linker, kind, tokens[1:])
+
+        assert (single.status_code, bulk.status_code) == (302, 302)
+        for response, obj, oob in ((single, alone, 9500), (bulk, first, 9501)):
+            refusal = f"'{obj.name}': the link was not saved: {OWN_ID_IS_THE_OOB_ID.format(identity=oob)}"
+            assert refusal in message_texts(response)
+            assert mapping_summary(_fresh(obj)) == {"default": {"oob": oob, "oob_type": "idrac"}}
+        assert f"Linked '{second.name}' to LibreNMS ID 9502 on Default LibreNMS." in message_texts(bulk)
+        assert mapping_summary(_fresh(second)) == {"default": {"own": 9502}}
 
     def test_a_token_whose_object_left_the_change_scope_refuses(self, client, server, kind):
         from users.models import ObjectPermission

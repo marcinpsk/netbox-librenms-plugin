@@ -425,6 +425,7 @@ class BaseLibreNMSSyncView(
             "owner_label": owner_label,
             "target": target,
             "conflict_ids": assessment.conflict_ids,
+            "refusal": assessment.refusal,
             "token": assessment.offer.token if assessment.offer is not None else None,
             "action_url": reverse(
                 "plugins:netbox_librenms_plugin:mapping_lifecycle",

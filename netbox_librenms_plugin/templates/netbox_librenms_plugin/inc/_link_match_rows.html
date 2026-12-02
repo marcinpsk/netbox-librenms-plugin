@@ -2,7 +2,7 @@
 <tr>
     <th scope="row" style="padding-left: 1rem;">Match</th>
     <td data-link-state="{{ link.state }}">
-        {% if link.state == "match" or link.state == "owned" %}
+        {% if link.state == "match" or link.state == "owned" or link.state == "own_oob" %}
         <span class="text-nowrap">LibreNMS ID {{ link.librenms_id }}</span>
         {% if link.hostname or link.sysname %}
         <div class="text-muted small">
@@ -14,6 +14,11 @@
         <div class="text-warning small">
             <i class="mdi mdi-alert-outline"></i>
             Already linked to {{ link.owner_label|default:"another object" }}
+        </div>
+        {% elif link.state == "own_oob" %}
+        <div class="text-warning small" data-link-branch="own_oob">
+            <i class="mdi mdi-alert-outline"></i>
+            {{ link.refusal }}
         </div>
         {% endif %}
         {% elif link.state == "unreachable" or link.state == "not_checked" %}
