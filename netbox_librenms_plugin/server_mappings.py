@@ -1207,7 +1207,7 @@ def link_import(
 def _refuse_merged(entry: ServerState | None, server: str) -> None:
     """Raise ValueError when *entry* records a migration marker: the object was merged into another device."""
     if entry is not None and entry.migration.recorded:
-        raise ValueError(f"This object was merged into another device on server '{server}'.")
+        raise ValueError(MERGED_OBJECT.format(server=server))
 
 
 def _keep_established_choice(current: MappingState, value: dict, server: str, configured_servers) -> None:
