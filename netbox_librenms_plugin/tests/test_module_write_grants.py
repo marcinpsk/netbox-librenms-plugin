@@ -58,16 +58,21 @@ def ui(client):
 @pytest.fixture
 def c8300(settings, recording_server):
     """Map a C8300 to a recording server whose built-in units the seeded model rule hides."""
+    recording = _recording()
+    return _served_c8300(settings, recording_server, recording, "c8300-grants"), _entities(recording)
+
+
+def _served_c8300(settings, recording_server, recording, name):
+    """Serve *recording* and return the C8300 device *name* mapped to it."""
     from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
 
-    recording = _recording()
     server, _api = recording_server(recording, server_key=SERVER_KEY)
     configure_librenms_servers(
         settings, {SERVER_KEY: {"librenms_url": server.url, "api_token": "grants-token", "verify_ssl": False}}
     )
-    device = c8300_device("c8300-grants", recording, SERVER_KEY)
+    device = c8300_device(name, recording, SERVER_KEY)
     contrib_rule(MODEL_RULE)
-    return device, _entities(recording)
+    return device
 
 
 def render(client, device):
@@ -5237,17 +5242,33 @@ def test_same_source_and_inventory_keep_availability_and_a_rendered_grant_across
     assert Module.objects.filter(device=device).count() == 1
 
 
-def test_an_optic_that_its_entity_row_matches_keeps_its_serial_and_port_on_that_row(ui, c8300):
+@pytest.mark.parametrize("cleared", [None, "entity", "transceiver", "entity-model"])
+def test_an_optic_that_its_entity_row_matches_keeps_its_serial_and_port_on_that_row(
+    ui, settings, recording_server, cleared
+):
     from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
-    device, entities = c8300
+    recording = _recording()
+    entities = _entities(recording)
     optic, port = entities[1131], entities[1132]
+    response = recording["responses"][f"GET /api/v0/devices/{recording['device_id']}/transceivers"]
+    (transceiver,) = [row for row in response["transceivers"] if row["entity_physical_index"] == 1131]
     assert (optic["entPhysicalSerialNum"], optic.get("ifIndex"), port["ifIndex"]) == ("SN-878715", None, 5)
+    assert transceiver["serial"] == "SN-878715"
+    # Either source may omit the serial, and the entity row may omit its model.
+    if cleared in {"entity", "entity-model"}:
+        optic["entPhysicalSerialNum"] = ""
+    if cleared == "entity-model":
+        optic["entPhysicalModelName"] = ""
+    if cleared == "transceiver":
+        transceiver["serial"] = ""
+    device = _served_c8300(settings, recording_server, recording, f"c8300-optic-{cleared}")
 
     rows = re.findall(r'(<tr[^>]*data-ent-index="(\d+)".*?</tr>)', render(ui, device), flags=re.S)
 
-    # The empty child port 1132 has the port's ifIndex, but the optic row 1131 matches by index and serial.
+    # The empty child port 1132 has the port's ifIndex, but the module row 1131 is the optic itself.
     assert [index for row, index in rows if "SN-878715" in row] == ["1131"]
     assessed = {row["entPhysicalIndex"]: row for row in module_inventory(device, SERVER_KEY)}
     assert assessed[1131]["_librenms_port_id"] == 396431270
     assert "_librenms_port_id" not in assessed[1132]
+    assert (assessed[1132]["entPhysicalModelName"], assessed[1132]["entPhysicalSerialNum"]) == ("", "")
