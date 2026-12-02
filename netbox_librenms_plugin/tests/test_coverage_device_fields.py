@@ -214,10 +214,15 @@ class TestUpdateDeviceNameView:
         self, logged_in_client, librenms_server
     ):
         from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+        from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
         winner = _linked_device("oob-merge-winner", 6509)
-        donor = seed_mapping(make_device("oob-merged-donor"), SERVER_KEY, migrated_to=winner.pk)
-        seed_mapping(donor, SERVER_KEY, oob=6510)
+        # The OOB attach refuses a merged donor, so only a hand edit stores this entry.
+        marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+        donor = seed_malformed_entry(
+            make_device("oob-merged-donor"), SERVER_KEY, {"oob": {"id": 6510, "type": "oob"}, MIGRATED_TO_FIELD: marker}
+        )
         cache.set(librenms_id_cache_key(donor, SERVER_KEY), 6509, 300)
         librenms_server.device_info_response(device_id=6509, hostname="name-of-the-oob-winner-host")
 

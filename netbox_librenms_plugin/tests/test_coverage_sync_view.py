@@ -280,13 +280,16 @@ class TestSyncPageRouting:
 
     @pytest.mark.parametrize("oob_link", [True, False], ids=["oob-link", "marker-only"])
     def test_merged_donor_offers_no_add_and_the_add_post_refuses(self, logged_in_client, librenms_server, oob_link):
-        from netbox_librenms_plugin.server_mappings import read_mapping
+        from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD, read_mapping
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
         from netbox_librenms_plugin.tests.view_test_helpers import messages_on
 
         winner = seed_mapping(make_device(f"add-merge-winner-{oob_link}"), SERVER_KEY, own=6640)
         donor = seed_mapping(make_device(f"add-merged-donor-{oob_link}"), SERVER_KEY, migrated_to=winner.pk)
         if oob_link:
-            seed_mapping(donor, SERVER_KEY, oob=6641, oob_type="idrac")
+            # The OOB attach refuses a merged donor, so only a hand edit stores this entry.
+            marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+            seed_malformed_entry(donor, SERVER_KEY, {"oob": {"id": 6641, "type": "idrac"}, MIGRATED_TO_FIELD: marker})
         mapping_before = read_mapping(donor)
 
         response = logged_in_client.get(_sync_url(donor))
