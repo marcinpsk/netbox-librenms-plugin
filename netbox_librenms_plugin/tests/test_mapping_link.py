@@ -108,6 +108,14 @@ def _fresh(obj):
     return type(obj).objects.get(pk=obj.pk)
 
 
+def _merged_with_oob(winner, oob_id):
+    """Return the hand-edited entry of a donor merged into *winner* that later got the OOB link *oob_id*."""
+    from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
+
+    marker = {"device_id": winner.pk, "server_key": "default", "at": "2026-11-01T00:00:00Z"}
+    return {"oob": {"id": oob_id, "type": "idrac"}, MIGRATED_TO_FIELD: marker}
+
+
 @pytest.mark.django_db
 def test_the_primary_ip_helper_keeps_the_address_type_that_netbox_loads():
     # NetBox 4.4 IPAddress.family (read on delete and in Device.clean) raises on a str address.
@@ -316,8 +324,8 @@ class TestLinkWritesOnTheStoredMapping:
         device = _matched("device", "link-merged-oob", server, "203.0.113.121", 9803)
         seed_mapping(_fresh(device), "default", oob=9804, oob_type="idrac")
         token = page_token(linker, device)
-        merged = seed_mapping(Device(), "default", migrated_to=winner.pk, save=False)
-        seed_mapping(merged, "default", oob=9804, oob_type="idrac", save=False)
+        # The OOB attach refuses a merged donor, so only a hand edit stores a marker beside an OOB ID.
+        merged = seed_malformed_entry(Device(), "default", _merged_with_oob(winner, 9804), save=False)
         seed_mapping_row(_fresh(device), merged)
         server.requests.clear()
         before = domain_state()
@@ -544,8 +552,7 @@ class TestSyncPageAnswers:
         """The marker beside a live OOB link is no unreadable value, so the page does not ask for a repair."""
         winner = make_device("winner-of-the-merged-page")
         device = _matched("device", "link-merged-page", server, "203.0.113.141", 9951)
-        seed_mapping(_fresh(device), "default", migrated_to=winner.pk)
-        seed_mapping(_fresh(device), "default", oob=9952, oob_type="idrac")
+        seed_malformed_entry(_fresh(device), "default", _merged_with_oob(winner, 9952))
         server.requests.clear()
 
         page = sync_page(linker, _fresh(device))
