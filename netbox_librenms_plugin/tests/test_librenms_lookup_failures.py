@@ -226,8 +226,7 @@ def _claim_the_vm_id_as_an_oob_controller(vm, server_key, tag, *, warm_id=True):
 
     if not warm_id:
         cache.delete(librenms_id_cache_key(vm, server_key))
-    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
-    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    owner = seed_mapping(make_device(f"{tag}-oob-owner"), server_key, oob=CONFLICTING_DEVICE_ID, oob_type="idrac")
     return f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
 
 
@@ -617,9 +616,9 @@ def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, sett
 
     assert response.status_code == 302
     assert [str(message) for message in get_messages(response.wsgi_request)] == [TRY_AGAIN_MESSAGE]
-    before = (target.name, stored_mapping_for_test(target))
+    before = (target.name, mapping_summary(target))
     target.refresh_from_db()
-    assert (target.name, stored_mapping_for_test(target)) == before
+    assert (target.name, mapping_summary(target)) == before
 
 
 @pytest.mark.django_db
@@ -914,8 +913,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
 
     oob_id = 1288
     server_key = _point_plugin_at(settings, librenms_server.url)
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-own-controller.example.test", librenms_cf=oob_link)
+    target = seed_mapping(make_device("cable-own-controller.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register_device_row(target.name, oob_id)
     librenms_server.register(
         f"/api/v0/devices/{oob_id}/links",
@@ -957,7 +955,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
     assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["bmc0"]
     assert "oob-switch.example.test" in response.content.decode()
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
-    assert stored_mapping_for_test(target) == oob_link
+    assert mapping_summary(target) == {server_key: {"oob": oob_id, "oob_type": "bmc"}}
 
 
 def _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, tag):
