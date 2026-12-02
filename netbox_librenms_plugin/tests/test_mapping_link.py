@@ -347,6 +347,35 @@ class TestLinkWritesOnTheStoredMapping:
         assert domain_state() == before
         assert "assumptions.linkable" in stale_paths(response, device.name)
 
+    @UNREADABLE_ENTRIES
+    def test_an_unreadable_entry_refuses_the_import_link(self, client, server, entry):
+        """The import Link replaces the entry as the page Link does, so it refuses the same entries."""
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+        from netbox_librenms_plugin.tests.import_server_helpers import librenms_device
+
+        device = seed_malformed_entry(make_device("link-import-unreadable"), "default", entry)
+        server.register("/api/v0/devices/9806", {"status": "ok", "devices": [librenms_device(9806, device.name)]})
+        for suffix in ("", "/all"):
+            server.register(f"/api/v0/inventory/9806{suffix}", {"status": "ok", "inventory": []})
+        client.force_login(make_superuser("link-import-unreadable"))
+        before = domain_state()
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 9806}),
+            {
+                "action": "link",
+                "existing_device_id": device.pk,
+                "existing_device_type": "device",
+                "server_key": "default",
+                "use-sysname-toggle": "on",
+                "strip-domain-toggle": "off",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert response["HX-Reswap"] == "none"
+        assert domain_state() == before
+
 
 # A change grant that admits only objects without a stored mapping: a Link moves its object out of it.
 _UNMAPPED_ONLY = unmapped_only_constraint()
