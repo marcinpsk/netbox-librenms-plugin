@@ -11213,6 +11213,18 @@ class TestSerialActionsNormalizeAndLock:
         assert given
         return resp, [q["sql"] for q in ctx.captured_queries]
 
+    def test_link_refuses_a_merged_donor_and_keeps_its_marker(self):
+        """The Link of an unclaimed ID to a merged donor must keep the marker that its move actions read."""
+        from dcim.models import Device
+
+        winner = make_device("ser-act-merge-winner")
+        donor = seed_mapping(make_device("ser-act-merged-donor"), self.server_key, migrated_to=winner.pk)
+
+        resp = self._post_action("link", donor, "")
+
+        assert b"was merged into another device" in resp.content
+        assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
+
     def test_update_serial_persists_trimmed_serial(self):
         """A padded LibreNMS serial is stored trimmed so the next exact lookup still matches."""
         target = make_device("ser-act-upd")
