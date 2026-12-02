@@ -133,6 +133,11 @@ def test_the_element_helper_reads_lines_as_the_html_parser_does(separator):
     assert element_html(f"x{separator}<span>outside</span>\n<div id=x>inside</div>", "x") == "<div id=x>inside</div>"
 
 
+def test_the_element_helper_ends_a_self_closing_element_after_a_quoted_greater_than_sign():
+    """A ">" in a quoted attribute value does not end a self-closing element."""
+    assert element_html('<svg><path id=x aria-label="a>b" /></svg>', "x") == '<path id=x aria-label="a>b" />'
+
+
 @pytest.mark.django_db
 @KINDS
 class TestLinkOnTheSyncPage:

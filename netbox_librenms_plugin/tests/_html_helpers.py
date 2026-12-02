@@ -61,6 +61,12 @@ def element_text(html, attribute, value=None):
                 self.found.append("")
                 self.depth = 1
 
+        def handle_startendtag(self, name, attrs):
+            # A quoted attribute value can hold ">", so a self-closing element ends with its own start tag text.
+            if self.tag is None and dict(attrs).get("id") == element_id:
+                self.tag, self.start = name, self._offset()
+                self.end = self.start + len(self.get_starttag_text())
+
         def handle_endtag(self, name):
             if self.depth and name not in self._VOID:
                 self.depth -= 1
