@@ -1188,6 +1188,8 @@ def link_import(
         raise ValueError("The existing LibreNMS mapping has an invalid format.")
 
     existing_entry = current.server(server)
+    # The marker of a merged donor holds the winner that its move actions read, so a link must not replace it.
+    _refuse_merged(existing_entry, server)
     existing_host_id = existing_entry.own_id if existing_entry is not None else None
     # The confirmation carries the host ID the user was shown, so a replay or a later change fails.
     if confirmed_replacement_of is not None and existing_host_id != confirmed_replacement_of:
@@ -1200,6 +1202,12 @@ def link_import(
     if confirmed_replacement_of is None and existing_host_id not in (None, normalized_id):
         raise SameServerIdentityConflict(server, existing_host_id, normalized_id)
     return change
+
+
+def _refuse_merged(entry: ServerState | None, server: str) -> None:
+    """Raise ValueError when *entry* records a migration marker: the object was merged into another device."""
+    if entry is not None and entry.migration.recorded:
+        raise ValueError(f"This object was merged into another device on server '{server}'.")
 
 
 def _keep_established_choice(current: MappingState, value: dict, server: str, configured_servers) -> None:
@@ -1368,8 +1376,7 @@ def edit_server(
     if current.container is ContainerStatus.INVALID:
         raise ValueError("The existing LibreNMS mapping has an invalid format.")
     entry = current.server(server)
-    if entry is not None and entry.migration.recorded:
-        raise ValueError(f"This object was merged into another device on server '{server}'.")
+    _refuse_merged(entry, server)
     # The form shows only the readable parts of an entry, so a save would drop the rest.
     if entry is not None and _entry_is_malformed(obj, server, stored[server]):
         raise ValueError(f"The stored LibreNMS mapping on server '{server}' has an invalid format.")
