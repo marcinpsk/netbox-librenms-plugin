@@ -1353,7 +1353,8 @@ def edit_server(
 
     *shown* is the entry the operator edited, as the form showed it. The named values replace it:
     a None OOB ID removes the OOB entry, and a None own ID is allowed only where no own ID is
-    stored. The entry must keep an own ID or an OOB ID. *oob_type* counts only with an OOB ID. Each named ID is claimed, so an owner of either model refuses it at persistence.
+    stored. A stored OOB entry without an OOB ID stays when *oob_type* is its type. The entry must
+    keep an own ID or an OOB ID. Else *oob_type* counts only with an OOB ID. Each named ID is claimed, so an owner of either model refuses it at persistence.
     A second usable mapping on *configured_servers* keeps the first one as preferred, as :func:`link_import` does.
 
     Raises:
@@ -1395,6 +1396,9 @@ def edit_server(
     value[server] = {}
     if oob is not None:
         value = _with_oob(value, server, oob, oob_type, obj)
+    elif entry is not None and entry.oob_recorded and entry.oob_id is None and entry.oob_type == oob_type:
+        # The form shows an OOB entry without an ID as its type only, so an unchanged type keeps the entry.
+        value[server]["oob"] = copy.deepcopy(stored[server]["oob"])
     if own is not None:
         value, _outcome = _with_own_id(value, server, own, obj)
     _keep_established_choice(current, value, server, configured_servers)

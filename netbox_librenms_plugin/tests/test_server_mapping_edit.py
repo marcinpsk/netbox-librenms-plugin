@@ -22,6 +22,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
+    seed_malformed_entry,
     seed_mapping,
     seed_mapping_row,
     seed_quarantined,
@@ -243,6 +244,23 @@ def test_an_unchanged_form_writes_nothing(client, servers):
     assert type(target).objects.values_list("last_updated", flat=True).get(pk=target.pk) == last_updated
     target.refresh_from_db()
     assert mapping_summary(target) == {"primary": {"own": 14031, "oob": 14032, "oob_type": "ilo"}}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("typed", "own"), [({}, 14037), ({"own_id": "14038"}, 14038)], ids=["unchanged", "relink"])
+def test_a_save_keeps_an_oob_entry_without_an_id(client, servers, typed, own):
+    """The entry records an OOB type with no OOB ID; the reader counts it as an occupied OOB slot."""
+    stored = {"id": 14037, "oob": {"type": "ilo"}}
+    target = seed_malformed_entry(make_device(f"edit-oob-type-only-{next(_names)}"), "primary", stored)
+    client.force_login(make_superuser("edit-oob-type-only-writer"))
+
+    response = _submit(client, target, "primary", **typed)
+    if typed:
+        response = _apply_confirmation(client, response)
+
+    assert response.status_code == 302, _messages(response)
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": own, "oob_type": "ilo", "oob_recorded": True}}
 
 
 @pytest.mark.django_db
