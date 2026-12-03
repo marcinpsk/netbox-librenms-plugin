@@ -861,6 +861,36 @@ def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(c
 
 
 @pytest.mark.django_db
+def test_an_oob_link_refuses_an_unmarked_master_whose_chassis_member_holds_a_merge_marker(client, servers):
+    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    winner = make_device("owner-merged-member-winner")
+    _vc, (master, member) = _chassis("owner-merged-member")
+    seed_mapping(member, PRIMARY, migrated_to=winner.pk)
+    servers.primary.device_info_response(
+        device_id=7147, hostname=master.name, hardware="Test chassis", os="idrac", serial="", ip=""
+    )
+    servers.primary.vc_inventory_callable(7147, [], {})
+    api = LibreNMSAPI(server_key=PRIMARY)
+
+    validation = validate_device_for_import(api.get_device_info(7147)[1], api=api, server_key=PRIMARY)
+    client.force_login(make_superuser("owner-merged-member"))
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7147]),
+        {"server_key": PRIMARY, "existing_device_id": master.pk},
+        HTTP_HX_REQUEST="true",
+    )
+
+    # The preview reads the writer's check; the locked owner check also refuses the marker of a non-master member.
+    assert validation["oob_candidate"] is None
+    assert response["HX-Reswap"] == "none"
+    assert mapping_summary(_fresh(master)) == {}
+    assert mapping_summary(_fresh(member)) == {PRIMARY: {"migrated_to": winner.pk}}
+
+
+@pytest.mark.django_db
 def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_owner(client, servers):
     from dcim.models import DeviceType
 
