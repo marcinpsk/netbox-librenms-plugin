@@ -859,6 +859,10 @@ def test_the_import_list_prefetches_every_matched_object(live_librenms):
         # State 2 matches by host name and state 3 by serial, so neither is mapped yet.
         hostname = f"import-prefetch-other-{index}" if state == 3 else device.name
         rows.append(_libre_device(7000 + index, hostname, serial=device.serial if state == 3 else ""))
+    # A row that matches one device by host name and another by serial reads the mappings of both.
+    pair_host = make_device("import-prefetch-pair-host")
+    seed_mapping(make_device("import-prefetch-pair-serial", serial="IMPORT-PAIR-SN"), SERVER_KEY, oob=8900)
+    rows.append(_libre_device(7900, pair_host.name, serial="IMPORT-PAIR-SN"))
     live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": rows})
 
     def validate(clear_cache):
@@ -875,8 +879,9 @@ def test_the_import_list_prefetches_every_matched_object(live_librenms):
 
     for clear_cache in (True, False):
         spy = validate(clear_cache)
-        assert len({obj.pk for obj in spy.saved_reads()}) == len(rows)
-        assert spy.prefetch_calls == 1, "the list loads its matched objects in one batch, not one per row"
+        assert len({obj.pk for obj in spy.saved_reads()}) == len(rows) + 1
+        # One batch for the list; each side of the merge pair then loads its chassis rows.
+        assert spy.prefetch_calls == 3, "the list loads its matched objects in one batch, not one per row"
         _assert_prefetched(spy)
 
 
