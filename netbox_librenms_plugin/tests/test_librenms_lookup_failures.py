@@ -204,8 +204,8 @@ def test_discovery_stores_the_host_id_when_the_other_primary_lookup_finds_the_ow
     assert read_mapping(device).oob_id(server_key) == oob_id
 
 
-def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_id=True):
-    """Return a VM that cannot store a mapping, whose discovered ID a Device linked as its OOB controller later."""
+def _vm_with_a_cached_id(settings, librenms_server, tag):
+    """Return a VM that cannot store a mapping and keeps its discovered ID in the cache, with the server key."""
     from django.contrib.contenttypes.models import ContentType
     from extras.models import CustomField
     from virtualization.models import VirtualMachine
@@ -218,16 +218,30 @@ def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_
     mapping_field.object_types.remove(ContentType.objects.get_for_model(VirtualMachine))
     vm = make_vm(f"{tag}.example.com")
     assert not can_store_device_mapping(vm)
-    if warm_id:
-        cache.set(librenms_id_cache_key(vm, server_key), CONFLICTING_DEVICE_ID, timeout=300)
-    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
-    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    cache.set(librenms_id_cache_key(vm, server_key), CONFLICTING_DEVICE_ID, timeout=300)
     librenms_server.register(
         f"/api/v0/devices/{vm.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
         method="GET",
     )
-    return vm, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
+    return vm, server_key
+
+
+def _claim_the_vm_id_as_an_oob_controller(vm, server_key, tag, *, warm_id=True):
+    """Link the cached ID of *vm* as the OOB controller of a new Device; return the conflict message."""
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+    if not warm_id:
+        cache.delete(librenms_id_cache_key(vm, server_key))
+    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
+    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    return f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
+
+
+def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_id=True):
+    """Return a VM that cannot store a mapping, whose discovered ID a Device linked as its OOB controller later."""
+    vm, server_key = _vm_with_a_cached_id(settings, librenms_server, tag)
+    return vm, _claim_the_vm_id_as_an_oob_controller(vm, server_key, tag, warm_id=warm_id)
 
 
 def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=make_device):
@@ -319,8 +333,9 @@ def test_the_vm_interface_sync_refuses_the_ports_of_an_id_that_a_device_claims_l
 
     from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
 
-    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ports", warm_id=warm_id)
+    vm, server_key = _vm_with_a_cached_id(settings, librenms_server, "vm-ports")
     seed_ports(vm, [sync_port(7, "mgmt0")])
+    conflict = _claim_the_vm_id_as_an_oob_controller(vm, server_key, "vm-ports", warm_id=warm_id)
     client.force_login(make_superuser("librenms-vm-ports-user"))
 
     response = post_interface_sync(client, vm, [7], htmx=False)
@@ -336,15 +351,17 @@ def test_the_vm_parent_link_refuses_the_ports_of_an_id_that_a_device_claims_late
     from virtualization.models import VMInterface
 
     from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, seed_ports, sync_port
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
 
-    vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-parent")
+    vm, server_key = _vm_with_a_cached_id(settings, librenms_server, "vm-parent")
     source = VMInterface(virtual_machine=vm, name="eth1.100")
     seed_mapping(source, SERVER_KEY, own=11, save=False)
     source.save()
     parent = VMInterface(virtual_machine=vm, name="eth1")
     seed_mapping(parent, SERVER_KEY, own=10, save=False)
     parent.save()
-    seed_ports(vm, [sync_port(11, "eth1.100"), sync_port(10, "eth1")], sub_interfaces={11: 10})
+    seed_ports(vm, [{**sync_port(11, "eth1.100"), "ifType": "ipForward"}, sync_port(10, "eth1")], [port_pair(11, 10)])
+    conflict = _claim_the_vm_id_as_an_oob_controller(vm, server_key, "vm-parent")
     client.force_login(make_superuser("librenms-vm-parent-user"))
 
     response = client.post(
