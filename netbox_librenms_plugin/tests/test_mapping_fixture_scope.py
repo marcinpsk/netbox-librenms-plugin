@@ -59,7 +59,7 @@ PINNED = {
     "test_interface_tab_source_snapshot.py": (1, SHAPE),
     "test_ip_tab_port_lookup.py": (1, SHAPE),
     "test_librenms_api.py": (2, LEGACY),
-    "test_librenms_lookup_failures.py": (4, SHAPE),
+    "test_librenms_lookup_failures.py": (6, SHAPE),
     "test_mapping_classifier.py": (2, SHAPE),
     "test_migrate_views.py": (1, SHAPE),
     "test_module_inventory_cache_contract.py": (3, f"{LEGACY}; {SHAPE}"),
