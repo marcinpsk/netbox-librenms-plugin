@@ -326,6 +326,9 @@ def _read_entry_shape(server_key, entry, space, found):
     oob_recorded, oob_id, oob_type = _read_oob(entry.get("oob"), (*path, "oob"), found)
     if oob_recorded and space == SPACE_PORT:
         found.reasons.append(Reason("oob_in_port_space", (*path, "oob")))
+    # A device or VM own ID that is its OOB ID is no own ID, as the runtime decoder reads it.
+    if space == SPACE_DEVICE and own_id == oob_id:
+        own_id = None
     raw_marker = entry.get(MIGRATED_TO_FIELD)
     marker = None
     # A marker beside an own id has no effect, so it is dropped; a merged donor with an OOB link keeps it.
