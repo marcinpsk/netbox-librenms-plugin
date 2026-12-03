@@ -127,10 +127,16 @@ CONVERTING = (
         identities=(oob("primary", 7),),
     ),
     Shape(
-        "marker beside a live id is dropped",
-        {"primary": {"id": 5, "_migrated_to": {"device_id": "bad"}}},
-        links=(link("primary"),),
+        "marker beside an own id",
+        {"primary": {"id": 5, "_migrated_to": MARKER}},
+        links=(link("primary", migrated_to_pk=9, migrated_at=MARKER["at"]),),
         identities=(own("primary", 5),),
+    ),
+    Shape(
+        "marker beside an own id and an oob id",
+        {"primary": {"id": 5, "oob": {"id": 7, "type": "ilo"}, "_migrated_to": MARKER}},
+        links=(link("primary", oob_recorded=True, oob_type="ilo", migrated_to_pk=9, migrated_at=MARKER["at"]),),
+        identities=(own("primary", 5), oob("primary", 7)),
     ),
     Shape(
         "named preference",
@@ -246,6 +252,11 @@ QUARANTINED = (
     Shape(
         "marker not a dict beside an own id",
         {"primary": {"id": 5, "_migrated_to": 5}},
+        reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
+    ),
+    Shape(
+        "invalid marker dict beside an own id",
+        {"primary": {"id": 5, "_migrated_to": {"device_id": "bad"}}},
         reasons=(reason("invalid_marker", "primary", "_migrated_to"),),
     ),
     Shape(
@@ -689,8 +700,8 @@ def _classifier_meaning(result):
         own_id = next((i.identity for i in result.identities if i.server_key == row.server_key and i.is_own), None)
         oob_id = next((i.identity for i in result.identities if i.server_key == row.server_key and i.is_oob), None)
         recorded = row.migrated_to_pk is not None
-        # A live OOB link wins over the marker, which stays recorded.
-        marker = (row.migrated_to_pk, row.migrated_at) if recorded and oob_id is None else None
+        # A live own or OOB link wins over the marker, which stays recorded.
+        marker = (row.migrated_to_pk, row.migrated_at) if recorded and own_id is None and oob_id is None else None
         servers[row.server_key] = (own_id, oob_id, row.oob_type, row.oob_recorded, recorded, marker)
     container = "scoped" if isinstance(result.original, dict) else "legacy"
     return container, _preference_state(result.preference_recorded, result.preference_value), servers
@@ -704,8 +715,7 @@ def _decoder_meaning(state, *, legacy_server):
     for entry in state.servers:
         effective = entry.migration.effective
         marker = (effective.device_id, effective.at) if effective is not None else None
-        # A marker beside an own id has no effect.
-        recorded = entry.migration.recorded and entry.own_id is None
+        recorded = entry.migration.recorded
         if entry.own_id is None and entry.oob_id is None and not entry.oob_recorded and not recorded:
             continue
         servers[entry.server] = (entry.own_id, entry.oob_id, entry.oob_type, entry.oob_recorded, recorded, marker)
