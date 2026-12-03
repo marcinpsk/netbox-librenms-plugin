@@ -864,6 +864,7 @@ def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(c
 def test_an_oob_link_refuses_an_unmarked_master_whose_chassis_member_holds_a_merge_marker(client, servers):
     from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
     from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+    from netbox_librenms_plugin.server_mappings import MERGED_OBJECT, attach_oob
     from netbox_librenms_plugin.tests.conftest import make_device
 
     winner = make_device("owner-merged-member-winner")
@@ -888,6 +889,10 @@ def test_an_oob_link_refuses_an_unmarked_master_whose_chassis_member_holds_a_mer
     assert response["HX-Reswap"] == "none"
     assert mapping_summary(_fresh(master)) == {}
     assert mapping_summary(_fresh(member)) == {PRIMARY: {"migrated_to": winner.pk}}
+    # The POST refuses before the builder, so the builder is called directly: it must refuse on its own.
+    with pytest.raises(ValueError) as refused:
+        attach_oob(_fresh(master), PRIMARY, 7147, oob_type="oob")
+    assert str(refused.value) == MERGED_OBJECT.format(server=PRIMARY)
 
 
 @pytest.mark.django_db

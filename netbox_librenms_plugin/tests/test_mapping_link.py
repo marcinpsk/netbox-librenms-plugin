@@ -537,12 +537,10 @@ class TestSyncPageAnswers:
     @KINDS
     def test_the_status_list_shows_no_link_for_an_own_id_that_is_the_oob_id(self, linker, server, kind):
         """Older code stored the controller ID in both slots; the list must not show that ID as the host link."""
-        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID
-        from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
+        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID, read_mapping
 
         obj = _matched(kind, f"status-own-is-oob-{kind}", server, "203.0.113.142", 9961)
-        stored = {"default": {"id": 9961, "oob": {"id": 9961, "type": "idrac"}}}
-        seed_stored_mapping(_fresh(obj), stored, save=True)
+        seed_malformed_entry(_fresh(obj), "default", {"id": 9961, "oob": {"id": 9961, "type": "idrac"}})
 
         response = status_list(linker, kind, q=obj.name)
 
@@ -550,7 +548,8 @@ class TestSyncPageAnswers:
         assert listed[obj.pk] != "linked"
         row = _status_rows(response)[obj.pk]
         assert (row.state, row.token, row.refusal) == ("own_oob", None, OWN_ID_IS_THE_OOB_ID.format(identity=9961))
-        assert stored_mapping_for_test(_fresh(obj)) == stored
+        assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9961, "oob_type": "idrac"}}
+        assert read_mapping(_fresh(obj)).server("default").raw_own_id == 9961
 
     def test_a_refused_stored_value_asks_for_repair_and_makes_no_lookup(self, linker, server):
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
