@@ -1817,11 +1817,12 @@ def validate_device_for_import(  # noqa: C901
                 # A row that the role decision names as the OOB controller keeps that role.
                 and result["serial_action"] not in OOB_CONTROLLER_ROLES
             ):
+                # Stage 1 read the hostname match through known(), so both sides are the preloaded instances.
                 _hostname_match, _serial_match = result["existing_device"], None
                 # Serial isn't unique in NetBox, so pair only with exactly one other holder.
                 _peer = resolve_device(incoming_serial, rules=serial_rules, exclude_pks=[_hostname_match.pk])
                 if _peer.kind is ResolutionKind.UNIQUE:
-                    _serial_match = _peer.object
+                    _serial_match = known(_peer.object)
                 elif _peer.kind is ResolutionKind.AMBIGUOUS:
                     _refuse_match(
                         result,
@@ -1832,8 +1833,8 @@ def validate_device_for_import(  # noqa: C901
                     _refuse_match(result, serial_unavailable_issue(incoming_serial, UNAVAILABLE_MASTER_LINK))
 
                 if _serial_match is not None:
-                    host_link = _describe_existing_librenms_link(known(_hostname_match), server_key)
-                    oob_link = _describe_existing_librenms_link(known(_serial_match), server_key)
+                    host_link = _describe_existing_librenms_link(_hostname_match, server_key)
+                    oob_link = _describe_existing_librenms_link(_serial_match, server_key)
                     # Conservative guard: at least one side must already be linked,
                     # otherwise this is more likely two unrelated devices that share
                     # serial data by coincidence (test fixtures, mis-keyed assets).
