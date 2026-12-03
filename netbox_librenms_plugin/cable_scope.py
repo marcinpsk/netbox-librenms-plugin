@@ -1,13 +1,11 @@
 """Database resolution and port owners shared by cable acquisition and writes."""
 
-from collections import defaultdict
-
 from dcim.models import CableTermination, Device, Interface
 from django.contrib.contenttypes.models import ContentType
 
 from netbox_librenms_plugin.breakout_cables import is_channel
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import MappingRole, identity_q, read_mapping
+from netbox_librenms_plugin.server_mappings import MappingRole, identity_q, read_mapping, read_mappings
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 
 
@@ -18,28 +16,16 @@ def remote_name_candidates(hostname):
     return hostname, hostname.split(".")[0]
 
 
-def controller_link_ids(devices, server_key):
-    """Map each device pk to the OOB and stored host IDs of the device or of a member of its chassis."""
-    devices = list(devices)
-    chassis_ids = {device.virtual_chassis_id for device in devices if device.virtual_chassis_id is not None}
-    members = defaultdict(list)
-    for member in Device.objects.filter(virtual_chassis_id__in=chassis_ids).only(
-        "pk", "virtual_chassis_id", "custom_field_data"
-    ):
-        members[member.virtual_chassis_id].append(member)
-    link_ids = {}
-    for device in devices:
-        entries = (
-            read_mapping(holder).server(server_key) for holder in members.get(device.virtual_chassis_id, [device])
-        )
-        link_ids[device.pk] = {
-            link_id
-            for entry in entries
-            if entry is not None
-            for link_id in (entry.oob_id, entry.raw_own_id)
-            if link_id is not None
-        }
-    return link_ids
+def controller_link_ids(remote_ids, server_key):
+    """Return the IDs in *remote_ids* that any Device stores as its OOB controller ID on *server_key*, in one query."""
+    remote_ids = {remote_id for remote_id in remote_ids if remote_id is not None}
+    if not remote_ids:
+        return set()
+    # The OOB role also finds a host ID that the reader hides, because the reader hides only the OOB ID.
+    holders = Device.objects.filter(
+        identity_q(Device, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
+    )
+    return {record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=())} & remote_ids
 
 
 def _matches(kind, value, server_key, catalog):
@@ -78,13 +64,11 @@ def resolve_remote_device(remote_device_id, hostname, *, server_key, queryset=No
         ambiguous_id = f"Multiple devices found with the same LibreNMS ID: {remote_device_id}."
         if (result := _pick(id_matches, ambiguous_id, queryset, catalog)) is not None:
             return result
-    name_matches = [_matches("name", name, server_key, catalog) for name in remote_name_candidates(hostname)]
-    if remote_device_id is not None:
-        named = [device for matches in name_matches for device in matches]
-        link_ids = catalog[3] if catalog is not None else controller_link_ids(named, server_key)
-        # A name that the remote controller's host or chassis carries names no neighbour.
-        if any(remote_device_id in link_ids[device.pk] for device in named):
+        link_ids = catalog[3] if catalog is not None else controller_link_ids((remote_device_id,), server_key)
+        # The name of a controller names no neighbour: it can be the name of its host or of any device.
+        if remote_device_id in link_ids:
             return None, False, None
+    name_matches = [_matches("name", name, server_key, catalog) for name in remote_name_candidates(hostname)]
     for matches in name_matches:
         if result := _pick(matches, f"Multiple devices found with the same name: {hostname}.", queryset, catalog):
             return result
