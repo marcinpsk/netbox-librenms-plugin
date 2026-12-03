@@ -262,7 +262,7 @@ def padded_inventory():
         {"entPhysicalIndex": "0010", "entPhysicalContainedIn": "0000", "entPhysicalClass": "stack"},
         {"entPhysicalIndex": "0011", "entPhysicalContainedIn": "0010", "entPhysicalClass": "chassis"},
         {"entPhysicalIndex": "0012", "entPhysicalContainedIn": "0010", "entPhysicalClass": "0010"},
-        {"entPhysicalIndex": "0021", "entPhysicalContainedIn": "0020", "entPhysicalClass": "chassis"},
+        {"entPhysicalIndex": "0021", "entPhysicalContainedIn": "0011", "entPhysicalClass": "chassis"},
     ]
 
 

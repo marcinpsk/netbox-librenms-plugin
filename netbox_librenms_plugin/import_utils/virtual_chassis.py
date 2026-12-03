@@ -12,7 +12,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
-from ..acquisition.responses import INVENTORY_INDEX_REPEATED, INVENTORY_PARENT_UNREADABLE
+from ..acquisition.responses import CONTAINMENT_REFUSALS
 from ..constants import (
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_MEMBER_DESCR_RE,
@@ -918,7 +918,7 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
 
 def _failed_inventory_read(reason: str, request_failed: str) -> dict:
     """Return the failed detection of an inventory read; an /all fallback that no containment reads is a stack refusal."""
-    if reason in (INVENTORY_INDEX_REPEATED, INVENTORY_PARENT_UNREADABLE):
+    if reason in CONTAINMENT_REFUSALS:
         return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
     return _failed_virtual_chassis_data(request_failed)
 

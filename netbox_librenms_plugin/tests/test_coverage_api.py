@@ -465,16 +465,19 @@ class TestGetInventoryFilteredErrors:
                 "status": "ok",
                 "inventory": [
                     {
+                        "entPhysicalIndex": 1,
                         "entPhysicalName": "target",
                         "entPhysicalClass": "chassis",
                         "entPhysicalContainedIn": 0,
                     },
                     {
+                        "entPhysicalIndex": 2,
                         "entPhysicalName": "wrong-class",
                         "entPhysicalClass": "module",
                         "entPhysicalContainedIn": 0,
                     },
                     {
+                        "entPhysicalIndex": 3,
                         "entPhysicalName": "wrong-parent",
                         "entPhysicalClass": "chassis",
                         "entPhysicalContainedIn": 2,
@@ -493,6 +496,7 @@ class TestGetInventoryFilteredErrors:
         assert ok is True
         assert result == [
             {
+                "entPhysicalIndex": 1,
                 "entPhysicalName": "target",
                 "entPhysicalClass": "chassis",
                 "entPhysicalContainedIn": 0,
