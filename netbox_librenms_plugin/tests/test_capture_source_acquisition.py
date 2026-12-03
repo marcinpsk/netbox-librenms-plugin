@@ -7,7 +7,7 @@ import re
 
 import pytest
 
-from netbox_librenms_plugin.acquisition.coordinator import acquire
+from netbox_librenms_plugin.acquisition.coordinator import SubjectNotMapped, acquire
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.assessment.cables import assess as assess_cables
 from netbox_librenms_plugin.assessment.interfaces import assess_interfaces
@@ -255,22 +255,15 @@ def test_capture_exports_no_underscore_field_of_the_inventory_rows(live_librenms
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("oob_id", [5501, "5501"])
-def test_capture_of_a_self_link_preserves_host_ports_without_an_oob_stamp(live_librenms, oob_id):
+def test_capture_of_a_stored_host_id_that_is_the_oob_id_requests_no_rows(live_librenms, oob_id):
     subject = seed_mapping(make_device("capture-self-oob"), "default", own=5501, oob=oob_id)
     serve(live_librenms.server)
 
-    recording = capture(subject)
+    with pytest.raises(RuntimeError) as raised:
+        capture(subject)
 
-    assert "oob_id" not in recording["meta"]
-    assert recording["responses"]["GET /api/v0/devices/5501/ports"]["ports"] == [
-        {"port_id": 7, "ifName": "eth3", "ifType": "ethernetCsmacd"}
-    ]
-    requests = [
-        request
-        for request in live_librenms.server.requests
-        if request["path"] == "/api/v0/devices/5501/ports" and request["query"].get("with") == ["vlans"]
-    ]
-    assert len(requests) == 1
+    assert isinstance(raised.value.__cause__, SubjectNotMapped)
+    assert live_librenms.server.requests == []
 
 
 @pytest.mark.django_db
