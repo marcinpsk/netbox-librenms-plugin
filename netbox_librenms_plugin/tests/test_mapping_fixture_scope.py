@@ -30,7 +30,7 @@ PINNED = {
     "test_acquisition_cables.py": (1, SHAPE),
     "test_acquisition_interfaces.py": (1, SHAPE),
     "test_acquisition_modules.py": (1, SHAPE),
-    "test_cable_verify.py": (3, SHAPE),
+    "test_cable_verify.py": (4, SHAPE),
     "test_capture_source_acquisition.py": (1, SHAPE),
     "test_change_scope_read_back.py": (2, LEGACY),
     "test_coverage_actions.py": (59, f"{LEGACY}; {SHAPE}"),
