@@ -1,5 +1,7 @@
 """Shared HTML-slicing helpers for template-content tests."""
 
+from html.parser import HTMLParser
+
 
 def extract_enclosing_tag(html, marker, tag="<button"):
     """
@@ -25,7 +27,6 @@ def open_tags(html, tag):
     Use this instead of a substring check when an assertion must hold for EVERY such element:
     a substring check passes as soon as one element carries the attribute.
     """
-    from html.parser import HTMLParser
 
     class _Collector(HTMLParser):
         def __init__(self):

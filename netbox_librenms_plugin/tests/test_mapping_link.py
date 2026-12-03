@@ -138,6 +138,13 @@ def test_the_element_helper_ends_a_self_closing_element_after_a_quoted_greater_t
     assert element_html('<svg><path id=x aria-label="a>b" /></svg>', "x") == '<path id=x aria-label="a>b" />'
 
 
+@pytest.mark.parametrize("container", ["textarea", "title", "script", "template"])
+def test_the_element_helper_skips_an_element_in_text_or_inert_content(container):
+    """A browser reads textarea, title and script content as text, and template content is not in the document."""
+    html = f"<{container}><div id=x>example</div></{container}><div id=x>actual</div>"
+    assert element_html(html, "x") == "<div id=x>actual</div>"
+
+
 @pytest.mark.django_db
 @KINDS
 class TestLinkOnTheSyncPage:
