@@ -594,7 +594,9 @@ class SyncInterfacesView(
             self._assessment = None
             messages.error(request, refusal)
             return None
-        self._assessment = read_interface_assessment(obj, server_key, get_interface_name_field(request, obj))
+        self._assessment = read_interface_assessment(
+            obj, server_key, get_interface_name_field(request, obj), user=request.user
+        )
         if self._assessment is None:
             messages.warning(
                 request,
@@ -2725,7 +2727,7 @@ class _BaseRelationshipSyncView(
     def _get_current_edge(self, obj, server_key, request, port_id, related_port_id):
         """Return the current snapshot edge rows and safe name hints, or ``None`` when stale."""
         interface_name_field = get_interface_name_field(request, obj)
-        assessment = read_interface_assessment(obj, server_key, interface_name_field)
+        assessment = read_interface_assessment(obj, server_key, interface_name_field, user=request.user)
         if assessment is None:
             return None
         ports = assessment["ports"]

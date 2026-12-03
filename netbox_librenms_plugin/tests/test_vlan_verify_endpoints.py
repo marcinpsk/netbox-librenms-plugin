@@ -307,6 +307,33 @@ class TestSaveVlanGroupOverridesBranches:
         assert response.status_code == 400
         assert response.json() == {"status": "error", "message": "No device ID provided"}
 
+    def test_a_member_user_cannot_store_overrides_on_the_snapshot_of_a_hidden_master(self, client, configure_librenms):
+        """The tab hides a snapshot whose owner the user cannot view, so the overrides refuse it too."""
+        from dcim.models import Device
+        from django.core.cache import cache
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+        from netbox_librenms_plugin.views.object_sync.devices import SaveVlanGroupOverridesView
+
+        _chassis, (master, member) = make_virtual_chassis_members("vlan-overrides-hidden-master")
+        seed_mapping(master, SERVER_KEY, own=502)
+        seed_interfaces_snapshot(master, [], server_key=SERVER_KEY)
+        client.force_login(
+            make_user_with_perms("vlan-overrides-hidden-master-user", [("view", Device)], constraints={"pk": member.pk})
+        )
+
+        response = _json_post(
+            client,
+            "save_vlan_group_overrides",
+            {"device_id": member.pk, "server_key": SERVER_KEY, "vid_group_map": {"943": "24"}},
+        )
+
+        assert response.status_code == 400
+        assert response.json() == {"status": "error", "message": "No cached port data; refresh interfaces first"}
+        assert cache.get(SaveVlanGroupOverridesView().get_vlan_overrides_key(master, SERVER_KEY)) is None
+
     def test_an_unresolvable_chassis_falls_back_to_the_posted_device(self, client, configure_librenms):
         """A chassis with no resolvable sync member stores the overrides under the posted device."""
         from django.core.cache import cache

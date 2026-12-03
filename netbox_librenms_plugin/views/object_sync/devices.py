@@ -228,7 +228,7 @@ class SingleInterfaceVerifyView(
         if primary_device is None:
             return JsonResponse({"status": "error", "message": "No sync device found for virtual chassis"}, status=404)
 
-        assessment = read_interface_assessment(primary_device, server_key, interface_name_field)
+        assessment = read_interface_assessment(primary_device, server_key, interface_name_field, user=request.user)
         if assessment is not None:
             ports = assessment["ports"]
             unique_host_port_ids, unambiguous_name_port_ids = get_interface_port_identity_sets(
@@ -823,7 +823,7 @@ class SaveVlanGroupOverridesView(
             sync_device = device
 
         # The overrides belong to the snapshot that every reader accepts, and they expire with it.
-        readable = source_cache.read(sync_device, Resource.INTERFACES, server_key) is not None
+        readable = source_cache.read(sync_device, Resource.INTERFACES, server_key, user=request.user) is not None
         ports_ttl = source_cache.remaining_ttl(sync_device, Resource.INTERFACES, server_key) if readable else None
         if ports_ttl is None:
             return JsonResponse(
