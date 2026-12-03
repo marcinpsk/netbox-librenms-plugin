@@ -528,6 +528,8 @@ def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(clie
     """A configured server without an API token does not turn the filtered Device Status page into a 500."""
     configure_librenms_servers(settings, {"default": {"librenms_url": "https://librenms.invalid", "api_token": ""}})
     device = make_device("status-no-token")
+    # A stored own ID would show "linked" on a usable server.
+    linked = seed_mapping(make_device("status-no-token-linked"), "default", own=ABSENT_DEVICE_ID)
     client.force_login(make_superuser())
 
     query = device.name if matches else "no-such-device-name"
@@ -536,9 +538,9 @@ def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(clie
     assert response.status_code == 200
     assert (device.name in response.content.decode()) is matches
     records = [row.record for row in response.context["table"].page.object_list]
-    assert [record.pk for record in records] == ([device.pk] if matches else [])
+    assert {record.pk for record in records} == ({device.pk, linked.pk} if matches else set())
     # Without a usable server the stored link state is unknown, not a state that a lookup found.
-    assert all(record.librenms_status is None for record in records)
+    assert {record.pk: record.librenms_status for record in records} == dict.fromkeys(record.pk for record in records)
 
 
 @pytest.mark.django_db
