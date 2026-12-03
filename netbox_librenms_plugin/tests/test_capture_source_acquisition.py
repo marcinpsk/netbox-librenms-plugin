@@ -233,6 +233,27 @@ def test_capture_refuses_a_child_fallback_that_live_detection_refuses(live_libre
 
 
 @pytest.mark.django_db
+def test_capture_exports_no_underscore_field_of_the_inventory_rows(live_librenms):
+    """The plugin owns the underscore fields, so neither the /all answer nor its fallback copy may carry one."""
+    subject = seed_mapping(make_device("capture-underscore-fields"), "default", own=5501)
+    serve(live_librenms.server)
+    live_librenms.server.register(
+        "/api/v0/inventory/5501?entPhysicalContainedIn=0", {"status": "ok", "inventory": [ROOT]}
+    )
+    marked_member = {**MEMBER, "_librenms_ifdescr": "leaked", "_row_key": "leaked"}
+    live_librenms.server.register("/api/v0/inventory/5501/all", {"status": "ok", "inventory": [ROOT, marked_member]})
+
+    recording = capture(subject)
+
+    inventory_answers = {key: answer for key, answer in recording["responses"].items() if "/inventory/" in key}
+    assert inventory_answers["GET /api/v0/inventory/5501/all"]["inventory"] == [ROOT, MEMBER]
+    assert inventory_answers["GET /api/v0/inventory/5501?entPhysicalContainedIn=10"]["inventory"] == [MEMBER]
+    assert not [
+        name for answer in inventory_answers.values() for row in answer["inventory"] for name in row if name[0] == "_"
+    ]
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("oob_id", [5501, "5501"])
 def test_capture_of_a_self_link_preserves_host_ports_without_an_oob_stamp(live_librenms, oob_id):
     subject = seed_mapping(make_device("capture-self-oob"), "default", own=5501, oob=oob_id)
