@@ -633,6 +633,10 @@ def test_the_device_status_list_answers_with_a_server_that_has_no_api_token(clie
 
     assert response.status_code == 200
     assert (device.name in response.content.decode()) is matches
+    records = [row.record for row in response.context["table"].page.object_list]
+    assert [record.pk for record in records] == ([device.pk] if matches else [])
+    # Without a usable server the stored link state is unknown, not a state that a lookup found.
+    assert all(record.librenms_status is None for record in records)
 
 
 @pytest.mark.django_db
