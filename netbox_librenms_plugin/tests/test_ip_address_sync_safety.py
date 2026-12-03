@@ -1604,13 +1604,13 @@ def test_direct_ip_sync_post_does_not_mutate_a_migrated_donor(client, settings, 
 @pytest.mark.django_db
 def test_ip_sync_post_refuses_a_snapshot_of_a_host_id_that_is_now_the_oob_id(client, settings):
     """Older code stored the controller ID in both slots; a snapshot of that ID as the host writes nothing."""
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
     _configure_test_server(settings)
     device = seed_mapping(make_device("ip-host-id-is-the-oob-id"), "default", own=505)
     interface = seed_mapping(make_interface(device, "Ethernet1", iface_type="1000base-t"), "default", own=7020)
     _seed_ip_rows(device, [_ip_row("198.18.20.10", 7020, "Ethernet1")])
-    seed_stored_mapping(device, {"default": {"id": 505, "oob": {"id": 505, "type": "idrac"}}}, save=True)
+    seed_malformed_entry(device, "default", {"id": 505, "oob": {"id": 505, "type": "idrac"}})
     client.force_login(make_superuser("ip-host-id-is-the-oob-id-user"))
 
     response = client.post(
