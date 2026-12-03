@@ -239,7 +239,7 @@ def interface_rows(subject, interface_name_field="ifName", server_key="default")
     """Return the stored interfaces snapshot of *subject*, assessed as every interface reader assesses it."""
     from netbox_librenms_plugin.views.base.interfaces_view import read_interface_assessment
 
-    return read_interface_assessment(subject, server_key, interface_name_field)
+    return read_interface_assessment(subject, server_key, interface_name_field, user=None)
 
 
 def stored_identity(subject, resource, server_key):
