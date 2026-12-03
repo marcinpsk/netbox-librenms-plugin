@@ -13,6 +13,7 @@ import pytest
 from netbox_librenms_plugin import mapping_classifier
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_mappings import ContainerStatus, PreferenceStatus, read_mapping
+from netbox_librenms_plugin.server_mappings import is_server_key as runtime_is_server_key
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
@@ -248,6 +249,7 @@ QUARANTINED = (
     Shape("invalid server key", {"a__b": 5}, reasons=(reason("invalid_server_key", "a__b"),)),
     Shape("padded server key", {" primary": 5}, reasons=(reason("invalid_server_key", " primary"),)),
     Shape("lookup server key", {"contains": 5}, reasons=(reason("invalid_server_key", "contains"),)),
+    Shape("server key ending in an underscore", {"east_": 5}, reasons=(reason("invalid_server_key", "east_"),)),
     Shape(
         "interface oob",
         {"primary": {"id": 11, "oob": {"id": 12, "type": "ilo"}}},
@@ -778,6 +780,14 @@ def test_classifier_and_decoder_agree_on_each_shape(settings, shape):
 def test_strict_id_agrees_with_the_runtime_id_rule(value):
     """The classifier's id rule is the runtime's coerce_librenms_id, which it cannot import."""
     assert mapping_classifier.strict_id(value) == coerce_librenms_id(value)
+
+
+@pytest.mark.parametrize(
+    "value", ["primary", "east_", "_", "a__b", " primary", "", "contains", "_preferred_server", "_migrated_to", 5, None]
+)
+def test_the_server_key_rule_agrees_with_the_runtime_rule(value):
+    """The classifier's server key rule is the runtime's is_server_key, which it cannot import."""
+    assert mapping_classifier.is_server_key(value) is runtime_is_server_key(value)
 
 
 def test_the_classifier_imports_only_the_standard_library_and_django():

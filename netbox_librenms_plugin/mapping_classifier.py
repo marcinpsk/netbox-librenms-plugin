@@ -167,6 +167,7 @@ def is_server_key(value) -> bool:
         and bool(value.strip())
         and value == value.strip()
         and "__" not in value
+        and not value.endswith("_")
         and value not in _JSON_LOOKUP_NAMES
         and value != PREFERRED_SERVER_FIELD
     )
