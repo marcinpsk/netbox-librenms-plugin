@@ -279,7 +279,9 @@ def _inventory_contract(status, body, *, missing_is_empty=False, validate_serial
     ):
         return Decoded(Outcome.FAILED, reason="Inventory rows contain an invalid index or text field.")
     if decoded.outcome is Outcome.OBTAINED:
-        return Decoded(Outcome.OBTAINED, value=librenms_inventory_rows(decoded.value))
+        rows = librenms_inventory_rows(decoded.value)
+        # The kept body is what a capture exports, so it gets the same rows.
+        return Decoded(Outcome.OBTAINED, value=rows, body={**body, "inventory": rows})
     return decoded
 
 
