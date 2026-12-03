@@ -2,6 +2,7 @@
 
 from dcim.models import CableTermination, Device, Interface
 from django.contrib.contenttypes.models import ContentType
+from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.breakout_cables import is_channel
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -17,15 +18,18 @@ def remote_name_candidates(hostname):
 
 
 def controller_link_ids(remote_ids, server_key):
-    """Return the IDs in *remote_ids* that any Device stores as its OOB controller ID on *server_key*, in one query."""
+    """Return the IDs in *remote_ids* that a Device or VM stores as its OOB controller ID on *server_key*."""
     remote_ids = {remote_id for remote_id in remote_ids if remote_id is not None}
     if not remote_ids:
         return set()
-    # The OOB role also finds a host ID that the reader hides, because the reader hides only the OOB ID.
-    holders = Device.objects.filter(
-        identity_q(Device, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
-    )
-    return {record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=())} & remote_ids
+    controller_ids = set()
+    for model in (Device, VirtualMachine):
+        # The OOB role also finds a host ID that the reader hides, because the reader hides only the OOB ID.
+        holders = model.objects.filter(
+            identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
+        )
+        controller_ids.update(record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=()))
+    return controller_ids & remote_ids
 
 
 def _matches(kind, value, server_key, catalog):
