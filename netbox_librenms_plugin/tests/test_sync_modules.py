@@ -2100,17 +2100,23 @@ class TestModuleBindLockConflicts:
         pids, unlinks = Queue(), []
 
         def unlink():
-            unlink_client = Client()
-            unlink_client.force_login(user)
-            pids.put(backend_pid(connection))
-            with raised_sqlstates() as sqlstates:
-                response = unlink_client.post(lifecycle_url(device), {"server_key": "default", intent.FIELD: [token]})
-            return (
-                response.status_code,
-                messages_on(response.wsgi_request),
-                sqlstates,
-                stale_paths(response, device.name),
-            )
+            try:
+                unlink_client = Client()
+                unlink_client.force_login(user)
+                pids.put(backend_pid(connection))
+                with raised_sqlstates() as sqlstates:
+                    response = unlink_client.post(
+                        lifecycle_url(device), {"server_key": "default", intent.FIELD: [token]}
+                    )
+                return (
+                    response.status_code,
+                    messages_on(response.wsgi_request),
+                    sqlstates,
+                    stale_paths(response, device.name),
+                )
+            finally:
+                # The test client keeps the request connection open, so the worker closes it.
+                connection.close()
 
         with bounded_executor(max_workers=1) as executor:
 
