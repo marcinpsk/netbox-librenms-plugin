@@ -145,6 +145,13 @@ def test_the_element_helper_skips_an_element_in_text_or_inert_content(container)
     assert element_html(html, "x") == "<div id=x>actual</div>"
 
 
+@pytest.mark.parametrize("text", ["textarea", "title"])
+def test_the_element_helper_reads_a_text_element_in_a_template_as_text(text):
+    """A text element in a template holds an end tag of the template as text, so the template continues."""
+    html = f"<template><{text}></template></{text}><div id=x>inert</div></template><div id=x>live</div>"
+    assert element_html(html, "x") == "<div id=x>live</div>"
+
+
 @pytest.mark.django_db
 @KINDS
 class TestLinkOnTheSyncPage:
