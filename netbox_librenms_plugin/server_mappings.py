@@ -1342,6 +1342,9 @@ def _entry_is_malformed(obj, server: str, entry) -> bool:
     return bool(result.reasons)
 
 
+ONE_ID_IN_BOTH_SLOTS = "One LibreNMS device cannot be both this object and its OOB controller."
+
+
 def edit_server(
     obj, server: str, *, own_id, oob_id, oob_type, shown: ServerState, configured_servers: Iterable[str]
 ) -> MappingChange:
@@ -1357,7 +1360,7 @@ def edit_server(
         MappingChanged: The stored entry is not *shown*.
         ValueError: The stored value is legacy or invalid, the server records a migration marker or
             a malformed entry, the stored own ID is removed, no ID is named, an ID is not a positive
-            integer, or the OOB type is missing or unknown.
+            integer, the OOB type is missing or unknown, or one ID is in both slots.
 
     """
     server = require_server_key(server)
@@ -1384,14 +1387,16 @@ def edit_server(
         raise ValueError("The LibreNMS ID cannot be removed here. Enter another ID to replace it.")
     if own is None and oob is None:
         raise ValueError("Enter a LibreNMS ID or an OOB controller ID.")
+    if oob is not None and oob == own:
+        raise ValueError(ONE_ID_IN_BOTH_SLOTS)
     if oob is not None and not oob_type:
         raise ValueError("Select the type of the OOB controller.")
     value = copy.deepcopy(stored) if isinstance(stored, dict) else {}
     value[server] = {}
-    if own is not None:
-        value, _outcome = _with_own_id(value, server, own, obj)
     if oob is not None:
         value = _with_oob(value, server, oob, oob_type, obj)
+    if own is not None:
+        value, _outcome = _with_own_id(value, server, own, obj)
     _keep_established_choice(current, value, server, configured_servers)
     claims = dict.fromkeys(_claim_for(obj, server, own) + _claim_for(obj, server, oob))
     return _change(obj, value, claims=tuple(claims))

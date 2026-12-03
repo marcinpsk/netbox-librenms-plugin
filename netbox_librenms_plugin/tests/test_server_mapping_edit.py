@@ -202,6 +202,34 @@ def test_a_change_that_removes_no_host_id_writes_at_once(client, servers, seed, 
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("seed", "typed"),
+    [
+        ({"own": 14030}, {"own_id": "14030", "oob_id": "14030", "oob_type": "drac"}),
+        ({"own": 14028, "oob": 14029, "oob_type": "ilo"}, {"own_id": "14029"}),
+        (None, {"own_id": "14026", "oob_id": "14026", "oob_type": "idrac"}),
+    ],
+    ids=["oob-is-the-own-id", "own-is-the-oob-id", "both-new"],
+)
+def test_one_id_in_both_slots_is_refused_and_writes_nothing(client, servers, seed, typed):
+    from netbox_librenms_plugin.server_mappings import ONE_ID_IN_BOTH_SLOTS
+
+    target = make_device(f"edit-same-id-{next(_names)}")
+    if seed is not None:
+        seed_mapping(target, "primary", **seed)
+    client.force_login(make_superuser("edit-same-id-writer"))
+    records = _change_records(target)
+
+    response = _submit(client, target, "primary", **typed)
+
+    assert response.status_code == 302
+    assert _messages(response) == [ONE_ID_IN_BOTH_SLOTS]
+    assert _change_records(target) == records
+    target.refresh_from_db()
+    assert mapping_summary(target) == ({"primary": seed} if seed is not None else {})
+
+
+@pytest.mark.django_db
 def test_an_unchanged_form_writes_nothing(client, servers):
     target = seed_mapping(make_device("edit-unchanged"), "primary", own=14031, oob=14032, oob_type="ilo")
     client.force_login(make_superuser("edit-unchanged-writer"))
