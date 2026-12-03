@@ -77,8 +77,11 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
         """Return the filtered rows, annotated with their stored link state on the server; LibreNMS is not asked."""
         queryset = self.filterset(self.request.GET, queryset=queryset).qs
         self._rows = prefetch_mappings(queryset)
-        server_key = self.librenms_api.server_key
-        states = {row.pk: link_state_without_matching(row, server_key) for row in self._rows}
+        # A server without a usable configuration leaves every status unknown, as a failed lookup does.
+        server_key = self._render_server_key()
+        states = (
+            {} if server_key is None else {row.pk: link_state_without_matching(row, server_key) for row in self._rows}
+        )
         return queryset.annotate(
             librenms_status=Case(
                 *(
@@ -94,7 +97,9 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
         """Return the configured table, with the match of each unlinked row of its page."""
         table = super().get_table(data, request, bulk_actions)
         table.link_rows = (
-            self._link_rows(request, [row.record for row in table.page.object_list]) if request.GET else {}
+            self._link_rows(request, [row.record for row in table.page.object_list])
+            if request.GET and self._render_server_key() is not None
+            else {}
         )
         return table
 
