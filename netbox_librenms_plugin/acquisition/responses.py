@@ -324,24 +324,35 @@ def inventory_fallback_required(filtered, params, http_status):
     return _is_success(http_status) and filtered.outcome is Outcome.OBTAINED and not filtered.value and bool(params)
 
 
+def _containment_refusal(rows, params):
+    """
+    Return a failure when the rows cannot answer a containment query, else None.
+
+    A repeated index or a row without a readable parent makes the query ambiguous: for example a stack root or
+    a stack member without a parent drops out of the stack, so the stack reads as a standalone device.
+    """
+    if not any(field == "entPhysicalContainedIn" for field, _value in params):
+        return None
+    if duplicate_inventory_indices(rows):
+        return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
+    if any(entity_number(row.get("entPhysicalContainedIn")) is None for row in rows):
+        return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_UNREADABLE)
+    return None
+
+
 def effective_inventory(filtered, full, *, params, http_status) -> Decoded:
     """Return the query rows, or the rows of an obtained full-inventory fallback under the same filters."""
     if filtered.outcome is not Outcome.OBTAINED:
         return Decoded(filtered.outcome, reason=filtered.reason)
     if not inventory_fallback_required(filtered, params, http_status):
-        return Decoded(Outcome.OBTAINED, value=filtered.value)
+        return _containment_refusal(filtered.value, params) or Decoded(Outcome.OBTAINED, value=filtered.value)
     if full is None:
         return Decoded(Outcome.NOT_REQUESTED, reason="The full inventory was not requested.")
     if full.outcome is not Outcome.OBTAINED:
         return Decoded(full.outcome, reason=full.reason)
     rows = full.value
-    # The fallback response is the whole inventory: a repeated index or a row without a parent makes each
-    # containment query ambiguous, for example a stack root without a parent reads as no stack.
-    if any(field == "entPhysicalContainedIn" for field, _value in params):
-        if duplicate_inventory_indices(rows):
-            return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
-        if any(entity_number(row.get("entPhysicalContainedIn")) is None for row in rows):
-            return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_UNREADABLE)
+    if refusal := _containment_refusal(rows, params):
+        return refusal
     for field, value in params:
         if field == "entPhysicalContainedIn":
             parent = entity_number(value)
