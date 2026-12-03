@@ -373,3 +373,34 @@ def test_a_hidden_chassis_source_owner_refuses_before_interface_discovery(client
     assert response.status_code == 404
     assert live_librenms.server.requests == []
     assert persisted_state() == before
+
+
+@pytest.mark.django_db
+def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_master(client, live_librenms):
+    """The tab hides a snapshot whose owner the user cannot view, so the writer refuses to use it too."""
+    from dcim.models import Device, Interface
+    from django.contrib import messages
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser, make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    _chassis, (master, member) = make_virtual_chassis_members("iface-hidden-master")
+    seed_mapping(master, SERVER_KEY, own=HOST_ID)
+    _serve(live_librenms.server, [_port(1, "eth1")])
+    client.force_login(make_superuser("iface-hidden-master-admin"))
+    assert _refreshed(_refresh(client, member))
+
+    user = make_user_with_perms(
+        "iface-hidden-master", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
+    )
+    for action in ("view", "add", "change"):
+        user = grant(user, action, Interface)
+    client.force_login(user)
+
+    response = post_interface_sync(client, member, [1], htmx=False, extra={"device_selection_1": str(member.pk)})
+
+    assert not Interface.objects.filter(device__in=(master, member)).exists()
+    assert _messages(response, messages.SUCCESS) == []
+    assert _messages(response, messages.WARNING) == ["No cached data found. Please refresh the data before syncing."]

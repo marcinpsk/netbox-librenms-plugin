@@ -60,9 +60,11 @@ def assess_stored_snapshot(snapshot, interface_name_field):
     return assess_interfaces(snapshot, interface_name_field) if snapshot is not None else None
 
 
-def read_interface_assessment(obj, server_key, interface_name_field):
+def read_interface_assessment(obj, server_key, interface_name_field, *, user):
     """
     Return the stored interfaces snapshot of *obj*, assessed for *interface_name_field*.
+
+    *user* must be able to view the snapshot's source owner, as on the tab; *None* reads it without that check.
 
     Every interface reader (the tab, the verify, the sync and the relationship actions) reads through
     this function or :func:`assess_stored_snapshot`, so they all show and act on one derivation.
@@ -71,7 +73,9 @@ def read_interface_assessment(obj, server_key, interface_name_field):
         dict | None: The :func:`assess_interfaces` result, or None when no snapshot can be read.
 
     """
-    return assess_stored_snapshot(source_cache.read(obj, Resource.INTERFACES, server_key), interface_name_field)
+    return assess_stored_snapshot(
+        source_cache.read(obj, Resource.INTERFACES, server_key, user=user), interface_name_field
+    )
 
 
 class BaseInterfaceTableView(
