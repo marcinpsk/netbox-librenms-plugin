@@ -329,14 +329,8 @@ def _read_entry_shape(server_key, entry, space, found):
     # A device or VM own ID that is its OOB ID is no own ID, as the runtime decoder reads it.
     if space == SPACE_DEVICE and own_id == oob_id:
         own_id = None
-    raw_marker = entry.get(MIGRATED_TO_FIELD)
-    marker = None
-    # A marker beside an own id has no effect, so it is dropped; a merged donor with an OOB link keeps it.
-    if own_id is None:
-        marker = _read_marker(raw_marker, server_key, (*path, MIGRATED_TO_FIELD), found)
-    elif raw_marker is not None and not isinstance(raw_marker, dict):
-        # The runtime reads only a dict marker, so a writer would drop any other value.
-        found.reasons.append(Reason("invalid_marker", (*path, MIGRATED_TO_FIELD)))
+    # The runtime records a dict marker as a merge beside any own or OOB ID, so the marker is read for every entry.
+    marker = _read_marker(entry.get(MIGRATED_TO_FIELD), server_key, (*path, MIGRATED_TO_FIELD), found)
     return own_id, oob_id, oob_recorded, oob_type, marker
 
 
