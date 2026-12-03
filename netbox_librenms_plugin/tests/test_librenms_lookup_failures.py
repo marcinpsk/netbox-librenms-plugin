@@ -765,7 +765,10 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert response.status_code == 200
-    assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["console0"]
+    rows = [row.record for row in response.context["cable_sync"]["table"].rows]
+    assert [(row["local_port"], row["remote_port"], row["remote_device"]) for row in rows] == [
+        ("console0", "console1", "peer.example.test")
+    ]
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
 
 
