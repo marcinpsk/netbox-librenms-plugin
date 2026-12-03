@@ -73,6 +73,7 @@ PINNED = {
     "test_ip_verify_interface_choice.py": (1, PENDING),
     "test_junos_virtual_chassis.py": (1, PENDING),
     "test_librenms_api.py": (2, LEGACY),
+    "test_librenms_lookup_failures.py": (2, SHAPE),
     "test_librenms_stub.py": (1, PENDING),
     "test_lock_conflict_middleware.py": (1, PENDING),
     "test_mapping_classifier.py": (2, SHAPE),
