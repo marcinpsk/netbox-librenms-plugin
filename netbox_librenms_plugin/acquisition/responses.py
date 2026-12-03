@@ -23,6 +23,9 @@ _DEVICE_FIELDS = ("device_id", "ip", "os", "serial", "poller_group")
 INVENTORY_INDEX_REPEATED = (
     "The LibreNMS inventory repeats an ENTITY index, so the rows of a containment query are unknown."
 )
+INVENTORY_PARENT_UNREADABLE = (
+    "A LibreNMS inventory row has no readable entPhysicalContainedIn, so the rows of a containment query are unknown."
+)
 
 
 @dataclass(frozen=True)
@@ -332,9 +335,13 @@ def effective_inventory(filtered, full, *, params, http_status) -> Decoded:
     if full.outcome is not Outcome.OBTAINED:
         return Decoded(full.outcome, reason=full.reason)
     rows = full.value
-    # The fallback response is the whole inventory: a repeated index in it makes each containment query ambiguous.
-    if any(field == "entPhysicalContainedIn" for field, _value in params) and duplicate_inventory_indices(rows):
-        return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
+    # The fallback response is the whole inventory: a repeated index or a row without a parent makes each
+    # containment query ambiguous, for example a stack root without a parent reads as no stack.
+    if any(field == "entPhysicalContainedIn" for field, _value in params):
+        if duplicate_inventory_indices(rows):
+            return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
+        if any(entity_number(row.get("entPhysicalContainedIn")) is None for row in rows):
+            return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_UNREADABLE)
     for field, value in params:
         if field == "entPhysicalContainedIn":
             parent = entity_number(value)

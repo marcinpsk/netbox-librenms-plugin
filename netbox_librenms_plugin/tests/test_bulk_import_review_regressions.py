@@ -740,6 +740,47 @@ def test_an_all_fallback_that_repeats_an_index_refuses_the_stack_import(live_lib
 
 
 @pytest.mark.django_db
+def test_an_all_fallback_whose_stack_root_has_no_parent_refuses_the_import(live_librenms):
+    """The root query answers [], and the /all stack root has no parent: the row is no standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    device_id = 96354
+    serials = [f"SN-NO-PARENT-{device_id}-A", f"SN-NO-PARENT-{device_id}-B"]
+    members = [
+        {**_chassis(index, serial, position=position), "entPhysicalContainedIn": 1}
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"all-no-parent-{device_id}", members=members)
+    root = {field: value for field, value in _stack_root(1).items() if field != "entPhysicalContainedIn"}
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": []}, method="GET")
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": [root, *members]}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"all-no-parent-{device_id}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("htmx", [False, True], ids=["plain", "htmx"])
 def test_the_import_answer_fails_a_stack_row_whose_chassis_create_failed(client, live_librenms, htmx):
     """The failed chassis rolls the device back, so the answer reports a failed row and no import."""
