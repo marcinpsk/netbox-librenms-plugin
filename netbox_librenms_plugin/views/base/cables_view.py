@@ -45,7 +45,6 @@ from netbox_librenms_plugin.server_mappings import (
     identity_q,
     name_match_may_be_port,
     read_mapping,
-    read_mappings,
     resolve_device_port,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -451,12 +450,12 @@ class BaseCableTableView(
         self, normal_links, devices_by_name, devices_by_librenms_id, visible_device_ids, server_key
     ):
         """Resolve each row's remote device, LibreNMS id first, then exact name, then stripped name."""
-        name_catalog = {device.pk: device for matches in devices_by_name.values() for device in matches}
+        remote_ids = (coerce_librenms_id(link.get("remote_device_id")) for link in normal_links)
         catalog = (
             devices_by_name,
             devices_by_librenms_id,
             visible_device_ids,
-            controller_link_ids(name_catalog.values(), server_key),
+            controller_link_ids(remote_ids, server_key),
         )
         return {
             id(link): resolve_remote_device(
