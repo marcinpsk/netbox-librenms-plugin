@@ -823,11 +823,11 @@ _NEIGHBOURS = ["alone", "same-name-other-site", "short-name", "chassis-sibling",
 
 def _controller_advertises_its_host(tag, neighbour):
     """
-    Return a local device and the devices that the name of OOB controller 42 matches over LLDP.
+    Return a local device, the devices that the name of OOB controller 42 matches, that name and the cables snapshot.
 
     *neighbour* adds an unrelated device with a matching name, or puts the controller link on the chassis master.
     "host-not-named" gives the host another name, so only the unrelated device matches the advertised name.
-    "vm-holds-link" puts the controller link on a VM, so the device with the advertised name is unrelated.
+    "vm-holds-link" puts the controller link on a VM, so the device with the advertised name (ID 99) is unrelated.
     """
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis, make_vm
 
@@ -843,29 +843,35 @@ def _controller_advertises_its_host(tag, neighbour):
         seed_stored_mapping(master, {SERVER_KEY: _HOST_LINK}, save=True)
     elif neighbour == "vm-holds-link":
         seed_stored_mapping(make_vm(f"{tag}-vm"), {SERVER_KEY: _HOST_LINK}, save=True)
+        seed_mapping(host, SERVER_KEY, own=99)
     else:
         seed_stored_mapping(host, {SERVER_KEY: _HOST_LINK}, save=True)
     if neighbour in ("same-name-other-site", "short-name", "host-not-named"):
         other, _oifaces = _cable_device(f"{tag}-other", [("eth1", None)], name=f"{tag}-host", site="CblSiteOther")
         seed_mapping(other, SERVER_KEY, own=99)
         named.append(other)
-    link = {
-        "local_port": "eth0",
-        "local_port_id": 100,
-        "remote_port": "eth1",
-        "remote_port_id": 200,
-        "remote_device": advertised,
-        "remote_device_id": _CONTROLLER_ID,
-        "_source": "main",
-    }
-    real_cache.set(object.__new__(_verify_view_class()).get_cache_key(local, "links", SERVER_KEY), {"links": [link]})
-    return local, named
+    link = link_row(
+        100,
+        "eth1",
+        local_port="eth0",
+        remote_device_id=_CONTROLLER_ID,
+        remote_hostname=advertised,
+        remote_port_id=200,
+    )
+    # The snapshot reads the port table of every remote device ID, and of the owner of the bound host port.
+    neighbour_ports = {_HOST_LINK["id"]: [], _CONTROLLER_ID: [port_row(200, "eth1", device_id=_CONTROLLER_ID)]}
+    # Without the fix, acquisition resolves the unrelated device and reads its port table too.
+    neighbour_ports[99] = []
+    snapshot = seed_cables_snapshot(local, [link], [], neighbour_ports, server_key=SERVER_KEY)
+    return local, named, advertised, snapshot
 
 
-def _verify_view_class():
-    from netbox_librenms_plugin.views.base.cables_view import SingleCableVerifyView
+def _assert_no_unrelated_ports(snapshot, neighbour):
+    """Acquisition resolves no neighbour from the controller's name, so it reads no port table of device 99."""
+    from netbox_librenms_plugin.acquisition import responses
 
-    return SingleCableVerifyView
+    if neighbour in ("same-name-other-site", "short-name", "host-not-named", "vm-holds-link"):
+        assert responses.ports(99, with_vlans=False).request.key not in snapshot.responses
 
 
 @pytest.mark.django_db
@@ -879,7 +885,8 @@ class TestNameFallbackSkipsTheControllersHost:
         from netbox_librenms_plugin.tests.conftest import make_superuser
 
         tag = f"verify-ctl-{neighbour}"
-        local, named = _controller_advertises_its_host(tag, neighbour)
+        local, named, advertised, snapshot = _controller_advertises_its_host(tag, neighbour)
+        _assert_no_unrelated_ports(snapshot, neighbour)
         client.force_login(make_superuser(f"{tag}-user"))
 
         with _server_settings(SERVER_KEY):
@@ -891,6 +898,8 @@ class TestNameFallbackSkipsTheControllersHost:
 
         assert response.status_code == 200
         row = response.json()["formatted_row"]
+        # Verify found row 100: it names the advertised host, and links no device.
+        assert advertised in row["remote_device"]
         assert all(device.get_absolute_url() not in row["remote_device"] for device in named)
         assert row["can_create_cable"] is False
 
@@ -901,7 +910,8 @@ class TestNameFallbackSkipsTheControllersHost:
         from netbox_librenms_plugin.tests.conftest import make_superuser
 
         tag = f"picker-ctl-{neighbour}"
-        local, _named = _controller_advertises_its_host(tag, neighbour)
+        local, _named, _advertised, snapshot = _controller_advertises_its_host(tag, neighbour)
+        _assert_no_unrelated_ports(snapshot, neighbour)
         client.force_login(make_superuser(f"{tag}-user"))
 
         with _server_settings(SERVER_KEY):
@@ -920,7 +930,8 @@ class TestNameFallbackSkipsTheControllersHost:
         from netbox_librenms_plugin.tests.conftest import make_superuser
 
         tag = f"table-ctl-{neighbour}"
-        local, _named = _controller_advertises_its_host(tag, neighbour)
+        local, _named, _advertised, snapshot = _controller_advertises_its_host(tag, neighbour)
+        _assert_no_unrelated_ports(snapshot, neighbour)
         client.force_login(make_superuser(f"{tag}-user"))
 
         with _server_settings(SERVER_KEY):
