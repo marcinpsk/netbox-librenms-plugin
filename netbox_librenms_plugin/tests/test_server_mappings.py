@@ -474,7 +474,7 @@ class TestFindMapping:
             _find(42)
 
     def test_same_row_for_host_and_oob_is_returned(self):
-        dev = seed_mapping(_dev(), "default", own=42, oob=42)
+        dev = seed_stored_mapping(_dev(), {"default": {"id": 42, "oob": {"id": 42}}}, save=True)
         assert _find(42) == dev
 
     def test_fail_closed_on_duplicate_host_matches(self):
