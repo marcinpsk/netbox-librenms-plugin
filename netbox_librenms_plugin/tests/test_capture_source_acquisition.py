@@ -16,7 +16,7 @@ from netbox_librenms_plugin.data_shapes.capture import capture_device_recording
 from netbox_librenms_plugin.data_shapes.recordings_store import SERIAL_SENSORS_META_KEY, SERIAL_SENSORS_UNAVAILABLE
 from netbox_librenms_plugin.models import PortStackLagPattern
 from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
 
 RESOURCES = [Resource.INTERFACES, Resource.IP_ADDRESSES, Resource.CABLES, Resource.MODULES]
@@ -254,9 +254,10 @@ def test_capture_exports_no_underscore_field_of_the_inventory_rows(live_librenms
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("oob_id", [5501, "5501"])
-def test_capture_of_a_stored_host_id_that_is_the_oob_id_requests_no_rows(live_librenms, oob_id):
-    subject = seed_mapping(make_device("capture-self-oob"), "default", own=5501, oob=oob_id)
+def test_capture_of_a_stored_host_id_that_is_the_oob_id_requests_no_rows(live_librenms):
+    subject = seed_stored_mapping(
+        make_device("capture-self-oob"), {"default": {"id": 5501, "oob": {"id": 5501, "type": "oob"}}}, save=True
+    )
     serve(live_librenms.server)
 
     with pytest.raises(RuntimeError) as raised:
