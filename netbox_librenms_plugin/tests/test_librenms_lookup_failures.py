@@ -844,3 +844,74 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
     assert "oob-switch.example.test" in response.content.decode()
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
     assert stored_mapping_for_test(target) == oob_link
+
+
+def _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, tag):
+    """Return a chassis member whose devices cannot store a mapping; the master keeps its discovered ID in the cache."""
+    from dcim.models import Device
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    CustomField.objects.get(name="librenms_id").object_types.remove(ContentType.objects.get_for_model(Device))
+    master = make_device(f"{tag}-master.example.com")
+    member = make_device(f"{tag}-member.example.com")
+    make_virtual_chassis(f"{tag}-vc", master, member)
+    member.refresh_from_db()
+    assert get_librenms_sync_device(member, server_key=server_key) == master
+    cache.set(librenms_id_cache_key(master, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    return member
+
+
+@pytest.mark.django_db
+def test_a_chassis_member_syncs_the_interfaces_of_the_master_s_cached_id(client, librenms_server, settings):
+    """The snapshot belongs to the chassis sync device, so the member's own missing ID does not refuse the sync."""
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
+
+    member = _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, "vc-cached-sync")
+    seed_ports(member, [sync_port(7, "mgmt0")])
+    client.force_login(make_superuser("librenms-vc-cached-sync-user"))
+
+    response = post_interface_sync(client, member, [7], htmx=False, extra={"device_selection_7": str(member.pk)})
+
+    assert response.status_code == 302
+    assert "Device not found in LibreNMS." not in [str(message) for message in get_messages(response.wsgi_request)]
+    assert Interface.objects.filter(device=member, name="mgmt0").exists()
+
+
+@pytest.mark.django_db
+def test_a_chassis_member_links_a_parent_from_the_master_s_cached_id(client, librenms_server, settings):
+    """The inline parent link reads the same chassis snapshot, so the member's own missing ID does not refuse it."""
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+        SERVER_KEY,
+        bound_interface,
+        seed_ports,
+        sync_port,
+    )
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
+
+    member = _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, "vc-cached-parent")
+    source = bound_interface(member, "eth1.100", 11, iface_type="virtual")
+    parent = bound_interface(member, "eth1", 10)
+    seed_ports(
+        member, [{**sync_port(11, "eth1.100"), "ifType": "ipForward"}, sync_port(10, "eth1")], [port_pair(11, 10)]
+    )
+    client.force_login(make_superuser("librenms-vc-cached-parent-user"))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_interface_parent",
+            kwargs={"object_type": "device", "object_id": member.pk},
+        ),
+        {"port_id": "11", "parent_port_id": "10", "server_key": SERVER_KEY},
+    )
+    source.refresh_from_db()
+
+    assert response.status_code == 200, response.content
+    assert source.parent_id == parent.pk
