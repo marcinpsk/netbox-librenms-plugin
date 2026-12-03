@@ -591,13 +591,14 @@ def test_an_unlink_removes_only_the_preference_that_names_its_server(client, ser
 @pytest.mark.django_db
 def test_removing_an_orphaned_mapping_keeps_a_stored_key_the_reader_cannot_read(client, servers):
     """A key that the reader skips, such as one that ends with '_', can still hold an ID that the operator must keep."""
+    from netbox_librenms_plugin.confirmation_intent import FIELD
+
     owner = seed_stored_mapping(make_device("remove-keeps-unread-key"), {"retired": 17, "east_": 42}, save=True)
     client.force_login(make_superuser("remove-keeps-unread-key-writer"))
+    url = reverse("plugins:netbox_librenms_plugin:mapping_lifecycle", kwargs={"object_type": "device", "pk": owner.pk})
+    token = client.get(url, {"action": "unlink", "server_key": "retired"}).context["token"]
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:remove_server_mapping", args=[owner.pk]),
-        {"object_type": "device", "server_key": "retired"},
-    )
+    response = client.post(url, {"server_key": "retired", FIELD: [token]})
 
     assert response.status_code == 302
     owner.refresh_from_db()
