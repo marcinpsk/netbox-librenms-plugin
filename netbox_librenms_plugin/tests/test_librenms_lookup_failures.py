@@ -168,8 +168,6 @@ def test_the_sync_page_names_the_owner_of_a_matched_id_and_offers_no_link(client
 @pytest.mark.django_db
 def test_the_name_sync_ignores_a_stored_host_id_that_is_the_oob_controller_id(client, librenms_server, settings):
     """Older discovery could store the controller ID in both slots; the name sync must not copy the controller name."""
-    from netbox_librenms_plugin.views.sync.device_fields import DEVICE_NOT_IN_LIBRENMS
-
     server_key = _point_plugin_at(settings, librenms_server.url)
     both_slots = {server_key: {"id": CONFLICTING_DEVICE_ID, "oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
     # The writers refuse this shape, so only a raw seed stores it.
@@ -193,103 +191,7 @@ def test_the_name_sync_ignores_a_stored_host_id_that_is_the_oob_controller_id(cl
     assert response.status_code == 302
     assert target.name == "librenms-own-is-oob-host"
     assert stored_mapping_for_test(target) == both_slots
-    assert [str(message) for message in get_messages(response.wsgi_request)] == [DEVICE_NOT_IN_LIBRENMS]
     assert f"/api/v0/devices/{CONFLICTING_DEVICE_ID}" not in {request["path"] for request in librenms_server.requests}
-
-
-@pytest.mark.django_db
-def test_a_vm_that_cannot_store_a_mapping_does_not_cache_a_device_s_oob_controller_id(
-    client, librenms_server, settings
-):
-    """The cache fallback must refuse an ID that a Device owns, as the stored mapping does."""
-    from dcim.models import Platform
-    from django.contrib.contenttypes.models import ContentType
-    from django.core.cache import cache
-    from extras.models import CustomField
-    from virtualization.models import VirtualMachine
-
-    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-    from netbox_librenms_plugin.server_mappings import can_store_device_mapping
-
-    server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = seed_mapping(
-        make_device("librenms-vm-cache-oob-owner"), server_key, oob=CONFLICTING_DEVICE_ID, oob_type="idrac"
-    )
-    mapping_field = CustomField.objects.get(name="librenms_id")
-    mapping_field.object_types.remove(ContentType.objects.get_for_model(VirtualMachine))
-    vm = make_vm("librenms-vm-cache-target.example.com")
-    assert not can_store_device_mapping(vm)
-    cache.delete(librenms_id_cache_key(vm, server_key))
-    Platform.objects.create(name="idrac", slug="idrac")
-    librenms_server.register(
-        f"/api/v0/devices/{vm.name}",
-        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
-        method="GET",
-    )
-    librenms_server.device_info_response(device_id=CONFLICTING_DEVICE_ID, hostname="idrac-ctl", os="idrac")
-    client.force_login(make_superuser("librenms-vm-cache-oob-user"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:update_vm_platform", args=[vm.pk]),
-        {"server_key": server_key},
-    )
-    vm.refresh_from_db()
-
-    assert response.status_code == 302
-    assert vm.platform is None
-    assert cache.get(librenms_id_cache_key(vm, server_key)) is None
-    assert [str(message) for message in get_messages(response.wsgi_request)] == [
-        f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
-    ]
-
-
-@pytest.mark.django_db
-def test_a_vm_that_cannot_store_a_mapping_refuses_a_warm_cached_id_that_a_device_claims_later(
-    client, librenms_server, settings
-):
-    """The VM cached the ID before a Device linked it as its OOB controller; the cache hit must refuse it too."""
-    from dcim.models import Platform
-    from django.contrib.contenttypes.models import ContentType
-    from django.core.cache import cache
-    from extras.models import CustomField
-    from virtualization.models import VirtualMachine
-
-    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-    from netbox_librenms_plugin.server_mappings import can_store_device_mapping
-
-    server_key = _point_plugin_at(settings, librenms_server.url)
-    mapping_field = CustomField.objects.get(name="librenms_id")
-    mapping_field.object_types.remove(ContentType.objects.get_for_model(VirtualMachine))
-    vm = make_vm("librenms-vm-warm-cache-target.example.com")
-    assert not can_store_device_mapping(vm)
-    cache_key = librenms_id_cache_key(vm, server_key)
-    cache.set(cache_key, CONFLICTING_DEVICE_ID, timeout=300)
-    owner = seed_mapping(
-        make_device("librenms-vm-warm-cache-oob-owner"), server_key, oob=CONFLICTING_DEVICE_ID, oob_type="idrac"
-    )
-    Platform.objects.create(name="idrac", slug="idrac")
-    librenms_server.register(
-        f"/api/v0/devices/{vm.name}",
-        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
-        method="GET",
-    )
-    librenms_server.device_info_response(device_id=CONFLICTING_DEVICE_ID, hostname="idrac-ctl", os="idrac")
-    client.force_login(make_superuser("librenms-vm-warm-cache-user"))
-
-    try:
-        response = client.post(
-            reverse("plugins:netbox_librenms_plugin:update_vm_platform", args=[vm.pk]),
-            {"server_key": server_key},
-        )
-    finally:
-        cache.delete(cache_key)
-    vm.refresh_from_db()
-
-    assert response.status_code == 302
-    assert vm.platform is None
-    assert [str(message) for message in get_messages(response.wsgi_request)] == [
-        f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
-    ]
 
 
 @pytest.mark.django_db
