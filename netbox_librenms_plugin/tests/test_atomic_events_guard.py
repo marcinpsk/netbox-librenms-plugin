@@ -3,26 +3,29 @@ The package writes in ``atomic_with_events()`` or ``row_savepoint()``, not in a 
 
 NetBox queues an event when a row saves, and a rollback does not undo it, so a plain block that rolls
 back still sends the events of its rolled-back writes. The transaction helpers and an isolated
-serial-rule read open plain blocks. The scan skips ``migrations/`` and ``tests/``.
+serial-rule read open plain blocks; each exemption counts the blocks of its scope. The scan skips ``migrations/``
+and ``tests/``.
 Limits: it finds ``transaction.atomic``, and ``atomic`` through any import alias, not through ``getattr``, an
 assignment or a re-export.
 """
 
 import ast
+from collections import Counter
 from pathlib import Path
 
 import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
+# The number of plain blocks that each (file, scope) may open.
 EXEMPT = {
-    ("transactions.py", "_run_attempt"),
-    ("transactions.py", "atomic_with_events"),
+    ("transactions.py", "_run_attempt"): 1,
+    ("transactions.py", "atomic_with_events"): 1,
     # The cache key reads serial rules in a savepoint. The read writes no rows.
-    ("import_utils/virtual_chassis.py", "_cached_virtual_chassis_data"),
+    ("import_utils/virtual_chassis.py", "_cached_virtual_chassis_data"): 1,
     # The collision pre-check reads serial rules in a savepoint. The read writes no rows.
-    ("import_utils/bulk_import.py", "_serial_rules_unreadable"),
+    ("import_utils/bulk_import.py", "_serial_rules_unreadable"): 1,
     # The OOB controller decision reads IP addresses in a savepoint. The read writes no rows.
-    ("import_utils/device_operations.py", "validate_device_for_import"),
+    ("import_utils/device_operations.py", "validate_device_for_import"): 1,
 }
 
 
@@ -62,14 +65,38 @@ def plain_atomic_uses(source):
     return uses
 
 
+def excess_plain_atomic_uses(sources, exempt):
+    """Return each (file, scope) of the ``(file, source)`` pairs that opens more plain blocks than *exempt* allows."""
+    found = Counter((name, scope) for name, source in sources for scope in plain_atomic_uses(source))
+    return {key: count for key, count in found.items() if count > exempt.get(key, 0)}
+
+
 def test_no_package_module_opens_a_plain_atomic_block():
-    found = set()
-    for path in sorted(PACKAGE.rglob("*.py")):
-        name = path.relative_to(PACKAGE).as_posix()
-        if name.startswith(("migrations/", "tests/")):
-            continue
-        found |= {(name, scope) for scope in plain_atomic_uses(path.read_text())}
-    assert found - EXEMPT == set()
+    sources = [
+        (name, path.read_text())
+        for path in sorted(PACKAGE.rglob("*.py"))
+        if not (name := path.relative_to(PACKAGE).as_posix()).startswith(("migrations/", "tests/"))
+    ]
+    assert excess_plain_atomic_uses(sources, EXEMPT) == {}
+
+
+_VALIDATOR = ("import_utils/device_operations.py", "validate_device_for_import")
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("    with transaction.atomic():\n        pass\n", {}),
+        (
+            "    with transaction.atomic():\n        pass\n    with transaction.atomic():\n        save()\n",
+            {_VALIDATOR: 2},
+        ),
+    ],
+    ids=["counted-block", "one-more-block"],
+)
+def test_an_exemption_allows_only_its_counted_blocks(body, expected):
+    source = f"from django.db import transaction\ndef {_VALIDATOR[1]}():\n{body}"
+    assert excess_plain_atomic_uses([(_VALIDATOR[0], source)], EXEMPT) == expected
 
 
 @pytest.mark.parametrize(
