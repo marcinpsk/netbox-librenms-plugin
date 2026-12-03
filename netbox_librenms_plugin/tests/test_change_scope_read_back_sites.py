@@ -170,9 +170,11 @@ class TestModuleAddScope:
         assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
         assert messages.SUCCESS not in _levels(request)
 
-    @pytest.mark.parametrize("parent_in_scope", [False, True], ids=["both-outside", "child-outside"])
+    @pytest.mark.parametrize(
+        "in_scope", [None, "parent", "child"], ids=["both-outside", "child-outside", "parent-outside"]
+    )
     @pytest.mark.parametrize("action", ["install-branch", "install-selected"])
-    def test_a_row_install_outside_the_module_add_scope_is_refused(self, live_librenms, action, parent_in_scope):
+    def test_a_row_install_outside_the_module_add_scope_is_refused(self, live_librenms, action, in_scope):
         from dcim.models import Module, ModuleBayTemplate
 
         from netbox_librenms_plugin.views.sync.modules import (
@@ -195,8 +197,12 @@ class TestModuleAddScope:
             _action, fields = rendered_module_form(html, action)
             view_class, fields = InstallSelectedView, {**fields, "select": [str(ENT_INDEX), str(ENT_INDEX + 1)]}
 
-        # The grant can cover the parent's bay only, so that only the child is outside the add scope.
-        add_scope = {"device__name": device.name, "module_bay__name": "Slot 1"} if parent_in_scope else None
+        # The grant can cover only the parent's bay or only the child's type, so that one module is outside the scope.
+        add_scope = {
+            None: None,
+            "parent": {"device__name": device.name, "module_bay__name": "Slot 1"},
+            "child": {"device__name": device.name, "module_type_id": sub.pk},
+        }[in_scope]
         user = _module_add_user(f"rb-add-{action}", add_scope)
 
         request, queued = _post(view_class, device, fields, user, live_librenms)
