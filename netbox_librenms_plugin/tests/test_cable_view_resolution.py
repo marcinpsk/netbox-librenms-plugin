@@ -678,16 +678,17 @@ class TestPrepareContextIncompleteRefresh:
         server_key = _point_at(settings, librenms_server.url)
         device, _, _ = make_serial_device("ctx-serialgone-device", csp_names=["ttyS0"])
         seed_mapping(device, server_key, own=8802, oob=8803, oob_type="bmc")
-        former = {"_source": "main", "local_port": "main0", "local_port_id": 2, "remote_port": "Ethernet1"}
-        seed_cable_rows(device, [former], server_key)
-        assert [row["local_port"] for row in cable_rows(device, server_key)["links"]] == ["main0"]
+        former = [link_row(2, "Ethernet1", local_port="main0")]
+        ports = [port_row(2, "main0", device_id=8802)]
+        seed_cables_snapshot(device, former, ports, oob_links=[], oob_ports=[], server_key=server_key)
+        view = _api_view(grant(make_user_with_perms("ctx-serialgone-user", []), "view", Device), server_key)
+        assert [row["local_port"] for row in cable_rows(view.request, device, server_key)["links"]] == ["main0"]
         seed_stored_mapping(device, {server_key: {"oob": {"id": 8803, "type": "bmc"}}}, save=True)
         port, link = {"port_id": 91, "ifName": "bmc0", "ifDescr": "bmc0"}, {"local_port_id": 91, "protocol": "lldp"}
         link |= {"remote_hostname": "leaf-1", "remote_port": "Ethernet9", "remote_port_id": 9, "remote_device_id": 0}
         librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": [link]})
         librenms_server.register("/api/v0/devices/8803/ports", {"status": "ok", "ports": [port]})
         cache.set(librenms_id_cache_key(device, server_key), cached_id, timeout=300)
-        view = _api_view(grant(make_user_with_perms("ctx-serialgone-user", []), "view", Device), server_key)
 
         assert view._prepare_context(view.request, device, fetch_fresh=False, server_key=server_key) is None
         context = view._prepare_context(view.request, device, fetch_fresh=True, server_key=server_key)
