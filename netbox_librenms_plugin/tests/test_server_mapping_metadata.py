@@ -14,7 +14,7 @@ from netbox_librenms_plugin.server_mappings import (
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_stored_mapping
 
 
 def test_reserved_preference_key_is_rejected_in_server_configuration():
@@ -53,7 +53,7 @@ def test_unsafe_server_key_is_rejected_in_server_configuration(server_key):
 @pytest.mark.django_db
 def test_a_stored_key_that_ends_in_an_underscore_is_no_server():
     """Django reads "east___id" as the key "east" and "_id", so no lookup could find such an entry."""
-    device = make_device("underscore-key-servers", librenms_cf={"east_": {"id": 10}, "primary": 42})
+    device = seed_stored_mapping(make_device("underscore-key-servers"), {"east_": {"id": 10}, "primary": 42}, save=True)
 
     assert [(entry.server, entry.own_id) for entry in read_mapping(device).servers] == [("primary", 42)]
     assert mapped_device_servers(device) == ("primary",)
