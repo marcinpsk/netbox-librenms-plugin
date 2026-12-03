@@ -26,6 +26,7 @@ from netbox_librenms_plugin.matching import (
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
+    MalformedCustomFieldData,
     MappingRole,
     ServerState,
     device_identity_owner,
@@ -231,7 +232,11 @@ def _merged(mapping, server_key):
 
 def link_state_without_matching(obj, server_key):
     """Return LINKED, REFUSED or MERGED when the stored mapping decides the state, else None; this sends no request."""
-    mapping = read_mapping(obj)
+    try:
+        mapping = read_mapping(obj)
+    except MalformedCustomFieldData:
+        # Custom fields that are not an object hold no mapping, so the row asks for repair.
+        return LinkState.REFUSED
     if mapping.own_id(server_key) is not None:
         return LinkState.LINKED
     if not _linkable(mapping, server_key):

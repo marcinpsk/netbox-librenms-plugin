@@ -840,6 +840,19 @@ class TestStatusLists:
         assert _status_rows(response)[vm.pk].state == "unreachable"
         assert any(text.startswith("1 of 1 unlinked objects") for text in message_texts(response))
 
+    def test_a_row_whose_custom_fields_are_not_an_object_asks_for_repair_and_the_list_renders(self, linker, server):
+        linked = seed_mapping(make_device("status-malformed-a-linked"), "default", own=9981)
+        malformed = _matched("device", "status-malformed-b", server, "198.18.4.2", 9982)
+        Device.objects.filter(pk=malformed.pk).update(custom_field_data=[])
+        server.requests.clear()
+
+        response = status_list(linker, "device", q="status-malformed")
+
+        listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
+        assert listed == {linked.pk: "linked", malformed.pk: "refused"}
+        assert 'data-link-state="refused"' in response.content.decode()
+        assert server.requests == []
+
 
 @pytest.mark.django_db
 @KINDS
