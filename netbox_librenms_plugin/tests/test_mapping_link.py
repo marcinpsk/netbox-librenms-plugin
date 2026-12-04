@@ -1657,13 +1657,17 @@ def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(clie
 @pytest.mark.django_db
 @pytest.mark.parametrize("winner_state", ["hidden", "missing"])
 def test_each_ip_move_row_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, winner_state):
-    """The alert above the table is not a row: each Move cell says whether the winner is hidden or missing."""
+    """The alert above the table and each Move cell say, each on its own, whether the winner is hidden or missing."""
+    from netbox_librenms_plugin.tests._html_helpers import open_tags
+
     html, _winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", winner_state)
 
     rows = _row_markers(element_html(html, "librenms-ipaddress-migrate-table"))
+    alerts = [tag["data-migration-winner"] for tag in open_tags(html, "div") if "data-migration-winner" in tag]
 
     assert len(rows) == 2
     assert rows == [[winner_state]] * len(rows)
+    assert alerts == [winner_state]
 
 
 @transactional_db_with_all_apps()
