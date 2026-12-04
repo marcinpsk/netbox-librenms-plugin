@@ -1586,13 +1586,35 @@ class TestLinkOfAChassisMember:
         assert MISPLACED_MESSAGE in message_texts(response)
 
 
-@pytest.mark.django_db
-@pytest.mark.parametrize("tab", ["device_interface_sync", "device_ipaddress_sync"])
-@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
-def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, tab, winner_state):
-    """A hidden winner is not a deleted one: the tab does not call it missing, and it shows no name or pk."""
-    import re
+def _row_markers(html):
+    """Return the ``data-migration-winner`` values of each table body row in *html*, one list per row."""
+    from html.parser import HTMLParser
 
+    class _Rows(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows, self.in_body = [], False
+
+        def handle_starttag(self, name, attrs):
+            attrs = dict(attrs)
+            if name == "tbody":
+                self.in_body = True
+            elif self.in_body and name == "tr":
+                self.rows.append([])
+            elif self.in_body and self.rows and "data-migration-winner" in attrs:
+                self.rows[-1].append(attrs["data-migration-winner"])
+
+        def handle_endtag(self, name):
+            if name == "tbody":
+                self.in_body = False
+
+    parser = _Rows()
+    parser.feed(html)
+    return parser.rows
+
+
+def _merged_donor_tab(client, tab, winner_state):
+    """Render *tab* of a merged donor with two interface IPs, for a viewer of the donor alone; return it and the winner."""
     from dcim.models import Interface
     from ipam.models import IPAddress
 
@@ -1600,7 +1622,10 @@ def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(clie
 
     winner = make_device(f"tab-merge-winner-{tab}-{winner_state}")
     donor = make_device(f"tab-merge-donor-{tab}-{winner_state}")
-    make_ip("198.18.52.1/24", assigned_object=make_interface(donor, "Ethernet1", iface_type="1000base-t"))
+    for index in (1, 2):
+        make_ip(
+            f"198.18.52.{index}/24", assigned_object=make_interface(donor, f"Ethernet{index}", iface_type="1000base-t")
+        )
     seed_mapping(donor, "default", migrated_to=winner.pk)
     winner_pk, winner_name = winner.pk, winner.name
     if winner_state == "missing":
@@ -1610,13 +1635,35 @@ def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(clie
         for action in ("view", "change"):
             user = grant(user, action, model)
     client.force_login(user)
-
     url = reverse(f"plugins:netbox_librenms_plugin:{tab}", args=[donor.pk])
     html = client.post(url, {"server_key": "removed"}, HTTP_HX_REQUEST="true").content.decode()
+    return html, winner_pk, winner_name
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("tab", ["device_interface_sync", "device_ipaddress_sync"])
+@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
+def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, tab, winner_state):
+    """A hidden winner is not a deleted one: the tab does not call it missing, and it shows no name or pk."""
+    import re
+
+    html, winner_pk, winner_name = _merged_donor_tab(client, tab, winner_state)
 
     assert set(re.findall(r'data-migration-winner="([^"]+)"', html)) == {winner_state}
     assert winner_name not in html
     assert f"id={winner_pk}" not in html
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
+def test_each_ip_move_row_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, winner_state):
+    """The alert above the table is not a row: each Move cell says whether the winner is hidden or missing."""
+    html, _winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", winner_state)
+
+    rows = _row_markers(element_html(html, "librenms-ipaddress-migrate-table"))
+
+    assert len(rows) == 2
+    assert rows == [[winner_state]] * len(rows)
 
 
 @transactional_db_with_all_apps()
