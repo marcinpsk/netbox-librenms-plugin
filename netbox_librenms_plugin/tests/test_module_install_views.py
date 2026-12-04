@@ -19,7 +19,12 @@ from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE
 from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, module_tab_forms
 from netbox_librenms_plugin.tests.view_test_helpers import post as view_post
-from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    render_module_tab,
+    rendered_modal_form,
+    rendered_module_form,
+    rendered_preview_url,
+)
 
 pytestmark = pytest.mark.django_db
 
@@ -674,7 +679,7 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     """The parent's module gets another serial after the render, so the writer refuses the child under its locks."""
     from dcim.models import Module
 
-    from netbox_librenms_plugin.views.base.modules_view import INSTALL_HOLDER_OTHER
+    from netbox_librenms_plugin.views.base.modules_view import BAY_HOLDER_OTHER
     from netbox_librenms_plugin.views.sync.modules import InstallBranchView, InstallModuleView, InstallSelectedView
 
     tag = f"occupied-child-changed-{action}"
@@ -694,7 +699,88 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     _view, request, _response = _drive(view_class, device, fields, live_librenms)
 
     assert Module.objects.filter(device=device).count() == 1
-    assert any(INSTALL_HOLDER_OTHER in text for text in message_texts(request))
+    assert any(BAY_HOLDER_OTHER in text for text in message_texts(request))
+
+
+def _carrier_with_child(tag, librenms_id, *, child_in_carrier):
+    """Seed a carrier in Slot 1 with a "Child Bay", a child module, and rows 10 and 11 that report both."""
+    device = make_device_with_module_bays(tag, ["Slot 1", "Slot 2"])
+    seed_mapping(device, "default", own=librenms_id)
+    carrier = install_module(device, "Slot 1", f"{tag.upper()}-CARD", serial="ROW-SERIAL-1", child_bays=["Child Bay"])
+    child_model = f"{tag.upper()}-CHILD"
+    if child_in_carrier:
+        install_module(device, "Child Bay", child_model, serial="CHILD-SERIAL-0", parent_module=carrier)
+    else:
+        install_module(device, "Slot 2", child_model, serial="CHILD-SERIAL-1")
+    rows = [
+        _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
+        _item(11, child_model, "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
+    ]
+    return device, carrier, rows
+
+
+@pytest.mark.parametrize("action", ["move", "replace", "update-serial"])
+def test_no_write_acts_on_a_child_bay_of_a_carrier_that_is_not_the_reported_one(live_librenms, action):
+    """The carrier gets another serial after the render, so nothing moves into, replaces or updates its child bay."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.views.base.modules_view import BAY_HOLDER_OTHER
+    from netbox_librenms_plugin.views.sync.modules import MoveModuleView, ReplaceModuleView, UpdateModuleSerialView
+
+    view_class, path = {
+        "move": (MoveModuleView, "move-module"),
+        "replace": (ReplaceModuleView, "replace-module"),
+        "update-serial": (UpdateModuleSerialView, "update-module-serial"),
+    }[action]
+    device, carrier, rows = _carrier_with_child(f"carrier-other-{action}", 87, child_in_carrier=action != "move")
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=87)
+    # The page signs the write while the carrier is the reported one.
+    if action == "replace":
+        _url, fields = rendered_modal_form(device, 11, path)
+    else:
+        _url, fields = rendered_module_form(render_module_tab(device), path, 11)
+    Module.objects.filter(pk=carrier.pk).update(serial="CARRIER-SERIAL-2")
+    html = render_module_tab(device)
+    modules = list(Module.objects.filter(device=device).order_by("pk").values_list("pk", "module_bay_id", "serial"))
+
+    _view, request, _response = _drive(view_class, device, fields, live_librenms)
+
+    if action == "replace":
+        with pytest.raises(AssertionError, match="renders no Replace button"):
+            rendered_preview_url(html, 11)
+    else:
+        assert not [
+            form
+            for form in module_tab_forms(html).forms
+            if path in form["action"] and form["fields"].get("ent_index") == "11"
+        ]
+    assert message_texts(request, "error") == [BAY_HOLDER_OTHER]
+    assert list(Module.objects.filter(device=device).order_by("pk").values_list("pk", "module_bay_id", "serial")) == (
+        modules
+    )
+
+
+def test_a_child_with_an_unresolved_type_in_a_bay_of_another_carrier_is_not_selectable(live_librenms):
+    """The child's type is not in NetBox yet; its bay is in another carrier, so the page signs no placement for it."""
+    device = make_device_with_module_bays("carrier-other-untyped", ["Slot 1"])
+    seed_mapping(device, "default", own=88)
+    carrier = install_module(
+        device, "Slot 1", "CARRIER-OTHER-UNTYPED-CARD", serial="CARRIER-SERIAL-2", child_bays=["Child Bay"]
+    )
+    rows = [
+        _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
+        _item(11, "CARRIER-OTHER-UNTYPED-CHILD", "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
+    ]
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=88)
+
+    html = render_module_tab(device)
+    rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
+
+    assert rendered[11]["module_bay_id"] is not None
+    assert rendered[11]["module_type_id"] is None
+    assert rendered[11]["selectable"] is False
+    assert _checkbox_enabled(html, 11) is False
+    assert 11 not in {index for index, *_columns in rendered[10]["branch_rows"]}
 
 
 @pytest.mark.parametrize("child_serial", ["ABC123", "TAG ABC123"], ids=["same-serial", "rule-form"])

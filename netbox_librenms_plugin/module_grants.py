@@ -238,9 +238,9 @@ class ModuleGrant:
         return self
 
 
-def installed_module_target(module_id, module_bay_id) -> dict:
-    """Return the action target of a write to an installed module: the module and the bay the row matched."""
-    return {"module_id": module_id, "module_bay_id": module_bay_id}
+def installed_module_target(module_id, module_bay_id, parent_index=None) -> dict:
+    """Return the action target of a write to an installed module: the module, its bay and the row of the bay's holder."""
+    return {"module_id": module_id, **Placement(module_bay_id, None, parent_index).action_target}
 
 
 def _canonical_target(action_target) -> dict:
