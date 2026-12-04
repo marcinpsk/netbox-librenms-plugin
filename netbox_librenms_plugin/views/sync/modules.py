@@ -701,7 +701,14 @@ def _authorize_adoptable_module_components(module, component_querysets):
 
 
 def _save_module_with_expected_component_adoption(module, expected_ids, component_querysets):
-    """Save a module and verify that NetBox adopted only the expected components, each still in its change scope."""
+    """
+    Save a module and verify that NetBox adopted only the expected components, each still in its change scope.
+
+    Returns:
+        tuple[int, set[int]]: The number of adopted components and the IDs of the interfaces that the save created.
+
+    """
+    from dcim.models import Interface
     from django.db.models.signals import post_save
 
     component_models = tuple(spec[2] for spec in _module_component_specs())
@@ -744,11 +751,11 @@ def _save_module_with_expected_component_adoption(module, expected_ids, componen
         for component_model, ids in actual_ids.items():
             if component_querysets[component_model].filter(pk__in=ids).count() != len(ids):
                 raise _ModuleComponentAdoptionUnavailable(component_model)
-    return sum(len(ids) for ids in actual_ids.values())
+    return sum(len(ids) for ids in actual_ids.values()), created_ids[Interface]
 
 
 def _save_module_with_scoped_component_adoption(module, component_querysets):
-    """Authorize, lock, and save every component NetBox can adopt."""
+    """Authorize, lock, and save every component NetBox can adopt; return what the save adopted and created."""
     with atomic_with_events():
         expected_ids = _authorize_adoptable_module_components(module, component_querysets)
         return _save_module_with_expected_component_adoption(module, expected_ids, component_querysets)
@@ -832,8 +839,8 @@ def _module_interface_update_message(bind_result, location):
     return f"Updated interface {interface_name} for {location}."
 
 
-def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, result):
-    """Adopt the standalone *conflict* into *module* in place of the generated *interface*, and count the outcome."""
+def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, deletable_interfaces, result):
+    """Adopt the standalone *conflict* into *module* and delete the generated *interface* in one row savepoint."""
     conflict.snapshot()
     conflict.module = module
     try:
@@ -841,18 +848,17 @@ def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, res
             conflict.save(update_fields=["module", "last_updated"])
             if not changeable_interfaces.filter(pk=conflict.pk).exists():
                 raise PermissionsViolation
-    except PermissionsViolation:
-        result["skipped"] += 1
-        return
-    result["adopted"] += 1
-    try:
-        with component_row_savepoint():
+            # The adoption can end a delete grant, so the grant decides on the state after it.
+            if not deletable_interfaces.filter(pk=interface.pk).exists():
+                raise PermissionsViolation
             interface.delete()
-        result["removed"] += 1
     except Exception as exc:
         if classify_conflict(exc):
             raise
         result["skipped"] += 1
+        return
+    result["adopted"] += 1
+    result["removed"] += 1
 
 
 def _normalize_module_interface_names_for_vc_member(
@@ -860,6 +866,7 @@ def _normalize_module_interface_names_for_vc_member(
     module,
     changeable_interfaces,
     deletable_interfaces,
+    created_interface_ids,
 ):
     """
     Normalize module interface names to the selected VC member position.
@@ -868,13 +875,15 @@ def _normalize_module_interface_names_for_vc_member(
     when installing onto non-member-1 devices by rewriting names to the member's
     vc_position (e.g., Te3/1/1). If a standalone interface with the rewritten
     name already exists, it is adopted into the module and the newly-created
-    conflicting interface is removed.
+    conflicting interface is removed. An interface that the install did not
+    create is never removed: its rename onto a taken name is skipped.
 
     Args:
         device (Device): The selected virtual chassis member that owns the installed module.
         module (Module): The newly installed module whose interfaces are normalized.
         changeable_interfaces (QuerySet): The permission-scoped change queryset.
         deletable_interfaces (QuerySet): The permission-scoped delete queryset.
+        created_interface_ids (set[int]): The IDs of the interfaces that the module save created.
 
     Returns:
         dict[str, int]: The counts of renamed, adopted, removed, and skipped interfaces.
@@ -897,7 +906,6 @@ def _normalize_module_interface_names_for_vc_member(
 
     module_interfaces = list(Interface.objects.filter(device=device, module=module).order_by("pk"))
     changeable_interface_ids = set(changeable_interfaces.filter(device=device).values_list("pk", flat=True))
-    deletable_interface_ids = set(deletable_interfaces.filter(device=device).values_list("pk", flat=True))
 
     for interface in module_interfaces:
         if interface.pk not in changeable_interface_ids:
@@ -914,13 +922,10 @@ def _normalize_module_interface_names_for_vc_member(
         conflict = Interface.objects.filter(device=device, name=desired_name).exclude(pk=interface.pk).first()
         if conflict is not None:
             if getattr(conflict, "module_id", None) is None:
-                if conflict.pk not in changeable_interface_ids:
+                if conflict.pk not in changeable_interface_ids or interface.pk not in created_interface_ids:
                     result["skipped"] += 1
                     continue
-                if interface.pk not in deletable_interface_ids:
-                    result["skipped"] += 1
-                    continue
-                _adopt_name_conflict(conflict, interface, module, changeable_interfaces, result)
+                _adopt_name_conflict(conflict, interface, module, changeable_interfaces, deletable_interfaces, result)
             else:
                 result["skipped"] += 1
             continue
@@ -1392,12 +1397,15 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     serial=serial,
                     status="active",
                 )
-                adopted_components = _save_module_with_scoped_component_adoption(module, changeable_components)
+                adopted_components, created_interface_ids = _save_module_with_scoped_component_adoption(
+                    module, changeable_components
+                )
                 vc_adjustments = _normalize_module_interface_names_for_vc_member(
                     target_device,
                     module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
                 # In the install's transaction: a lock conflict in the bind rolls back the install too.
                 bind_result = None
@@ -1825,12 +1833,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     serial=stored_form(incoming, Module),
                     status="active",
                 )
-                adopted_components = _save_module_with_scoped_component_adoption(module, changeable_components)
+                adopted_components, created_interface_ids = _save_module_with_scoped_component_adoption(
+                    module, changeable_components
+                )
                 vc_adjustments = _normalize_module_interface_names_for_vc_member(
                     device,
                     module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
         except _ModuleComponentAdoptionUnavailable as exc:
             return {
@@ -3450,7 +3461,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 installed_module.delete()
 
                 # Install fresh module from LibreNMS data
-                adopted_components = _save_module_with_expected_component_adoption(
+                adopted_components, created_interface_ids = _save_module_with_expected_component_adoption(
                     new_module,
                     expected_component_ids,
                     changeable_components,
@@ -3460,6 +3471,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     new_module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
                 # In the replace's transaction: a lock conflict in the bind rolls back the replace too.
                 if server_key:
