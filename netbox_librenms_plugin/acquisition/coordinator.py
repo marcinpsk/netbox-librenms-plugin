@@ -140,6 +140,9 @@ def oob_source(fetch, resource, mapping, server_key):
 def _resource_source(fetch, resource, owner, server_key, *, include_serial=False, inventory_probes=False):
     """Acquire one resource from the owner's own mapping and, when it links one, its OOB controller."""
     mapping = read_mapping(owner)
+    # A merged donor acquires no resource, also through an OOB link that a hand edit kept.
+    if mapping.merged(server_key):
+        raise SubjectNotMapped(owner, server_key)
     librenms_id = mapping.own_id(server_key)
     spec = RESOURCE_SPECS[resource]
     oob_only = spec.permits_oob_only and librenms_id is None and mapping.has_oob(server_key)
