@@ -848,7 +848,7 @@ def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, del
             conflict.save(update_fields=["module", "last_updated"])
             if not changeable_interfaces.filter(pk=conflict.pk).exists():
                 raise PermissionsViolation
-            # The adoption can end a delete grant, so the grant decides on the state after it.
+            # The adoption can also end the delete grant, so the grant decides again on the state after it.
             if not deletable_interfaces.filter(pk=interface.pk).exists():
                 raise PermissionsViolation
             interface.delete()
@@ -923,6 +923,10 @@ def _normalize_module_interface_names_for_vc_member(
         if conflict is not None:
             if getattr(conflict, "module_id", None) is None:
                 if conflict.pk not in changeable_interface_ids or interface.pk not in created_interface_ids:
+                    result["skipped"] += 1
+                    continue
+                # An adoption must not start the delete grant of the interface that it replaces.
+                if not deletable_interfaces.filter(pk=interface.pk).exists():
                     result["skipped"] += 1
                     continue
                 _adopt_name_conflict(conflict, interface, module, changeable_interfaces, deletable_interfaces, result)

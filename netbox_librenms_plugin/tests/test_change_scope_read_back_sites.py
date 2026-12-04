@@ -488,6 +488,35 @@ class TestVirtualChassisNormalization:
         assert messages.WARNING in _levels(request)
         assert messages.ERROR not in _levels(request)
 
+    def test_an_adoption_that_starts_the_delete_grant_keeps_both_interfaces(self, live_librenms):
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+        device = self._member("rb-vc-latedelete")
+        module_type = _template_type("RB-VC-LATEDELETE-CARD", "Te1/1/1")
+        standalone = make_interface(device, "Te2/1/1")
+        user = make_user_with_perms(
+            "rb-vc-latedelete-user",
+            [("view", Device), ("view", ModuleBay), ("view", ModuleType), ("add", Module), ("add", Interface)],
+        )
+        user = grant(user, "change", Interface)
+        # Each interface only while Te2/1/1 of its device is in a module: only the adoption of Te2/1/1 starts that.
+        user = grant(
+            user,
+            "delete",
+            Interface,
+            constraints={"device__interfaces__name": "Te2/1/1", "device__interfaces__module__isnull": False},
+        )
+
+        request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        standalone.refresh_from_db()
+        assert standalone.module_id is None
+        assert Interface.objects.filter(device=device, module__module_type=module_type, name="Te1/1/1").exists()
+        assert not _updates(standalone).exists()
+        assert ("interface", standalone.pk) not in queued
+        assert messages.WARNING in _levels(request)
+        assert messages.ERROR not in _levels(request)
+
     def test_a_rename_that_moves_an_adopted_interface_out_of_the_change_scope_refuses_the_install(self, live_librenms):
         from dcim.models import Interface, InterfaceTemplate, Module
 
