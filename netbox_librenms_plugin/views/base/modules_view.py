@@ -223,6 +223,16 @@ UNLINKED_OPTIC_REFUSAL = (
 INSTALL_NO_TYPE = "no matching type"
 INSTALL_NO_BAY = "no matching bay"
 INSTALL_HELD = "Serial '{serial}' is already installed on this device. Nothing was installed."
+INSTALL_OCCUPANT_OTHER = "The bay holds another module: its type or serial is not the type and serial of this row."
+INSTALL_HOLDER_OTHER = "The bay is in another module: its type or serial is not the type and serial of the parent row."
+# Update Interface binds a port only to the row's own module.
+INTERFACE_MODULE_OTHER = "The installed module is not this row's module: its type or serial is not the row's."
+
+
+def is_row_module(module, type_id, incoming, context) -> bool:
+    """Return whether *module* is the module of an inventory row of type *type_id* and serial *incoming*."""
+    # A serial without an identity proves nothing, so it never names the row's module.
+    return module.module_type_id == type_id and compare(module.serial, incoming, context) is Comparison.SAME
 
 
 def install_permissions():
@@ -240,14 +250,27 @@ def install_permissions():
     ]
 
 
-def install_refusal(*, never_installable, unlinked_optic, type_usable, bay_found, fit_refusal, held, serial) -> str:
+def install_refusal(
+    *,
+    never_installable,
+    unlinked_optic,
+    type_usable,
+    bay_found,
+    occupant_other,
+    holder_other,
+    fit_refusal,
+    held,
+    serial,
+) -> str:
     """
     Return why an install of one inventory row writes nothing, else "".
 
     The table and ``InstallModuleView`` and ``InstallBranchView._install_single`` call it; Install Branch and Install
     Selected install each row through ``_install_single``. *never_installable* is why the row can never install, or
     "". *type_usable* and *bay_found* say that the row resolves to a module type that the user may use and to a
-    bay. *held* says that another Module on the device can be the same part as the incoming *serial*.
+    bay. *occupant_other* says that the bay holds a module that ``is_row_module`` does not accept for the row, and
+    *holder_other* that the bay of a new module is in a module that it does not accept for the parent row. *held*
+    says that another Module on the device can be the same part as the incoming *serial*.
     """
     if never_installable:
         return never_installable
@@ -257,6 +280,10 @@ def install_refusal(*, never_installable, unlinked_optic, type_usable, bay_found
         return INSTALL_NO_TYPE
     if not bay_found:
         return INSTALL_NO_BAY
+    if occupant_other:
+        return INSTALL_OCCUPANT_OTHER
+    if holder_other:
+        return INSTALL_HOLDER_OTHER
     if fit_refusal:
         return fit_refusal
     if held:
@@ -1875,10 +1902,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 and not row.get("member_unattributed")
                 and not _install_refused(row)
                 # The row's bay comes with the modules of the provider and the parent row, so a withheld one withholds it.
-                and all(
-                    selectable_by_index.get(index, False)
-                    for index in (placement.provider_index, placement.parent_index)
-                    if index is not None
+                and (
+                    placement.bay_id is not None
+                    or all(
+                        selectable_by_index.get(index, False)
+                        for index in (placement.provider_index, placement.parent_index)
+                        if index is not None
+                    )
                 )
             )
             selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
@@ -2381,6 +2411,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             candidate_module_id not in {None, installed_module_id}
             or current_port_id not in {None, port_id}
             or interface.pk not in target_context["changeable_interface_ids"]
+            or not row.get("_own_module")
         ):
             # The writer refuses this bind, so it skips the template adoption too.
             row.pop("can_update_interface_binding", None)
@@ -2539,6 +2570,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # The nearest row above whose module holds the bay; an Integrated row is part of the card above it.
         parent_row_init = row.get("ent_physical_index")
         parent_row_by_depth = {0: parent_row_init}
+        # The row whose installed module holds the scope's bays, and whether that module is not the row's own.
+        holder_init = (row.get("ent_physical_index"), not row.get("_own_module")) if parent_module_id else None
+        holder_by_depth = {0: holder_init}
         # The scope that each row gives its children, so the children of an Integrated row take its card's scope.
         child_scopes = {
             row.get("ent_physical_index"): (
@@ -2550,6 +2584,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_ambiguous_init,
                 provider_init,
                 parent_row_init,
+                holder_init,
             )
         }
         parent_ent_idx = item.get("entPhysicalIndex")
@@ -2592,13 +2627,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_ambiguous = scope_ambiguous_by_depth.get(depth, scope_ambiguous_init)
                 provider = provider_by_depth.get(depth, provider_init)
                 parent_row = parent_row_by_depth.get(depth, parent_row_init)
+                holder = holder_by_depth.get(depth, holder_init)
             else:
                 scope_bays = sub_target_context["all_bays"]
                 scope_uninstalled = False
                 scope_preserved = False
                 scope_empty_installed_bays = False
                 scope_ambiguous = False
-                provider = parent_row = None
+                provider = parent_row = holder = None
             self._activate_row_context(sub_target_context, sub_selected_device)
             sub_row = self._build_row(
                 sub_item,
@@ -2612,6 +2648,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_preserved=scope_preserved,
                 scope_empty_installed_bays=scope_empty_installed_bays,
                 scope_ambiguous=scope_ambiguous,
+                scope_holder_other=bool(holder and holder[1]),
             )
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
@@ -2620,6 +2657,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sub_row["member_withheld"] = sub_target_context["withheld"]
             sub_row["_bay_provider"] = provider
             sub_row["_parent_row"] = parent_row
+            sub_row["_bay_holder"] = holder[0] if holder else None
             self._describe_type_fixes_without_page_device(sub_row, sub_item)
             self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
@@ -2637,12 +2675,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = not sub_bays
                     provider_by_depth[depth + 1] = None
+                    holder_by_depth[depth + 1] = (sub_row.get("ent_physical_index"), not sub_row.get("_own_module"))
                 else:
                     bays_by_depth[depth + 1] = {}
                     scope_uninstalled_by_depth[depth + 1] = True
                     scope_preserved_by_depth[depth + 1] = False
                     scope_empty_installed_bays_by_depth[depth + 1] = False
                     provider_by_depth[depth + 1] = sub_row.get("ent_physical_index")
+                    holder_by_depth[depth + 1] = None
                 scope_ambiguous_by_depth[depth + 1] = False
             elif sub_row.get("status") == "Ambiguous Bay":
                 # A row whose bay is ambiguous has no module, so its children find no bay either.
@@ -2652,12 +2692,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_empty_installed_bays_by_depth[depth + 1] = False
                 scope_ambiguous_by_depth[depth + 1] = True
                 provider_by_depth[depth + 1] = None
+                holder_by_depth[depth + 1] = None
             else:
                 # Preserve parent scope for unmatched intermediate containers
                 bays_by_depth[depth + 1] = scope_bays
                 scope_uninstalled_by_depth[depth + 1] = scope_uninstalled
                 scope_ambiguous_by_depth[depth + 1] = scope_ambiguous
                 provider_by_depth[depth + 1] = provider
+                holder_by_depth[depth + 1] = holder
                 # Integrated children (e.g. Nokia MDA fused into a XIOM) share
                 # the integrating ancestor's bay scope at the correct hierarchical
                 # level, so propagate the parent's scope_preserved flag rather
@@ -2680,6 +2722,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     scope_ambiguous_by_depth[depth + 1],
                     provider_by_depth[depth + 1],
                     parent_row_by_depth[depth + 1],
+                    holder_by_depth[depth + 1],
                 ) = integrating
             child_scopes[sub_row.get("ent_physical_index")] = (
                 sub_target_context,
@@ -2690,6 +2733,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_ambiguous_by_depth[depth + 1],
                 provider_by_depth[depth + 1],
                 parent_row_by_depth[depth + 1],
+                holder_by_depth[depth + 1],
             )
 
             # A child that no member reported can sit on any member, so it installs with no branch.
@@ -3964,6 +4008,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scope_preserved=False,
         scope_empty_installed_bays=False,
         scope_ambiguous=False,
+        scope_holder_other=False,
     ):
         """
         Build a single table row from a LibreNMS inventory item.
@@ -3999,6 +4044,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
             scope_ambiguous (bool): Whether the scope is empty because an ancestor row's bay is ambiguous.
+            scope_holder_other (bool): Whether the scope's bays are in a module that is not its parent row's module.
 
         Returns:
             dict: The table row for the inventory item.
@@ -4247,6 +4293,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["installed_module"] = installed
                 row["module_url"] = installed.get_absolute_url()
                 row["installed_module_id"] = installed.pk
+                row["_own_module"] = is_row_module(installed, getattr(matched_type, "pk", None), serial, serial_context)
                 self._apply_installed_status(row, installed, matched_type, serial, serial_context)
                 if row.get("status") != "Type Mismatch":
                     interface_type_mismatches = self._find_module_interface_type_mismatches(installed)
@@ -4255,7 +4302,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                         row["interface_type_mismatch_names"] = [
                             interface.name for interface in interface_type_mismatches[:10]
                         ]
-                if matched_type is not None and installed.module_type_id == matched_type.pk:
+                if row["_own_module"]:
                     adoptable_interface_count = self._count_adoptable_template_interfaces(installed)
                     if adoptable_interface_count:
                         row["can_update_interface_binding"] = True
@@ -4275,6 +4322,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         row["_install"] = {
             "never_installable": "",
             "unlinked_optic": bool(unlinked_optic_refusal),
+            "occupant_other": bool(row.get("installed_module_id")) and not row["_own_module"],
+            # The scope's bays are in a module that is not the parent row's, so no new module goes into them.
+            "holder_other": bool(scope_holder_other and creates and matched_bay),
             "fit_refusal": stored_form_refusal(serial, Module) if creates else "",
             "serial": display(serial),
         }

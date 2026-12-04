@@ -208,7 +208,14 @@ class TestBranchInstall:
         librenms_server.load_recording(recording)
         device = _mapped_device("dangling-branch", recording, server_key)
         make_module_bay(device, "FPC1", position="1")
-        fpc_module = install_module(device, "FPC1", fpc["entPhysicalModelName"], child_bays=("Port 2", "Port 5"))
+        # The FPC 1 row reports this serial, so the installed module is that row's module.
+        fpc_module = install_module(
+            device,
+            "FPC1",
+            fpc["entPhysicalModelName"],
+            serial=fpc["entPhysicalSerialNum"],
+            child_bays=("Port 2", "Port 5"),
+        )
         response, _module_sync = _refresh(device, server_key)
         # The holder PIC is no row, so its optics sit in the branch of the FPC 1 row.
         _action, fields = rendered_module_form(response.content.decode(), "install-branch", fpc["entPhysicalIndex"])

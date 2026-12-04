@@ -134,8 +134,9 @@ class Placement:
     Where the table places an install row: the module bay that it matched, or the rows whose modules bring the bay.
 
     A row without a matched bay names the provider, the row whose matched empty bay starts the chain, and the
-    parent, the nearest row above it whose module holds its bay. The table decides it once; a selected, branch or
-    verified install writes the row only there.
+    parent, the nearest row above it whose module holds its bay. A row whose matched bay is in the installed module
+    of a row above names that row as the parent. The table decides it once; a selected, branch or verified install
+    writes the row only there.
     """
 
     bay_id: int | None = None
@@ -146,10 +147,12 @@ class Placement:
     def of(cls, row) -> "Placement":
         """Return the placement of the table *row*; a matched bay wins over the rows that would bring one."""
         bay_id = coerce_positive_int(row.get("module_bay_id"))
+        if bay_id:
+            return cls(bay_id, None, coerce_positive_int(row.get("_bay_holder")))
         provider = coerce_positive_int(row.get("_bay_provider"))
         parent = coerce_positive_int(row.get("_parent_row"))
-        if bay_id or not (provider and parent):
-            return cls(bay_id)
+        if not (provider and parent):
+            return cls()
         return cls(None, provider, parent)
 
     @classmethod
@@ -171,7 +174,7 @@ class Placement:
     def action_target(self) -> dict:
         """Return the placement as the action target of a verified row."""
         if self.bay_id:
-            return {"module_bay_id": self.bay_id}
+            return {"module_bay_id": self.bay_id, **({"parent_index": self.parent_index} if self.parent_index else {})}
         if self.provider_index:
             return {"provider_index": self.provider_index, "parent_index": self.parent_index}
         return {}
@@ -317,8 +320,8 @@ def _valid_row(row, shape) -> bool:
     if "bay" not in columns:
         return True
     bay, provider, parent = (row[columns.index(name)] for name in ("bay", "provider", "parent"))
-    # A row has a matched bay, or a provider with its parent row, never both.
-    return not (bay and provider) and (provider is None) == (parent is None)
+    # A row has a matched bay, or a provider with its parent row, never both; a matched bay can name its parent.
+    return not (bay and provider) and (bool(bay) or (provider is None) == (parent is None))
 
 
 def _payload_shape_error(payload):

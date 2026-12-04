@@ -30,12 +30,14 @@ RELEASE_TIMEOUT_SECONDS = 2 * PAUSE_TIMEOUT_SECONDS
 # A blocked query fails after this time instead of hanging the suite; it is longer than the pause.
 DB_TIMEOUT = "30s"
 _INTERFACE_UPDATE = 'UPDATE "dcim_interface"'
-# The row matches the installed module, so the table renders its Update Interface form.
+# The row has the installed module's type and serial, so the table renders its Update Interface form.
+MODULE_SERIAL = "SN-PORT-CLAIM-1"
 _INVENTORY_ITEM = {
     "entPhysicalIndex": ENT_INDEX,
     "entPhysicalClass": "module",
     "entPhysicalName": "port-claim-bay",
     "entPhysicalModelName": "port-claim-mt",
+    "entPhysicalSerialNum": MODULE_SERIAL,
     "_librenms_port_id": PORT,
     "_librenms_ifname": SHORT_NAME,
 }
@@ -64,7 +66,7 @@ def _seed():
     device = make_device("port-claim", librenms_cf={SERVER_KEY: {"id": LIBRENMS_DEVICE_ID}})
     module_type = ModuleType.objects.create(manufacturer=device.device_type.manufacturer, model="port-claim-mt")
     bay = ModuleBay.objects.create(device=device, name="port-claim-bay")
-    module = Module.objects.create(device=device, module_bay=bay, module_type=module_type)
+    module = Module.objects.create(device=device, module_bay=bay, module_type=module_type, serial=MODULE_SERIAL)
     short = Interface.objects.create(device=device, name=SHORT_NAME, type="1000base-t", module=module)
     long = Interface.objects.create(device=device, name=LONG_NAME, type="1000base-t")
     seed_ports(device, [sync_port(PORT, SHORT_NAME) | {"ifDescr": LONG_NAME}])

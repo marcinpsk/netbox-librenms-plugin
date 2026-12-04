@@ -158,7 +158,7 @@ def test_component_and_serialless_writers_wait_for_the_owner_before_downstream_l
 
     configure_default_librenms_server(settings)
     device = make_device_with_module_bays("component-owner-wait", ["Slot 1", "Slot 2"])
-    module = install_module(device, "Slot 1", "COMPONENT-OWNER-CARD", child_bays=("Sub 1",))
+    module = install_module(device, "Slot 1", "COMPONENT-OWNER-CARD", serial="OWNER-SN-0001", child_bays=("Sub 1",))
     InterfaceTemplate.objects.create(module_type=module.module_type, name="Ethernet1", type="10gbase-x-sfpp")
     interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
     user = make_superuser("component-owner-user")
@@ -186,7 +186,7 @@ def test_component_and_serialless_writers_wait_for_the_owner_before_downstream_l
             "entPhysicalClass": "module",
             "entPhysicalName": "Slot 1",
             "entPhysicalModelName": module.module_type.model,
-            "entPhysicalSerialNum": "",
+            "entPhysicalSerialNum": module.serial,
             "entPhysicalContainedIn": 0,
             "_librenms_port_id": 4321,
             "_librenms_ifname": "Ethernet1",

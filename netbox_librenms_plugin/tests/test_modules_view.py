@@ -1362,6 +1362,7 @@ class TestMergeTransceiverDataPortIdentity:
         optic_serial,
         *,
         occupant_model=None,
+        occupant_serial="OCCUPANT9876",
         optic_type=True,
         entity=None,
         port=None,
@@ -1389,7 +1390,7 @@ class TestMergeTransceiverDataPortIdentity:
         device = make_device_with_module_bays(name, [bay])
         if optic_type:
             make_module_type_with_bays("SFP-10G-SR")
-        occupant = install_module(device, bay, occupant_model, serial="OCCUPANT9876") if occupant_model else None
+        occupant = install_module(device, bay, occupant_model, serial=occupant_serial) if occupant_model else None
         if prepare:
             prepare(device, occupant)
         entity = {
@@ -1547,6 +1548,8 @@ class TestMergeTransceiverDataPortIdentity:
             name,
             optic_serial,
             occupant_model="SFP-10G-SR",
+            # The occupant is the optic's own module, so only the missing link refuses the adoption.
+            occupant_serial=optic_serial,
             prepare=self._adoptable_interface,
         )
         device = Device.objects.get(name=name)
@@ -1669,14 +1672,16 @@ class TestMergeTransceiverDataPortIdentity:
             recording_server,
             name,
             optic_serial,
-            occupant_model="QSFP-OTHER" if netbox_change == "occupant-removed" else None,
+            # Only the optic's own module leaves the occupied row selectable.
+            occupant_model="SFP-10G-SR" if netbox_change == "occupant-removed" else None,
+            occupant_serial=optic_serial,
             optic_type=netbox_change != "type-added",
         )
         device = Device.objects.get(name=name)
         if netbox_change == "type-added":
             make_module_type_with_bays("SFP-10G-SR")
         else:
-            Module.objects.get(device=device, module_type__model="QSFP-OTHER").delete()
+            Module.objects.get(device=device, module_type__model="SFP-10G-SR").delete()
         action, fields = rendered_module_form(content, "install-selected")
         (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{optic}"[^>]*>', content)
 
@@ -6671,6 +6676,8 @@ class TestMatchedInterfaceLinking:
             "name": "Te1/1/1",
             "librenms_port_id": 42,
             "installed_module_id": installed.pk,
+            # The row build found the installed module to be the row's own module.
+            "_own_module": True,
         }
         item = {"entPhysicalName": "Te1/1/1", "_librenms_port_id": 42, "_librenms_ifname": "TenGigabitEthernet1/1/1"}
         iface = self._make_interface(device, "TenGigabitEthernet1/1/1")
@@ -7283,7 +7290,9 @@ class TestIntegratedChildWithAShortSerial:
 
         assert row["status"] != "Integrated"
         assert "integrated_in_index" not in row
-        assert len(installs) == 1
+        # The card's serial "AB-12" has no identity, so the card is not proven and its bay takes no new module.
+        assert row["_install"]["holder_other"]
+        assert not installs
 
 
 @pytest.mark.django_db
