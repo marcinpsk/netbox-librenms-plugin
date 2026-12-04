@@ -964,6 +964,8 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
         )
     shown = response.content.decode() + " ".join(str(message) for message in get_messages(response.wsgi_request))
 
+    # The writer runs no discovery for the hidden master, so LibreNMS gets no lookup of its IPs.
+    assert librenms_server.requests == []
     assert response.status_code in (302, 409)
     assert str(ipv4_id) not in shown
     assert str(ipv6_id) not in shown
