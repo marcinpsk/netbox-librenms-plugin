@@ -987,7 +987,7 @@ def test_move_refuses_an_occupant_that_contains_the_holder(ui, c8300):
             "module_id": str(installed.pk),
             "conflict_module_id": str(holder.pk),
             "target_bay_id": str(installed.module_bay_id),
-            **move_offer_fields(installed, holder),
+            **move_offer_fields(installed, holder, server_key=SERVER_KEY),
         },
     )
 
@@ -1263,7 +1263,7 @@ def test_move_refuses_a_module_into_a_bay_of_its_own_subtree(ui, c8300, depth):
             "module_id": str(installed.pk),
             "conflict_module_id": str(holder.pk),
             "target_bay_id": str(installed.module_bay_id),
-            **move_offer_fields(installed, holder),
+            **move_offer_fields(installed, holder, server_key=SERVER_KEY),
         },
     )
 
@@ -1347,13 +1347,13 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
             target_bay_id = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM)).pk
             fields.update(
                 target_bay_id=str(target_bay_id),
-                **move_offer_fields(None, holder, target_bay_id, incoming="S/N S/N ABC123"),
+                **move_offer_fields(None, holder, target_bay_id, incoming="S/N S/N ABC123", server_key=SERVER_KEY),
             )
         else:
             fields.update(
                 target_bay_id=str(installed.module_bay_id),
                 module_id=str(installed.pk),
-                **move_offer_fields(installed, holder, incoming="S/N S/N ABC123"),
+                **move_offer_fields(installed, holder, incoming="S/N S/N ABC123", server_key=SERVER_KEY),
             )
         before = written_state(device)
         response = post(ui, reverse("plugins:netbox_librenms_plugin:move_module", args=[device.pk]), fields)
@@ -1409,8 +1409,8 @@ def test_an_open_move_form_refuses_when_the_destination_rules_no_longer_match_th
     from dcim.models import Module
 
     from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.module_grants import GrantRefusal
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1425,8 +1425,8 @@ def test_an_open_move_form_refuses_when_the_destination_rules_no_longer_match_th
 
     response = post(ui, form["action"], form["fields"])
 
-    # The token signs the policy that the dialog compared under, so the rule change refuses the open form.
-    assert MOVE_STALE in messages_of(response)
+    # The grant signs the policy that the dialog compared under, so the rule change refuses the open form.
+    assert messages_of(response) == [GrantRefusal.POLICY.message]
     assert Module.objects.filter(pk=installed.pk).exists()
     holder.refresh_from_db()
     assert holder.module_bay_id == holder_bay_id
@@ -1437,8 +1437,8 @@ def test_a_move_form_of_the_previous_grant_version_moves_nothing(ui, c8300, monk
     from dcim.models import Module
 
     from netbox_librenms_plugin import module_grants
+    from netbox_librenms_plugin.module_grants import GrantRefusal
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1454,34 +1454,7 @@ def test_a_move_form_of_the_previous_grant_version_moves_nothing(ui, c8300, monk
 
     response = post(ui, form["action"], form["fields"])
 
-    assert MOVE_STALE in messages_of(response)
-    assert Module.objects.filter(pk=installed.pk).exists()
-    holder.refresh_from_db()
-    assert holder.module_bay_id == holder_bay_id
-
-
-def test_a_move_form_whose_compared_serial_is_changed_moves_nothing(ui, c8300):
-    """The token signs the serial that the dialog compared; another serial that still matches the module is refused."""
-    from dcim.models import Module
-
-    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
-
-    if not netbox_relocates_module_subtree():
-        pytest.skip("NetBox moves a module from 4.7.")
-    device, entities = c8300
-    holder = _tagged_holder(device, entities, owns_destination=False)
-    holder_bay_id = holder.module_bay_id
-    installed = install_module(
-        device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD"
-    )
-    (form,) = _move_forms(_preview_html(ui, device))
-    # The stored "TAG <serial>" also names the module under the rule, so only the token tells the two apart.
-    assert form["fields"]["incoming_serial"] != holder.serial
-
-    response = post(ui, form["action"], {**form["fields"], "incoming_serial": holder.serial})
-
-    assert MOVE_STALE in messages_of(response)
+    assert messages_of(response) == [GrantRefusal.STALE.message]
     assert Module.objects.filter(pk=installed.pk).exists()
     holder.refresh_from_db()
     assert holder.module_bay_id == holder_bay_id
@@ -1553,9 +1526,9 @@ def test_an_open_move_form_refuses_when_a_rule_gives_its_serial_a_second_holder(
     from dcim.models import Module
 
     from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.module_grants import GrantRefusal
     from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
-    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
 
     if not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
@@ -1577,7 +1550,7 @@ def test_an_open_move_form_refuses_when_a_rule_gives_its_serial_a_second_holder(
 
     response = post(ui, form["action"], form["fields"])
 
-    assert MOVE_STALE in messages_of(response)
+    assert messages_of(response) == [GrantRefusal.POLICY.message]
     assert Module.objects.filter(pk=installed.pk).exists()
     holder.refresh_from_db()
     assert holder.module_bay_id == holder_bay_id
@@ -1589,6 +1562,7 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay, make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
 
@@ -1597,6 +1571,9 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
     device = make_device_with_module_bays("move-without-token", ["Slot 1", "Slot 2"])
     module = install_in_bay(device, "Slot 1", "MOVE-WITHOUT-TOKEN-CARD", serial="CARD54321")
     source_bay_id = module.module_bay_id
+    target_bay = ModuleBay.objects.get(device=device, name="Slot 2")
+    fields = move_offer_fields(None, module, target_bay.pk)
+    del fields["move_token"]
 
     response = post(
         ui,
@@ -1604,8 +1581,8 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
         {
             "selected_device_id": str(device.pk),
             "conflict_module_id": str(module.pk),
-            "target_bay_id": str(ModuleBay.objects.get(device=device, name="Slot 2").pk),
-            "incoming_serial": "CARD54321",
+            "target_bay_id": str(target_bay.pk),
+            **fields,
         },
     )
 
@@ -1727,7 +1704,7 @@ def test_move_requires_a_serial_the_destination_admits(ui, settings, librenms_se
         "selected_device_id": str(device.pk),
         "conflict_module_id": str(holder.pk),
         "target_bay_id": str(target_bay.pk),
-        **move_offer_fields(None, holder, target_bay.pk, incoming=reported_serial),
+        **move_offer_fields(None, holder, target_bay.pk, incoming=reported_serial, server_key=SERVER_KEY),
     }
 
     response = post(ui, url, forms[0] if admitted else fields)
@@ -2415,6 +2392,52 @@ def _assert_numbering_refused(content, message):
 
     assert escape(message) in content
     assert "data-ent-index" not in content
+
+
+@pytest.mark.parametrize("offer", ["table", "dialog"])
+def test_an_open_move_form_refuses_after_a_refresh_that_no_longer_recognizes_the_stack(ui, vc_grants, offer):
+    """The Move was offered onto a stack member; a refresh without stack positions establishes no member for the row."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    rows = _vc_rows("VCA-0001", "VCB-0001")
+    page, member = vc_grants(rows=rows)
+    remote = make_device_with_module_bays("stack-move-holder", ["Slot 1"])
+    holder = install_in_bay(remote, "Slot 1", "STACK-MOVE-CARD", serial="SN-CARD")
+    occupant = None
+    if offer == "dialog":
+        make_module_type_with_bays("GR-OTHER")
+        occupant = install_module(page, "Card Slot", "GR-OTHER", "OLD")
+    content = render(ui, page)
+    if offer == "dialog":
+        content = ui.get(rendered_preview_url(content, CARD), HTTP_HX_REQUEST="true").content.decode()
+    (form,) = _move_forms(content)
+    # The next refresh reports the same parts with no stack root and no member positions.
+    rows[:] = [
+        {
+            **{key: value for key, value in row.items() if key != "entPhysicalParentRelPos"},
+            **({"entPhysicalContainedIn": 0} if row["entPhysicalContainedIn"] == STACK_ROOT_INDEX else {}),
+        }
+        for row in rows
+        if row["entPhysicalClass"] != "stack"
+    ]
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+    places = _module_places(holder)
+
+    response = post(ui, form["action"], form["fields"])
+
+    assert messages_of(response) == [GrantRefusal.SNAPSHOT.message]
+    assert _module_places(holder) == places
+    if occupant is not None:
+        assert Module.objects.filter(pk=occupant.pk).exists()
 
 
 @pytest.mark.parametrize(
@@ -3112,6 +3135,7 @@ def _flag_guard_records():
             "serial_conflict_module": conflict,
             "serial_conflict_visible": True,
             "module_bay_id": 7,
+            "ent_physical_index": 78,
         },
         {
             "status": "No Bay",

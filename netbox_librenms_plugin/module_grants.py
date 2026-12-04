@@ -32,6 +32,7 @@ ACTION_INSTALL_SELECTED_ROW = "install_selected_row"
 ACTION_UPDATE_SERIAL = "update_module_serial"
 ACTION_UPDATE_INTERFACE = "update_module_interface"
 ACTION_REPLACE_MODULE = "replace_module"
+ACTION_MOVE_MODULE = "move_module"
 ACTION_MISMATCH_PREVIEW = "mismatch_preview"
 ACTION_VERIFY_MODULE = "verify_module"
 ACTION_MARK_BUILT_IN = "mark_built_in"
@@ -57,6 +58,7 @@ _ACTIONS = frozenset(
         ACTION_UPDATE_SERIAL,
         ACTION_UPDATE_INTERFACE,
         ACTION_REPLACE_MODULE,
+        ACTION_MOVE_MODULE,
         ACTION_MISMATCH_PREVIEW,
         ACTION_VERIFY_MODULE,
         ACTION_MARK_BUILT_IN,

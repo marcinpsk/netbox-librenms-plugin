@@ -12,6 +12,7 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED_ROW,
     ACTION_MARK_BUILT_IN,
     ACTION_MISMATCH_PREVIEW,
+    ACTION_MOVE_MODULE,
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
     ACTION_VERIFY_MODULE,
@@ -1069,6 +1070,7 @@ class LibreNMSModuleTable(tables.Table):
             and record.get("serial_conflict_module")
             and record.get("serial_conflict_visible")
             and record.get("module_bay_id")
+            and self.grant_index(record)
         ):
             move_url = reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": self.device.pk})
             conflict_module = record["serial_conflict_module"]
@@ -1080,7 +1082,8 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="conflict_module_id" value="{}">'
                     '<input type="hidden" name="target_bay_id" value="{}">'
-                    '<input type="hidden" name="incoming_serial" value="{}">'
+                    '<input type="hidden" name="ent_index" value="{}">'
+                    '<input type="hidden" name="inventory_binding" value="{}">'
                     '<input type="hidden" name="move_token" value="{}">{}</form>',
                     move_url,
                     self.csrf_token,
@@ -1088,7 +1091,8 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     conflict_module.pk,
                     record["module_bay_id"],
-                    record.get("serial", ""),
+                    record.get("ent_physical_index", ""),
+                    self.grant(ACTION_MOVE_MODULE, record, action_target={"module_bay_id": record["module_bay_id"]}),
                     record.get("move_token", ""),
                     module_action_control(
                         "button",

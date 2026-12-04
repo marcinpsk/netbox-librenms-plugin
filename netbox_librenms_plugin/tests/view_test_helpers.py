@@ -295,25 +295,75 @@ def rendered_preview_query(device, ent_index, *, user=None, server_key="default"
     return dict(parse_qsl(urlsplit(url).query))
 
 
-def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, page=None):
+def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, page=None, server_key="default"):
     """
-    Return the fields that a Move offer signs: the *source* module, the target bay, the *occupant* tree, the serial.
+    Return the fields of a Move offer: its token, and the grant of a cached row that reports the compared serial.
 
-    *incoming* is the LibreNMS serial that the offer compared; None takes the source's stored serial. *page* is the
-    device whose Modules page offers the Move; None takes the device of the target bay.
+    The token signs the *source* module, the target bay, the *occupant* tree and the serial. *incoming* is the LibreNMS
+    serial that the offer compared; None takes the source's stored serial. *page* is the device whose Modules page
+    offers the Move; None takes the device of the target bay. A cached row of that serial signs the grant; without
+    one, the row is added to the page's snapshot.
     """
     from dcim.models import ModuleBay
+    from django.core.cache import cache
 
     from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.module_grants import (
+        ACTION_MOVE_MODULE,
+        RENDER_ATTRIBUTED,
+        module_inventory_snapshot_digest,
+        sign_module_grant,
+    )
     from netbox_librenms_plugin.serial_identity import module_subtree_serials
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
     from netbox_librenms_plugin.views.base.modules_view import move_offer_token
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+    from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot, _get_sync_device_for_inventory
 
     tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
-    bay_id = target_bay_id if occupant is None else occupant.module_bay_id
+    bay = ModuleBay.objects.get(pk=target_bay_id if occupant is None else occupant.module_bay_id)
     serial = source.serial if incoming is None else incoming
-    page_id = page.pk if page is not None else ModuleBay.objects.get(pk=bay_id).device_id
-    fingerprint = load_inventory_policy(page_id).fingerprint
-    return {"move_token": str(move_offer_token(source, bay_id, tree, serial, fingerprint)), "incoming_serial": serial}
+    page = page if page is not None else bay.device
+    sync_device = _get_sync_device_for_inventory(page, server_key)
+    get_cache_key = CacheMixin().get_cache_key
+    snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
+    inventory = cached_module_inventory(snapshot) if snapshot is not None else []
+    index = next((item["entPhysicalIndex"] for item in inventory if item.get("entPhysicalSerialNum") == serial), None)
+    if index is None:
+        index = max((item.get("entPhysicalIndex") or 0 for item in inventory), default=0) + 1
+        row = {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Moved module",
+            "entPhysicalModelName": "MOVED-MODULE",
+            "entPhysicalSerialNum": serial,
+        }
+        librenms_id = read_mapping(sync_device).own_id(server_key) or 1
+        inventory = [*inventory, row]
+        payload = trusted_module_inventory_payload(
+            sync_device, inventory, server_key=server_key, librenms_id=librenms_id
+        )
+        cache.set(get_cache_key(sync_device, "inventory", server_key=server_key), payload, timeout=300)
+    fingerprint = load_inventory_policy(page.pk).fingerprint
+    binding = sign_module_grant(
+        page_device_id=page.pk,
+        device_id=bay.device_id,
+        server_key=server_key,
+        action=ACTION_MOVE_MODULE,
+        ent_index=index,
+        action_target={"module_bay_id": bay.pk},
+        inventory_digest=module_inventory_snapshot_digest(inventory),
+        policy_fingerprint=fingerprint,
+        render_mode=RENDER_ATTRIBUTED,
+    )
+    return {
+        "move_token": str(move_offer_token(source, bay.pk, tree, serial, fingerprint)),
+        "inventory_binding": binding,
+        "ent_index": str(index),
+        "server_key": server_key,
+    }
 
 
 def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="default"):
