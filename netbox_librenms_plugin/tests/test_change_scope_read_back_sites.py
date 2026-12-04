@@ -732,13 +732,13 @@ class TestUpdateModuleInterface:
 
         device = make_device_with_module_bays(tag, ["Slot 1"])
         seed_mapping(device, "default", own=82)
-        module = install_module(device, "Slot 1", f"{tag.upper()}-CARD")
+        module = install_module(device, "Slot 1", f"{tag.upper()}-CARD", serial=f"SN-{tag.upper()}")
         # Added after the install, so the interface stays standalone and the module may adopt it.
         InterfaceTemplate.objects.create(module_type=module.module_type, name="Gi0/1", type="1000base-t")
         standalone = make_interface(device, "Gi0/1")
         seed_module_rows(
             device,
-            [_row(module.module_type.model, "Slot 1")],
+            [_row(module.module_type.model, "Slot 1", entPhysicalSerialNum=module.serial)],
             librenms_id=82,
             bound_ports=[(ENT_INDEX, port_id, "Gi0/1")] if port_id is not None else (),
         )
@@ -767,12 +767,12 @@ class TestUpdateModuleInterface:
 
         device = make_device_with_module_bays("rb-bind-adopt", ["Slot 1"])
         seed_mapping(device, "default", own=84)
-        module = install_module(device, "Slot 1", "RB-BIND-ADOPT-CARD")
+        module = install_module(device, "Slot 1", "RB-BIND-ADOPT-CARD", serial="SN-RB-BIND-ADOPT")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="Gi0/1", type="1000base-t")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="Gi0/2", type="1000base-t")
         bound = Interface.objects.create(device=device, module=module, name="Gi0/1", type="1000base-t")
         standalone = make_interface(device, "Gi0/2")
-        rows = [_row(module.module_type.model, "Slot 1")]
+        rows = [_row(module.module_type.model, "Slot 1", entPhysicalSerialNum=module.serial)]
         seed_module_rows(device, rows, librenms_id=84, bound_ports=[(ENT_INDEX, 8401, "Gi0/1")])
         _action, fields = rendered_module_form(render_module_tab(device), "update-module-interface", ENT_INDEX)
         user = make_user_with_perms("rb-bind-adopt-user", [("view", Device), ("view", Module)])
@@ -795,12 +795,12 @@ class TestUpdateModuleInterface:
 
         device = make_device_with_module_bays("rb-lag-adopt", ["Slot 1"])
         seed_mapping(device, "default", own=85)
-        module = install_module(device, "Slot 1", "RB-LAG-ADOPT-CARD")
+        module = install_module(device, "Slot 1", "RB-LAG-ADOPT-CARD", serial="SN-RB-LAG-ADOPT")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="Gi0/1", type="1000base-t")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="Po1", type="lag")
         lag = Interface.objects.create(device=device, name="Po1", type="lag")
         port = Interface.objects.create(device=device, module=module, name="Gi0/1", type="1000base-t", lag=lag)
-        rows = [_row(module.module_type.model, "Slot 1")]
+        rows = [_row(module.module_type.model, "Slot 1", entPhysicalSerialNum=module.serial)]
         seed_module_rows(device, rows, librenms_id=85, bound_ports=[(ENT_INDEX, 8501, "Gi0/1")])
         _action, fields = rendered_module_form(render_module_tab(device), "update-module-interface", ENT_INDEX)
         user = make_user_with_perms("rb-lag-adopt-user", [("view", Device), ("view", Module)])
