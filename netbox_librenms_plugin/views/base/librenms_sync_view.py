@@ -68,6 +68,7 @@ from netbox_librenms_plugin.sync_cache import (
 )
 from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.utils import (
+    build_migrated_context,
     get_interface_name_field,
     get_user_pref,
     match_librenms_hardware_to_device_type,
@@ -286,8 +287,6 @@ class BaseLibreNMSSyncView(
         # linkage against the default-bound client (the rebind declined) and leak the default
         # server's mapping onto a page whose header/tabs are failing closed for the gone server.
         self._server_key_unresolved = unresolved
-
-        from netbox_librenms_plugin.utils import build_migrated_context
 
         # A merge marks the mapping owner, so a member page reads the marker of the master.
         migrated_context = build_migrated_context(librenms_lookup_device, _scoped_key)
@@ -547,7 +546,7 @@ class BaseLibreNMSSyncView(
                 # The marker lives on the mapping owner, as on a resolved page; an unreadable owner shows none.
                 # Without an active server the page has no marker scope, so it shows no merge banner.
                 **(
-                    self._build_migrated_context(mapping_owner, selection.active_key)
+                    build_migrated_context(mapping_owner, selection.active_key, user=request.user)
                     if selection.active_key
                     else {"migrated_to_marker": None, "migrated_to_winner": None}
                 ),
@@ -612,7 +611,7 @@ class BaseLibreNMSSyncView(
                     # A merge marks the master, so the member banner reads the marker of the master.
                     "sync_device_migrated": not owner_hidden
                     and bool(
-                        self._build_migrated_context(
+                        build_migrated_context(
                             librenms_sync_device, self._scoped_render_server_key or self.active_server_key
                         )["migrated_to_marker"]
                     ),
@@ -748,7 +747,9 @@ class BaseLibreNMSSyncView(
                 # a non-VC device, else the chassis master, whose sync page shows the migrated controls.
                 # Use the resolved render key (not the lazy librenms_api property, which re-derives
                 # the global default and mis-namespaces the marker on the stale-?server_key path).
-                **self._build_migrated_context(obj, self._scoped_render_server_key or self.active_server_key),
+                **build_migrated_context(
+                    obj, self._scoped_render_server_key or self.active_server_key, user=request.user
+                ),
             }
         )
 
@@ -774,25 +775,6 @@ class BaseLibreNMSSyncView(
             )
 
         return context
-
-    def _build_migrated_context(self, obj, server_key):
-        """
-        Build Stage 2b "donor migrated mode" context; a winner that the viewer may not see is withheld.
-
-        When ``migrated_to_marker`` is set, all sync action buttons should be hidden and per-row
-        "Move to winner" actions should be shown instead. :func:`utils.build_migrated_context` gives the
-        marker and the winner. A winner that exists and that the viewer may not view or change is replaced
-        by ``migrated_to_winner_hidden``, so the page names it nowhere.
-        """
-        from netbox_librenms_plugin.utils import build_migrated_context
-
-        context = build_migrated_context(obj, server_key)
-        marker = context["migrated_to_marker"]
-        if marker is None or not Device.objects.filter(pk=marker.device_id).exists():
-            return context
-        if visible_pks(Device, [marker.device_id], self.request.user):
-            return context
-        return {**context, "migrated_to_winner": None, "migrated_to_winner_hidden": True}
 
     @staticmethod
     def _build_all_server_mappings(obj, active_server_key):

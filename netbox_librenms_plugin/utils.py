@@ -3729,7 +3729,7 @@ def any_device_migrated(devices, server_key: str) -> bool:
     )
 
 
-def build_migrated_context(obj, server_key: str = "default") -> dict:
+def build_migrated_context(obj, server_key: str = "default", *, user=None) -> dict:
     """
     Build the donor "migrated mode" template context.
 
@@ -3745,22 +3745,30 @@ def build_migrated_context(obj, server_key: str = "default") -> dict:
     obj.pk``) so it never forces that fetch — the donor always exists, so the old ``Device`` lookup
     could only ever have returned ``obj`` itself.
 
+    The winner loads through the view scope of *user*, so a page names and links only a winner that
+    the viewer may view. A caller that reads only the marker may omit *user*; reading the winner
+    without one raises ``TypeError``.
+
     Args:
         obj: The donor device to build migrated-mode context for.
         server_key (str): The LibreNMS server key the marker is namespaced under.
+        user: The viewer of the page that shows the winner.
 
     Returns:
-        dict: ``{migrated_to_marker, migrated_to_winner}``. Both None when not in migrated mode (a
-            rejected server key, no marker, or a corrupt self-pointing marker). ``migrated_to_winner``
-            is a lazy ``Device`` proxy (truthiness/attribute access resolves it; it proxies None if
-            the winner row was since deleted) — test it via truthiness in templates, not ``is None``.
+        dict: ``{migrated_to_marker, migrated_to_winner, migrated_to_winner_hidden}``. All falsy when
+            not in migrated mode (a rejected server key, no marker, or a corrupt self-pointing marker).
+            ``migrated_to_winner`` is a lazy ``Device`` proxy (truthiness/attribute access resolves it;
+            it proxies None if the winner row was since deleted or is outside the view scope of *user*)
+            — test it via truthiness in templates, not ``is None``. ``migrated_to_winner_hidden`` is a
+            callable that templates call: True when the winner exists outside the view scope.
 
     """
+    not_migrated = {"migrated_to_marker": None, "migrated_to_winner": None, "migrated_to_winner_hidden": False}
     # Callers pass a request-supplied scope. Only mark_migrated() writes markers, and it
     # validates the key first, so a rejected key can hold none — report migrated mode off instead
     # of letting the marker reader raise on it.
     if not is_server_key(server_key or "default"):
-        return {"migrated_to_marker": None, "migrated_to_winner": None}
+        return not_migrated
     marker = read_mapping(obj).migrated_to(server_key or "default") if obj is not None else None
     # A self-pointing marker (winner == this donor) is corrupt: it would flip the donor's own sync
     # page into migrated mode resolving the "winner" to itself, hiding the ordinary sync controls.
@@ -3768,13 +3776,26 @@ def build_migrated_context(obj, server_key: str = "default") -> dict:
     # only ever return obj. The marker reader deliberately does NOT reject it: the move views read
     # it via _resolve_winner_for_donor() to report it as "stale/corrupt".
     if marker is None or marker.device_id == getattr(obj, "pk", None):
-        return {"migrated_to_marker": None, "migrated_to_winner": None}
+        return not_migrated
+
+    def visible_winner():
+        if user is None:
+            raise TypeError("build_migrated_context() needs the viewer to read the merge winner.")
+        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+
+        # A viewer may see the winner through view or change.
+        if not visible_pks(Device, [marker.device_id], user):
+            return None
+        return Device.objects.filter(pk=marker.device_id).first()
 
     # Defer the row fetch until a template reads the winner (cable/module/VLAN never do), saving a
     # query per HTMX refresh.
+    winner = SimpleLazyObject(visible_winner)
     return {
         "migrated_to_marker": marker,
-        "migrated_to_winner": SimpleLazyObject(lambda: Device.objects.filter(pk=marker.device_id).first()),
+        "migrated_to_winner": winner,
+        # A hidden winner is not a deleted one: the page must not call the marker stale.
+        "migrated_to_winner_hidden": lambda: not winner and Device.objects.filter(pk=marker.device_id).exists(),
     }
 
 

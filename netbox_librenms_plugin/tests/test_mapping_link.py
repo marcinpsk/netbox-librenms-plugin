@@ -1166,6 +1166,27 @@ class TestLinkOfAChassisMember:
         master_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": master.pk})
         assert (master_page in html) is sees_master
 
+    @pytest.mark.parametrize("page", ["blocked-member", "resolved-master"])
+    @pytest.mark.parametrize("sees_winner", [True, False], ids=["winner-viewer", "hidden-winner"])
+    def test_the_merge_banner_names_the_winner_only_to_a_viewer_of_the_winner(self, client, server, page, sees_winner):
+        master, member = _chassis_master(f"vc-merged-{page}-{sees_winner}", server, "198.18.10.25", 9715)
+        winner = make_device(f"merge-winner-{page}-{sees_winner}")
+        blocked = page == "blocked-member"
+        seed_mapping(master, "gone" if blocked else "default", migrated_to=winner.pk)
+        viewed = member if blocked else master
+        scope = [viewed.pk, *([winner.pk] if sees_winner else [])]
+        client.force_login(
+            make_user_with_perms(f"vc-merged-{page}-{sees_winner}", PERMISSIONS, constraints={"pk__in": scope})
+        )
+
+        response = sync_page(client, _fresh(viewed), **({"server_key": "gone"} if blocked else {}))
+
+        html = response.content.decode()
+        assert response.context["migrated_to_marker"].device_id == winner.pk
+        assert (winner.name in html) is sees_winner
+        assert (winner.get_absolute_url() in html) is sees_winner
+        assert f"id={winner.pk}" not in html
+
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")
         chassis = make_virtual_chassis("vc-no-match-vc", master, member)
