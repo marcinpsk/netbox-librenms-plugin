@@ -795,6 +795,50 @@ def test_a_child_with_an_unresolved_type_in_a_bay_of_another_carrier_is_not_sele
     assert 11 not in {index for index, *_columns in rendered[10]["branch_rows"]}
 
 
+@pytest.mark.parametrize(
+    ("occupant_serial", "own"), [("OCCUPANT-SERIAL-1", False), ("ROW-SERIAL-1", True)], ids=["other-serial", "own"]
+)
+def test_update_interface_adopts_a_template_interface_only_for_the_rows_own_module(live_librenms, occupant_serial, own):
+    """A row without a port offers only the template adoption, and only for its own module; the writer agrees."""
+    from dcim.models import InterfaceTemplate
+
+    from netbox_librenms_plugin.module_grants import ACTION_UPDATE_INTERFACE, installed_module_target
+    from netbox_librenms_plugin.views.base.modules_view import INTERFACE_MODULE_OTHER
+    from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
+
+    tag = f"adopt-only-{own}"
+    device = make_device_with_module_bays(tag, ["Slot 1"])
+    seed_mapping(device, "default", own=89)
+    occupant = install_module(device, "Slot 1", f"{tag.upper()}-CARD", serial=occupant_serial)
+    # The template comes after the install, so the standalone "xcvr" is left to adopt.
+    InterfaceTemplate.objects.create(module_type=occupant.module_type, name="xcvr", type="10gbase-x-sfpp")
+    interface = make_interface(device, "xcvr")
+    rows = [_item(10, occupant.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1")]
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=89)
+
+    forms = [
+        form
+        for form in module_tab_forms(render_module_tab(device)).forms
+        if "update-module-interface" in form["action"]
+    ]
+    table = _modules_table(device)
+    (row,) = [row for row in table.data if row["ent_physical_index"] == 10]
+    target = installed_module_target(occupant.pk, occupant.module_bay_id)
+    fields = {
+        "server_key": "default",
+        "selected_device_id": str(device.pk),
+        "module_id": str(occupant.pk),
+        "ent_index": "10",
+        "inventory_binding": table.grant(ACTION_UPDATE_INTERFACE, row, action_target=target),
+    }
+    _view, request, _response = _drive(UpdateModuleInterfaceView, device, fields, live_librenms)
+
+    interface.refresh_from_db()
+    assert len(forms) == (1 if own else 0)
+    assert interface.module_id == (occupant.pk if own else None)
+    assert message_texts(request, "error") == ([] if own else [INTERFACE_MODULE_OTHER])
+
+
 @pytest.mark.parametrize("child_serial", ["ABC123", "TAG ABC123"], ids=["same-serial", "rule-form"])
 def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_install_refusal(live_librenms, child_serial):
     """A fan reports the serial of its installed fan tray; the page reads the tray as the holder, as the writer does."""
