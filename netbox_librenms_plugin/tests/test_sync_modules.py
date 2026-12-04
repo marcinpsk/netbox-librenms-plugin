@@ -2595,7 +2595,7 @@ class TestVirtualChassisInterfaceNormalization:
         from netbox_librenms_plugin.views.sync.modules import _normalize_module_interface_names_for_vc_member
 
         device, module, interface = self._member_module_interface(f"normalize-event-{fails}", "Te1/1/5")
-        make_interface(device, "Te2/1/5")
+        standalone = make_interface(device, "Te2/1/5")
         request = make_request("post", user=make_superuser(f"normalize-event-user-{fails}"))
         request.id = uuid4()
         request_token, queue_token = current_request.set(request), events_queue.set({})
@@ -2618,6 +2618,10 @@ class TestVirtualChassisInterfaceNormalization:
         assert (result["skipped"], result["removed"]) == ((1, 0) if fails else (0, 1))
         assert Interface.objects.filter(pk=interface.pk).exists() is fails
         assert (("interface", interface.pk) in queued) is (not fails)
+        # A failed DELETE also rolls back the adoption of the standalone interface.
+        standalone.refresh_from_db()
+        assert standalone.module_id == (None if fails else module.pk)
+        assert (("interface", standalone.pk) in queued) is (not fails)
 
     @pytest.mark.parametrize(
         ("counts", "expected"),
