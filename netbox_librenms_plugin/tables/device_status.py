@@ -30,7 +30,7 @@ from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.mapping_owner import OwnerProblem
 from netbox_librenms_plugin.serial_identity import display
-from netbox_librenms_plugin.tables.link_status import render_link_status
+from netbox_librenms_plugin.tables.link_status import checked_server_url, render_link_status
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
 _OWNER_PROBLEM_LABELS = {
@@ -65,7 +65,9 @@ class DeviceStatusTable(DeviceTable):
 
     def render_librenms_status(self, value, record):
         """Render the stored link, or the proposed match, with a link to the sync page."""
-        sync_url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": record.pk})
+        sync_url = checked_server_url(
+            self, reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": record.pk})
+        )
         if record.virtual_chassis_id in self.unknown_chassis:
             # No owner is decided, so the row cannot show the status of the chassis.
             return mark_safe(
@@ -94,7 +96,9 @@ class DeviceStatusTable(DeviceTable):
             return format_html(
                 '<a href="{}"><span class="text-info" data-delegated-sync>'
                 '<i class="mdi mdi-server-network"></i> See {}</span></a>',
-                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": owner.pk}),
+                checked_server_url(
+                    self, reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": owner.pk})
+                ),
                 owner,
             )
         return render_link_status(self, value, record, sync_url)

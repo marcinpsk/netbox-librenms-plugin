@@ -568,6 +568,27 @@ class TestSyncPageAnswers:
         assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9961, "oob_type": "idrac"}}
         assert read_mapping(_fresh(obj)).server("default").raw_own_id == 9961
 
+    @KINDS
+    def test_a_status_row_opens_the_sync_page_on_the_server_that_the_list_checked(self, linker, server, kind):
+        """The object prefers the other server, so a sync page link without the checked server opens that one."""
+        from urllib.parse import parse_qs, urlsplit
+
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+        obj = _matched(kind, f"status-checked-server-{kind}", server, "203.0.113.144", 9968)
+        seed_mapping(_fresh(obj), "default", oob=9968, oob_type="idrac")
+        seed_mapping(_fresh(obj), "other", own=9969, preferred=True)
+
+        response = status_list(linker, kind, q=obj.name)
+
+        assert _status_rows(response)[obj.pk].state == "own_oob"
+        name = "device_librenms_sync" if kind == "device" else "vm_librenms_sync"
+        sync_path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs={"pk": obj.pk})
+        links = [urlsplit(tag["href"]) for tag in open_tags(response.content.decode(), "a") if tag.get("href")]
+        links = [link for link in links if link.path == sync_path]
+        assert links
+        assert all(parse_qs(link.query) == {"server_key": ["default"]} for link in links)
+
     def test_a_refused_stored_value_asks_for_repair_and_makes_no_lookup(self, linker, server):
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
 

@@ -139,7 +139,8 @@ class TestDeviceStatusTable:
         assert "<b>bold</b>" not in body
         # The row names the delegation in each case; a hidden sync member gets a link to the member's own page.
         (delegated,) = re.findall(r'<a href="([^"]*)"><span class="text-info" data-delegated-sync>', body)
-        assert delegated == (sync_url if grant_action else own_url)
+        # The link opens the sync page on the server that the status list checked.
+        assert delegated.split("?")[0] == (sync_url if grant_action else own_url)
         assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
 
     @pytest.mark.parametrize("sync_member_visible", [True, False], ids=["visible", "hidden"])

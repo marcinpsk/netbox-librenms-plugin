@@ -1,5 +1,7 @@
 """Render the link state of one status-list row; it imports no NetBox table, so a browser test can render it."""
 
+from urllib.parse import urlencode
+
 from django.utils.html import format_html
 
 # The text of each link state that needs no match; the match states render their LibreNMS ID too.
@@ -12,6 +14,12 @@ _LINK_STATE_TEXT = {
     "unreachable": ("text-secondary", "mdi-help-circle", "Not checked: LibreNMS could not be reached"),
     "not_checked": ("text-secondary", "mdi-help-circle", "Not checked"),
 }
+
+
+def checked_server_url(table, url):
+    """Return the sync page *url* on the server that the list checked; without it the page opens the preferred server."""
+    server_key = getattr(table, "server_key", None)
+    return f"{url}?{urlencode({'server_key': server_key})}" if server_key else url
 
 
 def render_link_status(table, value, record, sync_url):

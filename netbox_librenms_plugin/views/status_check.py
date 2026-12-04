@@ -96,6 +96,8 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
     def get_table(self, data, request, bulk_actions=True):
         """Return the configured table, with the match of each unlinked row of its page."""
         table = super().get_table(data, request, bulk_actions)
+        # Each row links the sync page on the server that the list checked.
+        table.server_key = self._render_server_key()
         table.link_rows = (
             self._link_rows(request, [row.record for row in table.page.object_list])
             if request.GET and self._render_server_key() is not None
