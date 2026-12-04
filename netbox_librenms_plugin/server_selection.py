@@ -270,8 +270,12 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
         migrated_scope = migrated_entry is not None and migrated_entry.migration.recorded
         available_requested_key = requested_key in available_servers
         legacy_default_scope = legacy_mapping and available_requested_key and requested_key == installation_default_key
-        # An object without a mapping opens on any configured server, as it opens on the default one without a key.
-        unmapped_scope = not mappings and available_requested_key
+        # An object with no legacy ID and no entry of a configured server opens on any configured server.
+        unmapped_scope = (
+            not legacy_mapping
+            and not any(entry.server in available_servers for entry in owner_mapping.servers)
+            and available_requested_key
+        )
         if (mapping is None or not mapping.is_selectable) and not (
             (migrated_scope and available_requested_key) or legacy_default_scope or unmapped_scope
         ):

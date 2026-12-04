@@ -77,7 +77,7 @@ from netbox_librenms_plugin.server_mappings import (
     save_mapping_fields,
     set_preference,
 )
-from netbox_librenms_plugin.server_selection import build_server_mappings
+from netbox_librenms_plugin.server_selection import build_server_mappings, installation_default_server_key
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.transactions import (
     TRY_AGAIN_MESSAGE,
@@ -1228,6 +1228,10 @@ _SERIAL_MISMATCH_MESSAGE = (
     "Serial number not confirmed: the device does not hold the LibreNMS serial, or another device holds it too. "
     "Cannot convert the legacy ID."
 )
+LEGACY_ID_OTHER_SERVER = (
+    "A legacy LibreNMS ID belongs to the installation default server, not to '{server}'. "
+    "Convert it on the default server."
+)
 
 
 def _posted_vc_serial_rows(data):
@@ -1726,6 +1730,10 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             messages.error(request, "librenms_id is not a valid integer; cannot convert.")
             return self._sync_url(object_type, pk)
         librenms_id = mapping.legacy.readable_id
+        # The sync page opens a legacy ID only on the installation default server, so the conversion binds only there.
+        if server_key != installation_default_server_key():
+            messages.error(request, LEGACY_ID_OTHER_SERVER.format(server=server_key))
+            return self._sync_url(object_type, pk)
 
         # The conversion binds the ID to one server, so the row must be this object there.
         checked = self.live_host_row(obj)
