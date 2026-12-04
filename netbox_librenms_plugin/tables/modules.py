@@ -898,10 +898,13 @@ class LibreNMSModuleTable(tables.Table):
             and self.grant_index(record)
         ):
             url = reverse("plugins:netbox_librenms_plugin:update_module_serial", kwargs={"pk": self.device.pk})
+            holder_index = Placement.of(record).parent_index
             inventory_binding = self.grant(
                 ACTION_UPDATE_SERIAL,
                 record,
-                action_target=installed_module_target(record["installed_module_id"], record["module_bay_id"]),
+                action_target=installed_module_target(
+                    record["installed_module_id"], record["module_bay_id"], holder_index
+                ),
             )
             buttons.append(
                 format_html(
@@ -916,6 +919,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="module_id" value="{}">'
                     '<input type="hidden" name="ent_index" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
                     '<input type="hidden" name="inventory_binding" value="{}">{}</form>',
                     url,
                     url,
@@ -924,6 +928,7 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     record["installed_module_id"],
                     record.get("ent_physical_index") or "",
+                    holder_index or "",
                     inventory_binding,
                     module_action_control(
                         "button",
@@ -1031,16 +1036,20 @@ class LibreNMSModuleTable(tables.Table):
             preview_url = reverse(
                 "plugins:netbox_librenms_plugin:module_mismatch_preview", kwargs={"pk": self.device.pk}
             )
+            holder_index = Placement.of(record).parent_index
             preview_params = urlencode(
                 {
                     "module_id": record["installed_module_id"],
                     "ent_index": record.get("ent_physical_index", ""),
+                    "holder_index": holder_index or "",
                     "server_key": self.server_key or "",
                     "selected_device_id": record.get("selected_device_id") or self.device.pk,
                     "inventory_binding": self.grant(
                         ACTION_MISMATCH_PREVIEW,
                         record,
-                        action_target=installed_module_target(record["installed_module_id"], record["module_bay_id"]),
+                        action_target=installed_module_target(
+                            record["installed_module_id"], record["module_bay_id"], holder_index
+                        ),
                     ),
                 }
             )
@@ -1074,6 +1083,7 @@ class LibreNMSModuleTable(tables.Table):
         ):
             move_url = reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": self.device.pk})
             conflict_module = record["serial_conflict_module"]
+            placement = Placement.of(record)
             buttons.append(
                 format_html(
                     '<form method="post" action="{}" style="display:inline">'
@@ -1083,6 +1093,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="conflict_module_id" value="{}">'
                     '<input type="hidden" name="target_bay_id" value="{}">'
                     '<input type="hidden" name="ent_index" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
                     '<input type="hidden" name="inventory_binding" value="{}">'
                     '<input type="hidden" name="move_token" value="{}">{}</form>',
                     move_url,
@@ -1092,7 +1103,8 @@ class LibreNMSModuleTable(tables.Table):
                     conflict_module.pk,
                     record["module_bay_id"],
                     record.get("ent_physical_index", ""),
-                    self.grant(ACTION_MOVE_MODULE, record, action_target={"module_bay_id": record["module_bay_id"]}),
+                    placement.parent_index or "",
+                    self.grant(ACTION_MOVE_MODULE, record, action_target=placement.action_target),
                     record.get("move_token", ""),
                     module_action_control(
                         "button",

@@ -4185,6 +4185,7 @@ class TestDetectSerialConflicts:
             # The Move offer checks the destination Device as the Move POST does.
             "selected_device_id": target.pk,
             "_serial_context": view._row_serial_context(),
+            "_holder_other": False,
             # No installed_module_id — bay is empty
         }
 
@@ -4220,6 +4221,7 @@ class TestDetectSerialConflicts:
                     "selected_device_id": page.pk,
                     "module_bay_id": ModuleBay.objects.get(device=page, name=f"Bay {number}").pk,
                     "_serial_context": view._row_serial_context(),
+                    "_holder_other": False,
                 }
                 for number in numbers
             ]
@@ -4256,6 +4258,7 @@ class TestDetectSerialConflicts:
                 "selected_device_id": member.pk,
                 "module_bay_id": ModuleBay.objects.get(device=member, name="Bay").pk,
                 "_serial_context": view._row_serial_context(),
+                "_holder_other": False,
             }
             for member in (refusing, accepting)
         ]

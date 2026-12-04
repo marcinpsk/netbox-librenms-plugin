@@ -125,6 +125,7 @@
         {% csrf_token %}
         <input type="hidden" name="module_id" value="{{ installed_module.pk }}">
         <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <input type="hidden" name="inventory_binding" value="{{ serial_inventory_binding }}">
@@ -148,6 +149,7 @@
         <input type="hidden" name="module_id" value="{{ installed_module.pk|default:'' }}">
         <input type="hidden" name="move_token" value="{{ move_token }}">
         <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
         <input type="hidden" name="inventory_binding" value="{{ move_inventory_binding }}">
         <input type="hidden" name="conflict_module_id" value="{{ serial_conflict.pk }}">
         <input type="hidden" name="target_bay_id" value="{{ target_bay_id }}">
@@ -175,6 +177,7 @@
         {% csrf_token %}
         <input type="hidden" name="module_id" value="{{ installed_module.pk }}">
         <input type="hidden" name="ent_index" value="{{ ent_index }}">
+        <input type="hidden" name="holder_index" value="{{ holder_index }}">
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <input type="hidden" name="inventory_binding" value="{{ replace_inventory_binding }}">

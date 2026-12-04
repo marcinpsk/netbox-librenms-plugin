@@ -109,6 +109,7 @@ from netbox_librenms_plugin.utils import (
 )
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
+    BAY_HOLDER_OTHER,
     INTERFACE_MODULE_OTHER,
     MODULE_SERIAL_HELD,
     MODULE_SERIAL_UNCHANGED,
@@ -2135,6 +2136,8 @@ class UpdateModuleSerialView(
         except (TypeError, ValueError):
             messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        holder_index = _coerce_positive_int(request.POST.get("holder_index"))
 
         try:
             with atomic_with_events():
@@ -2147,13 +2150,14 @@ class UpdateModuleSerialView(
                 serial_rules = granted.policy.serial_identity_rules
                 posted = self.restricted_queryset(Module, "change").filter(pk=module_id, device=target_device)
                 _require_posted_module(posted)
-                # Before the locks the write knows the type, the identity and the fit; the change is read under them.
+                # Before the locks the write knows the type, the identity and the fit; the other facts are read under them.
                 context = serial_rules.for_module_target(target_device)
                 # The permission gate above refused a user without the update's permissions.
                 if refusal := module_serial_refusal(
                     permission_refusal="",
                     serial=display(incoming),
                     type_matches=_module_type_matches(target_device, librenms_item, posted.first()),
+                    holder_other=False,
                     incoming_identity=is_identity(incoming, context),
                     fit_refusal=assignment_fit_refusal(incoming, Module, context),
                     changes=True,
@@ -2178,7 +2182,9 @@ class UpdateModuleSerialView(
                 )
                 if not module:
                     raise _ModuleActionRefused(MODULE_GONE)
-                granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
+                granted.grant.require(
+                    action_target=installed_module_target(module.pk, module.module_bay_id, holder_index)
+                )
                 serial = display(incoming)
                 context = locked_type_context(target_device, rules=serial_rules)
                 fit_refusal = assignment_fit_refusal(incoming, Module, context)
@@ -2188,6 +2194,9 @@ class UpdateModuleSerialView(
                     permission_refusal="",
                     serial=serial,
                     type_matches=_module_type_matches(target_device, librenms_item, module),
+                    holder_other=_holder_is_other(
+                        target_device, module.module_bay, holder_index, granted.index_map, context
+                    ),
                     # An update never clears a stored serial because LibreNMS reports none.
                     incoming_identity=is_identity(incoming, context),
                     fit_refusal=fit_refusal,
@@ -2688,6 +2697,7 @@ def replace_permissions():
 def replace_refusal(
     *,
     permission_refusal,
+    holder_other,
     serial,
     holder: ResolutionKind,
     holder_removable,
@@ -2700,6 +2710,7 @@ def replace_refusal(
     """
     Return why Replace writes nothing, else ""; ``ModuleMismatchPreviewView`` and ``ReplaceModuleView`` call it.
 
+    *holder_other* says that the bay is in a module that ``is_row_module`` does not accept for the parent row.
     *holder* is the kind of the lookup of the incoming *serial* among the other Modules. *holder_removable* says
     that the user may view and delete a Unique holder, and *holder_owns_bay* that it contains the bay. *trees_deletable*
     says that the delete scope covers every module that Replace removes, and *held* that another Module on the
@@ -2707,6 +2718,8 @@ def replace_refusal(
     """
     if permission_refusal:
         return permission_refusal
+    if holder_other:
+        return BAY_HOLDER_OTHER
     if holder is ResolutionKind.UNAVAILABLE:
         return REPLACE_SERIAL_UNAVAILABLE.format(serial=serial)
     if holder is ResolutionKind.AMBIGUOUS:
@@ -2753,15 +2766,16 @@ def _removal_trees_token(module, elsewhere, trees):
     return keyed_token([[pk for pk, _serial in trees[root]] for root in roots])
 
 
-def _replace_target(module, replacement_type, serial_context, elsewhere, trees):
+def _replace_target(module, replacement_type, serial_context, elsewhere, trees, holder_index):
     """
     Return what a replace grant signs: the module, type, bay and serial the preview showed, and the type it resolved.
 
-    It also signs the holder of the incoming serial and the modules below both, from the observed *trees* by root pk.
-    The replace then deletes only the modules that the preview showed.
+    It also signs the row of the bay's holder module (*holder_index*), the holder of the incoming serial and the
+    modules below both, from the observed *trees* by root pk. The replace then deletes only the modules that the
+    preview showed.
     """
     target = {
-        **installed_module_target(module.pk, module.module_bay_id),
+        **installed_module_target(module.pk, module.module_bay_id, holder_index),
         "module_type_id": module.module_type_id,
         # A rule edit or a serial edit after the preview refuses the grant.
         "module_serial_token": freshness_token(module.serial, serial_context),
@@ -2817,7 +2831,8 @@ class ModuleMismatchPreviewView(
         )
 
         # The preview signs the replace and serial actions, so it needs the table's own grant for this row.
-        action_target = installed_module_target(installed_module.pk, installed_module.module_bay_id)
+        holder_index = _coerce_positive_int(request.GET.get("holder_index"))
+        action_target = installed_module_target(installed_module.pk, installed_module.module_bay_id, holder_index)
         try:
             granted = _authorize_module_grant(
                 self, page_device, server_key, ACTION_MISMATCH_PREVIEW, request.GET.get("inventory_binding")
@@ -2839,6 +2854,9 @@ class ModuleMismatchPreviewView(
         librenms_serial = display(incoming)
         serial_rules = granted.policy.serial_identity_rules
         serial_context = serial_rules.for_module_target(target_device)
+        holder_other = _holder_is_other(
+            target_device, installed_module.module_bay, holder_index, granted.index_map, serial_context
+        )
 
         # Detect type mismatch
         module_types = get_module_types_indexed()
@@ -2904,6 +2922,7 @@ class ModuleMismatchPreviewView(
             permission_refusal=permission_refusal(request.user, module_serial_permissions()),
             serial=librenms_serial,
             type_matches=type_matched,
+            holder_other=holder_other,
             incoming_identity=is_identity(incoming, serial_context),
             fit_refusal=assignment_fit_refusal(incoming, Module, serial_context),
             changes=serial_mismatch or stored_form_differs(installed_module.serial, incoming, serial_context),
@@ -2932,6 +2951,7 @@ class ModuleMismatchPreviewView(
                 else "",
                 "replace_refusal": replace_refusal(
                     permission_refusal=permission_refusal(request.user, replace_permissions()),
+                    holder_other=holder_other,
                     serial=librenms_serial,
                     holder=elsewhere.kind,
                     holder_removable=serial_conflict is not None and deletable.filter(pk=serial_conflict.pk).exists(),
@@ -2947,6 +2967,7 @@ class ModuleMismatchPreviewView(
                 and not move_refusal(
                     permission_refusal=permission_refusal(request.user, move_permissions()),
                     relocates=netbox_relocates_module_subtree(),
+                    holder_other=holder_other,
                     identity=module_move_identity(incoming, serial_conflict.serial, serial_context),
                     into_own_subtree=serial_conflict_owns_bay,
                     tree_movable=all_trees_in_scope(movable_modules(self), holder_trees),
@@ -2975,17 +2996,20 @@ class ModuleMismatchPreviewView(
                 "move_removal": move_removal,
                 "replace_removal": replace_removal,
                 "ent_index": ent_index_int,
+                "holder_index": holder_index or "",
                 "server_key": server_key or "",
                 "selected_device_id": target_device.pk,
                 "serial_inventory_binding": self._derived_grant(grant, ACTION_UPDATE_SERIAL),
                 "move_inventory_binding": self._derived_grant(
-                    grant, ACTION_MOVE_MODULE, action_target={"module_bay_id": installed_module.module_bay_id}
+                    grant,
+                    ACTION_MOVE_MODULE,
+                    action_target=Placement(installed_module.module_bay_id, None, holder_index).action_target,
                 ),
                 "replace_inventory_binding": self._derived_grant(
                     grant,
                     ACTION_REPLACE_MODULE,
                     action_target=_replace_target(
-                        installed_module, matched_type, serial_context, elsewhere, removal_trees
+                        installed_module, matched_type, serial_context, elsewhere, removal_trees, holder_index
                     ),
                 ),
             },
@@ -3102,6 +3126,8 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             device=target_device,
             pk__in=self.restricted_queryset(Module, "delete").values("pk"),
         )
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        holder_index = _coerce_positive_int(request.POST.get("holder_index"))
 
         from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
 
@@ -3136,6 +3162,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 # The permission gate above refused a user without the Replace permissions.
                 if refusal := replace_refusal(
                     permission_refusal="",
+                    holder_other=False,
                     serial=display(incoming),
                     holder=held.kind if held.kind is ResolutionKind.UNAVAILABLE or visible else ResolutionKind.NO_MATCH,
                     holder_removable=removable,
@@ -3212,7 +3239,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                         raise _ModuleActionRefused(REPLACE_HOLDER_CHANGED)
                 # The locked module and the locked holder of the incoming serial must be the ones the preview showed.
                 granted.grant.require(
-                    action_target=_replace_target(installed_module, matched_type, serial_context, elsewhere, removals)
+                    action_target=_replace_target(
+                        installed_module, matched_type, serial_context, elsewhere, removals, holder_index
+                    )
                 )
                 if elsewhere.kind is ResolutionKind.UNIQUE:
                     # The success message names the holder's place, so the user must also see it.
@@ -3231,6 +3260,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 )
                 if refusal := replace_refusal(
                     permission_refusal="",
+                    holder_other=_holder_is_other(
+                        target_device, target_bay, holder_index, granted.index_map, serial_context
+                    ),
                     serial=display(incoming),
                     holder=elsewhere.kind,
                     holder_removable=conflict_module is not None,
@@ -3340,7 +3372,7 @@ class MoveModuleView(
     SYNC_SUBJECT_MODEL_LABEL = "dcim.device"
     DROP_SYNC_SUBJECT_CLAIM_WITHOUT_SERVER = True
 
-    def _authorize_move(self, request, page_device, server_key, target_device, target_bay_id):
+    def _authorize_move(self, request, page_device, server_key, target_device, placement):
         """Return the posted Move grant and the serial of its row, checked against the current snapshot and policy."""
         granted = _authorize_module_grant(
             self, page_device, server_key, ACTION_MOVE_MODULE, request.POST.get("inventory_binding")
@@ -3348,7 +3380,7 @@ class MoveModuleView(
         granted.grant.require(
             device_id=target_device.pk,
             ent_index=request.POST.get("ent_index", ""),
-            action_target={"module_bay_id": target_bay_id},
+            action_target=placement.action_target,
         )
         return granted, granted.row(granted.grant.ent_index).get("entPhysicalSerialNum")
 
@@ -3376,6 +3408,7 @@ class MoveModuleView(
         if refusal := move_refusal(
             permission_refusal="",
             relocates=netbox_relocates_module_subtree(),
+            holder_other=False,
             identity=Comparison.SAME,
             into_own_subtree=False,
             tree_movable=True,
@@ -3390,6 +3423,8 @@ class MoveModuleView(
             messages.error(request, MOVE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
         conflict_module_id, target_bay_id, module_id = move_ids
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        placement = Placement(target_bay_id, None, _coerce_positive_int(request.POST.get("holder_index")))
 
         self.restrict_object_or_404(ModuleBay, pk=target_bay_id, device=target_device)
 
@@ -3406,7 +3441,7 @@ class MoveModuleView(
             ):
                 raise _ModuleActionRefused(MOVE_STALE)
             # The grant reads the current snapshot again under the locks; the row's serial is the one the offer compared.
-            granted, incoming = self._authorize_move(request, page_device, server_key, target_device, target_bay.pk)
+            granted, incoming = self._authorize_move(request, page_device, server_key, target_device, placement)
             # The offer signed the module it moves, the bay it fills, the occupant tree it deletes, the serial that it
             # compared and the policy it compared under; a post without the offer's token moves nothing.
             token = move_offer_token(module, target_bay.pk, removing, incoming, granted.policy.fingerprint)
@@ -3433,6 +3468,9 @@ class MoveModuleView(
             if refusal := move_refusal(
                 permission_refusal="",
                 relocates=True,
+                holder_other=_holder_is_other(
+                    target_device, target_bay, placement.parent_index, granted.index_map, destination
+                ),
                 identity=module_move_identity(incoming, module.serial, destination),
                 into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
                 tree_movable=all_trees_in_scope(movable_modules(self), [moved_tree]),
@@ -3474,9 +3512,7 @@ class MoveModuleView(
             with atomic_with_events():
                 _require_posted_module(movable)
                 # A refresh since the offer changes the snapshot, so the grant refuses the Move.
-                granted, _incoming = self._authorize_move(
-                    request, page_device, server_key, target_device, target_bay_id
-                )
+                granted, _incoming = self._authorize_move(request, page_device, server_key, target_device, placement)
                 serial_rules = granted.policy.serial_identity_rules
                 moving = () if same_device_move else module_subtree_serials(conflict_module_id)
                 scope = lock_module_write(

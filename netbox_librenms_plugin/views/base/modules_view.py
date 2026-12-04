@@ -224,7 +224,8 @@ INSTALL_NO_TYPE = "no matching type"
 INSTALL_NO_BAY = "no matching bay"
 INSTALL_HELD = "Serial '{serial}' is already installed on this device. Nothing was installed."
 INSTALL_OCCUPANT_OTHER = "The bay holds another module: its type or serial is not the type and serial of this row."
-INSTALL_HOLDER_OTHER = "The bay is in another module: its type or serial is not the type and serial of the parent row."
+# No write acts on a bay of a module that is not the parent row's module.
+BAY_HOLDER_OTHER = "The bay is in another module: its type or serial is not the type and serial of the parent row."
 # Update Interface binds a port only to the row's own module.
 INTERFACE_MODULE_OTHER = "The installed module is not this row's module: its type or serial is not the row's."
 
@@ -283,7 +284,7 @@ def install_refusal(
     if occupant_other:
         return INSTALL_OCCUPANT_OTHER
     if holder_other:
-        return INSTALL_HOLDER_OTHER
+        return BAY_HOLDER_OTHER
     if fit_refusal:
         return fit_refusal
     if held:
@@ -559,20 +560,23 @@ def module_serial_permissions():
 
 
 def module_serial_refusal(
-    *, permission_refusal, serial, type_matches, incoming_identity, fit_refusal, changes, held
+    *, permission_refusal, serial, type_matches, holder_other, incoming_identity, fit_refusal, changes, held
 ) -> str:
     """
     Return why the module serial update writes nothing, else "".
 
     The table, the mismatch dialog and ``UpdateModuleSerialView`` call it. *type_matches* says that the LibreNMS
-    model resolves to the installed module's type, *incoming_identity* that the incoming *serial* has an identity
-    under the device's rules, *changes* that the module stores another text, and *held* that another Module on the
-    device can be the same part. :data:`MODULE_SERIAL_UNCHANGED` is a state, not an error.
+    model resolves to the installed module's type, *holder_other* that the module's bay is in a module that
+    ``is_row_module`` does not accept for the parent row, *incoming_identity* that the incoming *serial* has an
+    identity under the device's rules, *changes* that the module stores another text, and *held* that another Module
+    on the device can be the same part. :data:`MODULE_SERIAL_UNCHANGED` is a state, not an error.
     """
     if permission_refusal:
         return permission_refusal
     if not type_matches:
         return MODULE_SERIAL_TYPE_DIFFERS
+    if holder_other:
+        return BAY_HOLDER_OTHER
     if not incoming_identity:
         return MODULE_SERIAL_NO_IDENTITY.format(serial=serial) if serial else NO_INCOMING_SERIAL_MESSAGE
     if fit_refusal:
@@ -611,6 +615,7 @@ def move_refusal(
     *,
     permission_refusal,
     relocates,
+    holder_other,
     identity,
     into_own_subtree,
     tree_movable,
@@ -621,7 +626,8 @@ def move_refusal(
     """
     Return why Move writes nothing, else ""; the table, the mismatch dialog and ``MoveModuleView`` call it.
 
-    *relocates* says that NetBox moves a module's subtree. *identity* is ``module_move_identity`` under the
+    *relocates* says that NetBox moves a module's subtree, and *holder_other* that the destination bay is in a
+    module that ``is_row_module`` does not accept for the parent row. *identity* is ``module_move_identity`` under the
     destination rules, *into_own_subtree* that the destination bay belongs to the moved tree, and
     *tree_movable* that the user may change every module of it. The occupant facts describe the module that Move
     deletes from the destination bay first, and *relocation_held* that the destination holds a moved identity.
@@ -630,6 +636,8 @@ def move_refusal(
         return permission_refusal
     if not relocates:
         return MODULE_MOVE_REQUIRES_NETBOX_MESSAGE
+    if holder_other:
+        return BAY_HOLDER_OTHER
     if identity is Comparison.DIFFERENT:
         return MOVE_SERIAL_DIFFERS
     if identity is not Comparison.SAME:
@@ -4174,6 +4182,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "module_bay_id": matched_bay.pk if matched_bay else None,
             # The decided bay itself: a later step never looks a bay up again by its name.
             "_module_bay": matched_bay,
+            # The bay is in a module that is not the parent row's module, so no write acts on it.
+            "_holder_other": bool(scope_holder_other and matched_bay),
             "module_type_id": matched_type.pk if matched_type else None,
             "depth": depth,
             "ent_physical_index": item.get("entPhysicalIndex"),
@@ -4295,6 +4305,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["installed_module_id"] = installed.pk
                 row["_own_module"] = is_row_module(installed, getattr(matched_type, "pk", None), serial, serial_context)
                 self._apply_installed_status(row, installed, matched_type, serial, serial_context)
+                # Replace, Move and Update Serial of the comparison dialog all refuse a bay of another module.
+                if row["_holder_other"]:
+                    row["can_replace"] = False
                 if row.get("status") != "Type Mismatch":
                     interface_type_mismatches = self._find_module_interface_type_mismatches(installed)
                     if interface_type_mismatches:
@@ -4323,8 +4336,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "never_installable": "",
             "unlinked_optic": bool(unlinked_optic_refusal),
             "occupant_other": bool(row.get("installed_module_id")) and not row["_own_module"],
-            # The scope's bays are in a module that is not the parent row's, so no new module goes into them.
-            "holder_other": bool(scope_holder_other and creates and matched_bay),
+            # An occupied bay binds the row's own module only; a new module needs the parent row's module as holder.
+            "holder_other": row["_holder_other"] and not row.get("installed_module_id"),
             "fit_refusal": stored_form_refusal(serial, Module) if creates else "",
             "serial": display(serial),
         }
@@ -4386,6 +4399,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "permission_refusal": "",
                 "serial": display(serial),
                 "type_matches": True,
+                "holder_other": row["_holder_other"],
                 "incoming_identity": is_identity(serial, serial_context),
                 "fit_refusal": fit_refusal,
                 "changes": update_serial,
@@ -5173,6 +5187,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             refusal = move_refusal(
                 permission_refusal="",
                 relocates=relocates,
+                holder_other=row["_holder_other"],
                 identity=module_move_identity(row["serial"], holder.serial, row["_serial_context"]),
                 into_own_subtree=subtree_owns_bay(trees[holder.pk], owner),
                 tree_movable=holder.pk in movable,
