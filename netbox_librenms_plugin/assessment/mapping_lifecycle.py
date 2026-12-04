@@ -266,13 +266,14 @@ def read_link_assessment(obj, server, context, *, deadline=None):
     server_key = server.server_key
     if (state := link_state_without_matching(obj, server_key)) is not None:
         return LinkAssessment(state, server_key)
-    result = find_librenms_match(obj, server, deadline=deadline)
+    mapping = read_mapping(obj)
+    result = find_librenms_match(obj, server, deadline=deadline, oob_id=mapping.oob_id(server_key))
     if isinstance(result, Conflict):
         return LinkAssessment(LinkState.CONFLICT, server_key, conflict_ids=result.librenms_ids)
     if not isinstance(result, Match):
         return LinkAssessment(_UNMATCHED_STATES[type(result)], server_key)
-    # The writer refuses the same ID, so the page offers no Link for it.
-    if (refusal := own_id_refusal(read_mapping(obj), server_key, result.librenms_id)) is not None:
+    # Only the own OOB ID matched; the writer refuses it, so the page offers no Link for it.
+    if (refusal := own_id_refusal(mapping, server_key, result.librenms_id)) is not None:
         return LinkAssessment(LinkState.OWN_OOB, server_key, match=result, refusal=refusal)
     try:
         owner = device_identity_owner(server_key, result.librenms_id, exclude_model=type(obj), exclude_pk=obj.pk)

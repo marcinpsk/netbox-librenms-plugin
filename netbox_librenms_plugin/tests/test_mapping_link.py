@@ -535,6 +535,23 @@ class TestSyncPageAnswers:
         assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9960, "oob_type": "idrac"}}
 
     @KINDS
+    def test_the_name_match_is_offered_when_the_primary_ip_finds_the_own_oob_controller(self, linker, server, kind):
+        obj = _matched(kind, f"link-oob-then-name-{kind}", server, "203.0.113.143", 9966)
+        seed_mapping(_fresh(obj), "default", oob=9966, oob_type="idrac")
+        register_match(server, obj.name, 9967, hostname=obj.name)
+
+        proposal = page_link(linker, obj)
+        if kind == "device":
+            row = _status_rows(status_list(linker, "device", q=obj.name))[obj.pk]
+            assert (row.state, row.librenms_id, row.matched_by) == ("match", 9967, "name")
+            assert row.token
+        response = link(linker, obj, [proposal["token"]])
+
+        assert (proposal["state"], proposal["librenms_id"], proposal["matched_by"]) == ("match", 9967, "name")
+        assert response.status_code == 302
+        assert mapping_summary(_fresh(obj)) == {"default": {"own": 9967, "oob": 9966, "oob_type": "idrac"}}
+
+    @KINDS
     def test_the_status_list_shows_no_link_for_an_own_id_that_is_the_oob_id(self, linker, server, kind):
         """Older code stored the controller ID in both slots; the list must not show that ID as the host link."""
         from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID, read_mapping
