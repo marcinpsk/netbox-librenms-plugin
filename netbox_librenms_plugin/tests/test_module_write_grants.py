@@ -2674,7 +2674,8 @@ def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card
 
     assert bool(_row_forms(parsed, CARD)) is (not withheld and not occupant)
     assert ("data-member-unattributed" in row) is withheld
-    assert (" disabled" in checkbox) is withheld
+    # The occupant stores "OLD" and the row reports no serial, so the occupant is not the row's own module.
+    assert (" disabled" in checkbox) is (withheld or bool(occupant))
     if occupant:
         assert 'data-action="report-vc-issue"' in row
     if occupant == "GR-OTHER":

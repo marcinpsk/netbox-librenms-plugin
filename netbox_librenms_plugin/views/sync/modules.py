@@ -109,6 +109,7 @@ from netbox_librenms_plugin.utils import (
 )
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
+    INTERFACE_MODULE_OTHER,
     MODULE_SERIAL_HELD,
     MODULE_SERIAL_UNCHANGED,
     MOVE_OUTSIDE_CHANGE_SCOPE,
@@ -129,6 +130,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     tree_holds,
     install_permissions,
     install_refusal,
+    is_row_module,
     keyed_token,
     move_offer_token,
     move_permissions,
@@ -407,8 +409,8 @@ class _GrantedInventory:
         return item
 
 
-def _module_type_matches(device, item, module) -> bool:
-    """Return whether the LibreNMS model of *item* resolves to the type of the installed *module* on *device*."""
+def _row_type_id(device, item):
+    """Return the pk of the module type that the LibreNMS model of *item* resolves to on *device*, or None."""
     from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
 
     matched = resolve_module_type(
@@ -417,7 +419,25 @@ def _module_type_matches(device, item, module) -> bool:
         manufacturer=device.device_type.manufacturer,
         fallback_names=module_type_lookup_candidates(item),
     )
-    return module is not None and matched is not None and matched.pk == module.module_type_id
+    return None if matched is None else matched.pk
+
+
+def _module_type_matches(device, item, module) -> bool:
+    """Return whether the LibreNMS model of *item* resolves to the type of the installed *module* on *device*."""
+    return module is not None and _row_type_id(device, item) == module.module_type_id
+
+
+def _holder_is_other(device, bay, holder_index, index_map, context) -> bool:
+    """Return whether *bay* is in a module that ``is_row_module`` does not accept for the row *holder_index*."""
+    from dcim.models import Module
+
+    if holder_index is None:
+        return False
+    holder = Module.objects.filter(pk=bay.module_id).first() if bay.module_id else None
+    item = index_map.get(holder_index)
+    if holder is None or item is None:
+        return True
+    return not is_row_module(holder, _row_type_id(device, item), item.get("entPhysicalSerialNum"), context)
 
 
 def _serial_refusal_level(refusal):
@@ -1152,16 +1172,19 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
     """Install a NetBox Module into a ModuleBay from LibreNMS inventory data."""
 
     @staticmethod
-    def _row_install_refusal(item, context, *, held):
+    def _row_install_refusal(item, context, *, held, holder_other):
         """Return the ``install_refusal`` of the granted row *item* into the posted bay and type, under *context*."""
         from dcim.models import Module
 
         incoming = item.get("entPhysicalSerialNum")
+        # The writer refuses an occupied bay before it reads the row.
         return install_refusal(
             never_installable=_never_installable_reason(item) or "",
             unlinked_optic=bool(_unlinked_optic_refusal(item, incoming, context)),
             type_usable=True,
             bay_found=True,
+            occupant_other=False,
+            holder_other=holder_other,
             fit_refusal=stored_form_refusal(incoming, Module),
             held=held,
             serial=display(incoming),
@@ -1195,6 +1218,8 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         except (TypeError, ValueError):
             messages.error(request, MODULE_BAY_TYPE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
+        # The grant signs the row whose module holds the bay, so a post without it is a stale form.
+        placement = Placement(module_bay_id, None, _coerce_positive_int(request.POST.get("holder_index")))
 
         self.restrict_object_or_404(
             ModuleBay, pk=module_bay_id, device=target_device
@@ -1216,14 +1241,14 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     granted.grant.require(
                         device_id=target_device.pk,
                         ent_index=request.POST.get("ent_index"),
-                        action_target={"module_bay_id": module_bay_id, "module_type_id": module_type_id},
+                        action_target={**placement.action_target, "module_type_id": module_type_id},
                     )
                     bind_item = granted.row(granted.grant.ent_index)
                     incoming = bind_item.get("entPhysicalSerialNum")
                     serial_rules = granted.policy.serial_identity_rules
                     # The posted bay and type are in the user's view scope; the holder is read under the locks.
                     if refusal := self._row_install_refusal(
-                        bind_item, serial_rules.for_module_target(target_device), held=False
+                        bind_item, serial_rules.for_module_target(target_device), held=False, holder_other=False
                     ):
                         raise _ModuleActionRefused(refusal)
                     serial = stored_form(incoming, Module)
@@ -1252,11 +1277,15 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     raise _ModuleActionRefused(MODULE_BAY_OCCUPIED.format(bay=locked_bay.name), messages.WARNING)
                 # The bay is deliberately not named: the conflicting module may be outside
                 # this operator's scope, and its existence is what blocks the install.
+                serial_context = locked_type_context(target_device, rules=serial_rules) if indexed else None
                 if indexed and (
                     refusal := self._row_install_refusal(
                         bind_item,
-                        locked_type_context(target_device, rules=serial_rules),
+                        serial_context,
                         held=_module_already_on_device(target_device, incoming, serial_rules),
+                        holder_other=_holder_is_other(
+                            target_device, locked_bay, placement.parent_index, granted.index_map, serial_context
+                        ),
                     )
                 ):
                     raise _ModuleActionRefused(refusal)
@@ -1653,13 +1682,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
             )
 
-        def row_refusal(*, creates):
+        def row_refusal(*, creates, occupant_other=False, holder_other=False):
             # Only a creation stores the serial and meets a holder; an occupied bay binds its module instead.
             return install_refusal(
                 never_installable=never_installable,
                 unlinked_optic=unlinked_optic,
                 type_usable=matched_type is not None,
                 bay_found=matched_bay is not None,
+                occupant_other=occupant_other,
+                holder_other=holder_other,
                 fit_refusal=stored_form_refusal(incoming, Module) if creates else "",
                 held=creates and _module_already_on_device(device, incoming, serial_rules),
                 serial=display(incoming),
@@ -1679,15 +1710,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .get(pk=matched_bay.pk)
                 )
                 if occupant := getattr(locked_bay, "installed_module", None):
-                    skipped = {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED}
-                    # Only the row's own module binds its port: the row's type and the same serial identity.
-                    if (
-                        occupant.module_type_id == matched_type.pk
-                        and compare(occupant.serial, incoming, serial_context) is Comparison.SAME
-                    ):
-                        skipped["module_pk"] = occupant.pk
-                    return skipped
-                if reason := row_refusal(creates=True):
+                    # Only the row's own module binds its port.
+                    occupant_other = not is_row_module(occupant, matched_type.pk, incoming, serial_context)
+                    if reason := row_refusal(creates=False, occupant_other=occupant_other):
+                        return {"status": "skipped", "name": name, "reason": reason}
+                    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+                holder_other = bool(placement.bay_id) and _holder_is_other(
+                    device, locked_bay, placement.parent_index, naming_map, serial_context
+                )
+                if reason := row_refusal(creates=True, holder_other=holder_other):
                     return {"status": "skipped", "name": name, "reason": reason}
 
                 module = Module(
@@ -2253,10 +2284,7 @@ class UpdateModuleInterfaceView(
                 )
                 granted.grant.require(action_target=installed_module_target(module.pk, module_bay_id))
                 bind_item = granted.row(granted.grant.ent_index)
-                # The table withholds the action for this row, so the writer refuses it too.
-                serial_context = locked_type_context(target_device, rules=granted.policy.serial_identity_rules)
-                if _unlinked_optic_refusal(bind_item, bind_item.get("entPhysicalSerialNum"), serial_context):
-                    raise _ModuleActionRefused(UNLINKED_OPTIC_REFUSAL)
+                self._require_row_module(target_device, module, bind_item, granted.policy.serial_identity_rules)
                 bind_result, adoption_failed = self._bind_and_adopt(
                     target_device, module, bind_item, server_key, changeable_interfaces
                 )
@@ -2294,6 +2322,16 @@ class UpdateModuleInterfaceView(
             )
 
         return _modules_action_response(request, page_device, server_key)
+
+    @staticmethod
+    def _require_row_module(target_device, module, bind_item, serial_rules):
+        """Refuse the bind unless *module* is the module of the granted row *bind_item*; the table withholds it too."""
+        serial_context = locked_type_context(target_device, rules=serial_rules)
+        incoming = bind_item.get("entPhysicalSerialNum")
+        if _unlinked_optic_refusal(bind_item, incoming, serial_context):
+            raise _ModuleActionRefused(UNLINKED_OPTIC_REFUSAL)
+        if not is_row_module(module, _row_type_id(target_device, bind_item), incoming, serial_context):
+            raise _ModuleActionRefused(INTERFACE_MODULE_OTHER)
 
     @staticmethod
     def _bind_and_adopt(target_device, module, bind_item, server_key, changeable_interfaces):

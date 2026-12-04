@@ -791,13 +791,11 @@ class LibreNMSModuleTable(tables.Table):
         # inventory row of its own and stays indexless.
         if offered("install") and self.can_install_module and record.get("can_install") and self.grant_index(record):
             url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": self.device.pk})
+            placement = Placement.of(record)
             inventory_binding = self.grant(
                 ACTION_INSTALL_MODULE,
                 record,
-                action_target={
-                    "module_bay_id": record.get("module_bay_id"),
-                    "module_type_id": record.get("module_type_id"),
-                },
+                action_target={**placement.action_target, "module_type_id": record.get("module_type_id")},
             )
             buttons.append(
                 format_html(
@@ -812,6 +810,7 @@ class LibreNMSModuleTable(tables.Table):
                     '<input type="hidden" name="selected_device_id" value="{}">'
                     '<input type="hidden" name="ent_index" value="{}">'
                     '<input type="hidden" name="module_bay_id" value="{}">'
+                    '<input type="hidden" name="holder_index" value="{}">'
                     '<input type="hidden" name="module_type_id" value="{}">'
                     '<input type="hidden" name="inventory_binding" value="{}">{}</form>',
                     url,
@@ -821,6 +820,7 @@ class LibreNMSModuleTable(tables.Table):
                     record.get("selected_device_id") or self.device.pk,
                     record.get("ent_physical_index", ""),
                     record.get("module_bay_id", ""),
+                    placement.parent_index or "",
                     record.get("module_type_id", ""),
                     inventory_binding,
                     module_action_control(

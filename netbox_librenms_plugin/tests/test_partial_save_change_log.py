@@ -125,7 +125,7 @@ def _inventory_row(module_type, bay_name, **extra):
         "entPhysicalDescr": bay_name,
         "entPhysicalClass": "module",
         "entPhysicalContainedIn": 0,
-        "entPhysicalSerialNum": "",
+        "entPhysicalSerialNum": f"SN-{module_type.model}",
         **extra,
     }
 
@@ -147,9 +147,13 @@ def _post_module_action(client, url_name, device, row, action_target, **data):
     return client.post(url, {**fields, **{name: str(value) for name, value in data.items()}})
 
 
-def _installed_module(device, model):
+def _installed_module(device, model, serial=None):
+    """Install a module; without *serial*, it has the serial that ``_inventory_row`` reports for its type."""
     bay = make_module_bay(device, "Slot 1")
-    return Module.objects.create(device=device, module_bay=bay, module_type=make_module_type(model), status="active")
+    serial = f"SN-{model}" if serial is None else serial
+    return Module.objects.create(
+        device=device, module_bay=bay, module_type=make_module_type(model), serial=serial, status="active"
+    )
 
 
 def test_adopting_a_standalone_template_interface_records_its_module(client):
@@ -195,7 +199,7 @@ def test_binding_a_port_to_a_module_interface_records_the_module_and_the_port(cl
 
 def test_a_module_serial_update_records_the_serial(client):
     device = make_device("partial-save-serial")
-    module = _installed_module(device, "PARTIAL-SAVE-SERIAL-CARD")
+    module = _installed_module(device, "PARTIAL-SAVE-SERIAL-CARD", serial="")
     before = _stored_last_updated(module)
     row = _inventory_row(module.module_type, "Slot 1", entPhysicalSerialNum="SER-NEW-1")
     _seed_inventory(device, row, librenms_id=73)

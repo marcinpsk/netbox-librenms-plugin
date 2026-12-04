@@ -1257,12 +1257,13 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-update-interface", librenms_cf={"default": 54})
         bay = make_module_bay(device, "Interface Bay")
-        module = install_module(device, bay.name, "INTERFACE-CARD")
+        module = install_module(device, bay.name, "INTERFACE-CARD", serial="SN-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet54")
         item = _inventory_item(
             540,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=5540,
             _librenms_ifname=interface.name,
         )
@@ -1288,13 +1289,14 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-interface-stale", librenms_cf={"default": 66})
         bay = make_module_bay(device, "Stale Interface Bay")
-        module = install_module(device, bay.name, "STALE-INTERFACE-CARD")
+        module = install_module(device, bay.name, "STALE-INTERFACE-CARD", serial="SN-STALE-INTERFACE-CARD")
         original = make_interface(device, "Ethernet66")
         replacement = make_interface(device, "Ethernet67")
         rendered_item = _inventory_item(
             660,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=5660,
             _librenms_ifname=original.name,
         )
@@ -1328,7 +1330,7 @@ class TestInstallAndUpdateViews:
         device = make_device("view-interface-binding", librenms_cf={"default": 63})
         expected_bay = make_module_bay(device, "Expected Interface Bay")
         forged_bay = make_module_bay(device, "Forged Interface Bay")
-        expected = install_module(device, expected_bay.name, "BOUND-INTERFACE-CARD")
+        expected = install_module(device, expected_bay.name, "BOUND-INTERFACE-CARD", serial="SN-BOUND-INTERFACE-CARD")
         forged = Module.objects.create(
             device=device,
             module_bay=forged_bay,
@@ -1340,6 +1342,7 @@ class TestInstallAndUpdateViews:
             630,
             expected.module_type.model,
             expected_bay.name,
+            serial=expected.serial,
             _librenms_port_id=5630,
             _librenms_ifname=interface.name,
         )
@@ -1412,7 +1415,7 @@ class TestInstallAndUpdateViews:
 
         device = make_device("view-update-interface-oob", librenms_cf={"default": 59})
         bay = make_module_bay(device, "OOB Interface Bay")
-        module = install_module(device, bay.name, "OOB-INTERFACE-CARD")
+        module = install_module(device, bay.name, "OOB-INTERFACE-CARD", serial="SN-OOB-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet59")
         user = make_user_with_perms(
             "view-update-interface-oob",
@@ -1420,7 +1423,12 @@ class TestInstallAndUpdateViews:
         )
         # The host row renders the update; the OOB row carries everything a successful bind needs.
         host = _inventory_item(
-            591, module.module_type.model, bay.name, _librenms_port_id=5591, _librenms_ifname=interface.name
+            591,
+            module.module_type.model,
+            bay.name,
+            serial=module.serial,
+            _librenms_port_id=5591,
+            _librenms_ifname=interface.name,
         )
         oob = _inventory_item(
             590,
@@ -1741,7 +1749,7 @@ class TestInstallAndUpdateViews:
 
         device = make_device("module-interface-scope", librenms_cf={"default": 2})
         bay = make_module_bay(device, "Interface Scope Bay")
-        module = install_module(device, bay.name, "INTERFACE-SCOPE-CARD")
+        module = install_module(device, bay.name, "INTERFACE-SCOPE-CARD", serial="SN-INTERFACE-SCOPE-CARD")
         hidden = make_interface(device, "Te1/1/1")
         allowed = make_interface(device, "Te1/1/2")
         seed_mapping(hidden, own=42)
@@ -1752,6 +1760,7 @@ class TestInstallAndUpdateViews:
             77,
             module.module_type.model,
             bay.name,
+            serial=module.serial,
             _librenms_port_id=42,
             _librenms_ifname=hidden.name,
         )
@@ -1781,9 +1790,14 @@ class TestModuleBindLockConflicts:
     """
 
     @staticmethod
-    def _bound_item(index, module_type, bay, interface, port_id):
+    def _bound_item(index, module_type, bay, interface, port_id, serial=""):
         return _inventory_item(
-            index, module_type.model, bay.name, _librenms_port_id=port_id, _librenms_ifname=interface.name
+            index,
+            module_type.model,
+            bay.name,
+            serial=serial,
+            _librenms_port_id=port_id,
+            _librenms_ifname=interface.name,
         )
 
     def test_the_install_rolls_back_when_the_bind_meets_a_busy_port_claim(self, live_librenms):
@@ -1839,9 +1853,9 @@ class TestModuleBindLockConflicts:
 
         device = make_device("bind-busy-update", librenms_cf={"default": 83})
         bay = make_module_bay(device, "Busy Update Bay")
-        module = install_module(device, bay.name, "BUSY-UPDATE-CARD")
+        module = install_module(device, bay.name, "BUSY-UPDATE-CARD", serial="SN-BUSY-UPDATE-CARD")
         interface = make_interface(device, "Ethernet83")
-        item = self._bound_item(830, module.module_type, bay, interface, 8301)
+        item = self._bound_item(830, module.module_type, bay, interface, 8301, serial=module.serial)
         view, request = _rendered_post(
             UpdateModuleInterfaceView, device, [item], 83, live_librenms, "update-module-interface", 830
         )
@@ -1864,11 +1878,11 @@ class TestModuleBindLockConflicts:
 
         device = make_device("adopt-lock-update", librenms_cf={"default": 84})
         bay = make_module_bay(device, "Adopt Lock Bay")
-        module = install_module(device, bay.name, "ADOPT-LOCK-CARD")
+        module = install_module(device, bay.name, "ADOPT-LOCK-CARD", serial="SN-ADOPT-LOCK-CARD")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="c2/1", type="other")
         primary = make_interface(device, "Ethernet84")
         standalone = make_interface(device, "c2/1")
-        item = self._bound_item(840, module.module_type, bay, primary, 8401)
+        item = self._bound_item(840, module.module_type, bay, primary, 8401, serial=module.serial)
         view, request = _rendered_post(
             UpdateModuleInterfaceView, device, [item], 84, live_librenms, "update-module-interface", 840
         )
@@ -1896,12 +1910,12 @@ class TestModuleBindLockConflicts:
 
         device = make_device("adopt-fail-update", librenms_cf={"default": 85})
         bay = make_module_bay(device, "Adopt Fail Bay")
-        module = install_module(device, bay.name, "ADOPT-FAIL-CARD")
+        module = install_module(device, bay.name, "ADOPT-FAIL-CARD", serial="SN-ADOPT-FAIL-CARD")
         for name in ("c2/1", "c2/2"):
             InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="other")
         primary = make_interface(device, "Ethernet85")
         standalone_pks = {make_interface(device, name).pk for name in ("c2/1", "c2/2")}
-        item = self._bound_item(850, module.module_type, bay, primary, 8501)
+        item = self._bound_item(850, module.module_type, bay, primary, 8501, serial=module.serial)
         view, request = _rendered_post(
             UpdateModuleInterfaceView, device, [item], 85, live_librenms, "update-module-interface", 850
         )
@@ -3709,7 +3723,7 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
 
 
 def _member_card_under_page_carrier(*, card_on_member):
-    """Cache a page carrier row with a card row below it; the member holds another carrier with a Card bay."""
+    """Cache a carrier row with a card row below it; the member holds the carrier row's module, with a Card bay."""
     from dcim.models import Module
 
     from netbox_librenms_plugin.models import InventoryIgnoreRule
@@ -3731,7 +3745,8 @@ def _member_card_under_page_carrier(*, card_on_member):
         module_bay=member.modulebays.get(name="Carrier"),
         module_type=carrier_type,
         status="active",
-        serial="OTHER-CARRIER",
+        # The carrier row reports this serial, so a render that gives the row to the member reads it as the row's module.
+        serial=page.serial,
     )
     InventoryIgnoreRule.objects.all().delete()
     InventoryIgnoreRule.objects.create(name="Admit modules", match_type="class_is", pattern="module", action="include")

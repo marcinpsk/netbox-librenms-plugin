@@ -46,15 +46,20 @@ def _drive(view_class, device, data, live_librenms):
     return view, request, view_post(view, request, pk=device.pk)
 
 
-def _table_rows(device):
-    """Return the rows the Modules tab renders from the cached snapshot of *device*."""
+def _modules_table(device):
+    """Return the table the Modules tab renders from the cached snapshot of *device*."""
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     request = make_request("get", {"server_key": "default"}, user=make_superuser(), path="/modules/")
     view = DeviceModuleTableView()
     view.setup(request, pk=device.pk)
     view.cache_only = True
-    return list(view.get_context_data(request, device, server_key="default")["table"].data)
+    return view.get_context_data(request, device, server_key="default")["table"]
+
+
+def _table_rows(device):
+    """Return the rows the Modules tab renders from the cached snapshot of *device*."""
+    return list(_modules_table(device).data)
 
 
 def _branch_post(device, parent_index):
@@ -537,9 +542,9 @@ def test_batch_install_checks_serial_length_only_for_creation(live_librenms, act
         assert read_mapping(interface).own_id("default") is None
 
 
-@pytest.mark.parametrize("action", ["branch", "selected"])
-@pytest.mark.parametrize(
-    ("occupant_type", "occupant_serial", "row_serial", "bound"),
+# The occupant of an occupied bay against the row: only a module of the row's type and serial identity is its module.
+OCCUPANT_CASES = pytest.mark.parametrize(
+    ("occupant_type", "occupant_serial", "row_serial", "own"),
     [
         ("other", "ROW-SERIAL-1", "ROW-SERIAL-1", False),
         ("same", "OCCUPANT-SERIAL-1", "ROW-SERIAL-1", False),
@@ -548,15 +553,14 @@ def test_batch_install_checks_serial_length_only_for_creation(live_librenms, act
     ],
     ids=["other-type", "other-serial", "no-identity", "own-module"],
 )
-def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupied_bay(
-    live_librenms, action, occupant_type, occupant_serial, row_serial, bound
-):
-    """The bay holds a module; only a module of the row's type and serial identity is the row's own module."""
+
+
+def _occupied_bay(tag, librenms_id, occupant_type, occupant_serial, row_serial, *, child=False):
+    """Seed Slot 1 with an occupant whose lone interface is "mgmt", and a row in Slot 1 that reports port 7801."""
     from dcim.models import Interface
 
-    tag = f"occupied-bind-{action}-{occupant_type}-{bool(occupant_serial)}-{bound}"
     device = make_device_with_module_bays(tag, ["Slot 1"])
-    seed_mapping(device, "default", own=78)
+    seed_mapping(device, "default", own=librenms_id)
     module_type = make_module_type(f"{tag.upper()}-CARD")
     model = module_type.model if occupant_type == "same" else f"{tag.upper()}-OTHER"
     occupant = install_module(device, "Slot 1", model, serial=occupant_serial, child_bays=["Child Bay"])
@@ -564,15 +568,133 @@ def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupi
     interface = make_interface(device, "mgmt")
     Interface.objects.filter(pk=interface.pk).update(module=occupant)
     rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial, _librenms_port_id=7801)]
-
-    if action == "branch":
+    if child:
         rows.append(_item(11, make_module_type(f"{tag.upper()}-CHILD").model, "Child Bay", parent=10))
+    return device, occupant, interface, rows
+
+
+def _checkbox_enabled(html, index):
+    """Return whether the rendered selection checkbox of row *index* is enabled."""
+    return "disabled" not in re.search(rf'<input type="checkbox" name="select" value="{index}"[^>]*>', html).group(0)
+
+
+@pytest.mark.parametrize("action", ["branch", "selected"])
+@OCCUPANT_CASES
+def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupied_bay(
+    live_librenms, action, occupant_type, occupant_serial, row_serial, own
+):
+    """The bay holds a module; only a module of the row's type and serial identity is the row's own module."""
+    tag = f"occupied-bind-{action}-{occupant_type}-{bool(occupant_serial)}-{own}"
+    device, _occupant, interface, rows = _occupied_bay(
+        tag, 78, occupant_type, occupant_serial, row_serial, child=action == "branch"
+    )
+    if action == "selected":
+        _post_selected(device, rows, [10], 78, live_librenms)
+    elif own:
         _post_branch(device, rows, 10, 78, live_librenms)
     else:
-        _post_selected(device, rows, [10], 78, live_librenms)
+        # Another module's bays take no child of the row, so the table renders no branch to post.
+        seed_inventory(_view_for_seed(), device, rows, librenms_id=78)
+        assert _branch_post(device, 10) is None
 
     interface.refresh_from_db()
-    assert read_mapping(interface).own_id("default") == (7801 if bound else None)
+    assert read_mapping(interface).own_id("default") == (7801 if own else None)
+
+
+@OCCUPANT_CASES
+def test_install_selected_offers_an_occupied_row_only_for_its_own_module(
+    live_librenms, occupant_type, occupant_serial, row_serial, own
+):
+    """A selected occupied row only binds its port, so another module in its bay leaves nothing to select."""
+    tag = f"occupied-select-{occupant_type}-{bool(occupant_serial)}-{own}"
+    device, _occupant, _interface, rows = _occupied_bay(tag, 82, occupant_type, occupant_serial, row_serial)
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=82)
+
+    assert _checkbox_enabled(render_module_tab(device), 10) is own
+
+
+@OCCUPANT_CASES
+def test_update_interface_binds_the_port_only_to_the_rows_own_module(
+    live_librenms, occupant_type, occupant_serial, row_serial, own
+):
+    """The page offers Update Interface only for the row's own module, and the writer binds no other module."""
+    from netbox_librenms_plugin.module_grants import ACTION_UPDATE_INTERFACE, installed_module_target
+    from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
+
+    tag = f"occupied-update-if-{occupant_type}-{bool(occupant_serial)}-{own}"
+    device, occupant, interface, rows = _occupied_bay(tag, 83, occupant_type, occupant_serial, row_serial)
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=83)
+
+    forms = [
+        form
+        for form in module_tab_forms(render_module_tab(device)).forms
+        if "update-module-interface" in form["action"]
+    ]
+    table = _modules_table(device)
+    (row,) = [row for row in table.data if row["ent_physical_index"] == 10]
+    target = installed_module_target(occupant.pk, occupant.module_bay_id)
+    fields = {
+        "server_key": "default",
+        "selected_device_id": str(device.pk),
+        "module_id": str(occupant.pk),
+        "ent_index": "10",
+        "inventory_binding": table.grant(ACTION_UPDATE_INTERFACE, row, action_target=target),
+    }
+    _view, request, _response = _drive(UpdateModuleInterfaceView, device, fields, live_librenms)
+
+    interface.refresh_from_db()
+    assert len(forms) == (1 if own else 0)
+    assert read_mapping(interface).own_id("default") == (7801 if own else None)
+
+
+@OCCUPANT_CASES
+def test_the_table_places_no_child_in_a_bay_of_another_module(
+    live_librenms, occupant_type, occupant_serial, row_serial, own
+):
+    """A child row installs into a bay of its parent row's module only; another occupant's bay offers nothing."""
+    tag = f"occupied-child-{occupant_type}-{bool(occupant_serial)}-{own}"
+    device, _occupant, _interface, rows = _occupied_bay(tag, 84, occupant_type, occupant_serial, row_serial, child=True)
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=84)
+
+    html = render_module_tab(device)
+    rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
+
+    install_forms = [
+        form
+        for form in module_tab_forms(html).forms
+        if "install-module" in form["action"] and form["fields"].get("ent_index") == "11"
+    ]
+    assert len(install_forms) == (1 if own else 0)
+    assert _checkbox_enabled(html, 11) is own
+    assert (11 in {index for index, *_columns in rendered[10]["branch_rows"]}) is own
+
+
+@pytest.mark.parametrize("action", ["branch", "selected", "single"])
+def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_render(live_librenms, action):
+    """The parent's module gets another serial after the render, so the writer refuses the child under its locks."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.views.base.modules_view import INSTALL_HOLDER_OTHER
+    from netbox_librenms_plugin.views.sync.modules import InstallBranchView, InstallModuleView, InstallSelectedView
+
+    tag = f"occupied-child-changed-{action}"
+    device, occupant, _interface, rows = _occupied_bay(tag, 85, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=True)
+    view_class = {"branch": InstallBranchView, "selected": InstallSelectedView, "single": InstallModuleView}[action]
+    seed_inventory(view_class(), device, rows, librenms_id=85)
+    html = render_module_tab(device)
+    if action == "branch":
+        _url, fields = rendered_module_form(html, "install-branch", 10)
+    elif action == "selected":
+        _url, fields = rendered_module_form(html, "install-selected")
+        fields["select"] = ["11"]
+    else:
+        _url, fields = rendered_module_form(html, "install-module", 11)
+    Module.objects.filter(pk=occupant.pk).update(serial="OCCUPANT-SERIAL-2")
+
+    _view, request, _response = _drive(view_class, device, fields, live_librenms)
+
+    assert Module.objects.filter(device=device).count() == 1
+    assert any(INSTALL_HOLDER_OTHER in text for text in message_texts(request))
 
 
 @pytest.mark.parametrize("child_serial", ["ABC123", "TAG ABC123"], ids=["same-serial", "rule-form"])
@@ -583,7 +705,6 @@ def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_instal
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.module_grants import ACTION_INSTALL_MODULE
     from netbox_librenms_plugin.views.base.modules_view import INSTALL_HELD, install_refusal
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
     from netbox_librenms_plugin.views.sync.modules import InstallModuleView
 
     tag = f"fan-holder-{len(child_serial)}"
@@ -601,11 +722,7 @@ def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_instal
     seed_inventory(_view_for_seed(), device, rows, librenms_id=79)
 
     forms = module_tab_forms(render_module_tab(device)).forms
-    request = make_request("get", {"server_key": "default"}, user=make_superuser(), path="/modules/")
-    view = DeviceModuleTableView()
-    view.setup(request, pk=device.pk)
-    view.cache_only = True
-    table = view.get_context_data(request, device, server_key="default")["table"]
+    table = _modules_table(device)
     (row,) = [row for row in table.data if row["ent_physical_index"] == 11]
     page_refusal = install_refusal(
         **row["_install"], type_usable=True, bay_found=True, held=row.get("install_held", False)
@@ -1000,9 +1117,8 @@ def test_an_occupied_bay_offers_no_serial_update_beside_a_legacy_row(live_libren
         if "update-module-serial" in form["action"] and form["fields"].get("ent_index") == "10"
     ]
     assert len(update_forms) == (1 if offered else 0)
-    # A batch install of an occupied bay creates no module and writes no serial, so the row stays selectable.
-    checkbox = re.search(r'<input type="checkbox" name="select" value="10"[^>]*>', html).group(0)
-    assert "disabled" not in checkbox
+    # A batch install of an occupied bay only binds the row's own module, and "OLD-SN1" is another serial.
+    assert not _checkbox_enabled(html, 10)
 
 
 def test_a_lone_legacy_module_keeps_its_own_serial_update(live_librenms):
