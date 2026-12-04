@@ -100,6 +100,9 @@ def _device_view(server_key=SERVER_KEY):
 
     view = DeviceLibreNMSSyncView()
     view._librenms_api = LibreNMSAPI(server_key)
+    # The VC Serials dialog preselects only members in the change scope of the request user.
+    view.request = RequestFactory().get("/")
+    view.request.user = make_superuser("sync-view-superuser")
     return view
 
 
@@ -264,6 +267,22 @@ class TestSyncPageRouting:
         assert response.context["librenms_id_is_legacy"] is True
         assert response.context["librenms_id_serial_confirmed"] is True
 
+    @pytest.mark.parametrize("librenms_serial", [["LEGACY-SERIAL"], {"serial": "LEGACY-SERIAL"}, True])
+    def test_a_malformed_librenms_serial_offers_no_legacy_conversion(
+        self, logged_in_client, settings, librenms_server, librenms_serial
+    ):
+        """A list or an object is no serial: the page renders, and it offers no conversion and no serial sync."""
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device("sync-legacy-malformed", serial="LEGACY-SERIAL", librenms_cf=6616)
+        _register_device(librenms_server, 6616, device.name, serial=librenms_serial)
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.status_code == 200
+        assert response.context["librenms_id_is_legacy"] is True
+        assert response.context["librenms_id_serial_confirmed"] is False
+        assert response.context["serial_admitted"] is False
+
     @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N ABC-SYNC", True), ("XYZ-SYNC", False)])
     def test_the_serial_row_keys_both_serials_with_the_serial_rules(
         self, logged_in_client, settings, librenms_server, librenms_serial, matches
@@ -283,18 +302,52 @@ class TestSyncPageRouting:
 
         assert response.context["serial_matches"] is matches
         assert response.context["librenms_id_serial_confirmed"] is matches
+        # A match keeps the legacy stored form "ABC-SYNC", so the page offers to store the LibreNMS text.
+        assert response.context["serial_stored_form_differs"] is matches
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
-        assert (sync_serial_url in response.content.decode()) == (not matches)
+        assert sync_serial_url in response.content.decode()
 
-    def test_a_numeric_zero_serial_matches_a_stored_zero(self, logged_in_client, settings, librenms_server):
+    @pytest.mark.parametrize(("stored", "fits"), [("L" * 46, True), ("L" * 47, False)])
+    def test_the_stored_form_sync_is_offered_only_for_a_serial_that_fits(
+        self, logged_in_client, settings, librenms_server, stored, fits
+    ):
+        """The rule matches "S/N " and the stored serial, but the field holds 50 characters, so 51 cannot be stored."""
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
         _configure_servers(settings, librenms_server, SERVER_KEY)
-        device = make_device("sync-zero-serial", serial="0", librenms_cf=6614)
-        _register_device(librenms_server, 6614, device.name, serial=0)
+        device_id = 6661 if fits else 6662
+        device = make_device(f"sync-stored-form-fit-{device_id}", serial=stored, librenms_cf=device_id)
+        _register_device(librenms_server, device_id, device.name, serial=f"S/N {stored}")
 
         response = logged_in_client.get(_sync_url(device))
 
         assert response.context["serial_matches"] is True
-        assert response.context["librenms_id_serial_confirmed"] is True
+        assert response.context["serial_stored_form_differs"] is True
+        content = response.content.decode()
+        sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
+        assert (sync_serial_url in content) is fits
+        assert f"S/N {stored}" in content
+        reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
+        assert (escape(reason) in content) is (not fits)
+
+    @pytest.mark.parametrize(("stored", "reported", "matches"), [("100200", 100200, True), ("0", 0, False)])
+    def test_a_numeric_serial_matches_its_stored_text_when_it_has_an_identity(
+        self, logged_in_client, settings, librenms_server, stored, reported, matches
+    ):
+        """A key needs three letters or digits in a row, so a one-digit serial confirms nothing."""
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device(f"sync-numeric-serial-{stored}", serial=stored, librenms_cf=6614)
+        _register_device(librenms_server, 6614, device.name, serial=reported)
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["serial_matches"] is matches
+        assert response.context["librenms_id_serial_confirmed"] is matches
 
     def test_a_member_page_gates_the_legacy_id_on_the_mapping_owner_serial(
         self, logged_in_client, settings, librenms_server
@@ -315,6 +368,125 @@ class TestSyncPageRouting:
         assert response.context["lookup_device_pk"] == owner.pk
         assert response.context["librenms_id_serial_confirmed"] is True
         assert response.context["serial_matches"] is False
+
+    def test_a_serial_that_cannot_be_compared_shows_the_reason_and_no_sync(
+        self, logged_in_client, settings, librenms_server
+    ):
+        from html import unescape
+
+        from dcim.models import Device, VirtualChassis
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        chassis, (viewed,) = make_virtual_chassis_members("sync-stray-master", count=1)
+        viewed.serial = "STRAY-NETBOX"
+        viewed.save()
+        seed_stored_mapping(viewed, 6616, save=True)
+        master = make_device("sync-stray-master-elsewhere")
+        other = VirtualChassis.objects.create(name="sync-stray-other")
+        # The master link names a device of another chassis, so no member serial can be compared.
+        Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+        _register_device(librenms_server, 6616, viewed.name, serial="STRAY-LIBRENMS")
+
+        response = logged_in_client.get(_sync_url(viewed))
+
+        content = response.content.decode()
+        assert "does not match NetBox serial" not in content
+        sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": viewed.pk})
+        assert sync_serial_url not in content
+        assert escape(UNAVAILABLE_MASTER_LINK) in content
+        # The reason is page text, not only a tooltip: a keyboard user cannot hover the icon.
+        assert UNAVAILABLE_MASTER_LINK in unescape(re.sub(r"<[^>]*>", " ", content))
+
+    @pytest.mark.parametrize("shared", [True, False])
+    def test_a_device_that_shares_the_legacy_id_serial_gets_no_convert_offer(
+        self, logged_in_client, settings, librenms_server, shared
+    ):
+        """The conversion needs the sole holder of the serial; the badge still compares the pair."""
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device(f"sync-legacy-shared-{shared}", serial="SHARED-LEGACY", librenms_cf=6617)
+        if shared:
+            make_device("sync-legacy-shared-peer", serial="SHARED-LEGACY")
+        _register_device(librenms_server, 6617, device.name, serial="SHARED-LEGACY")
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["serial_matches"] is True
+        assert response.context["librenms_id_is_legacy"] is True
+        assert response.context["librenms_id_serial_confirmed"] is (not shared)
+        action = reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": device.pk})
+        (form,) = re.findall(
+            rf'<form[^>]*action="{re.escape(action)}"[^>]*>(.*?)</form>', response.content.decode(), re.S
+        )
+        buttons = [dict(re.findall(r'([\w-]+)(?:="([^"]*)")?', tag)) for tag in re.findall(r"<button\b([^>]*)>", form)]
+        enabled_submits = [b for b in buttons if b.get("type", "submit") == "submit" and "disabled" not in b]
+        # Only the sole holder gets an enabled Convert ID button.
+        assert len(enabled_submits) == (0 if shared else 1)
+
+    @pytest.mark.parametrize(("reported", "offered"), [("12", False), ("NEW-SERIAL-12", True)])
+    def test_a_librenms_serial_without_an_identity_offers_no_serial_sync(
+        self, logged_in_client, settings, librenms_server, reported, offered
+    ):
+        """The writer refuses a serial without an identity, so the page shows the text and offers no sync."""
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device(f"sync-no-identity-{offered}", serial="STORED-SERIAL", librenms_cf={SERVER_KEY: 6618})
+        _register_device(librenms_server, 6618, device.name, serial=reported)
+
+        response = logged_in_client.get(_sync_url(device))
+
+        content = response.content.decode()
+        assert response.context["librenms_device_serial"] == reported
+        sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
+        assert (sync_serial_url in content) is offered
+
+    @pytest.mark.parametrize(
+        ("stored", "reported", "mismatch"), [("STORED-12", "12", False), ("STORED-12", "OTHER-12", True)]
+    )
+    def test_only_an_admitted_librenms_serial_is_marked_as_a_mismatch(
+        self, logged_in_client, settings, librenms_server, stored, reported, mismatch
+    ):
+        """A serial without an identity matches nothing, so the page must not mark a different text as a mismatch."""
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device(f"sync-mismatch-{mismatch}", serial=stored, librenms_cf={SERVER_KEY: 6620})
+        _register_device(librenms_server, 6620, device.name, serial=reported)
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["serial_matches"] is False
+        assert ("data-serial-mismatch" in response.content.decode()) is mismatch
+
+    def test_a_broken_serial_rule_of_the_device_keeps_the_sync_page(self, logged_in_client, settings, librenms_server):
+        """The serial decisions are unavailable and name the rule; the other tabs still render."""
+        from html import unescape
+
+        from netbox_librenms_plugin.models import NormalizationRule, RuleConfigurationError
+
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device("sync-broken-serial-rule", serial="BROKEN-RULE", librenms_cf={SERVER_KEY: 6619})
+        rule = NormalizationRule.objects.create(
+            scope="serial",
+            match_pattern=r"^S/N\s+(.+)$",
+            replacement=r"\1",
+            manufacturer=device.device_type.manufacturer,
+        )
+        # A stored legacy rule that no longer meets the extraction format.
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"invalid-\1")
+        rule.refresh_from_db()
+        _register_device(librenms_server, 6619, device.name, serial="BROKEN-RULE-LIBRENMS")
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.status_code == 200
+        assert response.context["interface_sync"] is not None
+        assert response.context["serial_matches"] is False
+        reason = RuleConfigurationError(rule, "replacement").public_message
+        assert response.context["serial_unavailable"] == reason
+        assert reason in unescape(re.sub(r"<[^>]*>", " ", response.content.decode()))
+        sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
+        assert sync_serial_url not in response.content.decode()
 
 
 @pytest.mark.django_db
@@ -406,7 +578,7 @@ class TestLibreNMSDeviceInfo:
         view = _device_view()
         view.librenms_id = 6631
 
-        result = view.get_librenms_device_info(device, RequestFactory().get("/"))
+        result = view.get_librenms_device_info(device)
 
         assert result["found_in_librenms"] is True
         assert result["mismatched_device"] is False
@@ -580,7 +752,7 @@ class TestVirtualChassisInventory:
         Juniper reports the chassis serial as "S/N BCFB9793"; NetBox stores it without.
 
         Compared raw the two never match, so an already-assigned member is offered for
-        assignment again and the modal shows the decorated serial.
+        assignment again. The modal shows the LibreNMS text.
         """
         _vc, members = make_virtual_chassis_members("inventory-marker", count=1)
         members[0].serial = "BCFB9793"
@@ -596,7 +768,7 @@ class TestVirtualChassisInventory:
         result = view._get_vc_inventory_serials(members[0])
 
         assert len(result) == 2
-        assert result[0]["serial"] == "BCFB9793"
+        assert result[0]["serial"] == "S/N BCFB9793"
         assert result[0]["assigned_member"] == members[0]
 
     @pytest.mark.parametrize("has_master", [True, False])
@@ -633,19 +805,106 @@ class TestVirtualChassisInventory:
 
         result = view._get_vc_inventory_serials(member)
 
-        assert result[0]["serial"] == member.serial
+        assert result[0]["serial"] == "VENDOR:MEMBER-SERIAL"
         assert result[0]["assigned_member"] == member
 
-    def test_the_serial_rules_load_once_for_the_whole_chassis_loop(self, librenms_server):
-        """normalize_inventory_serial re-queries NormalizationRule per call unless rules are preloaded.
+    def test_a_masterless_member_serial_is_compared_under_its_own_rules(self, librenms_server):
+        """Only the page maker strips "TAG ", so "TAG ABC" assigns no member of another maker that stores "ABC"."""
+        from dcim.models import DeviceType, Manufacturer
 
-        create_virtual_chassis_with_members() already preloads once before its own member loop;
-        this loop must not pay a query per chassis component.
-        """
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _vc, (page, member) = make_virtual_chassis_members("inventory-masterless", count=2)
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=page.device_type.manufacturer, match_pattern=r"^TAG (.+)$", replacement=r"\1"
+        )
+        other = Manufacturer.objects.create(name="Masterless dialog vendor", slug="masterless-dialog-vendor")
+        member.device_type = DeviceType.objects.create(
+            manufacturer=other, model="Masterless dialog", slug="masterless-dialog"
+        )
+        member.serial = "ABC-DIALOG"
+        member.save()
+        _register_device(
+            librenms_server,
+            6650,
+            page.name,
+            inventory=_stack_inventory(
+                {"entPhysicalSerialNum": "TAG ABC-DIALOG"}, {"entPhysicalSerialNum": "VC-OTHER-2"}
+            ),
+        )
+        view = _device_view()
+        view.librenms_id = 6650
+
+        result = view._get_vc_inventory_serials(page)
+
+        assert result[0]["serial"] == "TAG ABC-DIALOG"
+        assert result[0]["assigned_member"] is None
+
+    def test_a_masterless_dialog_keeps_a_row_that_only_a_member_rule_admits(self, librenms_server):
+        """The page maker strips "TAG-" to a short value, but the member that stores "TAG-AB" keeps it whole."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _vc, (page, member) = make_virtual_chassis_members("inventory-admits", count=2)
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=page.device_type.manufacturer, match_pattern=r"^TAG-(.+)$", replacement=r"\1"
+        )
+        other = Manufacturer.objects.create(name="Admitting member vendor", slug="admitting-member-vendor")
+        member.device_type = DeviceType.objects.create(
+            manufacturer=other, model="Admitting member", slug="admitting-member"
+        )
+        member.serial = "TAG-AB"
+        member.save()
+        _register_device(
+            librenms_server,
+            6651,
+            page.name,
+            inventory=_stack_inventory({"entPhysicalSerialNum": "TAG-AB"}, {"entPhysicalSerialNum": "VC-OTHER-3"}),
+        )
+        view = _device_view()
+        view.librenms_id = 6651
+
+        result = view._get_vc_inventory_serials(page)
+
+        assert [(item["serial"], item["assigned_member"]) for item in result][0] == ("TAG-AB", member)
+
+    def test_a_masterless_junos_stack_keeps_an_fpc_that_only_a_member_rule_admits(self, librenms_server):
+        """The page maker strips "TAG-" to a short value, so only the member's rules give the second FPC a serial."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _vc, (page, member) = make_virtual_chassis_members("inventory-junos-admits", count=2)
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=page.device_type.manufacturer, match_pattern=r"^TAG-(.+)$", replacement=r"\1"
+        )
+        other = Manufacturer.objects.create(name="Junos admitting vendor", slug="junos-admitting-vendor")
+        member.device_type = DeviceType.objects.create(
+            manufacturer=other, model="Junos admitting member", slug="junos-admitting-member"
+        )
+        member.serial = "TAG-AB"
+        member.save()
+        inventory = [
+            {**row, "entPhysicalSerialNum": {"12345": "ROOT123", "12350": "TAG-AB"}[row["entPhysicalSerialNum"]]}
+            for row in _JUNOS_VC_INVENTORY
+            if row["entPhysicalSerialNum"] in ("12345", "12350")
+        ]
+        _register_device(librenms_server, 6652, page.name, inventory=inventory)
+        view = _device_view()
+        view.librenms_id = 6652
+
+        result = view._get_vc_inventory_serials(page)
+
+        assert [(item["serial"], item["assigned_member"]) for item in result] == [("ROOT123", None), ("TAG-AB", member)]
+
+    def test_the_serial_rules_load_once_for_the_whole_chassis_loop(self, librenms_server):
+        """The view reads its serial rules once, so the chassis loop pays no query per chassis component."""
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
 
-        _vc, members = make_virtual_chassis_members("inventory-preload", count=1)
+        # Two members of a masterless chassis: each member reads the context of its own type.
+        _vc, members = make_virtual_chassis_members("inventory-preload", count=2)
         inventory = _stack_inventory(
             *(
                 {
@@ -665,9 +924,15 @@ class TestVirtualChassisInventory:
 
         assert len(result) == 5
         rule_queries = [q for q in captured.captured_queries if "normalizationrule" in q["sql"].lower()]
-        # One preload reads the scoped and unscoped rows; per-call lookups would scale with the
-        # five components instead.
-        assert 0 < len(rule_queries) <= 2, f"expected one preload for the loop, saw {len(rule_queries)} queries"
+        # One read of the serial rules; per-call lookups would scale with the five components instead.
+        assert len(rule_queries) == 1, f"expected one rule read for the loop, saw {len(rule_queries)} queries"
+        # The members come with their types and chassis, so no member reads its own row of either table.
+        per_member = [
+            q["sql"]
+            for q in captured.captured_queries
+            if re.search(r'FROM "dcim_(devicetype|virtualchassis)"', q["sql"])
+        ]
+        assert per_member == []
 
     def test_failed_inventory_lookup_returns_an_empty_list(self, librenms_server):
         _vc, members = make_virtual_chassis_members("inventory-failure", count=1)
@@ -678,7 +943,7 @@ class TestVirtualChassisInventory:
         assert view._get_vc_inventory_serials(members[0]) == []
 
     def test_the_dialog_stores_the_raw_serial_and_shows_the_member_as_assigned(self, logged_in_client, librenms_server):
-        """The dialog posts the LibreNMS serial, shows its serial key, and finds the member on the next render."""
+        """The dialog posts and shows the LibreNMS serial, and finds the member on the next render."""
         from netbox_librenms_plugin.models import NormalizationRule
 
         NormalizationRule.objects.get_or_create(
@@ -709,7 +974,297 @@ class TestVirtualChassisInventory:
         assert member.serial == "S/N MEMBER-RAW"
         response = logged_in_client.get(_sync_url(owner))
         shown = {item["serial"]: item["assigned_member"] for item in response.context["vc_inventory_serials"]}
-        assert shown == {"OWNER-RAW": owner, "MEMBER-RAW": member}
+        assert shown == {"S/N OWNER-RAW": owner, "S/N MEMBER-RAW": member}
+
+    @staticmethod
+    def _post_vc_serial_form(client, html, page, serial, member):
+        """Post the rendered VC Serials form as a browser does, with *member* selected on the row of *serial*."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        # A browser does not submit a disabled select.
+        selects = form["selects"]
+        fields = {name: value for name, value in form["fields"].items() if selects.get(name, {}).get("enabled", True)}
+        (row,) = (
+            name.rsplit("_", 1)[1]
+            for name, value in fields.items()
+            if name.startswith("librenms_serial_") and value == serial
+        )
+        # A user can select only an enabled option of an enabled selector.
+        assert form["selects"][f"member_id_{row}"]["enabled"] is True
+        assert form["selects"][f"member_id_{row}"]["options"].get(str(member.pk)) is True
+        fields[f"member_id_{row}"] = str(member.pk)
+        assert form["action"] == reverse("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": page.pk})
+        client.post(form["action"], fields)
+        return form["fields"]
+
+    def test_the_dialog_preselects_only_a_member_that_the_user_may_change(self, client, librenms_server):
+        """The user may view both members but change only B, so the row of A shows A and selects nobody."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        _vc, (holder, page) = make_virtual_chassis_members("inventory-change-scope", count=2)
+        holder.serial = "SCOPE-A"
+        holder.save()
+        seed_mapping(page, SERVER_KEY, own=6653)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "SCOPE-A"}, {"entPhysicalSerialNum": "SCOPE-B"})
+        _register_device(librenms_server, 6653, page.name, inventory=inventory)
+        user = make_user_with_perms("vc-serial-change-b", [("view", Device)])
+        client.force_login(grant(user, "change", Device, constraints={"pk": page.pk}))
+
+        response = client.get(_sync_url(page))
+
+        shown = [(item["serial"], item["assigned_member"]) for item in response.context["vc_inventory_serials"]]
+        assert shown == [("SCOPE-A", holder), ("SCOPE-B", None)]
+        rendered = self._post_vc_serial_form(client, response.content.decode(), page, "SCOPE-B", page)
+        page.refresh_from_db()
+        holder.refresh_from_db()
+        assert (holder.serial, page.serial) == ("SCOPE-A", "SCOPE-B")
+        assert rendered["member_id_1"] == ""
+
+    def test_the_dialog_offers_only_the_members_that_the_user_may_change(self, client, librenms_server):
+        """The user may change A and only view B, so no row offers B, and the row that B holds still names B."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
+
+        _vc, (page, holder) = make_virtual_chassis_members("inventory-offer-scope", count=2)
+        holder.serial = "OFFER-B"
+        holder.save()
+        seed_mapping(page, SERVER_KEY, own=6665)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "OFFER-A"}, {"entPhysicalSerialNum": "OFFER-B"})
+        _register_device(librenms_server, 6665, page.name, inventory=inventory)
+        user = make_user_with_perms("vc-serial-offer-a", [("view", Device)])
+        client.force_login(grant(user, "change", Device, constraints={"pk": page.pk}))
+
+        response = client.get(_sync_url(page))
+
+        html = response.content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        for row in ("member_id_1", "member_id_2"):
+            assert set(form["selects"][row]["options"]) == {"", str(page.pk)}, form["selects"][row]
+        start = html.index("<code>OFFER-B</code>", html.index('id="vc-serials-form"'))
+        held_row = html[start : html.index("</tr>", start)]
+        assert f'href="{holder.get_absolute_url()}"' in held_row
+        assert holder.name in held_row
+
+    def test_the_dialog_does_not_name_a_holder_that_the_user_may_not_view(self, client, librenms_server):
+        """The user may view only A and change both, so the row that B holds names no member and offers only A."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
+
+        _vc, (page, holder) = make_virtual_chassis_members("inventory-hidden-holder", count=2)
+        holder.serial = "HIDDEN-B"
+        holder.save()
+        seed_mapping(page, SERVER_KEY, own=6666)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "HIDDEN-A"}, {"entPhysicalSerialNum": "HIDDEN-B"})
+        _register_device(librenms_server, 6666, page.name, inventory=inventory)
+        user = make_user_with_perms("vc-serial-hidden-b", [("view", Device)], constraints={"pk": page.pk})
+        client.force_login(grant(user, "change", Device))
+
+        response = client.get(_sync_url(page))
+
+        shown = [(item["serial"], item["assigned_member"]) for item in response.context["vc_inventory_serials"]]
+        assert shown == [("HIDDEN-A", None), ("HIDDEN-B", holder)]
+        html = response.content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        for row in ("member_id_1", "member_id_2"):
+            assert set(form["selects"][row]["options"]) == {"", str(page.pk)}, form["selects"][row]
+        start = html.index("<code>HIDDEN-B</code>", html.index('id="vc-serials-form"'))
+        held_row = html[start : html.index("</tr>", start)]
+        assert "Another member" in held_row
+        assert holder.name not in held_row
+        assert holder.get_absolute_url() not in held_row
+
+    def test_a_page_device_outside_the_change_scope_offers_no_assignment(self, client, librenms_server):
+        """The writer changes the page device A first, so a user who may change only B gets no selector and no submit."""
+        from dcim.models import Device
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
+        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_PAGE_REFUSAL
+
+        _vc, (page, other) = make_virtual_chassis_members("inventory-page-scope", count=2)
+        seed_mapping(page, SERVER_KEY, own=6667)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "PAGE-A"}, {"entPhysicalSerialNum": "PAGE-B"})
+        _register_device(librenms_server, 6667, page.name, inventory=inventory)
+        user = make_user_with_perms("vc-serial-page-a", [("view", Device)])
+        client.force_login(grant(user, "change", Device, constraints={"pk": other.pk}))
+
+        response = client.get(_sync_url(page))
+
+        html = response.content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        assert form["selects"] == {}
+        assert (form["fields"]["member_id_1"], form["fields"]["member_id_2"]) == ("", "")
+        assert html.count(escape(VC_SERIALS_PAGE_REFUSAL)) == 1
+        assert 'type="submit" form="vc-serials-form"' not in html
+        # The submit would reach a writer that refuses the page device.
+        posted = client.post(form["action"], form["fields"])
+        assert posted.status_code == 404
+
+    def test_a_user_without_plugin_write_permission_gets_no_assignment(self, client, librenms_server):
+        """The writer checks the plugin write permission first, so a user who may change both members gets no submit."""
+        from dcim.models import Device
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
+        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_PAGE_REFUSAL, VC_SERIALS_WRITE_REFUSAL
+
+        _vc, (page, other) = make_virtual_chassis_members("inventory-plugin-write", count=2)
+        seed_mapping(page, SERVER_KEY, own=6668)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "WRITE-A"}, {"entPhysicalSerialNum": "WRITE-B"})
+        _register_device(librenms_server, 6668, page.name, inventory=inventory)
+        user = make_user_with_perms("vc-serial-no-write", [("view", Device), ("change", Device)], plugin_write=False)
+        client.force_login(grant(user, "view", LibreNMSSettings))
+
+        response = client.get(_sync_url(page))
+
+        html = response.content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        assert form["selects"] == {}
+        assert html.count(escape(VC_SERIALS_WRITE_REFUSAL)) == 1
+        assert escape(VC_SERIALS_PAGE_REFUSAL) not in html
+        assert 'type="submit" form="vc-serials-form"' not in html
+        # The writer refuses the submit that a selector would make.
+        posted = client.post(form["action"], {**form["fields"], "member_id_2": str(other.pk)})
+        assert posted.status_code == 302
+        other.refresh_from_db()
+        assert other.serial != "WRITE-B"
+
+    def test_two_rows_that_match_one_holder_select_no_member(self, logged_in_client, librenms_server):
+        """Two rows report the serial of A, so neither row selects A and the post of a third row succeeds."""
+        _vc, (holder, other) = make_virtual_chassis_members("inventory-shared-holder", count=2)
+        holder.serial = "SHARED-A"
+        holder.save()
+        seed_mapping(holder, SERVER_KEY, own=6654)
+        inventory = _stack_inventory(
+            {"entPhysicalSerialNum": "SHARED-A"},
+            {"entPhysicalSerialNum": "SHARED-A"},
+            {"entPhysicalSerialNum": "SHARED-B"},
+        )
+        _register_device(librenms_server, 6654, holder.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(holder))
+
+        items = response.context["vc_inventory_serials"]
+        assert [(item["serial"], item["assigned_member"]) for item in items] == [
+            ("SHARED-A", holder),
+            ("SHARED-A", holder),
+            ("SHARED-B", None),
+        ]
+        rendered = self._post_vc_serial_form(logged_in_client, response.content.decode(), holder, "SHARED-B", other)
+        other.refresh_from_db()
+        assert other.serial == "SHARED-B"
+        assert (rendered["member_id_1"], rendered["member_id_2"]) == ("", "")
+        assert [bool(item.get("shared_holder")) for item in items] == [True, True, False]
+
+    def test_a_holder_row_with_an_overlength_librenms_serial_selects_no_member(self, logged_in_client, librenms_server):
+        """The rules match the 52-character text to the stored serial of A, but the field holds 50 characters."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        _vc, (holder, other) = make_virtual_chassis_members("inventory-overlength-holder", count=2)
+        holder.serial = "L" * 48
+        holder.save()
+        seed_mapping(holder, SERVER_KEY, own=6656)
+        inventory = _stack_inventory({"entPhysicalSerialNum": f"S/N {'L' * 48}"}, {"entPhysicalSerialNum": "LONG-B"})
+        _register_device(librenms_server, 6656, holder.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(holder))
+
+        items = response.context["vc_inventory_serials"]
+        assert [(item["serial"], item["assigned_member"]) for item in items] == [
+            (f"S/N {'L' * 48}", holder),
+            ("LONG-B", None),
+        ]
+        rendered = self._post_vc_serial_form(logged_in_client, response.content.decode(), holder, "LONG-B", other)
+        other.refresh_from_db()
+        holder.refresh_from_db()
+        assert (holder.serial, other.serial) == ("L" * 48, "LONG-B")
+        assert rendered["member_id_1"] == ""
+
+    @pytest.mark.parametrize(("serial", "fits"), [("N" * 50, True), ("N" * 51, False)])
+    def test_a_row_whose_serial_does_not_fit_shows_the_refusal_and_no_member_selector(
+        self, logged_in_client, librenms_server, serial, fits
+    ):
+        """The field holds 50 characters; a selected member for a longer serial rolls back the other rows."""
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+        _vc, (page, other) = make_virtual_chassis_members(f"inventory-fit-{fits}", count=2)
+        device_id = 6663 if fits else 6664
+        seed_mapping(page, SERVER_KEY, own=device_id)
+        inventory = _stack_inventory({"entPhysicalSerialNum": serial}, {"entPhysicalSerialNum": "FIT-B"})
+        _register_device(librenms_server, device_id, page.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(page))
+
+        html = response.content.decode()
+        assert f"<code>{serial}</code>" in html
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        if fits:
+            assert form["selects"]["member_id_1"]["enabled"] is True
+            assert form["selects"]["member_id_1"]["options"][str(page.pk)] is True
+        else:
+            assert "member_id_1" not in form["selects"]
+        reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
+        assert (escape(reason) in html) is (not fits)
+        rendered = self._post_vc_serial_form(logged_in_client, html, page, "FIT-B", other)
+        other.refresh_from_db()
+        assert (rendered["member_id_1"], other.serial) == ("", "FIT-B")
+
+    def test_a_holder_row_whose_post_rewrites_the_stored_text_selects_no_member(
+        self, logged_in_client, librenms_server
+    ):
+        """The rules match "S/N KEEP-A" to the stored "KEEP-A", so a preselected row would rewrite the serial of A."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        _vc, (holder, other) = make_virtual_chassis_members("inventory-rewrite-holder", count=2)
+        holder.serial = "KEEP-A"
+        holder.save()
+        seed_mapping(holder, SERVER_KEY, own=6657)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "S/N KEEP-A"}, {"entPhysicalSerialNum": "KEEP-B"})
+        _register_device(librenms_server, 6657, holder.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(holder))
+
+        items = response.context["vc_inventory_serials"]
+        assert [(item["serial"], item["assigned_member"]) for item in items] == [
+            ("S/N KEEP-A", holder),
+            ("KEEP-B", None),
+        ]
+        rendered = self._post_vc_serial_form(logged_in_client, response.content.decode(), holder, "KEEP-B", other)
+        other.refresh_from_db()
+        holder.refresh_from_db()
+        assert (holder.serial, other.serial) == ("KEEP-A", "KEEP-B")
+        assert rendered["member_id_1"] == ""
+
+    def test_a_holder_row_that_posts_no_change_selects_the_holder(self, logged_in_client, librenms_server):
+        """A holder that stores the LibreNMS text already is preselected, and posting the form keeps it."""
+        _vc, (holder, other) = make_virtual_chassis_members("inventory-noop-holder", count=2)
+        holder.serial = "NOOP-A"
+        holder.save()
+        seed_mapping(holder, SERVER_KEY, own=6658)
+        inventory = _stack_inventory({"entPhysicalSerialNum": "NOOP-A"}, {"entPhysicalSerialNum": "NOOP-B"})
+        _register_device(librenms_server, 6658, holder.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(holder))
+
+        rendered = self._post_vc_serial_form(logged_in_client, response.content.decode(), holder, "NOOP-B", other)
+        other.refresh_from_db()
+        holder.refresh_from_db()
+        assert (holder.serial, other.serial) == ("NOOP-A", "NOOP-B")
+        assert rendered["member_id_1"] == str(holder.pk)
 
     def test_the_serials_form_submits_the_active_server_and_tab(self, logged_in_client, librenms_server):
         """AssignVCSerialView can only preserve the context the rendered form posts."""
@@ -731,6 +1286,236 @@ class TestVirtualChassisInventory:
         form = html[html.index('id="vc-serials-form"') : html.index("</form>", html.index('id="vc-serials-form"'))]
         assert f'name="server_key" value="{SERVER_KEY}"' in form
         assert 'name="tab" value="cables"' in form
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("pattern", "expected"),
+    [
+        ("-{serial}", None),
+        ("-M{position}-{serial[0]}", None),
+        ("-M{position}-{position:{serial[0]}>3}", None),
+        ("-M{position}", "stack-M2"),
+        ("-M{position}-{{serial}}", "stack-M2-{serial}"),
+    ],
+)
+def test_vc_name_sync_uses_the_serial_rule_only_for_serial_suffixes(
+    logged_in_client, librenms_server, pattern, expected
+):
+    from netbox_librenms_plugin.models import LibreNMSSettings, NormalizationRule
+
+    chassis, (master, member) = make_virtual_chassis_members("rename-rule")
+    chassis.master = master
+    chassis.save(update_fields=["master"])
+    member.name = "stack-ABC123"
+    member.serial = "ABC123"
+    member.save(update_fields=["name", "serial"])
+    seed_mapping(member, SERVER_KEY, own=6650)
+    settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = pattern
+    settings_row.save()
+    rule = NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^TAG (.+)$", replacement=r"\1", manufacturer=master.device_type.manufacturer
+    )
+    NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
+    _register_device(librenms_server, 6650, "stack")
+    action_url = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk])
+
+    response = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
+    assert response.status_code == 200
+    assert (f'action="{action_url}"' in response.content.decode()) is (expected is not None)
+    assert response.context["resolved_name"] == expected
+
+    response = logged_in_client.post(action_url, {"server_key": SERVER_KEY})
+    assert response.status_code == 302
+    member.refresh_from_db()
+    assert member.name == (expected or "stack-ABC123")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("serial", "expected"), [("12", None), ("ABC123", "stack-ABC123")], ids=["short", "identity"])
+def test_import_details_show_why_a_linked_member_gets_no_name(logged_in_client, librenms_server, serial, expected):
+    """The import details of a linked member with serial 12 show the refusal that the Sync page shows."""
+    from netbox_librenms_plugin.models import LibreNMSSettings
+
+    chassis, (master, member) = make_virtual_chassis_members(f"import-no-token-{serial}")
+    chassis.master = master
+    chassis.save(update_fields=["master"])
+    member.name = "member-<old>-name"
+    member.serial = serial
+    member.save(update_fields=["name", "serial"])
+    seed_mapping(member, SERVER_KEY, own=6653)
+    settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = "-{serial}"
+    settings_row.save()
+    _register_device(librenms_server, 6653, "stack")
+    librenms_server.register("/api/v0/resources/locations", {"status": "ok", "locations": []})
+
+    response = logged_in_client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 6653}),
+        {"server_key": SERVER_KEY},
+    )
+
+    assert response.status_code == 200
+    content = response.content.decode()
+    refusals = re.findall(r"<span[^>]*data-member-name-refusal[^>]*>(.*?)</span>", content, flags=re.S)
+    assert len(refusals) == int(expected is None)
+    assert ('value="sync_name"' in content) is (expected is not None)
+    for refusal in refusals:
+        assert f"&#x27;{serial}&#x27;" in refusal
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("serial", "expected"), [("12", None), ("ABC123", "stack-ABC123")], ids=["short", "identity"])
+def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
+    logged_in_client, librenms_server, serial, expected
+):
+    """A ``{serial}`` pattern gives a member with serial 12 no name, so the page shows why and the POST renames nothing."""
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import LibreNMSSettings
+    from netbox_librenms_plugin.views.sync.device_fields import _MEMBER_NAME_RULES_UNAVAILABLE
+
+    chassis, (master, member) = make_virtual_chassis_members(f"rename-no-token-{serial}")
+    chassis.master = master
+    chassis.save(update_fields=["master"])
+    member.name = "member-old-name"
+    member.serial = serial
+    member.save(update_fields=["name", "serial"])
+    seed_mapping(member, SERVER_KEY, own=6652)
+    settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = "-{serial}"
+    settings_row.save()
+    _register_device(librenms_server, 6652, "stack")
+    action_url = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk])
+
+    response = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
+    assert response.status_code == 200
+    content = response.content.decode()
+    assert (f'action="{action_url}"' in content) is (expected is not None)
+    assert ("data-name-refusal" in content) is (expected is None)
+    assert response.context["resolved_name"] == expected
+
+    response = logged_in_client.post(action_url, {"server_key": SERVER_KEY})
+    assert response.status_code == 302
+    member.refresh_from_db()
+    assert member.name == (expected or "member-old-name")
+    warnings = [str(message) for message in get_messages(response.wsgi_request) if message.level_tag == "warning"]
+    assert bool(warnings) is (expected is None)
+    assert _MEMBER_NAME_RULES_UNAVAILABLE not in warnings
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("pattern", "member_name", "expected"),
+    [("-{serial}", "stack-ABC123", None), ("-{serial}", None, None), ("-M{position}", "stack-ABC123", "stack-M2")],
+)
+def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
+    logged_in_client, librenms_server, pattern, member_name, expected
+):
+    from dcim.models import VirtualChassis
+
+    from netbox_librenms_plugin.models import LibreNMSSettings
+
+    chassis, (_first, member) = make_virtual_chassis_members("import-rename-rule")
+    _other, (outside_master,) = make_virtual_chassis_members("import-rename-other", count=1)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=outside_master)
+    member.name = member_name
+    member.serial = "ABC123"
+    member.save(update_fields=["name", "serial"])
+    seed_mapping(member, SERVER_KEY, own=6651)
+    settings_row = LibreNMSSettings.objects.first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = pattern
+    settings_row.save()
+    _register_device(librenms_server, 6651, "stack")
+    validation_url = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[6651])
+    action_url = reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[6651])
+
+    response = logged_in_client.get(validation_url, {"server_key": SERVER_KEY})
+    assert response.status_code == 200
+    assert response.context["validation"]["existing_device"] == member
+    assert response.context["validation"]["name_matches"] is False
+    assert (b'name="action" value="sync_name"' in response.content) is (expected is not None)
+    assert response.context["validation"]["suggested_name"] == expected
+
+    logged_in_client.post(
+        action_url, {"server_key": SERVER_KEY, "action": "sync_name", "existing_device_id": member.pk}
+    )
+    member.refresh_from_db()
+    assert member.name == (expected or member_name)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("stored", "reported", "offered"),
+    [("ABC123", "S/N ABC123", True), ("S/N ABC123", "S/N ABC123", False), ("OLD123", "12", False)],
+    ids=["other-stored-form", "exact-stored-form", "no-identity"],
+)
+def test_the_import_dialog_offers_a_serial_sync_for_another_stored_form(
+    logged_in_client, librenms_server, stored, reported, offered
+):
+    """A stored serial that names the LibreNMS hardware in another form is healed by the sync, as on the sync page."""
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    device = make_device(f"import-stored-form-{offered}-{len(stored)}", serial=stored)
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^S/N\s+(.+)$", replacement=r"\1", manufacturer=device.device_type.manufacturer
+    )
+    seed_mapping(device, SERVER_KEY, own=6653)
+    _register_device(librenms_server, 6653, device.name, serial=reported)
+    params = {"server_key": SERVER_KEY}
+
+    response = logged_in_client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[6653]), params
+    )
+
+    assert response.status_code == 200
+    assert response.context["validation"]["existing_device"] == device
+    assert (b'name="action" value="sync_serial"' in response.content) is offered
+    if offered:
+        logged_in_client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[6653]),
+            {**params, "action": "sync_serial", "existing_device_id": device.pk},
+        )
+        device.refresh_from_db()
+        assert device.serial == reported
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("pattern", "expected"), [("-{serial}", "stack-OLD123"), ("-M{position}-{position:{serial[0]}>3}", "stack-M2-OO2")]
+)
+def test_vc_name_sync_keeps_both_pages_in_agreement_when_the_reported_serial_changes(
+    logged_in_client, librenms_server, pattern, expected
+):
+    from netbox_librenms_plugin.models import LibreNMSSettings
+
+    chassis, (master, member) = make_virtual_chassis_members("rename-serial-drift")
+    chassis.master = master
+    chassis.save(update_fields=["master"])
+    member.serial = "OLD123"
+    member.save(update_fields=["serial"])
+    seed_mapping(member, SERVER_KEY, own=6652)
+    LibreNMSSettings.objects.update_or_create(pk=1, defaults={"vc_member_name_pattern": pattern})
+    _register_device(librenms_server, 6652, "stack", serial="NEW456")
+    validation_url = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[6652])
+    import_action_url = reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[6652])
+    sync_action_url = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk])
+    params = {"server_key": SERVER_KEY}
+
+    dialog = logged_in_client.get(validation_url, params)
+    sync_page = logged_in_client.get(_sync_url(member), params)
+    assert dialog.status_code == sync_page.status_code == 200
+    assert dialog.context["validation"]["suggested_name"] == sync_page.context["resolved_name"] == expected
+
+    logged_in_client.post(import_action_url, {**params, "action": "sync_name", "existing_device_id": member.pk})
+    member.refresh_from_db()
+    assert (member.name, member.serial) == (expected, "OLD123")
+    sync_page = logged_in_client.get(_sync_url(member), params)
+    assert f'action="{sync_action_url}"' not in sync_page.content.decode()
+    assert logged_in_client.post(sync_action_url, params).status_code == 302
+    member.refresh_from_db()
+    assert (member.name, member.serial) == (expected, "OLD123")
 
 
 @pytest.mark.django_db
@@ -794,3 +1579,290 @@ class TestPlatformAndPatternHelpers:
         assert view.get_ip_context(request, device) is None
         assert view.get_vlan_context(request, device) is None
         assert view.get_module_context(request, device) is None
+
+
+def _offered(content, name, device):
+    return f'action="{reverse(f"plugins:netbox_librenms_plugin:{name}", args=[device.pk])}"' in content
+
+
+@pytest.mark.django_db
+def test_the_name_row_shows_the_writer_refusal_when_librenms_reports_no_name(logged_in_client, librenms_server):
+    """The page offered a rename to the device-<id> fallback name, and the writer refused it."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import _NO_LIBRENMS_NAME
+
+    device = make_device("sync-no-librenms-name", librenms_cf={SERVER_KEY: 6681})
+    _register_device(librenms_server, 6681, "", sysName="", hostname="")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_name", device)
+    assert f"data-name-refusal>{_NO_LIBRENMS_NAME}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [_NO_LIBRENMS_NAME]
+    device.refresh_from_db()
+    assert device.name == "sync-no-librenms-name"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("grant_set", ["plugin-view-only", "device-view-only"])
+def test_the_field_rows_offer_no_sync_to_a_user_whom_the_writers_refuse(client, librenms_server, grant_set):
+    """The writers need the plugin write permission and the change permission on the device, so the page does too."""
+    from html import unescape
+
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.models import LibreNMSSettings
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.sync.device_fields import FIELD_CHANGE_REFUSAL, FIELD_WRITE_REFUSAL
+
+    device_id = 6682 + ["plugin-view-only", "device-view-only"].index(grant_set)
+    device = make_device(
+        f"sync-field-grants-{grant_set}", serial="OLD-GRANT-SERIAL", librenms_cf={SERVER_KEY: device_id}
+    )
+    _register_device(librenms_server, device_id, f"sync-field-grants-new-{grant_set}", serial="NEW-GRANT-SERIAL")
+    if grant_set == "plugin-view-only":
+        user = grant(
+            make_user_with_perms(
+                f"field-grants-{grant_set}", [("view", Device), ("change", Device)], plugin_write=False
+            ),
+            "view",
+            LibreNMSSettings,
+        )
+        refusal = FIELD_WRITE_REFUSAL
+    else:
+        user = make_user_with_perms(f"field-grants-{grant_set}", [("view", Device)])
+        refusal = FIELD_CHANGE_REFUSAL
+    client.force_login(user)
+
+    page = client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.status_code == 200
+    content = unescape(page.content.decode())
+    for name in ("update_device_name", "update_device_type", "update_device_serial"):
+        assert not _offered(content, name, device)
+    # The name, device type and serial rows each show the refusal.
+    assert content.count(refusal) == 3
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert device.serial == "OLD-GRANT-SERIAL"
+
+
+@pytest.mark.django_db
+def test_the_serial_row_shows_the_conflict_that_the_writer_refuses(logged_in_client, librenms_server):
+    """Another device holds the LibreNMS serial, so the page shows the writer's conflict in place of the button."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    device = make_device("sync-serial-conflict", serial="OLD-CONFLICT", librenms_cf={SERVER_KEY: 6684})
+    holder = make_device("sync-serial-conflict-holder", serial="HELD-CONFLICT")
+    _register_device(librenms_server, 6684, device.name, serial="HELD-CONFLICT")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    conflict = f"Serial conflict: 'HELD-CONFLICT' is already assigned to device '{holder.name}' (ID: {holder.pk})"
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_serial", device)
+    assert f"data-serial-refusal>{conflict}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [conflict]
+    device.refresh_from_db()
+    assert device.serial == "OLD-CONFLICT"
+
+
+@pytest.mark.django_db
+def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_client, librenms_server):
+    """Under the new type's rules another device holds the serial, so the page offers no type sync."""
+    from html import unescape
+
+    from dcim.models import Device, DeviceType, Manufacturer
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+
+    device = make_device("sync-retype-target", serial="XABC", librenms_cf={SERVER_KEY: 6685})
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(AB)C$", replacement=r"\1", manufacturer=device.device_type.manufacturer
+    )
+    new_type = DeviceType.objects.create(
+        manufacturer=Manufacturer.objects.create(name="Sync retype maker", slug="sync-retype-maker"),
+        model="Sync retype model",
+        slug="sync-retype-model",
+        part_number="SYNC-RETYPE-HW",
+    )
+    holder = make_device("sync-retype-holder", serial="XABC")
+    Device.objects.filter(pk=holder.pk).update(device_type=new_type)
+    old_type_id = device.device_type_id
+    _register_device(librenms_server, 6685, device.name, serial="XABC", hardware=new_type.part_number)
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    content = unescape(page.content.decode())
+    assert not _offered(content, "update_device_type", device)
+    assert f"data-device-type-refusal>{RETYPE_HELD}<" in content
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [RETYPE_HELD]
+    assert Device.objects.get(pk=device.pk).device_type_id == old_type_id
+
+
+@pytest.mark.django_db
+def test_a_broken_serial_rule_of_another_manufacturer_refuses_only_the_serial_row(logged_in_client, librenms_server):
+    """The holder lookup reads every manufacturer's rules; the page stays up and names the rule in the serial row."""
+    from html import unescape
+
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device = make_device("sync-broken-rule", serial="OLD-BROKEN-RULE", librenms_cf={SERVER_KEY: 6686})
+    _register_device(librenms_server, 6686, device.name, serial="NEW-BROKEN-RULE")
+    rule = _broken_serial_rule("sync-page")
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_serial", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.status_code == 200
+    content = unescape(page.content.decode())
+    refusal = re.search(r"data-serial-refusal>(.*?)<", content).group(1)
+    assert f"(ID {rule.pk})" in refusal
+    assert not _offered(content, "update_device_serial", device)
+    # The other rows still decide, as the writers of the other fields read no serial rule.
+    assert page.context["name_synced"] is True
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [refusal]
+    device.refresh_from_db()
+    assert device.serial == "OLD-BROKEN-RULE"
+
+
+def _form_data(content, action):
+    """Return the hidden inputs of the form that posts to *action*, as the browser submits them."""
+    from html import unescape
+
+    form = re.search(rf'<form[^>]*action="{re.escape(action)}".*?</form>', content, flags=re.S).group(0)
+    return {
+        unescape(name): unescape(value)
+        for name, value in re.findall(r'<input type="hidden" name="([^"]+)" value="([^"]*)"', form)
+    }
+
+
+@pytest.mark.django_db
+def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_client, librenms_server):
+    """The page previews the hostname under use_sysname=false; its form writes that name, and the next page agrees."""
+    device = make_device("rename-preview-old", librenms_cf={SERVER_KEY: 6693})
+    _register_device(librenms_server, 6693, "unused", hostname="host-name-preview", sysName="sys-name-preview")
+    action = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk])
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY, "use_sysname": "false"})
+    response = logged_in_client.post(action, _form_data(page.content.decode(), action), follow=True)
+
+    assert page.context["resolved_name"] == "host-name-preview"
+    assert response.redirect_chain[-1][1] == 302
+    device.refresh_from_db()
+    assert device.name == "host-name-preview"
+    # The page after the rename names the device as the form did, so it offers no rename back to the sysName.
+    assert (response.context["resolved_name"], response.context["name_synced"]) == ("host-name-preview", True)
+
+
+@pytest.mark.django_db
+def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_is_the_sync_member(
+    logged_in_client, librenms_server
+):
+    """A legacy ID on the member does not shadow the scoped ID of its sibling, so the member is not the sync member."""
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
+    _chassis, (master, member) = make_virtual_chassis_members("rename-lookup")
+    seed_stored_mapping(member, 6691, save=True)
+    seed_mapping(master, SERVER_KEY, own=6692)
+    _register_device(librenms_server, 6691, "legacy-lookup-name")
+    _register_device(librenms_server, 6692, "scoped-lookup-name")
+
+    page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.context["librenms_sync_device"] == master
+    # The member's own recorded mapping hides the chassis banner, so the page shows the reason itself.
+    assert CHASSIS_MEMBER_FIELDS_REFUSAL in page.content.decode()
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
+    member.refresh_from_db()
+    assert member.name == "rename-lookup-m2"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("may_view_sync_member", [True, False], ids=["viewable", "hidden"])
+def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
+    client, librenms_server, may_view_sync_member
+):
+    """A viewer of the member who may not view the sync member gets the reason without its name and link."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
+    _chassis, (master, member) = make_virtual_chassis_members(f"reason-scope-{may_view_sync_member}")
+    seed_stored_mapping(member, 6694, save=True)
+    seed_mapping(master, SERVER_KEY, own=6695)
+    _register_device(librenms_server, 6694, "reason-scope-legacy")
+    _register_device(librenms_server, 6695, "reason-scope-scoped")
+    viewable = [member.pk, master.pk] if may_view_sync_member else [member.pk]
+    client.force_login(
+        make_user_with_perms(
+            f"reason-scope-{may_view_sync_member}", [("view", Device)], constraints={"pk__in": viewable}
+        )
+    )
+
+    page = client.get(_sync_url(member), {"server_key": SERVER_KEY})
+
+    reason = re.search(r"<p[^>]*data-chassis-member-refusal>(.*?)</p>", page.content.decode(), flags=re.S).group(1)
+    assert CHASSIS_MEMBER_FIELDS_REFUSAL in reason
+    assert (master.name in reason) is may_view_sync_member
+    assert (master.get_absolute_url() in reason) is may_view_sync_member
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("writer", ["update_device_name", "update_device_type", "update_device_serial"])
+def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(logged_in_client, librenms_server, writer):
+    """The page shows the field rows only for the sync member, so a POST for its sibling writes nothing."""
+    from dcim.models import Device, DeviceType
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+
+    _chassis, (master, sibling) = make_virtual_chassis_members(f"b1-{writer}")
+    seed_mapping(master, SERVER_KEY, own=6701)
+    other_type = DeviceType.objects.create(
+        manufacturer=master.device_type.manufacturer, model="B1 other model", slug=f"b1-other-{writer}"
+    )
+    _register_device(librenms_server, 6701, "b1-chassis", serial="B1-MASTER-NEW", hardware=other_type.model)
+    before = Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get()
+
+    page = logged_in_client.get(_sync_url(sibling), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{writer}", args=[sibling.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.context["chassis_member_refusal"] == CHASSIS_MEMBER_FIELDS_REFUSAL
+    assert response.status_code == 302
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
+    assert (
+        Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get() == before
+    )

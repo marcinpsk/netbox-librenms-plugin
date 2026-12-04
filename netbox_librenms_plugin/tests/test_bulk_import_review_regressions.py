@@ -301,10 +301,7 @@ def test_unresolved_warning_does_not_claim_an_existing_row_imported(monkeypatch)
     assert "continue through normal import checks" in html
 
 
-CHASSIS_CONFLICT = (
-    "Imported device {}, but another operation was changing the same NetBox objects, "
-    "so its virtual chassis was not created."
-)
+CHASSIS_CONFLICT = f"Cannot import stack device {{}}: {TRY_AGAIN_MESSAGE}"
 
 
 def _importable_row(live_librenms, device_id, tag, *, members=None):
@@ -360,8 +357,8 @@ def test_a_lock_conflict_in_a_device_create_fails_only_that_row_with_the_try_aga
 
 
 @pytest.mark.django_db
-def test_a_lock_conflict_in_the_chassis_create_reports_the_imported_device(live_librenms, caplog):
-    """The device committed in its own transaction, so the warning says it was imported and the chassis was not."""
+def test_a_lock_conflict_in_the_chassis_create_fails_the_stack_row_and_a_retry_imports_both(live_librenms):
+    """The device and its chassis are one rollback unit, so the failed row leaves nothing and a retry creates both."""
     from dcim.models import Device, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
@@ -370,11 +367,8 @@ def test_a_lock_conflict_in_the_chassis_create_reports_the_imported_device(live_
     members = [_chassis(100, "SN-CONFLICT-A", position=1), _chassis(200, "SN-CONFLICT-B", position=2)]
     prerequisites, row = _importable_row(live_librenms, 96311, "stack-conflict", members=members)
 
-    with (
-        caplog.at_level("WARNING", logger="netbox_librenms_plugin.import_utils.bulk_import"),
-        failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_virtualchassis"'), "40P01"),
-    ):
-        result = bulk_import_devices_shared(
+    def run():
+        return bulk_import_devices_shared(
             [96311],
             server_key="default",
             manual_mappings_per_device={96311: prerequisites},
@@ -382,17 +376,213 @@ def test_a_lock_conflict_in_the_chassis_create_reports_the_imported_device(live_
             user=make_superuser("stack-conflict-user"),
         )
 
-    assert [entry["device_id"] for entry in result["success"]] == [96311]
-    assert result["virtual_chassis_created"] == 0
-    assert Device.objects.filter(name=row["hostname"], virtual_chassis__isnull=True).exists()
+    with failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_virtualchassis"'), "40P01") as failed:
+        result = run()
+
+    assert failed
+    assert result["success"] == []
+    assert result["warnings"] == []
+    assert result["failed"] == [{"device_id": 96311, "error": CHASSIS_CONFLICT.format(96311)}]
+    assert not Device.objects.filter(serial__in=["SN-CONFLICT-A", "SN-CONFLICT-B"]).exists()
     assert not VirtualChassis.objects.filter(domain="librenms-default-96311").exists()
-    assert CHASSIS_CONFLICT.format(96311) in caplog.messages
+
+    retry = run()
+
+    assert [entry["device_id"] for entry in retry["success"]] == [96311]
+    assert retry["virtual_chassis_created"] == 1
+    chassis = VirtualChassis.objects.get(domain="librenms-default-96311")
+    assert set(chassis.members.values_list("serial", flat=True)) == {"SN-CONFLICT-A", "SN-CONFLICT-B"}
+
+
+@pytest.mark.django_db
+def test_a_failed_last_member_insert_rolls_back_the_saved_members_and_a_retry_imports_the_stack(live_librenms):
+    """The master, the chassis and the first member are saved before the last member fails, so all of them roll back."""
+    from dcim.models import Device, Interface, InterfaceTemplate, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    serials = ["SN-ROLLBACK-A", "SN-ROLLBACK-B", "SN-ROLLBACK-C"]
+    members = [_chassis(100 * position, serial, position=position) for position, serial in enumerate(serials, start=1)]
+    prerequisites, row = _importable_row(live_librenms, 96312, "stack-member-rollback", members=members)
+    # Each saved device gets this interface from its type, so the rollback has an interface row to remove.
+    InterfaceTemplate.objects.create(device_type_id=prerequisites["device_type_id"], name="eth0", type="1000base-t")
+    written = (Device, VirtualChassis, Interface)
+    before = {model: model.objects.count() for model in written}
+
+    def run():
+        return bulk_import_devices_shared(
+            [96312],
+            server_key="default",
+            manual_mappings_per_device={96312: prerequisites},
+            libre_devices_cache={96312: row},
+            user=make_superuser("stack-member-rollback-user"),
+        )
+
+    device_insert = 'INSERT INTO "dcim_device"'
+    chassis_insert = 'INSERT INTO "dcim_virtualchassis"'
+    interface_insert = 'INSERT INTO "dcim_interface"'
+    inserts = []
+    interface_inserts = []
+
+    def record_insert(execute, sql, params, many, context):
+        result = execute(sql, params, many, context)
+        if sql.startswith((device_insert, chassis_insert)):
+            inserts.append((sql, params))
+        elif sql.startswith(interface_insert):
+            interface_inserts.append(len(inserts))
+        return result
+
+    def last_member_insert(sql, params):
+        return sql.startswith(device_insert) and serials[-1] in params
+
+    with connection.execute_wrapper(record_insert), failing_statement(last_member_insert, "40P01") as failed:
+        result = run()
+
+    assert failed, "the last member INSERT never ran"
+    master, chassis, member = inserts
+    assert master[0].startswith(device_insert) and serials[0] in master[1]
+    assert chassis[0].startswith(chassis_insert)
+    assert member[0].startswith(device_insert) and serials[1] in member[1]
+    # The master's interface insert ran before the last member failed.
+    assert interface_inserts and interface_inserts[0] == 1
+    assert result["success"] == []
+    assert [entry["device_id"] for entry in result["failed"]] == [96312]
+    assert {model: model.objects.count() for model in written} == before
+    assert not Device.objects.filter(serial__in=serials).exists()
+    assert not Device.objects.filter(name=row["hostname"]).exists()
+    assert not VirtualChassis.objects.filter(domain="librenms-default-96312").exists()
+
+    retry = run()
+
+    assert [entry["device_id"] for entry in retry["success"]] == [96312]
+    assert retry["virtual_chassis_created"] == 1
+    chassis = VirtualChassis.objects.get(domain="librenms-default-96312")
+    assert set(chassis.members.values_list("serial", flat=True)) == set(serials)
+
+
+@pytest.mark.django_db
+def test_an_unavailable_member_serial_rolls_back_the_stack_until_the_master_link_is_repaired(live_librenms):
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+    serials = ["BROKEN-LINK-AAA", "BROKEN-LINK-BBB", "BROKEN-LINK-CCC"]
+    members = [_chassis(100 * position, serial, position=position) for position, serial in enumerate(serials, start=1)]
+    prerequisites, row = _importable_row(live_librenms, 96313, "stack-broken-member-link", members=members)
+    stray = _stray_chassis_member("stack-stray", f"OLD-{serials[-1]}")
+    NormalizationRule.objects.create(scope="serial", match_pattern=r"^OLD-(.+)$", replacement=r"\1")
+    before = {model: set(model.objects.values_list("pk", flat=True)) for model in (Device, VirtualChassis)}
+    user = make_superuser("stack-broken-member-link-user")
+
+    def run():
+        return bulk_import_devices_shared(
+            [96313],
+            server_key="default",
+            manual_mappings_per_device={96313: prerequisites},
+            libre_devices_cache={96313: row},
+            user=user,
+        )
+
+    result = run()
+
+    assert result["success"] == []
+    assert [entry["device_id"] for entry in result["failed"]] == [96313]
+    assert result["virtual_chassis_created"] == 0
+    assert {model: set(model.objects.values_list("pk", flat=True)) for model in before} == before
+
+    VirtualChassis.objects.filter(pk=stray.virtual_chassis_id).update(master=stray)
+    Device.objects.filter(pk=stray.pk).update(serial="REPAIRED-HOLDER")
+    retry = run()
+
+    assert [entry["device_id"] for entry in retry["success"]] == [96313]
+    assert retry["virtual_chassis_created"] == 1
+    chassis = VirtualChassis.objects.get(domain="librenms-default-96313")
+    assert stored_mapping_for_test(chassis.master) == {"default": 96313}
+    assert set(chassis.members.values_list("serial", flat=True)) == set(serials)
+
+
+@pytest.mark.django_db
+def test_a_standalone_bulk_import_without_a_serial_skips_the_broken_rule(client, live_librenms):
+    from dcim.models import Device, DeviceType
+
+    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device_id = 96316
+    prerequisites, row = _importable_row(live_librenms, device_id, "standalone-broken-rule")
+    row["serial"] = "-"
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    device_type = DeviceType.objects.get(pk=prerequisites["device_type_id"])
+    _broken_serial_rule("standalone", manufacturer=device_type.manufacturer)
+    client.force_login(make_superuser("standalone-broken-rule-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
+    )
+
+    assert response.status_code == 302
+    device = Device.objects.get(name=row["hostname"])
+    assert device.device_type_id == device_type.pk
+    assert device.serial == ""
+    assert device.virtual_chassis_id is None
+    assert stored_mapping_for_test(device) == {"default": device_id}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stray_first", [False, True], ids=["holders-first", "stray-first"])
+def test_an_unavailable_member_serial_rolls_back_the_stack_even_with_two_holders(
+    client, live_librenms, stray_first, caplog
+):
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+    device_id = 96315
+    serial = "STACK-MEMBER-BBB"
+    members = [_chassis(100, "STACK-MASTER-AAA", position=1), _chassis(200, serial, position=2)]
+    prerequisites, _ = _importable_row(live_librenms, device_id, "stack-ambiguous-member-link", members=members)
+    if stray_first:
+        stray = _stray_chassis_member("stack-stray", serial)
+    holders = [make_device(f"stack-holder-{index}", serial=serial) for index in range(2)]
+    if not stray_first:
+        stray = _stray_chassis_member("stack-stray", serial)
+    assert (stray.pk < holders[0].pk) if stray_first else (stray.pk > holders[-1].pk)
+    before = {model: set(model.objects.values_list("pk", flat=True)) for model in (Device, VirtualChassis)}
+    client.force_login(make_superuser("stack-ambiguous-member-link-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
+    )
+
+    assert response.status_code == 302
+    assert any(
+        f"Cannot check VC member serial '{serial}'" in record.getMessage()
+        for record in caplog.records
+        if record.name == "netbox_librenms_plugin.import_utils.bulk_import"
+    )
+    assert {model: set(model.objects.values_list("pk", flat=True)) for model in before} == before
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("htmx", [False, True], ids=["plain", "htmx"])
-def test_the_import_answer_names_a_chassis_that_a_lock_conflict_left_uncreated(client, live_librenms, htmx):
-    """The device is imported, so the answer says so; it must also say that the chassis is missing."""
+def test_the_import_answer_fails_a_stack_row_whose_chassis_create_failed(client, live_librenms, htmx):
+    """The failed chassis rolls the device back, so the answer reports a failed row and no import."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
@@ -403,7 +593,7 @@ def test_the_import_answer_names_a_chassis_that_a_lock_conflict_left_uncreated(c
     client.force_login(make_superuser(f"stack-answer-{int(htmx)}-user"))
     headers = {"HTTP_HX_REQUEST": "true"} if htmx else {}
 
-    with failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_virtualchassis"'), "40P01"):
+    with failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_virtualchassis"'), "40P01") as failed:
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
             {
@@ -414,18 +604,129 @@ def test_the_import_answer_names_a_chassis_that_a_lock_conflict_left_uncreated(c
             **headers,
         )
 
-    assert Device.objects.filter(name=row["hostname"], virtual_chassis__isnull=True).exists()
-    warning = CHASSIS_CONFLICT.format(device_id)
+    assert failed
+    assert not Device.objects.filter(serial__in=[f"SN-ANSWER-A-{htmx}", f"SN-ANSWER-B-{htmx}"]).exists()
     if htmx:
         assert response.status_code == 200
-        assert "Successfully imported 1 LibreNMS device" in response.content.decode()
-        assert warning in response.content.decode()
+        assert "Successfully imported" not in response.content.decode()
+        assert "Failed to import 1 device" in response.content.decode()
     else:
         assert response.status_code == 302
-        assert messages_on(response.wsgi_request) == [
-            ("success", "Successfully imported 1 LibreNMS device"),
-            ("warning", warning),
-        ]
+        assert messages_on(response.wsgi_request) == [("error", "Failed to import 1 device")]
+
+
+@pytest.mark.django_db
+def test_a_confirmed_member_serial_conflict_skips_only_that_member(live_librenms, caplog):
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    serials = ["TAKEN-STACK-AAA", "TAKEN-STACK-BBB", "TAKEN-STACK-CCC"]
+    members = [_chassis(100 * position, serial, position=position) for position, serial in enumerate(serials, start=1)]
+    device_id = 96314
+    prerequisites, row = _importable_row(live_librenms, device_id, "stack-taken-member", members=members)
+    holders = {make_device("stack-taken-holder", serial=serials[-1]).pk}
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser("stack-taken-member-user"),
+    )
+
+    assert result["failed"] == []
+    assert [entry["device_id"] for entry in result["success"]] == [device_id]
+    assert result["virtual_chassis_created"] == 1
+    chassis = VirtualChassis.objects.get(domain=f"librenms-default-{device_id}")
+    assert stored_mapping_for_test(chassis.master) == {"default": device_id}
+    assert set(chassis.members.values_list("serial", flat=True)) == set(serials[:-1])
+    assert set(Device.objects.filter(serial=serials[-1]).values_list("pk", flat=True)) == holders
+    assert any(
+        record.name == "netbox_librenms_plugin.import_utils.virtual_chassis"
+        and record.levelname == "WARNING"
+        and serials[-1] in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def _stack_import_viewer(viewer, tag):
+    """Return ``(user, job)`` for a superuser, a non-superuser with the import grants, or a background job."""
+    import logging
+    from types import SimpleNamespace
+
+    from dcim.models import Device, DeviceRole, DeviceType, Interface, Location, Site, VirtualChassis
+
+    if viewer == "superuser":
+        return make_superuser(f"{tag}-user"), None
+    if viewer == "job":
+        # No RQ job has this id, so the job is not cancelled; a job log keeps only text that any viewer may read.
+        return make_superuser(f"{tag}-user"), SimpleNamespace(
+            job=SimpleNamespace(job_id=str(uuid4())), logger=logging.getLogger(f"{__name__}.job")
+        )
+    grants = [(action, Device) for action in ("view", "add", "change")]
+    grants += [("add", VirtualChassis), ("view", VirtualChassis), ("add", Interface), ("view", Interface)]
+    grants += [("view", model) for model in (Site, Location, DeviceType, DeviceRole)]
+    return make_user_with_perms(f"{tag}-user", grants), None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("viewer", ["superuser", "user", "job"])
+@pytest.mark.parametrize("case", ["ambiguous", "uncertain", "unique-uncertain", "unnamed"])
+def test_a_member_serial_the_import_cannot_create_safely_refuses_the_stack(live_librenms, case, viewer):
+    """These members refuse the stack, every viewer reads the refusal, and nothing of the stack is written."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    cases = ["ambiguous", "uncertain", "unique-uncertain", "unnamed"]
+    device_id = 96320 + cases.index(case) * 3 + ["superuser", "user", "job"].index(viewer)
+    member_serial = {"ambiguous": "REFUSED-STACK-BBB", "unnamed": ""}.get(case, "REFUSED-STACK-BBB-X-X")
+    members = [_chassis(100, f"REFUSED-STACK-AAA-{case}", position=1), _chassis(200, member_serial, position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"stack-refused-{case}-{viewer}", members=members)
+    if case == "ambiguous":
+        for index in range(2):
+            make_device(f"stack-refused-holder-{index}", serial=member_serial)
+        reason = (
+            f"Stack member 2: Cannot create VC member with serial '{member_serial}': "
+            "several NetBox devices already hold this serial."
+        )
+    elif case == "unnamed":
+        _name_pattern("-{serial}")
+        reason = "Stack member 2: it reports no serial, so the member name pattern '-{serial}' gives it no name."
+    else:
+        # The rule changes its own output, so the holder's "...-X" is the import's key but no match.
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)-X$", replacement=r"\1")
+        make_device("stack-refused-holder", serial="REFUSED-STACK-BBB-X")
+        if case == "unique-uncertain":
+            # One holder matches, so the lookup is Unique; the other can still be the same member.
+            make_device("stack-refused-exact-holder", serial=member_serial)
+        reason = (
+            f"Stack member 2: Cannot create VC member with serial '{member_serial}': a NetBox device stores a serial "
+            "that can be the same member. Check the serials manually."
+        )
+    user, job = _stack_import_viewer(viewer, f"stack-refused-{case}-{viewer}")
+    before = {model: set(model.objects.values_list("pk", flat=True)) for model in (Device, VirtualChassis)}
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=user,
+        job=job,
+    )
+
+    assert result["success"] == []
+    assert result["virtual_chassis_created"] == 0
+    # The import form shows the same text: the stack writer and the validation read one decision.
+    assert result["failed"] == [{"device_id": device_id, "error": reason}]
+    assert {model: set(model.objects.values_list("pk", flat=True)) for model in before} == before
 
 
 MASTER_UNKNOWN = "Imported device {} without a virtual chassis: the stack master could not be identified by serial."
@@ -617,6 +918,221 @@ def test_a_failed_module_bay_count_write_fails_the_chassis_create():
 
 
 @pytest.mark.django_db
+def test_the_collision_scan_leaves_a_row_with_an_unavailable_serial_unresolved(live_librenms):
+    """The scan cannot check a serial whose lookup is Unavailable, so the precheck must skip that row."""
+    from netbox_librenms_plugin.import_utils.bulk_import import (
+        NETBOX_SERIAL_UNVERIFIED,
+        classify_bulk_precheck,
+        detect_collisions_for_device_ids,
+    )
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+    _stray_chassis_member("scan-stray", "STRAY-SCAN-1")
+    rows = {
+        96401: {
+            "device_id": 96401,
+            "hostname": "scan-stray-row",
+            "sysName": "scan-stray-row",
+            "serial": "STRAY-SCAN-1",
+            "hardware": "Review hardware",
+            "location": "Review location",
+            "os": "review-os",
+        }
+    }
+
+    collisions, unresolved = detect_collisions_for_device_ids([96401], live_librenms.api, libre_devices_cache=rows)
+
+    assert (collisions, unresolved) == ([], {96401: NETBOX_SERIAL_UNVERIFIED})
+    assert classify_bulk_precheck(collisions, unresolved, [96401], {}).importable_device_ids == []
+    assert not live_librenms.server.requests
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("background", [False, True], ids=["view", "job"])
+def test_bulk_import_reports_the_unverified_serial_without_netbox_details(client, live_librenms, caplog, background):
+    from core.models import Job
+    from dcim.models import Device, DeviceRole, DeviceType, Location, Manufacturer, Platform, Site, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_SERIAL_UNVERIFIED
+    from netbox_librenms_plugin.jobs import ImportDevicesJob
+    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+
+    blocked_id, ready_id = 96402, 96403
+    member = _stray_chassis_member("private-precheck", "STRAY-PRECHECK")
+    _, blocked_row = _importable_row(live_librenms, blocked_id, "unverified-serial")
+    blocked_row["serial"] = member.serial
+    live_librenms.server.register(f"/api/v0/devices/{blocked_id}", {"status": "ok", "devices": [blocked_row]})
+    prerequisites, ready_row = _importable_row(live_librenms, ready_id, "checked-serial")
+    role_id = prerequisites["device_role_id"]
+    if background:
+        user = make_superuser("unverified-serial-user")
+    else:
+        # The requester may import the ready row but may not view the holder or its chassis.
+        user = make_user_with_perms(
+            "unverified-serial-user",
+            [("view", Device), ("add", Device), ("change", Device)],
+            constraints={"name": ready_row["hostname"]},
+        )
+        for model in (Site, Location, DeviceType, DeviceRole, Manufacturer, Platform):
+            user = grant(user, "view", model)
+        chassis = member.virtual_chassis
+        hidden_pks = (member.pk, chassis.master_id)
+        assert not Device.objects.restrict(user, "view").filter(pk__in=hidden_pks).exists()
+        assert not VirtualChassis.objects.restrict(user, "view").filter(pk=chassis.pk).exists()
+
+    if background:
+        job = Job.objects.create(name="Bulk serial precheck", user=user, job_id=uuid4(), data={})
+        ImportDevicesJob(job).run(
+            request=queued_request(user),
+            import_plans=[
+                {"source_device_id": device_id, "object_type": "device", "role_id": role_id, "rack_id": None}
+                for device_id in (blocked_id, ready_id)
+            ],
+            server_key="default",
+            libre_devices_cache={},
+        )
+        job.refresh_from_db()
+        (error,) = job.data["errors"]
+        assert error["device_id"] == blocked_id
+        assert error["error"] == NETBOX_SERIAL_UNVERIFIED
+        warnings = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    else:
+        client.force_login(user)
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {
+                "server_key": "default",
+                "select": [str(blocked_id), str(ready_id)],
+                f"role_{blocked_id}": str(role_id),
+                f"role_{ready_id}": str(role_id),
+            },
+        )
+        assert response.status_code == 302
+        warnings = [message for level, message in messages_on(response.wsgi_request) if level == "warning"]
+
+    assert not Device.objects.filter(name=blocked_row["hostname"]).exists()
+    assert stored_mapping_for_test(Device.objects.get(name=ready_row["hostname"])) == {"default": ready_id}
+    (warning,) = (message for message in warnings if str(blocked_id) in message)
+    assert NETBOX_SERIAL_UNVERIFIED in warning
+    chassis = member.virtual_chassis
+    chassis.refresh_from_db()
+    hidden_names = (member.name, chassis.name, chassis.master.name)
+    assert [(message, name) for message in warnings for name in hidden_names if name in message] == []
+
+
+@pytest.mark.django_db
+def test_collision_precheck_reads_the_serial_rules_once_for_the_batch(live_librenms):
+    """Each Device row with a real serial needs the serial rules, so the batch must share one read of them."""
+    from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    make_device("serial-rules-once-a", serial="SERIAL-RULES-ONCE-A")
+    make_device("serial-rules-once-b", serial="SERIAL-RULES-ONCE-B")
+    rows = _collision_rows(96211, 96212, "serial-rules-once-a")
+    rows[96212].update(hostname="serial-rules-once-b", sysName="serial-rules-once-b")
+    rows[96211]["serial"] = "SERIAL-RULES-ONCE-A"
+    rows[96212]["serial"] = "SERIAL-RULES-ONCE-B"
+    for device_id, row in rows.items():
+        live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+        live_librenms.server.vc_inventory_callable(device_id, [], {})
+
+    with CaptureQueriesContext(connection) as reference:
+        list(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL))
+    (serial_only_query,) = (query["sql"] for query in reference.captured_queries)
+    with CaptureQueriesContext(connection) as captured:
+        collisions, unresolved = detect_collisions_for_device_ids(
+            [96211, 96212], live_librenms.api, libre_devices_cache=rows, sync_options={"use_sysname": True}
+        )
+
+    assert (collisions, unresolved) == ([], {})
+    rule_table = f'"{NormalizationRule._meta.db_table}"'
+    assert [query["sql"] for query in captured.captured_queries if rule_table in query["sql"]] == [serial_only_query]
+    assert [
+        (request["path"], request["query"])
+        for request in live_librenms.server.requests
+        if request["path"].startswith("/api/v0/inventory/")
+    ] == [
+        (f"/api/v0/inventory/{device_id}{suffix}", query)
+        for device_id in rows
+        for suffix, query in [("", {"entPhysicalContainedIn": ["0"]}), ("/all", {})]
+    ]
+
+
+@pytest.mark.django_db
+def test_collision_precheck_gives_a_netbox_reason_for_a_broken_serial_rule(live_librenms):
+    """The DB-only validation reads no LibreNMS data, so a broken stored rule is a NetBox reason."""
+    from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_ROW_UNREADABLE, detect_collisions_for_device_ids
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device_id = 96216
+    _, row = _importable_row(live_librenms, device_id, "broken-rule-scan")
+    row["serial"] = "BROKEN-RULE-SERIAL"
+    _broken_serial_rule("scan")
+
+    collisions, unresolved = detect_collisions_for_device_ids(
+        [device_id], live_librenms.api, libre_devices_cache={device_id: row}
+    )
+
+    assert (collisions, unresolved) == ([], {device_id: NETBOX_ROW_UNREADABLE})
+
+
+@pytest.mark.django_db
+def test_collision_precheck_checks_a_vm_row_without_the_serial_rules(live_librenms):
+    """A VM row needs no serial rule, so a failing rule read does not drop it from the batch."""
+    from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
+
+    vm_id = 96215
+    _, row = _importable_row(live_librenms, vm_id, "vm-no-rules")
+    row["serial"] = "VM-ROW-SERIAL"
+
+    with aborting_statement(
+        lambda sql, params: sql.startswith("SELECT") and '"netbox_librenms_plugin_normalizationrule"' in sql
+    ) as failed:
+        collisions, unresolved = detect_collisions_for_device_ids(
+            [vm_id], live_librenms.api, libre_devices_cache={vm_id: row}, vm_device_ids=[vm_id]
+        )
+
+    assert (failed, collisions, unresolved) == ([], [], {})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("serial", ["", "STAMP-UNMATCHED-SERIAL"], ids=["vc-cache-stamp", "serial-lookup"])
+def test_collision_precheck_continues_when_the_vc_cache_stamp_cannot_read_rules(live_librenms, serial):
+    """A blank serial reads the rules first in the VC cache stamp; an unmatched serial reads them in its lookup."""
+    from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_ROW_UNREADABLE, detect_collisions_for_device_ids
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    first_id, second_id = 96213, 96214
+    members = [_chassis(100, "STAMP-AAA", position=1), _chassis(200, "STAMP-BBB", position=2)]
+    _, first = _importable_row(live_librenms, first_id, "vc-stamp-first", members=members)
+    _, second = _importable_row(live_librenms, second_id, "vc-stamp-second")
+    first["serial"] = serial
+    live_librenms.api.cache_timeout = 300
+    assert get_virtual_chassis_data(live_librenms.api, first_id, force_refresh=True)["is_stack"]
+    live_librenms.server.requests.clear()
+
+    with aborting_statement(
+        lambda sql, params: sql.startswith("SELECT") and '"netbox_librenms_plugin_normalizationrule"' in sql
+    ) as failed:
+        collisions, unresolved = detect_collisions_for_device_ids(
+            [first_id, second_id], live_librenms.api, libre_devices_cache={first_id: first, second_id: second}
+        )
+
+    assert failed
+    # NetBox failed, not LibreNMS, so the reason gives no LibreNMS retry hint.
+    assert (collisions, unresolved) == ([], {first_id: NETBOX_ROW_UNREADABLE})
+    assert {request["path"] for request in live_librenms.server.requests} == {
+        f"/api/v0/devices/{second_id}",
+        f"/api/v0/inventory/{second_id}",
+        f"/api/v0/inventory/{second_id}/all",
+    }
+
+
+@pytest.mark.django_db
 def test_collision_precheck_skips_import_prerequisite_queries():
     """Collision matching must not query site, type, role, or platform import prerequisites."""
     from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
@@ -649,7 +1165,7 @@ def test_collision_precheck_skips_import_prerequisite_queries():
         )
 
     assert collisions == []
-    assert unresolved == []
+    assert unresolved == {}
     import_prerequisite_tables = {
         "dcim_devicetype",
         "dcim_devicerole",
@@ -661,9 +1177,291 @@ def test_collision_precheck_skips_import_prerequisite_queries():
         "netbox_librenms_plugin_platformmapping",
         "virtualization_cluster",
     }
+    # The serial rules are identity input, not a prerequisite: the batch reads them once, in the serial-only query.
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    with CaptureQueriesContext(connection) as reference:
+        list(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL))
+    (serial_only_query,) = (query["sql"] for query in reference.captured_queries)
+    serial_rule_reads = [query["sql"] for query in captured.captured_queries if query["sql"] == serial_only_query]
+    assert len(serial_rule_reads) <= 1
     unexpected = [
         query["sql"]
         for query in captured.captured_queries
         if any(table in query["sql"].lower() for table in import_prerequisite_tables)
+        and query["sql"] not in serial_rule_reads
     ]
     assert unexpected == []
+
+
+def _bulk_form(client, user, device_id, role_id):
+    """Post the bulk confirmation for one row as *user*; return whether its form submits the row, and its text."""
+    import re
+    from html import unescape
+
+    client.force_login(user)
+    data = {"server_key": "default", "select": [str(device_id)]}
+    if role_id is not None:
+        data[f"role_{device_id}"] = str(role_id)
+    response = client.post(reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"), data, HTTP_HX_REQUEST="true")
+    assert response.status_code == 200
+    content = response.content.decode()
+    return bool(re.search(rf'<input type="hidden" name="select" value="{device_id}">', content)), unescape(content)
+
+
+def _bulk_write(device_id, row, user, mappings, *, job=None):
+    """Run the bulk import writer for one cached row; return its result."""
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+
+    return bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: mappings},
+        libre_devices_cache={device_id: row},
+        user=user,
+        job=job,
+    )
+
+
+def _stack_members(tag):
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    return [_chassis(100, f"{tag}-MASTER", position=1), _chassis(200, f"{tag}-PEER", position=2)]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("chassis_grant", [False, True])
+def test_the_bulk_form_offers_a_stack_only_to_a_user_whom_the_writer_lets_add_the_chassis(
+    client, live_librenms, chassis_grant
+):
+    """The form and the writer read one decision, so a user without the chassis permission gets the same refusal."""
+    from dcim.models import Device, DeviceRole, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.device_operations import import_permission_refusal
+
+    device_id = 96401 + int(chassis_grant)
+    prerequisites, row = _importable_row(
+        live_librenms, device_id, f"decision-chassis-{chassis_grant}", members=_stack_members(f"DC{device_id}")
+    )
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    grants = [("add", Device), ("change", Device), ("view", DeviceRole)] + [("add", VirtualChassis)] * chassis_grant
+    user = make_user_with_perms(f"decision-chassis-user-{chassis_grant}", grants)
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = import_permission_refusal(["dcim.add_virtualchassis"])
+    assert offered is chassis_grant
+    assert (f"Device ID {device_id} cannot be imported: {refusal}" in content) is (not chassis_grant)
+    if chassis_grant:
+        assert result["virtual_chassis_created"] == 1
+    else:
+        assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+
+
+@pytest.mark.django_db
+def test_the_bulk_form_refuses_a_row_without_a_role_as_the_writer_does(client, live_librenms):
+    """A post without a role selection gets the writer's refusal in the form, not an Import button."""
+    from netbox_librenms_plugin.import_utils.device_operations import DEVICE_ROLE_REQUIRED
+
+    device_id = 96410
+    prerequisites, row = _importable_row(live_librenms, device_id, "decision-no-role")
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("decision-no-role-user")
+    mappings = {key: value for key, value in prerequisites.items() if key != "device_role_id"}
+
+    offered, content = _bulk_form(client, user, device_id, None)
+    result = _bulk_write(device_id, row, user, mappings)
+
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {DEVICE_ROLE_REQUIRED}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": DEVICE_ROLE_REQUIRED}]
+
+
+@pytest.mark.django_db
+def test_the_writer_refuses_a_failed_stack_detection_with_the_text_of_the_bulk_form(client, live_librenms):
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _libre_device, _prerequisites
+
+    device_id = 96411
+    prerequisites = _prerequisites("decision-detection")
+    row = _libre_device(
+        device_id, "decision-detection", hardware=prerequisites["hardware"], location=prerequisites["location"]
+    )
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    # The inventory read fails, so the stack detection fails.
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "error"}, status=500)
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("decision-detection-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {STACK_DETECTION_FAILED_MESSAGE}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": STACK_DETECTION_FAILED_MESSAGE}]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("viewer", ["user", "job"])
+def test_the_writer_refuses_a_serial_that_does_not_fit_with_the_text_of_the_bulk_form(client, live_librenms, viewer):
+    """The text names only LibreNMS data, so a non-superuser and a job log read the reason that the form shows."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+    device_id = 96412 + ["user", "job"].index(viewer)
+    prerequisites, row = _importable_row(live_librenms, device_id, f"decision-fit-{viewer}")
+    row["serial"] = "F" * 51
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user, job = _stack_import_viewer(viewer, f"decision-fit-{viewer}")
+
+    offered, content = _bulk_form(client, make_superuser(f"decision-fit-form-{viewer}"), device_id, None)
+    result = _bulk_write(device_id, row, user, prerequisites, job=job)
+
+    refusal = stored_form_refusal(row["serial"], Device)
+    assert offered is False
+    assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+    assert not Device.objects.filter(name=row["hostname"]).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("case", ["ambiguous", "unnamed"])
+def test_the_writer_refuses_a_stack_with_the_text_of_the_bulk_form(client, live_librenms, case):
+    """The validation and the stack writer read one stack decision, so the form and the import name the same member."""
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    device_id = 96414 + ["ambiguous", "unnamed"].index(case)
+    members = _stack_members(f"DS{device_id}")
+    if case == "ambiguous":
+        for index in range(2):
+            make_device(f"decision-stack-holder-{index}", serial=members[1]["entPhysicalSerialNum"])
+    else:
+        _name_pattern("-{serial}")
+        members[1]["entPhysicalSerialNum"] = ""
+    prerequisites, row = _importable_row(live_librenms, device_id, f"decision-stack-{case}", members=members)
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser(f"decision-stack-{case}-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    assert offered is False
+    (failed,) = result["failed"]
+    assert failed["error"].startswith("Stack member 2: ")
+    assert f"Device ID {device_id} cannot be imported: {failed['error']}" in content
+
+
+@pytest.mark.django_db
+def test_an_existing_stack_device_is_skipped_as_the_bulk_form_says_without_the_chassis_permission(
+    client, live_librenms
+):
+    """The import creates no chassis for a row that NetBox has, so it needs no chassis permission for it."""
+    from dcim.models import Device, DeviceRole
+
+    device_id = 96416
+    prerequisites, row = _importable_row(
+        live_librenms, device_id, "decision-existing-stack", members=_stack_members(f"DE{device_id}")
+    )
+    make_device("decision-existing-stack-holder", librenms_cf={"default": device_id})
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_user_with_perms("decision-existing-user", [("add", Device), ("change", Device), ("view", DeviceRole)])
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = f"Device {device_id} already exists in NetBox"
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
+    assert result["failed"] == []
+    assert result["skipped"] == [{"device_id": device_id, "reason": refusal}]
+
+
+@pytest.mark.django_db
+def test_a_manual_device_type_that_identifies_the_master_needs_the_chassis_permission(live_librenms):
+    """Only the manual DeviceType's rule names the master, so the writer decides the chassis permission after it."""
+    from dcim.models import Device, DeviceRole, DeviceType, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import import_permission_refusal
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+
+    device_id = 96420
+    members = [_chassis(100, "PREFIX:MANUAL1", position=1), _chassis(200, "PREFIX:MANUAL2", position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "manual-type-chassis", members=members)
+    device_type = DeviceType.objects.get(pk=prerequisites["device_type_id"])
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=device_type.manufacturer, match_pattern=r"^PREFIX:(.+)$", replacement=r"\1"
+    )
+    # The hardware matches no DeviceType, so only the manual DeviceType gives the rule that names the master.
+    row.update({"serial": "MANUAL1", "hardware": "HW-MANUAL-CHASSIS"})
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    user = make_user_with_perms("manual-type-chassis-user", [("add", Device), ("change", Device), ("view", DeviceRole)])
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=user,
+    )
+
+    assert result["failed"] == [
+        {"device_id": device_id, "error": import_permission_refusal(["dcim.add_virtualchassis"])}
+    ]
+    assert result["virtual_chassis_created"] == 0
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=["MANUAL1", "PREFIX:MANUAL2"]).exists()
+
+
+@pytest.mark.django_db
+def test_a_member_name_that_the_master_has_too_refuses_the_stack_in_the_form_and_the_writer(client, live_librenms):
+    """Under -{position}{serial}, position 1 with 23ABC and position 12 with 3ABC give one name, so the stack refuses."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{position}{serial}")
+    device_id = 96421
+    members = [_chassis(100, "23ABC", position=1), _chassis(200, "3ABC", position=12)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "shared-member-name", members=members)
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("shared-member-name-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = "Stack member 12: the member name pattern '-{position}{serial}' gives it the name of stack member 1."
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=["23ABC", "3ABC"]).exists()
+
+
+@pytest.mark.django_db
+def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_locks(live_librenms):
+    """The writer decides again with the names it plans; two members with one name refuse the chassis."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{position}{serial}")
+    master = make_device("shared-planned", serial="MASTERX")
+    members = [
+        {"serial": serial, "position": position, "model": "WS-C3750X", "name": f"Switch {position}"}
+        for serial, position in (("MASTERX", 1), ("23ABC", 2), ("3ABC", 22))
+    ]
+
+    with pytest.raises(StackRefused) as refused:
+        create_virtual_chassis_with_members(master, members, {"device_id": 96422}, "default", master_member=members[0])
+
+    assert str(refused.value) == (
+        "Stack member 22: the member name pattern '-{position}{serial}' gives it the name of stack member 2."
+    )
+    assert not VirtualChassis.objects.exists()
+    assert list(Device.objects.values_list("name", flat=True)) == ["shared-planned"]
