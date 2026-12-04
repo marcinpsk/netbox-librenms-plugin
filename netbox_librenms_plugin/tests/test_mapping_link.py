@@ -1566,6 +1566,39 @@ class TestLinkOfAChassisMember:
         assert MISPLACED_MESSAGE in message_texts(response)
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("tab", ["device_interface_sync", "device_ipaddress_sync"])
+@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
+def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, tab, winner_state):
+    """A hidden winner is not a deleted one: the tab does not call it missing, and it shows no name or pk."""
+    import re
+
+    from dcim.models import Interface
+    from ipam.models import IPAddress
+
+    from netbox_librenms_plugin.tests.conftest import make_interface, make_ip
+
+    winner = make_device(f"tab-merge-winner-{tab}-{winner_state}")
+    donor = make_device(f"tab-merge-donor-{tab}-{winner_state}")
+    make_ip("198.18.52.1/24", assigned_object=make_interface(donor, "Ethernet1", iface_type="1000base-t"))
+    seed_mapping(donor, "default", migrated_to=winner.pk)
+    winner_pk, winner_name = winner.pk, winner.name
+    if winner_state == "missing":
+        winner.delete()
+    user = make_user_with_perms(f"tab-merge-{tab}-{winner_state}", PERMISSIONS, constraints={"pk": donor.pk})
+    for model in (Interface, IPAddress):
+        for action in ("view", "change"):
+            user = grant(user, action, model)
+    client.force_login(user)
+
+    url = reverse(f"plugins:netbox_librenms_plugin:{tab}", args=[donor.pk])
+    html = client.post(url, {"server_key": "removed"}, HTTP_HX_REQUEST="true").content.decode()
+
+    assert set(re.findall(r'data-migration-winner="([^"]+)"', html)) == {winner_state}
+    assert winner_name not in html
+    assert f"id={winner_pk}" not in html
+
+
 @transactional_db_with_all_apps()
 def test_a_member_link_that_commits_while_the_link_waits_makes_it_stale(server):
     """The Link locks every chassis member, so a member's link that is open meanwhile commits first."""
