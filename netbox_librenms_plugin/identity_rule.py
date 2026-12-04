@@ -25,6 +25,7 @@ from netbox_librenms_plugin.librenms_api import (
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.mapping_owner import (
+    MALFORMED_MESSAGE,
     MISPLACED_MESSAGE,
     NO_MASTER_MESSAGE,
     NOT_OWNER_MESSAGE,
@@ -165,6 +166,7 @@ class Reason(StrEnum):
     MERGED = "merged"
     NO_MASTER = "no_master"
     MISPLACED = "misplaced"
+    MALFORMED_MEMBER = "malformed_member"
     NOT_MAPPING_OWNER = "not_mapping_owner"
     IDENTITY_OWNED = "identity_owned"
     OWN_CONTROLLER_ID = "own_controller_id"
@@ -185,6 +187,7 @@ PRECEDENCE = (
     Reason.MERGED,
     Reason.NO_MASTER,
     Reason.MISPLACED,
+    Reason.MALFORMED_MEMBER,
     Reason.NOT_MAPPING_OWNER,
     Reason.IDENTITY_OWNED,
     Reason.OWN_CONTROLLER_ID,
@@ -205,6 +208,7 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
         ),
         Reason.NO_MASTER: NO_MASTER_MESSAGE,
         Reason.MISPLACED: MISPLACED_MESSAGE,
+        Reason.MALFORMED_MEMBER: MALFORMED_MESSAGE,
         Reason.NOT_MAPPING_OWNER: NOT_OWNER_MESSAGE,
         Reason.IDENTITY_OWNED: LIBRENMS_ID_OWNED_MESSAGE,
         Reason.OWN_CONTROLLER_ID: (
@@ -425,7 +429,11 @@ def foreign_name_types(obj, names: Iterable[str]) -> set[str]:
     return types - {None}
 
 
-_OWNER_PROBLEM_REASONS = {OwnerProblem.NO_MASTER: Reason.NO_MASTER, OwnerProblem.MISPLACED: Reason.MISPLACED}
+_OWNER_PROBLEM_REASONS = {
+    OwnerProblem.NO_MASTER: Reason.NO_MASTER,
+    OwnerProblem.MISPLACED: Reason.MISPLACED,
+    OwnerProblem.MALFORMED: Reason.MALFORMED_MEMBER,
+}
 
 
 def _not_owner_reason(ownership: MappingOwnership, obj) -> Reason | None:

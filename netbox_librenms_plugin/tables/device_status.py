@@ -33,6 +33,12 @@ from netbox_librenms_plugin.serial_identity import display
 from netbox_librenms_plugin.tables.link_status import render_link_status
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
+_OWNER_PROBLEM_LABELS = {
+    OwnerProblem.NO_MASTER: "No chassis master",
+    OwnerProblem.MISPLACED: "Misplaced mappings",
+    OwnerProblem.MALFORMED: "Stored mapping needs repair",
+}
+
 
 def _has_declared_control(record: dict) -> bool:
     """Return whether the import row has the choice between a host and a controller."""
@@ -68,7 +74,7 @@ class DeviceStatusTable(DeviceTable):
             )
         ownership = self.ownerships.get(record.virtual_chassis_id)
         if ownership is not None and ownership.problem is not None:
-            label = "No chassis master" if ownership.problem is OwnerProblem.NO_MASTER else "Misplaced mappings"
+            label = _OWNER_PROBLEM_LABELS[ownership.problem]
             return format_html(
                 '<a href="{}"><span class="text-warning" data-owner-problem="{}">'
                 '<i class="mdi mdi-alert"></i> {}</span></a>',
