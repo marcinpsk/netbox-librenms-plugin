@@ -584,26 +584,34 @@ def _checkbox_enabled(html, index):
 
 
 @pytest.mark.parametrize("action", ["branch", "selected"])
-@OCCUPANT_CASES
-def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupied_bay(
-    live_librenms, action, occupant_type, occupant_serial, row_serial, own
-):
-    """The bay holds a module; only a module of the row's type and serial identity is the row's own module."""
-    tag = f"occupied-bind-{action}-{occupant_type}-{bool(occupant_serial)}-{own}"
-    device, _occupant, interface, rows = _occupied_bay(
-        tag, 78, occupant_type, occupant_serial, row_serial, child=action == "branch"
+@pytest.mark.parametrize("change", ["other-type", "other-serial", "no-serial", "unchanged"])
+def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupied_bay(live_librenms, action, change):
+    """The page signs the bind to the row's own module; the writer binds only while the occupant is still that module."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.views.sync.modules import InstallBranchView, InstallSelectedView
+
+    tag = f"occupied-bind-{action}-{change}"
+    device, occupant, interface, rows = _occupied_bay(
+        tag, 78, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=action == "branch"
     )
-    if action == "selected":
-        _post_selected(device, rows, [10], 78, live_librenms)
-    elif own:
-        _post_branch(device, rows, 10, 78, live_librenms)
+    view_class = InstallBranchView if action == "branch" else InstallSelectedView
+    seed_inventory(view_class(), device, rows, librenms_id=78)
+    html = render_module_tab(device)
+    if action == "branch":
+        _url, fields = rendered_module_form(html, "install-branch", 10)
     else:
-        # Another module's bays take no child of the row, so the table renders no branch to post.
-        seed_inventory(_view_for_seed(), device, rows, librenms_id=78)
-        assert _branch_post(device, 10) is None
+        _url, fields = rendered_module_form(html, "install-selected")
+        fields["select"] = ["10"]
+    if change == "other-type":
+        Module.objects.filter(pk=occupant.pk).update(module_type=make_module_type(f"{tag.upper()}-OTHER"))
+    elif change != "unchanged":
+        Module.objects.filter(pk=occupant.pk).update(serial="OCCUPANT-SERIAL-1" if change == "other-serial" else "")
+
+    _drive(view_class, device, fields, live_librenms)
 
     interface.refresh_from_db()
-    assert read_mapping(interface).own_id("default") == (7801 if own else None)
+    assert read_mapping(interface).own_id("default") == (7801 if change == "unchanged" else None)
 
 
 @OCCUPANT_CASES
@@ -672,6 +680,7 @@ def test_the_table_places_no_child_in_a_bay_of_another_module(
     assert len(install_forms) == (1 if own else 0)
     assert _checkbox_enabled(html, 11) is own
     assert (11 in {index for index, *_columns in rendered[10]["branch_rows"]}) is own
+    assert (_branch_post(device, 10) is not None) is own
 
 
 @pytest.mark.parametrize("action", ["branch", "selected", "single"])
@@ -683,7 +692,7 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     from netbox_librenms_plugin.views.sync.modules import InstallBranchView, InstallModuleView, InstallSelectedView
 
     tag = f"occupied-child-changed-{action}"
-    device, occupant, _interface, rows = _occupied_bay(tag, 85, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=True)
+    device, occupant, interface, rows = _occupied_bay(tag, 85, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=True)
     view_class = {"branch": InstallBranchView, "selected": InstallSelectedView, "single": InstallModuleView}[action]
     seed_inventory(view_class(), device, rows, librenms_id=85)
     html = render_module_tab(device)
@@ -691,15 +700,18 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
         _url, fields = rendered_module_form(html, "install-branch", 10)
     elif action == "selected":
         _url, fields = rendered_module_form(html, "install-selected")
-        fields["select"] = ["11"]
+        fields["select"] = ["10", "11"]
     else:
         _url, fields = rendered_module_form(html, "install-module", 11)
     Module.objects.filter(pk=occupant.pk).update(serial="OCCUPANT-SERIAL-2")
 
     _view, request, _response = _drive(view_class, device, fields, live_librenms)
 
+    interface.refresh_from_db()
     assert Module.objects.filter(device=device).count() == 1
     assert any(BAY_HOLDER_OTHER in text for text in message_texts(request))
+    # The parent row's module changed too, so its port binds to nothing.
+    assert read_mapping(interface).own_id("default") is None
 
 
 def _carrier_with_child(tag, librenms_id, *, child_in_carrier):
