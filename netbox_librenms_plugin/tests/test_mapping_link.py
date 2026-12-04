@@ -1403,6 +1403,26 @@ class TestLinkOfAChassisMember:
             assert master.name not in response.content.decode()
 
     @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
+    def test_a_member_page_renders_the_master_controls_to_a_writer_who_may_change_the_master(
+        self, client, server, query
+    ):
+        """A change grant on the master lets the writer see it ("may see" is view or change), so its controls show."""
+        master, member = _chassis_master(f"vc-change-only-{bool(query)}", server, "198.18.10.25", 9715)
+        seed_mapping(master, "default", own=9715)
+        seed_mapping(master, "other", own=9716)
+        seed_mapping(master, "gone", own=9717)
+        user = make_user_with_perms(f"vc-change-only-{bool(query)}", [])
+        user = grant(user, "view", Device, constraints={"pk": member.pk})
+        client.force_login(grant(user, "change", Device, constraints={"pk": master.pk}))
+
+        response = sync_page(client, _fresh(member), **query)
+
+        html = response.content.decode()
+        assert response.context["can_unlink"] is True
+        assert response.context["mapping_editor"]["owner_pk"] == master.pk
+        assert lifecycle_url(master) in html
+
+    @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
     def test_a_member_page_shows_the_master_mappings_only_to_a_viewer_of_the_master(
         self, client, server, sees_master, query

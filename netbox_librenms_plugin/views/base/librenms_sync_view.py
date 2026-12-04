@@ -449,13 +449,17 @@ class BaseLibreNMSSyncView(
             ),
         }
 
-    def _mapping_editor(self, selection):
-        """Return the editor of the mapping owner's mapping, or None when the user may not edit it on this page."""
+    def _managed_owner(self, selection):
+        """Return the mapping owner when the user may write the plugin and change the owner, else None."""
         owner = selection.mapping_owner if selection is not None else None
         if owner is None or not self.has_write_permission():
             return None
-        # The change scope decides whether the editor renders at all.
-        owner = self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).first()
+        # A change grant lets the user see the owner ("may see" is view or change), so its controls may hold the pk.
+        return self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).first()
+
+    def _mapping_editor(self, selection):
+        """Return the editor of the mapping owner's mapping, or None when the user may not edit it on this page."""
+        owner = self._managed_owner(selection)
         if owner is None:
             return None
         try:
