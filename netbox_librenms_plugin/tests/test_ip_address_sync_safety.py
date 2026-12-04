@@ -1628,6 +1628,40 @@ def test_ip_sync_post_refuses_a_snapshot_of_a_host_id_that_is_now_the_oob_id(cli
 
 
 @pytest.mark.django_db
+def test_a_merged_donor_with_an_own_id_syncs_no_cached_ip(client, settings):
+    """A hand edit can keep an own ID beside a merge marker; the cached snapshot then binds the donor no more."""
+    from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    _configure_test_server(settings)
+    device = seed_mapping(make_device("ip-merged-donor-own-id"), "default", own=507)
+    winner = make_device("ip-merged-donor-own-id-winner")
+    interface = seed_mapping(make_interface(device, "Ethernet1", iface_type="1000base-t"), "default", own=7021)
+    _seed_ip_rows(device, [_ip_row("198.18.21.10", 7021, "Ethernet1")])
+    marker = {"device_id": winner.pk, "server_key": "default", "at": "2026-11-01T00:00:00Z"}
+    seed_malformed_entry(device, "default", {"id": 507, MIGRATED_TO_FIELD: marker})
+    client.force_login(make_superuser("ip-merged-donor-own-id-user"))
+
+    page = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
+        {"tab": "ipaddresses", "server_key": "default"},
+    )
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {"server_key": "default", "select": "198.18.21.10/24", "vrf_198.18.21.10/24": ""},
+    )
+
+    assert response.status_code == 302
+    assert not IPAddress.objects.filter(address="198.18.21.10/24").exists()
+    assert interface.ip_addresses.count() == 0
+    assert page.status_code == 200
+    assert page.context["ip_sync"]["table"] is None
+    assert source_cache.read(device, Resource.IP_ADDRESSES, "default") is None
+
+
+@pytest.mark.django_db
 def test_invalid_force_all_confirmation_reports_the_confirmation_error(client, settings):
     """An invalid force token must not be reported as an empty row selection."""
     _configure_test_server(settings)
