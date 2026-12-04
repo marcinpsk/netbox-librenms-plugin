@@ -304,16 +304,17 @@ class TestInstallSingleResolutionPaths:
 
         LibreNMS reports a container and the module inside it as two rows, so the table places the row in the
         very bay that the row's own module occupies. _install_single then returns "bay already occupied" with
-        that module pk, which is the only signal _should_attempt_bind_for_result accepts to bind the port.
+        that module pk, which is the only signal _should_attempt_bind_for_result accepts to bind the port. The module
+        is the row's own only with the row's type and the same serial identity.
         """
         from netbox_librenms_plugin.views.sync.modules import _should_attempt_bind_for_result
 
         device = make_device("existing-module-rebind")
         make_module_bay(device, "SFP 1")
-        module = install_module(device, "SFP 1", "EXISTING-REBIND-SFP")
+        module = install_module(device, "SFP 1", "EXISTING-REBIND-SFP", serial="REBIND-1")
         index_map = {
             10: _item(10, "", "SFP 1", phys_class="container"),
-            30: _item(30, module.module_type.model, "Optic", parent=10),
+            30: _item(30, module.module_type.model, "Optic", parent=10, serial="REBIND-1"),
         }
 
         result = self._install(
@@ -338,10 +339,10 @@ class TestInstallSingleResolutionPaths:
 
         device = make_device_with_module_bays("nested-module-rebind", ["Slot 1"])
         card = install_module(device, "Slot 1", "NESTED-REBIND-CARD", child_bays=("X2 Port 2",))
-        converter = install_module(device, "X2 Port 2", "NESTED-REBIND-CONV", parent_module=card)
+        converter = install_module(device, "X2 Port 2", "NESTED-REBIND-CONV", serial="REBIND-2", parent_module=card)
         index_map = {
             10: _item(10, "", "Port Container 3/2", phys_class="container"),
-            30: _item(30, converter.module_type.model, "Converter 3/2", parent=10),
+            30: _item(30, converter.module_type.model, "Converter 3/2", parent=10, serial="REBIND-2"),
         }
 
         result = self._install(
