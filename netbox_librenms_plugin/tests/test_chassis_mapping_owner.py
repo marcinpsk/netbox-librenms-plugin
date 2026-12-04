@@ -578,6 +578,23 @@ def test_move_refuses_a_chassis_that_has_no_misplaced_data(client, servers, stat
 
 
 @pytest.mark.django_db
+def test_move_refuses_a_chassis_with_a_member_whose_custom_fields_are_not_an_object(client, servers):
+    from netbox_librenms_plugin.mapping_owner import MALFORMED_MESSAGE
+
+    _vc, (_master, holder, malformed) = _chassis("owner-move-malformed", count=3)
+    seed_mapping(holder, PRIMARY, own=7071)
+    Device.objects.filter(pk=malformed.pk).update(custom_field_data=[])
+    client.force_login(make_superuser("owner-move-malformed"))
+    before = domain_state()
+
+    response = _move(client, holder)
+
+    assert response.status_code == 302
+    assert domain_state() == before
+    assert message_texts(response) == [MALFORMED_MESSAGE]
+
+
+@pytest.mark.django_db
 def test_split_mappings_move_to_the_master_and_the_member_page_then_works_on_the_master(client, servers):
     _vc, (master, member) = _chassis("owner-split")
     seed_mapping(master, PRIMARY, own=7080)

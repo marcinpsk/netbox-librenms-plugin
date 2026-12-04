@@ -9,6 +9,14 @@
         Set the master of the
         {% if problem.chassis_url %}<a href="{{ problem.chassis_url }}" class="alert-link">virtual chassis</a>{% else %}virtual chassis{% endif %},
         then reload this page.
+        {% elif problem.problem == "malformed" %}
+        <strong>The LibreNMS mappings of this virtual chassis cannot be read.</strong>
+        A member has custom fields that are not a JSON object. Sync and discovery are disabled for every member
+        until those custom fields are repaired.
+        <div class="mt-1">
+            Members to repair:
+            {% for holder in problem.holders %}<a href="{{ holder.url }}" class="alert-link">{{ holder.name }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}{% if problem.hidden_holders %}{% if problem.holders %}, {% endif %}{{ problem.hidden_holders }} outside your view scope{% endif %}.
+        </div>
         {% else %}
         <strong>LibreNMS mappings are stored on a member that is not the master.</strong>
         The master

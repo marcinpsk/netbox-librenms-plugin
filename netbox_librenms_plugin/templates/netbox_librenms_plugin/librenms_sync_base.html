@@ -61,7 +61,7 @@
 
 {% if chassis_owner_problem %}
 {% include "netbox_librenms_plugin/inc/_chassis_owner_problem.html" with problem=chassis_owner_problem %}
-{% elif server_selection_blocked and not server_selection_has_usable_mapping %}
+{% elif server_selection_blocked and not server_selection_has_usable_mapping and server_selection_state != "malformed_mapping" %}
 <div class="alert alert-warning d-flex align-items-start" role="alert" id="librenms-server-selection-recovery">
     <i class="mdi mdi-lifebuoy me-2 fs-3"></i>
     <div>

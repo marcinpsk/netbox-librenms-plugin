@@ -869,6 +869,45 @@ class TestStatusLists:
         assert 'data-link-state="refused"' in response.content.decode()
         assert server.requests == []
 
+    def test_a_chassis_member_whose_custom_fields_are_not_an_object_asks_for_repair_on_every_member(
+        self, linker, server
+    ):
+        master, member = _chassis_master("status-malformed-member", server, "198.18.4.3", 9983)
+        Device.objects.filter(pk=member.pk).update(custom_field_data=[])
+        server.requests.clear()
+
+        response = status_list(linker, "device", q=master.name)
+        pages = [sync_page(linker, _fresh(device)) for device in (master, member)]
+
+        assert [record.pk for record in response.context["table"].data.data] == [master.pk]
+        assert 'data-owner-problem="malformed"' in response.content.decode()
+        assert _status_rows(response) == {}
+        assert [page.context["chassis_owner_problem"]["problem"] for page in pages] == ["malformed", "malformed"]
+        assert 'id="librenms-move-to-master"' not in pages[0].content.decode()
+        assert server.requests == []
+
+    @KINDS
+    def test_the_repair_link_of_a_row_whose_custom_fields_are_not_an_object_shows_the_refusal(
+        self, linker, server, kind
+    ):
+        import re
+
+        from netbox_librenms_plugin.server_selection import MALFORMED_MAPPING_MESSAGE
+
+        malformed = _matched(kind, f"status-repair-link-{kind}", server, "198.18.4.4", 9984)
+        type(malformed).objects.filter(pk=malformed.pk).update(custom_field_data=[])
+        server.requests.clear()
+        listed = status_list(linker, kind, q=malformed.name).content.decode()
+        href = re.search(r'<a href="([^"]+)" data-link-state="refused"', listed).group(1)
+
+        page = linker.get(unescape(href))
+
+        assert page.status_code == 200
+        assert page.context["server_selection_state"] == "malformed_mapping"
+        assert MALFORMED_MAPPING_MESSAGE in unescape(page.content.decode())
+        assert 'id="librenms-server-selection-recovery"' not in page.content.decode()
+        assert server.requests == []
+
 
 @pytest.mark.django_db
 @KINDS
