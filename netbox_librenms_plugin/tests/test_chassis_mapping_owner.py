@@ -335,7 +335,7 @@ def test_a_donor_page_names_no_winner_that_the_viewer_may_not_see(client, server
 
     assert bool(response.context.get("server_selection_blocked")) is (server_key == RETIRED)
     assert response.context["migrated_to_marker"] is not None
-    assert response.context["migrated_to_winner_hidden"] is True
+    assert response.context["migrated_to_winner_hidden"]() is True
     html = response.content.decode()
     assert winner.name not in html
     assert winner.get_absolute_url() not in html

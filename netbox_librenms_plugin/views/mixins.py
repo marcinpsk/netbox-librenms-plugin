@@ -789,7 +789,11 @@ class LibreNMSAPIMixin:
         merged = {"has_write_permission": self.has_write_permission(), **context}
         # Only the partial response renders the messages; the full page renders them once in base.html.
         merged["sync_partial_response"] = True
-        response = render(request, self.partial_template_name, {**merged, **build_migrated_context(obj, server_key)})
+        response = render(
+            request,
+            self.partial_template_name,
+            {**merged, **build_migrated_context(obj, server_key, user=request.user)},
+        )
         return apply_refresh_failures_to_response(request, response)
 
     def rebind_api_for_posted_server(self, data):
