@@ -537,6 +537,44 @@ def test_batch_install_checks_serial_length_only_for_creation(live_librenms, act
         assert read_mapping(interface).own_id("default") is None
 
 
+@pytest.mark.parametrize("action", ["branch", "selected"])
+@pytest.mark.parametrize(
+    ("occupant_type", "occupant_serial", "row_serial", "bound"),
+    [
+        ("other", "ROW-SERIAL-1", "ROW-SERIAL-1", False),
+        ("same", "OCCUPANT-SERIAL-1", "ROW-SERIAL-1", False),
+        ("same", "", "", False),
+        ("same", "ROW-SERIAL-1", "ROW-SERIAL-1", True),
+    ],
+    ids=["other-type", "other-serial", "no-identity", "own-module"],
+)
+def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupied_bay(
+    live_librenms, action, occupant_type, occupant_serial, row_serial, bound
+):
+    """The bay holds a module; only a module of the row's type and serial identity is the row's own module."""
+    from dcim.models import Interface
+
+    tag = f"occupied-bind-{action}-{occupant_type}-{bool(occupant_serial)}-{bound}"
+    device = make_device_with_module_bays(tag, ["Slot 1"])
+    seed_mapping(device, "default", own=78)
+    module_type = make_module_type(f"{tag.upper()}-CARD")
+    model = module_type.model if occupant_type == "same" else f"{tag.upper()}-OTHER"
+    occupant = install_module(device, "Slot 1", model, serial=occupant_serial, child_bays=["Child Bay"])
+    # The occupant's lone interface has no name and no coordinates in common with the port.
+    interface = make_interface(device, "mgmt")
+    Interface.objects.filter(pk=interface.pk).update(module=occupant)
+    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial, _librenms_port_id=7801)]
+
+    if action == "branch":
+        rows.append(_item(11, make_module_type(f"{tag.upper()}-CHILD").model, "Child Bay", parent=10))
+        _post_branch(device, rows, 10, 78, live_librenms)
+    else:
+        _post_selected(device, rows, [10], 78, live_librenms)
+
+    interface.refresh_from_db()
+    assert read_mapping(interface).own_id("default") == (7801 if bound else None)
+
+
 @pytest.mark.parametrize(("held", "offered"), [("S/N ABC123", False), ("OTHER123", True)])
 def test_an_empty_bay_offers_no_install_beside_a_legacy_row_that_stores_the_rule_output(live_librenms, held, offered):
     """An earlier release stored "S/N S/N ABC123" as its rule output "S/N ABC123"; the install refuses beside it."""

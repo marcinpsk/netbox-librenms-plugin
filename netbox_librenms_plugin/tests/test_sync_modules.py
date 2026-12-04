@@ -876,8 +876,8 @@ class TestSharedInstaller:
         device = make_device("installer-occupied")
         bay = make_module_bay(device, "Slot 1")
         module_type = make_module_type("OCCUPIED-CARD")
-        occupant = install_module(device, bay.name, module_type.model)
-        item = _inventory_item(1, module_type.model, bay.name)
+        occupant = install_module(device, bay.name, module_type.model, serial="OCCUPIED-1")
+        item = _inventory_item(1, module_type.model, bay.name, serial="OCCUPIED-1")
 
         result = _run_install_single(device, item, {1: item}, {module_type.model: module_type})
 

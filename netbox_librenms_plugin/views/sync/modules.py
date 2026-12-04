@@ -527,7 +527,7 @@ REPLACE_SERIAL_UNAVAILABLE = "Serial '{serial}' cannot be matched: " + UNAVAILAB
 MODULE_GONE = "Module no longer exists."
 MODULE_BAY_GONE = "Module bay no longer exists."
 MODULE_BAY_OCCUPIED = "Module bay '{bay}' already has a module installed."
-# A branch or selected install binds the module that the bay already holds.
+# A branch or selected install binds the row's own module when the bay already holds it.
 BAY_ALREADY_OCCUPIED = "bay already occupied"
 REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
@@ -1618,7 +1618,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         # The shared chokepoint of the branch and selected installs: a type added after the render can resolve, but
         # the bay is only where the table placed the row.
         never_installable = _never_installable_reason(item) or ""
-        unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, locked_type_context(device, rules=serial_rules)))
+        serial_context = locked_type_context(device, rules=serial_rules)
+        unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, serial_context))
         matched_type = matched_bay = None
         if not never_installable and not unlinked_optic:
             matched_type = _resolve_install_module_type(device, item, module_types, allowed_module_type_ids)
@@ -1677,13 +1678,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .select_related("installed_module")
                     .get(pk=matched_bay.pk)
                 )
-                if hasattr(locked_bay, "installed_module") and locked_bay.installed_module:
-                    return {
-                        "status": "skipped",
-                        "name": name,
-                        "reason": BAY_ALREADY_OCCUPIED,
-                        "module_pk": locked_bay.installed_module.pk,
-                    }
+                if occupant := getattr(locked_bay, "installed_module", None):
+                    skipped = {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED}
+                    # Only the row's own module binds its port: the row's type and the same serial identity.
+                    if (
+                        occupant.module_type_id == matched_type.pk
+                        and compare(occupant.serial, incoming, serial_context) is Comparison.SAME
+                    ):
+                        skipped["module_pk"] = occupant.pk
+                    return skipped
                 if reason := row_refusal(creates=True):
                     return {"status": "skipped", "name": name, "reason": reason}
 
