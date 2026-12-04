@@ -830,6 +830,48 @@ def test_a_child_query_with_an_unreadable_member_refuses_the_import(live_librenm
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("cleared", [None, ""], ids=["null-class", "empty-class"])
+def test_a_junos_fpc_without_a_class_refuses_the_import(live_librenms, cleared):
+    """The EX4400 Virtual Chassis capture with no class on FPC 1: one FPC is left, but the row is no standalone device."""
+    import copy
+
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.data_shapes.envelope import unwrap_response
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.recordings import load_recording
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _prerequisites
+    from netbox_librenms_plugin.tests.test_junos_virtual_chassis import _DEVICE_ID, _RECORDING, _edit_rows
+
+    tag = f"junos-fpc-class-{'null' if cleared is None else 'empty'}"
+    prerequisites = _prerequisites(tag)
+    recording = copy.deepcopy(load_recording(_RECORDING))
+    _edit_rows(recording, 121, lambda row: row.update(entPhysicalClass=cleared))
+    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{_DEVICE_ID}"])[1]["devices"][0]
+    libre_device.update(hardware=prerequisites["hardware"], location=prerequisites["location"])
+    live_librenms.server.load_recording(recording)
+
+    result = bulk_import_devices_shared(
+        [_DEVICE_ID],
+        server_key="default",
+        manual_mappings_per_device={_DEVICE_ID: prerequisites},
+        libre_devices_cache={_DEVICE_ID: libre_device},
+        user=make_superuser(f"{tag}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (_DEVICE_ID, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{_DEVICE_ID}").exists()
+    assert not Device.objects.filter(serial=libre_device["serial"]).exists()
+    detection = get_virtual_chassis_data(live_librenms.api, _DEVICE_ID, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize(
     ("case", "device_id"),
     [
