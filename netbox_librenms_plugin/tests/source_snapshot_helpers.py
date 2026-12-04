@@ -443,6 +443,13 @@ def module_serial_context(subject):
     return SerialRules.load().for_device(subject)
 
 
+def module_snapshot_owner(page, server_key="default"):
+    """Return the device whose module snapshot the Modules page of *page* reads and signs."""
+    from netbox_librenms_plugin.views.sync.modules import _get_sync_device_for_inventory
+
+    return _get_sync_device_for_inventory(page, server_key)
+
+
 def module_inventory(subject, server_key="default"):
     """Read the current module assessment through the bound source transport."""
     from netbox_librenms_plugin.views.base.modules_view import read_module_assessment

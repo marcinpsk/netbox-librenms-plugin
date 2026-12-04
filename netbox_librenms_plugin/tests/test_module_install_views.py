@@ -566,10 +566,21 @@ def _occupied_bay(tag, librenms_id, occupant_type, occupant_serial, row_serial, 
     # The occupant's lone interface has no name and no coordinates in common with the port.
     interface = make_interface(device, "mgmt")
     Interface.objects.filter(pk=interface.pk).update(module=occupant)
-    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial, _librenms_port_id=7801)]
+    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial)]
     if child:
         rows.append(_item(11, make_module_type(f"{tag.upper()}-CHILD").model, "Child Bay", parent=10))
     return device, occupant, interface, rows
+
+
+def _seed_occupied_bay(device, rows, librenms_id):
+    """Seed *rows* of ``_occupied_bay``; the transceiver of row 10 reports port 7801."""
+    seed_inventory(
+        device,
+        rows,
+        librenms_id=librenms_id,
+        ports=[{"port_id": 7801, "ifName": "uplink"}],
+        transceivers=[transceiver_row(10, port_id=7801, model=rows[0]["entPhysicalModelName"])],
+    )
 
 
 def _checkbox_enabled(html, index):
@@ -590,7 +601,7 @@ def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupi
         tag, 78, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=action == "branch"
     )
     view_class = InstallBranchView if action == "branch" else InstallSelectedView
-    seed_inventory(view_class(), device, rows, librenms_id=78)
+    _seed_occupied_bay(device, rows, 78)
     html = render_module_tab(device)
     if action == "branch":
         _url, fields = rendered_module_form(html, "install-branch", 10)
@@ -615,7 +626,7 @@ def test_install_selected_offers_an_occupied_row_only_for_its_own_module(
     """A selected occupied row only binds its port, so another module in its bay leaves nothing to select."""
     tag = f"occupied-select-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, _occupant, _interface, rows = _occupied_bay(tag, 82, occupant_type, occupant_serial, row_serial)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=82)
+    _seed_occupied_bay(device, rows, 82)
 
     assert _checkbox_enabled(render_module_tab(device), 10) is own
 
@@ -630,7 +641,7 @@ def test_update_interface_binds_the_port_only_to_the_rows_own_module(
 
     tag = f"occupied-update-if-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, occupant, interface, rows = _occupied_bay(tag, 83, occupant_type, occupant_serial, row_serial)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=83)
+    _seed_occupied_bay(device, rows, 83)
 
     forms = [
         form
@@ -661,7 +672,7 @@ def test_the_table_places_no_child_in_a_bay_of_another_module(
     """A child row installs into a bay of its parent row's module only; another occupant's bay offers nothing."""
     tag = f"occupied-child-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, _occupant, _interface, rows = _occupied_bay(tag, 84, occupant_type, occupant_serial, row_serial, child=True)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=84)
+    _seed_occupied_bay(device, rows, 84)
 
     html = render_module_tab(device)
     rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
@@ -688,7 +699,7 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     tag = f"occupied-child-changed-{action}"
     device, occupant, interface, rows = _occupied_bay(tag, 85, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=True)
     view_class = {"branch": InstallBranchView, "selected": InstallSelectedView, "single": InstallModuleView}[action]
-    seed_inventory(view_class(), device, rows, librenms_id=85)
+    _seed_occupied_bay(device, rows, 85)
     html = render_module_tab(device)
     if action == "branch":
         _url, fields = rendered_module_form(html, "install-branch", 10)
@@ -753,7 +764,7 @@ def _child_bay_write(tag, librenms_id, action):
         _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
         _item(11, child_model, "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=librenms_id)
+    seed_inventory(device, rows, librenms_id=librenms_id)
     query = rendered_preview_query(device, 11) if occupied else None
     if action in ("dialog-move", "replace"):
         _url, fields = rendered_module_form(_open_dialog(device, query), path, 11)
@@ -845,7 +856,7 @@ def test_a_child_with_an_unresolved_type_in_a_bay_of_another_carrier_is_not_sele
         _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
         _item(11, "CARRIER-OTHER-UNTYPED-CHILD", "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=88)
+    seed_inventory(device, rows, librenms_id=88)
 
     html = render_module_tab(device)
     rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
@@ -876,7 +887,7 @@ def test_update_interface_adopts_a_template_interface_only_for_the_rows_own_modu
     InterfaceTemplate.objects.create(module_type=occupant.module_type, name="xcvr", type="10gbase-x-sfpp")
     interface = make_interface(device, "xcvr")
     rows = [_item(10, occupant.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1")]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=89)
+    seed_inventory(device, rows, librenms_id=89)
 
     forms = [
         form
@@ -923,7 +934,7 @@ def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_instal
         _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
         _item(11, fan_type.model, "Fan 1", parent=10, entPhysicalSerialNum=child_serial),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=79)
+    seed_inventory(device, rows, librenms_id=79)
 
     forms = module_tab_forms(render_module_tab(device)).forms
     table = _modules_table(device)
@@ -956,7 +967,7 @@ def test_an_installed_row_that_repeats_its_parents_serial_gets_the_writers_seria
         _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
         _item(11, fan.module_type.model, "Fan 1", parent=10, entPhysicalSerialNum="ABC123"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=86)
+    seed_inventory(device, rows, librenms_id=86)
 
     forms = module_tab_forms(render_module_tab(device)).forms
     table = _modules_table(device)

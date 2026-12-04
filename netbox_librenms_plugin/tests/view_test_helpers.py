@@ -427,6 +427,8 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     from dcim.models import ModuleBay
     from django.core.cache import cache
 
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
     from netbox_librenms_plugin.inventory_policy import load_inventory_policy
     from netbox_librenms_plugin.module_grants import (
         ACTION_MOVE_MODULE,
@@ -435,25 +437,24 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
         sign_module_grant,
     )
     from netbox_librenms_plugin.serial_identity import display, module_subtree_serials
-    from netbox_librenms_plugin.server_mappings import read_mapping
-    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.server_mappings import MappingRole, read_mapping
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import (
+        build_source_snapshot,
+        module_inventory,
+        module_snapshot_owner,
+    )
     from netbox_librenms_plugin.utils import coerce_positive_int
     from netbox_librenms_plugin.views.base.modules_view import move_offer_token
     from netbox_librenms_plugin.views.mixins import CacheMixin
-    from netbox_librenms_plugin.views.sync.modules import (
-        _get_cached_module_snapshot,
-        _get_sync_device_for_inventory,
-        _never_installable_reason,
-    )
+    from netbox_librenms_plugin.views.sync.modules import _never_installable_reason
 
     tree = module_subtree_serials(occupant.pk) if occupant is not None else ()
     bay = ModuleBay.objects.get(pk=target_bay_id if occupant is None else occupant.module_bay_id)
     serial = source.serial if incoming is None else incoming
     page = page if page is not None else bay.device
-    sync_device = _get_sync_device_for_inventory(page, server_key)
-    get_cache_key = CacheMixin().get_cache_key
-    snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
-    inventory = cached_module_inventory(snapshot) if snapshot is not None else []
+    sync_device = module_snapshot_owner(page, server_key)
+    inventory = module_inventory(sync_device, server_key) or []
     # A grant signs only a positive index of an installable row, as the table does; the token signs the serial text.
     # The Move writer looks up the raw index, so only an int index can be the signed row.
     index = next(
@@ -468,27 +469,39 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
         None,
     )
     if index is None:
-        index = max((coerce_positive_int(item.get("entPhysicalIndex")) or 0 for item in inventory), default=0) + 1
-        row = {
-            "entPhysicalIndex": index,
-            "entPhysicalContainedIn": 0,
-            "entPhysicalClass": "module",
-            "entPhysicalName": "Moved module",
-            "entPhysicalModelName": "MOVED-MODULE",
-            "entPhysicalSerialNum": serial,
+        snapshot = source_cache.read(sync_device, Resource.MODULES, server_key)
+        parts = {
+            part: snapshot.value(Resource.MODULES, part) if snapshot is not None else []
+            for part in ("inventory", "ports", "transceivers")
         }
-        mapping = read_mapping(sync_device)
-        librenms_id = mapping.own_id(server_key) or 1
-        inventory = [*inventory, row]
-        # The Move check compares the OOB controller of the snapshot, so the extended snapshot keeps it.
-        payload = trusted_module_inventory_payload(
-            sync_device,
-            inventory,
-            server_key=server_key,
-            librenms_id=librenms_id,
-            oob_librenms_id=snapshot.get("oob_librenms_id") if snapshot is not None else mapping.oob_id(server_key),
+        index = (
+            max(
+                (coerce_positive_int(item.get("entPhysicalIndex")) or 0 for item in [*inventory, *parts["inventory"]]),
+                default=0,
+            )
+            + 1
         )
-        cache.set(get_cache_key(sync_device, "inventory", server_key=server_key), payload, timeout=300)
+        parts["inventory"].append(
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalContainedIn": 0,
+                "entPhysicalClass": "module",
+                "entPhysicalName": "Moved module",
+                "entPhysicalModelName": "MOVED-MODULE",
+                "entPhysicalSerialNum": serial,
+            }
+        )
+        seed_mapping(sync_device, server_key, own=read_mapping(sync_device).own_id(server_key) or 1)
+        sync_device.__dict__.pop("cf", None)
+        # The Move check compares the OOB controller of the snapshot, so the extended snapshot keeps it.
+        oob = None
+        if read_mapping(sync_device).oob_id(server_key) is not None:
+            oob_scope = snapshot is not None and snapshot.resources[Resource.MODULES].oob is not None
+            oob = {"inventory": snapshot.value(Resource.MODULES, "inventory", MappingRole.OOB) if oob_scope else []}
+        payload = build_source_snapshot(sync_device, Resource.MODULES, server_key, oob=oob, **parts).to_payload()
+        cache.set(CacheMixin().get_cache_key(sync_device, "inventory", server_key=server_key), payload, timeout=300)
+        inventory = module_inventory(sync_device, server_key)
+    bound_source = source_cache.read(sync_device, Resource.MODULES, server_key)
     fingerprint = load_inventory_policy(page.pk).fingerprint
     binding = sign_module_grant(
         page_device_id=page.pk,
@@ -497,7 +510,7 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
         action=ACTION_MOVE_MODULE,
         ent_index=index,
         action_target={"module_bay_id": bay.pk},
-        inventory_digest=module_inventory_snapshot_digest(inventory),
+        inventory_digest=module_inventory_snapshot_digest(inventory, source=bound_source),
         policy_fingerprint=fingerprint,
         render_mode=RENDER_ATTRIBUTED,
     )
@@ -591,23 +604,6 @@ def missing_pk(model, offset=1000):
     """Return a primary key that is above every current row for *model*."""
     highest_pk = model.objects.order_by("-pk").values_list("pk", flat=True).first()
     return (highest_pk or 0) + offset
-
-
-def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1, oob_librenms_id=None):
-    """Build a module inventory payload bound to the device's verified current LibreNMS mapping and OOB controller."""
-    from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import build_source_snapshot, module_endpoint_rows
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-
-    seed_mapping(device, server_key, own=librenms_id)
-    # cf is a cached_property over the applicable custom fields: drop it so the next read sees the write.
-    device.__dict__.pop("cf", None)
-    parts, oob_rows = module_endpoint_rows(inventory)
-    if oob_rows or oob_librenms_id is not None:
-        seed_mapping(device, server_key, oob=oob_librenms_id if oob_librenms_id is not None else librenms_id + 1000000)
-    return build_source_snapshot(
-        device, Resource.MODULES, server_key, oob={"inventory": oob_rows} if oob_rows else None, **parts
-    ).to_payload()
 
 
 # The root of a stack inventory: module sync gives a row a member only below a member row of a stack.
