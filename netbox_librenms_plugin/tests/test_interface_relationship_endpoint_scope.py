@@ -358,3 +358,31 @@ def test_scope_refusal_separates_the_user_message_from_exception_details():
     refusal.args = ("internal diagnostic detail",)
 
     assert refusal.user_message == _refused("eth1 (change) and 1 interface you cannot view")["error"]
+
+
+@transactional_db_with_all_apps()
+def test_a_member_only_writer_cannot_link_from_the_snapshot_of_the_hidden_chassis_master(client, flushed_events):
+    """The snapshot belongs to the master that the user cannot view, so the user-scoped read refuses its edge."""
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    master = seed_mapping(make_device("relationship-hidden-master"), "default", own=502)
+    page_device = make_device("relationship-visible-member")
+    make_virtual_chassis("relationship-hidden-master-vc", master, page_device)
+    source = _bound(page_device, "eth1.100", 11, type="virtual")
+    _bound(page_device, "eth1", 10)
+    seed_ports(
+        page_device, [{**sync_port(11, "eth1.100"), "ifType": "ipForward"}, sync_port(10, "eth1")], [port_pair(11, 10)]
+    )
+    user = make_user_with_perms(
+        "relationship-hidden-master-user", [("view", Device)], constraints={"pk": page_device.pk}
+    )
+    user = grant(user, "view", Interface)
+    client.force_login(grant(user, "change", Interface))
+
+    response = _link(client, page_device, "parent", 11, 10)
+    source.refresh_from_db()
+
+    assert response.status_code == 409, response.content
+    assert source.parent_id is None
+    assert not _interface_change_records().exists()
+    assert flushed_events == []

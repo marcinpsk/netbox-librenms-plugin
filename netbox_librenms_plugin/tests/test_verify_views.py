@@ -621,6 +621,26 @@ class TestSingleInterfaceVerifyView:
         assert f"/dcim/devices/{hidden_device.pk}/" not in body
 
     @pytest.mark.django_db
+    def test_verify_returns_no_row_from_the_snapshot_of_a_hidden_chassis_master(self):
+        """The snapshot belongs to the master that the user cannot view, so verify formats none of its ports."""
+        from dcim.models import Device, Interface
+
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        _virtual_chassis, (hidden_master, page_device) = make_virtual_chassis_members("verify-hidden-master")
+        user = make_user_with_perms("verify-hidden-master", [("view", Device)], constraints={"pk": page_device.pk})
+        user = grant(user, "view", Interface)
+        seed_mapping(hidden_master, "default", own=63002)
+        seed_interfaces_snapshot(page_device, [_snapshot_port(10, "Ethernet2")])
+
+        response = _verify({"device_id": page_device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
+
+        assert response.status_code == 404, response.content
+        assert "formatted_row" not in json.loads(response.content)
+        assert "Ethernet2" not in response.content.decode()
+
+    @pytest.mark.django_db
     def test_hidden_related_owner_stays_unavailable_through_verify_and_inline_post(self, settings):
         from dcim.models import Device, Interface
 
