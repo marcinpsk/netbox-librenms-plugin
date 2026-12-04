@@ -679,6 +679,7 @@ class TestActionRendering:
             "serial_conflict_module": conflict,
             "serial_conflict_visible": True,
             "module_bay_id": 7,
+            "ent_physical_index": 42,
         }
 
         rendered = str(_table(make_device("table-move-target")).render_actions(None, record))

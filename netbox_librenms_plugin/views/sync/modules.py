@@ -31,6 +31,7 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_INSTALL_SELECTED_ROW,
     ACTION_MARK_BUILT_IN,
     ACTION_MISMATCH_PREVIEW,
+    ACTION_MOVE_MODULE,
     ACTION_REPLACE_MODULE,
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
@@ -55,7 +56,6 @@ from netbox_librenms_plugin.serial_identity import (
     assignment_fit_refusal,
     Comparison,
     HolderQuery,
-    SerialRules,
     Resolution,
     ResolutionKind,
     compare,
@@ -2940,6 +2940,9 @@ class ModuleMismatchPreviewView(
                 "server_key": server_key or "",
                 "selected_device_id": target_device.pk,
                 "serial_inventory_binding": self._derived_grant(grant, ACTION_UPDATE_SERIAL),
+                "move_inventory_binding": self._derived_grant(
+                    grant, ACTION_MOVE_MODULE, action_target={"module_bay_id": installed_module.module_bay_id}
+                ),
                 "replace_inventory_binding": self._derived_grant(
                     grant,
                     ACTION_REPLACE_MODULE,
@@ -3265,20 +3268,6 @@ def _require_unchanged_module_subtrees(observed):
         raise ValidationError("The modules to remove changed. Refresh Modules and try again.")
 
 
-def _move_policy_fingerprint(page_device):
-    """Return the inventory policy fingerprint of the Modules page of *page_device*; a broken rule refuses."""
-    from dcim.models import Device
-
-    from netbox_librenms_plugin.models import RuleConfigurationError
-
-    try:
-        return load_inventory_policy(page_device.pk).fingerprint
-    except Device.DoesNotExist as exc:
-        raise _ModuleActionRefused(MOVE_STALE) from exc
-    except RuleConfigurationError as exc:
-        raise _ModuleActionRefused(GrantRefusal.RULE_ERROR.message) from exc
-
-
 def _parse_move_ids(post):
     """Return (module, target bay, optional occupant) IDs from a move form, or None when a required one is invalid."""
     try:
@@ -3298,7 +3287,7 @@ class MoveModuleView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
     LibreNMSAPIMixin,
-    SyncSubjectClaimMixin,
+    CacheMixin,
     View,
 ):
     """
@@ -3313,6 +3302,18 @@ class MoveModuleView(
     SYNC_SUBJECT_MODEL_LABEL = "dcim.device"
     DROP_SYNC_SUBJECT_CLAIM_WITHOUT_SERVER = True
 
+    def _authorize_move(self, request, page_device, server_key, target_device, target_bay_id):
+        """Return the posted Move grant and the serial of its row, checked against the current snapshot and policy."""
+        granted = _authorize_module_grant(
+            self, page_device, server_key, ACTION_MOVE_MODULE, request.POST.get("inventory_binding")
+        )
+        granted.grant.require(
+            device_id=target_device.pk,
+            ent_index=request.POST.get("ent_index", ""),
+            action_target={"module_bay_id": target_bay_id},
+        )
+        return granted, granted.row(granted.grant.ent_index).get("entPhysicalSerialNum")
+
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Module, ModuleBay
 
@@ -3322,6 +3323,9 @@ class MoveModuleView(
 
         page_device = self.restrict_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
+        if server_key is None:
+            messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
+            return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
             page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
         )
@@ -3348,7 +3352,6 @@ class MoveModuleView(
             messages.error(request, MOVE_IDS_INVALID)
             return _modules_action_response(request, page_device, server_key)
         conflict_module_id, target_bay_id, module_id = move_ids
-        incoming = request.POST.get("incoming_serial", "")
 
         self.restrict_object_or_404(ModuleBay, pk=target_bay_id, device=target_device)
 
@@ -3364,9 +3367,11 @@ class MoveModuleView(
                 same_device_empty_bay and Module.objects.filter(module_bay=target_bay).exists()
             ):
                 raise _ModuleActionRefused(MOVE_STALE)
+            # The grant reads the current snapshot again under the locks; the row's serial is the one the offer compared.
+            granted, incoming = self._authorize_move(request, page_device, server_key, target_device, target_bay.pk)
             # The offer signed the module it moves, the bay it fills, the occupant tree it deletes, the serial that it
             # compared and the policy it compared under; a post without the offer's token moves nothing.
-            token = move_offer_token(module, target_bay.pk, removing, incoming, _move_policy_fingerprint(page_device))
+            token = move_offer_token(module, target_bay.pk, removing, incoming, granted.policy.fingerprint)
             if request.POST.get("move_token") != str(token):
                 raise _ModuleActionRefused(MOVE_STALE)
             moved_tree = module_subtree_serials(module.pk)
@@ -3419,7 +3424,6 @@ class MoveModuleView(
             module.module_bay = target_bay
             module.device = target_device
 
-        serial_rules = SerialRules.load()
         occupant_id = (
             self.restricted_queryset(Module, "delete")
             .filter(pk=module_id, device=target_device, module_bay_id=target_bay_id)
@@ -3431,6 +3435,11 @@ class MoveModuleView(
         try:
             with atomic_with_events():
                 _require_posted_module(movable)
+                # A refresh since the offer changes the snapshot, so the grant refuses the Move.
+                granted, _incoming = self._authorize_move(
+                    request, page_device, server_key, target_device, target_bay_id
+                )
+                serial_rules = granted.policy.serial_identity_rules
                 moving = () if same_device_move else module_subtree_serials(conflict_module_id)
                 scope = lock_module_write(
                     observe_module_write(
@@ -3472,8 +3481,9 @@ class MoveModuleView(
                 moved_msg += f" from {from_device}"
             moved_msg += f"/{from_bay} to {target_bay.name}."
             messages.success(request, moved_msg)
-            if server_key:
-                _schedule_module_cache_mutation(request, page_device, server_key)
+            _schedule_module_cache_mutation(request, page_device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
         except _ModuleActionRefused as exc:
             exc.report(request)
         except (AbortRequest, ValidationError, IntegrityError) as e:

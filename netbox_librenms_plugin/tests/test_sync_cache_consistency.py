@@ -1778,8 +1778,12 @@ def test_module_serial_update_without_a_usable_server_refuses_the_write(
 
 
 @pytest.mark.django_db
-def test_module_move_succeeds_without_a_configured_librenms_server(client, settings):
-    """A NetBox-only module move must not depend on constructing a LibreNMS client."""
+def test_module_move_refuses_without_a_configured_librenms_server(client, settings):
+    """The Move offer is a grant of a cached LibreNMS row, so a post without a configured server moves nothing."""
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.sync.modules import NO_LIBRENMS_SERVER_MESSAGE
+
     configure_no_librenms_servers(settings)
     device = make_device("cache-move-without-server")
     source_bay = ModuleBay.objects.create(device=device, name="Slot 1")
@@ -1804,8 +1808,9 @@ def test_module_move_succeeds_without_a_configured_librenms_server(client, setti
         )
 
     assert response.status_code == 302
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [NO_LIBRENMS_SERVER_MESSAGE]
     module.refresh_from_db()
-    assert module.module_bay == target_bay
+    assert module.module_bay == source_bay
 
 
 @pytest.mark.django_db
