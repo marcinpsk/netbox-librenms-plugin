@@ -645,7 +645,7 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def _stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether *rows* repeat an ENTITY index, or the stack root or a member row has none."""
+    """Return whether *rows* repeat an ENTITY index, the stack root or a member row has none, or a stack child has no class."""
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
         return True
@@ -655,8 +655,13 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     # The root selection skips such a row, so it would read the stack as a standalone device.
     if any(_is_unreadable_stack_root(row) for row in rows):
         return True
-    root, _children, _shape, candidates = _stack_shape_rows(rows)
-    if root is None or not candidates:
+    root, children, _shape, candidates = _stack_shape_rows(rows)
+    if root is None:
+        return False
+    # A child of a stack root without a class can be a member, so the rows prove no member count.
+    if root.get("entPhysicalClass") == "stack" and any(not row.get("entPhysicalClass") for row in children):
+        return True
+    if not candidates:
         return False
     return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
 
