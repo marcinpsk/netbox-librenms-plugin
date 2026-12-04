@@ -247,7 +247,11 @@ def test_an_unchanged_form_writes_nothing(client, servers):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(("typed", "own"), [({}, 14037), ({"own_id": "14038"}, 14038)], ids=["unchanged", "relink"])
+@pytest.mark.parametrize(
+    ("typed", "own"),
+    [({}, 14037), ({"own_id": "14038"}, 14038), ({"oob_type": "idrac"}, 14037)],
+    ids=["unchanged", "relink", "retyped"],
+)
 @pytest.mark.parametrize("oob_type", ["ilo", "", "iLO"], ids=["typed", "blank-type", "type-not-offered"])
 def test_a_save_keeps_an_oob_entry_without_an_id(client, servers, typed, own, oob_type):
     """The entry records an OOB type with no OOB ID; the reader counts it as an occupied OOB slot."""
@@ -256,12 +260,13 @@ def test_a_save_keeps_an_oob_entry_without_an_id(client, servers, typed, own, oo
     client.force_login(make_superuser("edit-oob-type-only-writer"))
 
     response = _submit(client, target, "primary", **typed)
-    if typed:
+    if "own_id" in typed:
         response = _apply_confirmation(client, response)
 
     assert response.status_code == 302, _messages(response)
     target.refresh_from_db()
-    assert mapping_summary(target) == {"primary": {"own": own, "oob_type": oob_type, "oob_recorded": True}}
+    expected = {"own": own, "oob_type": typed.get("oob_type", oob_type), "oob_recorded": True}
+    assert mapping_summary(target) == {"primary": expected}
 
 
 @pytest.mark.django_db
