@@ -3,7 +3,7 @@ from django_tables2 import Column
 from virtualization.models import VirtualMachine
 from virtualization.tables import VirtualMachineTable
 
-from netbox_librenms_plugin.tables.link_status import render_link_status
+from netbox_librenms_plugin.tables.link_status import checked_server_url, render_link_status
 
 
 class VMStatusTable(VirtualMachineTable):
@@ -18,7 +18,9 @@ class VMStatusTable(VirtualMachineTable):
 
     def render_librenms_status(self, value, record):
         """Render the stored link, or the proposed match, with a link to the sync page."""
-        sync_url = reverse("plugins:netbox_librenms_plugin:vm_librenms_sync", kwargs={"pk": record.pk})
+        sync_url = checked_server_url(
+            self, reverse("plugins:netbox_librenms_plugin:vm_librenms_sync", kwargs={"pk": record.pk})
+        )
         return render_link_status(self, value, record, sync_url)
 
     class Meta(VirtualMachineTable.Meta):
