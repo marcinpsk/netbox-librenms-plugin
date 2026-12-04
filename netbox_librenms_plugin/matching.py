@@ -3,7 +3,8 @@ Find the LibreNMS device that a NetBox device or VM matches. Matching proposes a
 
 The lookup always asks for both primary addresses, IPv4 first. Two addresses that name different devices
 are a conflict, not a match. When no address names a device, the lookup asks for the DNS name of each primary IP (IPv4
-first) and then the object name, and stops at the first that names a device. Each probe records its input
+first) and then the object name, and stops at the first that names a device. The own OOB controller of the
+object names no device for this rule, so the lookup goes on after it. Each probe records its input
 and its result, so a caller can tell "LibreNMS has no such device" from "LibreNMS did not answer".
 """
 
@@ -184,7 +185,7 @@ def _decode(status, body):
     return ProbeResult.MATCH, devices[0]
 
 
-def find_librenms_match(obj, api, *, deadline=None):
+def find_librenms_match(obj, api, *, deadline=None, oob_id=None):
     """
     Return the LibreNMS device that *obj* matches on the server of *api*. Read only.
 
@@ -193,6 +194,8 @@ def find_librenms_match(obj, api, *, deadline=None):
         api (LibreNMSAPI): A client bound to the server.
         deadline (Deadline | None): Send no probe after it, stop reading an answer at it, and use no answer
             that arrives after it.
+        oob_id (int | None): The own OOB controller ID of *obj* on the server. A probe that finds it is no
+            answer, so the next candidate gets a try. When no other probe finds a device, the match is this ID.
 
     Returns:
         Match | NoMatch | Conflict | Unreachable | NotChecked: The answer, with every probe it sent.
@@ -201,7 +204,7 @@ def find_librenms_match(obj, api, *, deadline=None):
     inputs = LookupInputs.of(obj)
     probes = []
     remaining = deadline.remaining if deadline is not None else lambda: DEFAULT_API_TIMEOUT
-    found = None
+    found = own_oob = None
     for candidate, value in inputs.values():
         if found is not None and candidate not in CANDIDATE_PAIRS[found[0]]:
             break
@@ -214,12 +217,15 @@ def find_librenms_match(obj, api, *, deadline=None):
         if result is ProbeResult.UNREACHABLE:
             return Unreachable(inputs, tuple(probes))
         if result is ProbeResult.MATCH:
-            if found is None:
+            if oob_id is not None and coerce_librenms_id(device.get("device_id")) == oob_id:
+                own_oob = own_oob or (candidate, device)
+            elif found is None:
                 found = candidate, device
             elif (other := coerce_librenms_id(device.get("device_id"))) != (
                 first := coerce_librenms_id(found[1].get("device_id"))
             ):
                 return Conflict((first, other), inputs, tuple(probes))
+    found = found or own_oob
     if found is None:
         return NoMatch(inputs, tuple(probes))
     candidate, device = found
