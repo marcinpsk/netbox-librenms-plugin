@@ -830,9 +830,25 @@ def test_a_child_query_with_an_unreadable_member_refuses_the_import(live_librenm
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("cleared", [None, ""], ids=["null-class", "empty-class"])
-def test_a_junos_fpc_without_a_class_refuses_the_import(live_librenms, cleared):
-    """The EX4400 Virtual Chassis capture with no class on FPC 1: one FPC is left, but the row is no standalone device."""
+@pytest.mark.parametrize(
+    ("recording_name", "index", "cleared"),
+    [
+        ("juniper-ex4400-vc-2member", 121, None),
+        ("juniper-ex4400-vc-2member", 121, ""),
+        ("juniper-ex4400-vc-2member", 1, None),
+        ("juniper-vc-2member", 200, None),
+        ("cisco-stackwise-3member", 300, "  "),
+    ],
+    ids=[
+        "junos-fpc-null-class",
+        "junos-fpc-empty-class",
+        "junos-root-null-class",
+        "chassis-member-null-class",
+        "stack-member-blank-class",
+    ],
+)
+def test_a_stack_row_without_a_class_refuses_the_import(live_librenms, recording_name, index, cleared):
+    """A bundled stack capture whose root or member row has no class: the row is no standalone device and no partial stack."""
     import copy
 
     from dcim.models import Device, VirtualChassis
@@ -843,32 +859,63 @@ def test_a_junos_fpc_without_a_class_refuses_the_import(live_librenms, cleared):
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
     from netbox_librenms_plugin.tests.recordings import load_recording
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _prerequisites
-    from netbox_librenms_plugin.tests.test_junos_virtual_chassis import _DEVICE_ID, _RECORDING, _edit_rows
 
-    tag = f"junos-fpc-class-{'null' if cleared is None else 'empty'}"
+    tag = f"class-{recording_name}-{index}-{len(cleared or '')}{'n' if cleared is None else 's'}"
     prerequisites = _prerequisites(tag)
-    recording = copy.deepcopy(load_recording(_RECORDING))
-    _edit_rows(recording, 121, lambda row: row.update(entPhysicalClass=cleared))
-    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{_DEVICE_ID}"])[1]["devices"][0]
+    recording = copy.deepcopy(load_recording(recording_name))
+    device_id = recording["device_id"]
+    for key, response in recording["responses"].items():
+        if key.startswith(f"GET /api/v0/inventory/{device_id}"):
+            for row in unwrap_response(response)[1]["inventory"]:
+                if row["entPhysicalIndex"] == index:
+                    row["entPhysicalClass"] = cleared
+    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{device_id}"])[1]["devices"][0]
     libre_device.update(hardware=prerequisites["hardware"], location=prerequisites["location"])
     live_librenms.server.load_recording(recording)
+    devices_before = Device.objects.count()
 
     result = bulk_import_devices_shared(
-        [_DEVICE_ID],
+        [device_id],
         server_key="default",
-        manual_mappings_per_device={_DEVICE_ID: prerequisites},
-        libre_devices_cache={_DEVICE_ID: libre_device},
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: libre_device},
         user=make_superuser(f"{tag}-user"),
     )
 
     assert result["success"] == []
     assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
-        (_DEVICE_ID, STACK_DETECTION_FAILED_MESSAGE)
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
     ]
-    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{_DEVICE_ID}").exists()
-    assert not Device.objects.filter(serial=libre_device["serial"]).exists()
-    detection = get_virtual_chassis_data(live_librenms.api, _DEVICE_ID, force_refresh=True)
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert Device.objects.count() == devices_before
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
     assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+def test_every_class_read_of_stack_detection_goes_through_physical_class():
+    """A direct read of entPhysicalClass can count a blank class as a class, so only physical_class() reads it."""
+    import ast
+    import inspect
+
+    from netbox_librenms_plugin import inventory_identity
+    from netbox_librenms_plugin.import_utils import virtual_chassis
+
+    reads = []
+    for module in (inventory_identity, virtual_chassis):
+        tree = ast.parse(inspect.getsource(module))
+        helper = {
+            id(node)
+            for function in ast.walk(tree)
+            if isinstance(function, ast.FunctionDef) and function.name == "physical_class"
+            for node in ast.walk(function)
+        }
+        reads += [
+            f"{module.__name__}:{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value == "entPhysicalClass" and id(node) not in helper
+        ]
+
+    assert reads == []
 
 
 @pytest.mark.django_db
