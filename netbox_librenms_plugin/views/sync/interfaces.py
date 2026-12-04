@@ -99,8 +99,16 @@ logger = logging.getLogger(__name__)
 
 
 def _interfaces_snapshot_refusal(view, obj, server_key):
-    """Return why a writer cannot use the interfaces snapshot of *obj*, read on its owner, the chassis sync device."""
-    return view.snapshot_subject_refusal(resource_owner(obj, Resource.INTERFACES, server_key))
+    """
+    Return why a writer cannot use the interfaces snapshot of *obj*, read on its owner, the chassis sync device.
+
+    An owner that the user cannot view gets no ID lookup here: its discovery text can name its LibreNMS IDs,
+    and the user-scoped snapshot read refuses that owner's snapshot after this check.
+    """
+    owner = resource_owner(obj, Resource.INTERFACES, server_key)
+    if not view.restricted_queryset(type(owner)).filter(pk=owner.pk).exists():
+        return None
+    return view.snapshot_subject_refusal(owner)
 
 
 def _log_write(message, *args):

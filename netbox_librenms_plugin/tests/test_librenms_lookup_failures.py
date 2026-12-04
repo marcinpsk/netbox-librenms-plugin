@@ -915,3 +915,56 @@ def test_a_chassis_member_links_a_parent_from_the_master_s_cached_id(client, lib
 
     assert response.status_code == 200, response.content
     assert source.parent_id == parent.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("writer", ["bulk-sync", "inline-parent-link"])
+def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_master(
+    client, librenms_server, settings, writer
+):
+    """The hidden master's primary IPs name two LibreNMS devices; neither ID reaches a user who may view only a member."""
+    from dcim.models import Device, Interface
+    from django.contrib.contenttypes.models import ContentType
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, post_interface_sync
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    ipv4_id, ipv6_id = 1350, 1351
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    CustomField.objects.get(name="librenms_id").object_types.remove(ContentType.objects.get_for_model(Device))
+    master = make_device(f"hidden-master-{writer}.example.com")
+    master.primary_ip4 = ip_on(master, "198.18.35.10/24", "mgmt0")
+    master.primary_ip6 = ip_on(master, "2001:db8:35::10/64", "mgmt1")
+    master.save()
+    member = make_device(f"visible-member-{writer}.example.com")
+    make_virtual_chassis(f"hidden-master-{writer}-vc", master, member)
+    member.refresh_from_db()
+    assert get_librenms_sync_device(member, server_key=server_key) == master
+    for address, librenms_id in (("198.18.35.10", ipv4_id), ("2001:db8:35::10", ipv6_id)):
+        librenms_server.register(
+            f"/api/v0/devices/{address}", {"status": "ok", "devices": [{"device_id": librenms_id}]}, method="GET"
+        )
+    user = make_user_with_perms(f"member-only-{writer}", [("view", Device)], constraints={"pk": member.pk})
+    for action in ("view", "add", "change"):
+        user = grant(user, action, Interface)
+    client.force_login(user)
+
+    if writer == "bulk-sync":
+        response = post_interface_sync(client, member, [7], htmx=False, extra={"device_selection_7": str(member.pk)})
+    else:
+        response = client.post(
+            reverse(
+                "plugins:netbox_librenms_plugin:sync_interface_parent",
+                kwargs={"object_type": "device", "object_id": member.pk},
+            ),
+            {"port_id": "11", "parent_port_id": "10", "server_key": SERVER_KEY},
+        )
+    shown = response.content.decode() + " ".join(str(message) for message in get_messages(response.wsgi_request))
+
+    assert response.status_code in (302, 409)
+    assert str(ipv4_id) not in shown
+    assert str(ipv6_id) not in shown
+    assert not Interface.objects.filter(device=member).exists()
