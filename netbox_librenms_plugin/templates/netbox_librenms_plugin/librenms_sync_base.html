@@ -98,9 +98,7 @@
             Standard LibreNMS sync actions are disabled here. Use the per-row
             <em>Move&nbsp;to&nbsp;winner</em> actions below to migrate
             interfaces, IP addresses, primary IP and OOB IP to
-            <a href="{{ migrated_to_winner.get_absolute_url }}">
-                <strong>{{ migrated_to_winner.name }}</strong>
-            </a>.
+            <a href="{{ migrated_to_winner.get_absolute_url }}"><strong>{{ migrated_to_winner.name }}</strong></a>.
         {% elif migrated_to_winner_hidden %}
             Standard LibreNMS sync actions are disabled here. The winner is a NetBox device that you cannot view.
         {% else %}
