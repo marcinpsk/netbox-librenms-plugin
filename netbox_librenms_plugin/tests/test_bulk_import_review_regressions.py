@@ -892,6 +892,83 @@ def test_a_stack_row_without_a_class_refuses_the_import(live_librenms, recording
     assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
 
 
+@pytest.mark.django_db
+def test_a_stack_member_without_a_parent_refuses_vc_serials_and_the_import(live_librenms, client):
+    """The third StackWise member has no parent: /all still has two chassis under the root, but no reader may use them."""
+    import copy
+
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.data_shapes.envelope import unwrap_response
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.recordings import load_recording
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _prerequisites
+    from netbox_librenms_plugin.tests.view_test_helpers import message_texts, module_tab_forms
+
+    prerequisites = _prerequisites("member-no-parent")
+    recording = copy.deepcopy(load_recording("cisco-stackwise-3member"))
+    device_id = recording["device_id"]
+    serials = {}
+    for key, response in recording["responses"].items():
+        if key.startswith(f"GET /api/v0/inventory/{device_id}"):
+            for row in unwrap_response(response)[1]["inventory"]:
+                serials[row["entPhysicalIndex"]] = row["entPhysicalSerialNum"]
+                if row["entPhysicalIndex"] == 300:
+                    del row["entPhysicalContainedIn"]
+    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{device_id}"])[1]["devices"][0]
+    libre_device.update(hardware=prerequisites["hardware"], location=prerequisites["location"])
+    live_librenms.server.load_recording(recording)
+    devices_before = Device.objects.count()
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: libre_device},
+        user=make_superuser("member-no-parent-import-user"),
+    )
+
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert Device.objects.count() == devices_before
+
+    # The VC Serials dialog and its writer read /all, where the rows of members 100 and 200 are intact.
+    _vc, members = make_virtual_chassis_members("member-no-parent", count=3)
+    page = members[0]
+    seed_mapping(page, "default", own=device_id)
+    client.force_login(make_superuser("member-no-parent-user"))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": page.pk}))
+
+    assert response.status_code == 200
+    assert response.context["vc_inventory_serials"] == []
+    assert response.context["vc_inventory_refusal"] == VC_NUMBERING_UNRECOGNIZED
+    forms = module_tab_forms(response.content.decode()).forms
+    assert [form for form in forms if "assign-vc-serial" in form["action"]] == []
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": page.pk}),
+        {
+            "server_key": "default",
+            "member_id_1": str(members[0].pk),
+            "librenms_serial_1": serials[100],
+            "member_id_2": str(members[1].pk),
+            "librenms_serial_2": serials[200],
+        },
+    )
+
+    assert response.status_code == 302
+    assert message_texts(response.wsgi_request, "error") == [VC_NUMBERING_UNRECOGNIZED]
+    stored = set(Device.objects.filter(pk__in=[member.pk for member in members]).values_list("serial", flat=True))
+    assert stored.isdisjoint({serials[100], serials[200]})
+
+
 def test_every_class_read_of_stack_detection_goes_through_physical_class():
     """A direct read of entPhysicalClass can count a blank class as a class, so only physical_class() reads it."""
     import ast

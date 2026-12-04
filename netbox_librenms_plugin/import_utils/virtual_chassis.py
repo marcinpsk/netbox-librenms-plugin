@@ -12,7 +12,7 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
-from ..acquisition.responses import CONTAINMENT_REFUSALS
+from ..acquisition.responses import CONTAINMENT_REFUSALS, containment_refusal_reason
 from ..constants import (
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_MEMBER_DESCR_RE,
@@ -611,11 +611,22 @@ def _is_root(row) -> bool:
 
 
 def _is_unreadable_stack_root(row) -> bool:
-    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
-    if not isinstance(row, dict) or not (physical_class(row) == "stack" or _is_junos_vc_chassis(row)):
-        return False
-    parent = entity_number(row.get("entPhysicalContainedIn"))
-    return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
+    """Return whether *row* is a top-level row that names a stack (a ``stack`` or Junos Virtual Chassis row) but no index."""
+    return (
+        _is_root(row)
+        and (physical_class(row) == "stack" or _is_junos_vc_chassis(row))
+        and not is_entity_index(row.get("entPhysicalIndex"))
+    )
+
+
+def _stack_candidates(rows: list, root) -> list:
+    """Return the rows that can be the stack root or a member: a stack or chassis row, or a Junos FPC of a Junos root."""
+    junos = root is not None and _is_junos_vc_root(root)
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict) and (physical_class(row) in ("stack", "chassis") or (junos and _is_junos_fpc(row)))
+    ]
 
 
 def _stack_roots(rows: list) -> list:
@@ -645,7 +656,12 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def _stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether *rows* repeat an ENTITY index, the stack root or a member row has none, or a root or root child has no class."""
+    """
+    Return whether *rows* prove no stack shape.
+
+    That is: a repeated ENTITY index, a stack root or member row without one, a root or root child without a
+    class, or a stack root or member candidate that the import containment rule refuses.
+    """
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
         return True
@@ -658,6 +674,10 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     root, children, _shape, candidates = _stack_shape_rows(rows)
     # A root or root child without a class can be the stack root or a member, so the rows prove no stack shape.
     if any(not physical_class(row) for row in (*filter(_is_root, rows), *children)):
+        return True
+    # A candidate without a readable parent in the rows drops out of the stack, as the import containment check refuses.
+    known = {0, *(entity_number(row.get("entPhysicalIndex")) for row in rows if isinstance(row, dict))}
+    if containment_refusal_reason(_stack_candidates(rows, root), (), known):
         return True
     if root is None or not candidates:
         return False

@@ -340,30 +340,40 @@ def inventory_fallback_required(filtered, params, http_status):
     return _is_success(http_status) and filtered.outcome is Outcome.OBTAINED and not filtered.value and bool(params)
 
 
+def containment_refusal_reason(rows, queried, known) -> str:
+    """
+    Return why *rows* give no containment answer for the *queried* parents, else ""; import and every stack reader use it.
+
+    A repeated index, a row without a readable parent, a row or queried parent outside the *known* indices, or a
+    parent cycle makes the answer ambiguous: for example a stack root or a stack member drops out of the stack, so
+    the stack reads as a standalone device.
+    """
+    if duplicate_inventory_indices(rows):
+        return INVENTORY_INDEX_REPEATED
+    parents = [entity_number(row.get("entPhysicalContainedIn")) for row in rows]
+    if None in parents:
+        return INVENTORY_PARENT_UNREADABLE
+    if not {*parents, *queried} <= known:
+        return INVENTORY_PARENT_CONTRADICTED
+    indices = [entity_number(row.get("entPhysicalIndex")) for row in rows]
+    if _has_parent_cycle(dict(zip(indices, parents, strict=True))):
+        return INVENTORY_PARENT_CYCLE
+    return ""
+
+
 def _containment_refusal(rows, params, *, full_inventory):
     """
     Return a failure when the rows cannot answer a containment query, else None.
 
-    A repeated index, a row without a readable parent, a row whose parent contradicts the answer, or a parent
-    cycle makes the query ambiguous: for example a stack root or a stack member drops out of the stack, so the
-    stack reads as a standalone device. A filtered answer must hold only children of the queried parent. A full
-    inventory must hold the queried parent and the parent of each row, or the root 0.
+    A filtered answer must hold only children of the queried parent. A full inventory must hold the queried
+    parent and the parent of each row, or the root 0.
     """
     queried = [entity_number(value) for field, value in params if field == "entPhysicalContainedIn"]
     if not queried:
         return None
-    if duplicate_inventory_indices(rows):
-        return Decoded(Outcome.FAILED, reason=INVENTORY_INDEX_REPEATED)
-    parents = [entity_number(row.get("entPhysicalContainedIn")) for row in rows]
-    if None in parents:
-        return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_UNREADABLE)
-    indices = [entity_number(row.get("entPhysicalIndex")) for row in rows]
-    known = {0, *indices} if full_inventory else set(queried)
-    if not {*parents, *queried} <= known:
-        return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_CONTRADICTED)
-    if _has_parent_cycle(dict(zip(indices, parents, strict=True))):
-        return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_CYCLE)
-    return None
+    known = {0, *(entity_number(row.get("entPhysicalIndex")) for row in rows)} if full_inventory else set(queried)
+    reason = containment_refusal_reason(rows, queried, known)
+    return Decoded(Outcome.FAILED, reason=reason) if reason else None
 
 
 def _has_parent_cycle(parent_of):
