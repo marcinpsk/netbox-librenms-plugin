@@ -7409,6 +7409,45 @@ class TestPromoteToHostViewPost:
             assert reloaded.device_type_id == old_type_id
             assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
 
+    def test_a_type_override_decides_the_serial_match_with_the_maker_its_locked_row_holds(self):
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.actions import _SERIAL_MATCH_LOST
+
+        tag = "promote-retype-moved-maker"
+        view = self._make_view()
+        existing_device = make_device(tag, serial="X-ABC123", librenms_cf={self.server_key: {"id": 10}})
+        maker = existing_device.device_type.manufacturer
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=maker
+        )
+        new_type = DeviceType.objects.create(manufacturer=maker, model=f"{tag} type", slug=f"{tag}-type")
+        other_maker = Manufacturer.objects.create(name=f"{tag} other", slug=f"{tag}-other")
+        old_type_id = existing_device.device_type_id
+        self._register_host_device(17, f"{tag}-host", serial="ABC123")
+        request = make_view_request(
+            "post",
+            {
+                "server_key": self.server_key,
+                "existing_device_id": str(existing_device.pk),
+                "override_device_type_id": str(new_type.pk),
+            },
+            user=self._device_writer(f"{tag}-user", (("view", DeviceType),)),
+            HTTP_HX_REQUEST="true",
+        )
+
+        def move_the_type_to_a_maker_without_the_rule():
+            DeviceType.objects.filter(pk=new_type.pk).update(manufacturer=other_maker)
+
+        response = self._post_after_validation(view, request, 17, move_the_type_to_a_maker_without_the_rule)
+
+        reloaded = Device.objects.get(pk=existing_device.pk)
+        assert response["HX-Reswap"] == "none"
+        assert _SERIAL_MATCH_LOST.encode() in response.content
+        assert reloaded.device_type_id == old_type_id
+        assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+
     def test_override_platform_manufacturer_mismatch_rejected(self):
         """An override platform whose manufacturer differs from the device type's is rejected (update_fields skips full_clean, so the cross-field invariant is enforced explicitly), and nothing is committed."""
         from dcim.models import Device, Manufacturer, Platform

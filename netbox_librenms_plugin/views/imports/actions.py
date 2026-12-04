@@ -3915,6 +3915,8 @@ class PromoteToHostView(
                 existing_device.name = override_name
                 update_fields.append("name")
             if override_device_type and existing_device.device_type_id != override_device_type.pk:
+                # The serial decision and the save use the maker that the locked type row holds now.
+                override_device_type = locked_device_type(override_device_type)
                 existing_device.device_type = override_device_type
                 update_fields.append("device_type")
                 if err := _retype_refusal(existing_device, override_device_type, serial_rules, retyped):
