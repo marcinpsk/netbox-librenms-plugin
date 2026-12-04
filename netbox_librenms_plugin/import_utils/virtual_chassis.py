@@ -610,9 +610,14 @@ def _is_root(row) -> bool:
     return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
+def _names_a_stack(row: dict) -> bool:
+    """Return whether *row* names a stack: a ``stack`` row or a Junos Virtual Chassis row."""
+    return row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)
+
+
 def _is_unreadable_stack_root(row) -> bool:
-    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
-    if not isinstance(row, dict) or not (row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)):
+    """Return whether *row* names a stack but has no parent or root index."""
+    if not isinstance(row, dict) or not _names_a_stack(row):
         return False
     parent = entity_number(row.get("entPhysicalContainedIn"))
     return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
@@ -659,7 +664,7 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     if root is None:
         return False
     # A child of a stack root without a class can be a member, so the rows prove no member count.
-    if root.get("entPhysicalClass") == "stack" and any(not row.get("entPhysicalClass") for row in children):
+    if _names_a_stack(root) and any(not row.get("entPhysicalClass") for row in children):
         return True
     if not candidates:
         return False
