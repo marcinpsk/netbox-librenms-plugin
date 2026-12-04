@@ -248,7 +248,7 @@ def test_an_unchanged_form_writes_nothing(client, servers):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(("typed", "own"), [({}, 14037), ({"own_id": "14038"}, 14038)], ids=["unchanged", "relink"])
-@pytest.mark.parametrize("oob_type", ["ilo", ""], ids=["typed", "blank-type"])
+@pytest.mark.parametrize("oob_type", ["ilo", "", "iLO"], ids=["typed", "blank-type", "type-not-offered"])
 def test_a_save_keeps_an_oob_entry_without_an_id(client, servers, typed, own, oob_type):
     """The entry records an OOB type with no OOB ID; the reader counts it as an occupied OOB slot."""
     stored = {"id": 14037, "oob": {"type": oob_type}}

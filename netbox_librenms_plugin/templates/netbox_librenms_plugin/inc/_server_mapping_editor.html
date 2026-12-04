@@ -47,6 +47,10 @@
                     {% for oob_type in mapping_editor.oob_types %}
                     <option value="{{ oob_type }}"{% if oob_type == row.oob_type %} selected{% endif %}>{{ oob_type }}</option>
                     {% endfor %}
+                    {% if row.oob_type and row.oob_type not in mapping_editor.oob_types %}
+                    {# A stored type outside the list stays selected, so an unchanged save keeps it. #}
+                    <option value="{{ row.oob_type }}" selected>{{ row.oob_type }}</option>
+                    {% endif %}
                 </select>
             </td>
             <td class="pe-3 text-end">
