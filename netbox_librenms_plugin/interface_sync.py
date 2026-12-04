@@ -150,11 +150,13 @@ class ComponentWrites:
         """Run the block in ``row_savepoint``, and keep the rows that it records only when its writes stay."""
         outer = self.created, self.changed
         self.created, self.changed = defaultdict(set), defaultdict(set)
-        kept = False
+        kept = stays = False
         try:
             with row_savepoint():
                 yield
-                kept = not transaction.get_rollback()
+                stays = not transaction.get_rollback()
+            # A failed release raises when the savepoint exits, so only a clean exit keeps the rows.
+            kept = stays
         finally:
             block, (self.created, self.changed) = (self.created, self.changed), outer
             if kept:
