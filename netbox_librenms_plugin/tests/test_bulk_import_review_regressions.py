@@ -781,8 +781,9 @@ def test_an_all_fallback_whose_stack_root_has_no_parent_refuses_the_import(live_
 
 
 @pytest.mark.django_db
-def test_a_child_query_with_a_member_without_a_parent_refuses_the_import(live_librenms):
-    """The child query answers both members, but one has no parent: the row is no standalone device."""
+@pytest.mark.parametrize(("case", "device_id"), [("member-without-a-parent", 96355), ("member-without-a-class", 96362)])
+def test_a_child_query_with_an_unreadable_member_refuses_the_import(live_librenms, case, device_id):
+    """The child query answers both members, but one has no parent or no class: the row is no standalone device."""
     from dcim.models import Device, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
@@ -790,14 +791,17 @@ def test_a_child_query_with_a_member_without_a_parent_refuses_the_import(live_li
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
 
-    device_id = 96355
-    serials = [f"SN-CHILD-NO-PARENT-{device_id}-A", f"SN-CHILD-NO-PARENT-{device_id}-B"]
+    serials = [f"SN-{case}-{device_id}-A", f"SN-{case}-{device_id}-B"]
     members = [
         _chassis(index, serial, position=position)
         for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
     ]
-    prerequisites, row = _importable_row(live_librenms, device_id, f"child-no-parent-{device_id}", members=members)
-    answers = {"0": [_stack_root(1)], "1": [{**members[0], "entPhysicalContainedIn": 1}, members[1]]}
+    prerequisites, row = _importable_row(live_librenms, device_id, f"{case}-{device_id}", members=members)
+    unreadable = {
+        "member-without-a-parent": members[1],
+        "member-without-a-class": {**members[1], "entPhysicalContainedIn": 1, "entPhysicalClass": None},
+    }[case]
+    answers = {"0": [_stack_root(1)], "1": [{**members[0], "entPhysicalContainedIn": 1}, unreadable]}
 
     def inventory(method, path, query, headers, body):
         items = answers.get(query.get("entPhysicalContainedIn", [None])[0], [])
@@ -812,7 +816,7 @@ def test_a_child_query_with_a_member_without_a_parent_refuses_the_import(live_li
         server_key="default",
         manual_mappings_per_device={device_id: prerequisites},
         libre_devices_cache={device_id: row},
-        user=make_superuser(f"child-no-parent-{device_id}-user"),
+        user=make_superuser(f"{case}-{device_id}-user"),
     )
 
     assert result["success"] == []
