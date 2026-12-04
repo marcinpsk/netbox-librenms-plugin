@@ -21,8 +21,8 @@ from netbox_librenms_plugin.tests.view_test_helpers import make_request, message
 from netbox_librenms_plugin.tests.view_test_helpers import post as view_post
 from netbox_librenms_plugin.tests.view_test_helpers import (
     render_module_tab,
-    rendered_modal_form,
     rendered_module_form,
+    rendered_preview_query,
     rendered_preview_url,
 )
 
@@ -714,62 +714,106 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     assert read_mapping(interface).own_id("default") is None
 
 
-def _carrier_with_child(tag, librenms_id, *, child_in_carrier):
-    """Seed a carrier in Slot 1 with a "Child Bay", a child module, and rows 10 and 11 that report both."""
+# Each write into the child bay: its writer, its form path, whether the bay has an occupant, and whether the module
+# that holds row 11's serial sits in Slot 2.
+CHILD_BAY_WRITES = {
+    "move": ("MoveModuleView", "move-module", False, True),
+    "dialog-move": ("MoveModuleView", "move-module", True, True),
+    "replace": ("ReplaceModuleView", "replace-module", True, False),
+    "update-serial": ("UpdateModuleSerialView", "update-module-serial", True, False),
+}
+DIALOG_WRITES = ("move-module", "replace-module", "update-module-serial")
+
+
+def _open_dialog(device, query):
+    """Return the HTML of the comparison dialog that the preview *query* opens."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import get, make_view
+    from netbox_librenms_plugin.views.sync.modules import ModuleMismatchPreviewView
+
+    request = make_request("get", query, user=make_superuser())
+    view = make_view(ModuleMismatchPreviewView, request, librenms_api=SimpleNamespace(server_key="default"))
+    response = get(view, request, pk=device.pk)
+    assert response.status_code == 200, response.content
+    return response.content.decode()
+
+
+def _child_bay_write(tag, librenms_id, action):
+    """Seed a carrier in Slot 1 that is the reported one, and return the form the page signs for *action* on row 11."""
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.sync import modules
+
+    if action.endswith("move") and not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    view_name, path, occupied, held_elsewhere = CHILD_BAY_WRITES[action]
     device = make_device_with_module_bays(tag, ["Slot 1", "Slot 2"])
     seed_mapping(device, "default", own=librenms_id)
     carrier = install_module(device, "Slot 1", f"{tag.upper()}-CARD", serial="ROW-SERIAL-1", child_bays=["Child Bay"])
     child_model = f"{tag.upper()}-CHILD"
-    if child_in_carrier:
+    if occupied:
         install_module(device, "Child Bay", child_model, serial="CHILD-SERIAL-0", parent_module=carrier)
-    else:
+    if held_elsewhere:
         install_module(device, "Slot 2", child_model, serial="CHILD-SERIAL-1")
     rows = [
         _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
         _item(11, child_model, "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
     ]
-    return device, carrier, rows
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=librenms_id)
+    query = rendered_preview_query(device, 11) if occupied else None
+    if action in ("dialog-move", "replace"):
+        _url, fields = rendered_module_form(_open_dialog(device, query), path, 11)
+    else:
+        _url, fields = rendered_module_form(render_module_tab(device), path, 11)
+    return getattr(modules, view_name), device, carrier, query, fields
 
 
-@pytest.mark.parametrize("action", ["move", "replace", "update-serial"])
+def _device_modules(device):
+    from dcim.models import Module
+
+    return list(Module.objects.filter(device=device).order_by("pk").values_list("pk", "module_bay_id", "serial"))
+
+
+@pytest.mark.parametrize("action", list(CHILD_BAY_WRITES))
 def test_no_write_acts_on_a_child_bay_of_a_carrier_that_is_not_the_reported_one(live_librenms, action):
     """The carrier gets another serial after the render, so nothing moves into, replaces or updates its child bay."""
     from dcim.models import Module
 
     from netbox_librenms_plugin.views.base.modules_view import BAY_HOLDER_OTHER
-    from netbox_librenms_plugin.views.sync.modules import MoveModuleView, ReplaceModuleView, UpdateModuleSerialView
 
-    view_class, path = {
-        "move": (MoveModuleView, "move-module"),
-        "replace": (ReplaceModuleView, "replace-module"),
-        "update-serial": (UpdateModuleSerialView, "update-module-serial"),
-    }[action]
-    device, carrier, rows = _carrier_with_child(f"carrier-other-{action}", 87, child_in_carrier=action != "move")
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=87)
-    # The page signs the write while the carrier is the reported one.
-    if action == "replace":
-        _url, fields = rendered_modal_form(device, 11, path)
-    else:
-        _url, fields = rendered_module_form(render_module_tab(device), path, 11)
+    view_class, device, carrier, query, fields = _child_bay_write(f"carrier-other-{action}", 87, action)
     Module.objects.filter(pk=carrier.pk).update(serial="CARRIER-SERIAL-2")
     html = render_module_tab(device)
-    modules = list(Module.objects.filter(device=device).order_by("pk").values_list("pk", "module_bay_id", "serial"))
+    dialog = _open_dialog(device, query) if query else ""
+    modules = _device_modules(device)
 
     _view, request, _response = _drive(view_class, device, fields, live_librenms)
 
-    if action == "replace":
-        with pytest.raises(AssertionError, match="renders no Replace button"):
-            rendered_preview_url(html, 11)
-    else:
-        assert not [
-            form
-            for form in module_tab_forms(html).forms
-            if path in form["action"] and form["fields"].get("ent_index") == "11"
-        ]
+    with pytest.raises(AssertionError, match="renders no Replace button"):
+        rendered_preview_url(html, 11)
+    assert not [
+        form
+        for form in [*module_tab_forms(html).forms, *module_tab_forms(dialog).forms]
+        if any(path in form["action"] for path in DIALOG_WRITES) and form["fields"].get("ent_index") == "11"
+    ]
     assert message_texts(request, "error") == [BAY_HOLDER_OTHER]
-    assert list(Module.objects.filter(device=device).order_by("pk").values_list("pk", "module_bay_id", "serial")) == (
-        modules
-    )
+    assert _device_modules(device) == modules
+
+
+@pytest.mark.parametrize("holder_index", ["", "11"], ids=["missing", "changed"])
+@pytest.mark.parametrize("action", ["move", "replace", "update-serial"])
+def test_a_child_bay_write_refuses_a_holder_index_that_the_page_did_not_sign(live_librenms, action, holder_index):
+    """The grant signs the holder row, so a post with another holder index is a stale form and writes nothing."""
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+
+    view_class, device, _carrier, _query, fields = _child_bay_write(f"holder-index-{action}", 90, action)
+    assert fields["holder_index"] == "10"
+    modules = _device_modules(device)
+
+    _view, request, _response = _drive(view_class, device, {**fields, "holder_index": holder_index}, live_librenms)
+
+    assert message_texts(request, "error") == [GrantRefusal.STALE.message]
+    assert _device_modules(device) == modules
 
 
 def test_a_child_with_an_unresolved_type_in_a_bay_of_another_carrier_is_not_selectable(live_librenms):
