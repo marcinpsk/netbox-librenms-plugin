@@ -99,7 +99,7 @@ the interface move-to-winner control in _interface_sync_content.html.
 {% if migrated_to_marker and ip_sync.movable_ips %}
 <div class="card mt-3">
     <div class="card-header">
-        <i class="mdi mdi-transfer-right"></i>
+        <i class="mdi mdi-transfer-right me-1" aria-hidden="true"></i>
         Move IP addresses{% if migrated_to_winner %} to {{ migrated_to_winner.name }}{% endif %}
     </div>
     <div class="card-body">
@@ -116,7 +116,7 @@ the interface move-to-winner control in _interface_sync_content.html.
             Re-home a donor interface-assigned IP to the winner's same-named interface
             (move the interface first if it doesn't exist on the winner yet).
         </p>
-        <table class="table table-hover" id="librenms-ipaddress-migrate-table">
+        <table class="table table-hover align-middle" id="librenms-ipaddress-migrate-table">
             <thead>
                 <tr>
                     <th>IP Address</th>
