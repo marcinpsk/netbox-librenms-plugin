@@ -593,7 +593,10 @@ class TestVirtualChassisNormalization:
 
         first = make_device("rb-vc-undo-first", serial="RB-VC-UNDO-1")
         device = make_device_with_module_bays("rb-vc-undo-second", ["Slot 1"], serial="RB-VC-UNDO-2")
-        make_virtual_chassis("rb-vc-undo-vc", first, device)
+        vc = make_virtual_chassis("rb-vc-undo-vc", first, device)
+        # The member at position 2 is the chassis master, so it holds the mapping of every member.
+        vc.master = device
+        vc.save()
         device.refresh_from_db()
         seed_mapping(device, "default", own=86)
         card = _template_type("RB-VC-UNDO-CARD", "Te1/1/1")
@@ -617,11 +620,12 @@ class TestVirtualChassisNormalization:
 
 def test_a_row_savepoint_whose_release_fails_records_no_row(monkeypatch):
     from dcim.models import Interface
-    from django.db import DatabaseError, connection
+    from django.db import DEFAULT_DB_ALIAS, DatabaseError, connections
 
     from netbox_librenms_plugin.interface_sync import collect_component_writes, component_row_savepoint
 
     interface = make_interface(make_device("rb-release-fails"), "Te1/1/1")
+    connection = connections[DEFAULT_DB_ALIAS]
     release = connection.savepoint_commit
     calls = []
 
