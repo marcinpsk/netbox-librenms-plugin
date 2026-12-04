@@ -580,6 +580,26 @@ def test_an_unmapped_page_with_a_server_key_offers_the_form(client, servers):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("make", [make_device, make_vm], ids=["device", "virtualmachine"])
+def test_a_legacy_page_with_another_server_key_is_blocked(client, servers, make):
+    """A legacy ID opens only on the installation default, so another server's device never gets a Convert ID."""
+    from netbox_librenms_plugin.server_selection import ServerSelectionState
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+
+    target = seed_legacy(make(f"edit-legacy-secondary-{make.__name__}"), 14095)
+    _register_device(servers.secondary, 14095, "unrelated-secondary-device")
+    client.force_login(make_superuser(f"edit-legacy-secondary-{make.__name__}-writer"))
+
+    response = client.get(_sync_url(target), {"server_key": "secondary"})
+
+    assert response.status_code == 200
+    assert response.context["server_selection_state"] == ServerSelectionState.INVALID
+    convert_url = reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": target.pk})
+    assert convert_url not in response.content.decode()
+    assert servers.secondary.requests == []
+
+
+@pytest.mark.django_db
 def test_the_form_is_offered_only_for_the_configured_servers(client, servers):
     target = seed_mapping(make_device("edit-server-list"), "retired", own=14082)
     client.force_login(make_superuser("edit-server-list-writer"))

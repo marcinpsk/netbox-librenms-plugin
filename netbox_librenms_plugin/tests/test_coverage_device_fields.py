@@ -2377,6 +2377,31 @@ class TestConvertLegacyLibreNMSIdView:
         vm.refresh_from_db()
         assert stored_mapping_for_test(vm) == {SERVER_KEY: 6563}
 
+    @pytest.mark.parametrize("object_type", ["device", "virtualmachine"])
+    def test_a_legacy_id_converts_on_no_other_server(self, logged_in_client, librenms_server, object_type):
+        """The page opens a legacy ID only on the installation default, so a post for another server binds nothing."""
+        from netbox_librenms_plugin.server_mappings import ContainerStatus, read_mapping
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+        from netbox_librenms_plugin.views.sync.device_fields import LEGACY_ID_OTHER_SERVER
+
+        name = f"legacy-other-server-{object_type}"
+        target = make_device(name, serial="LEGACY-OTHER-SN") if object_type == "device" else make_vm(name)
+        seed_legacy(target, 6575)
+        librenms_server.device_info_response(device_id=6575, hostname=name, serial="LEGACY-OTHER-SN")
+
+        response = _post(
+            logged_in_client,
+            "convert_legacy_librenms_id",
+            target,
+            {"object_type": object_type, "server_key": SECONDARY_KEY},
+        )
+
+        target.refresh_from_db()
+        mapping = read_mapping(target)
+        assert (mapping.container, mapping.legacy.readable_id) == (ContainerStatus.LEGACY, 6575)
+        assert _messages(response, "error") == [LEGACY_ID_OTHER_SERVER.format(server=SECONDARY_KEY)]
+        assert librenms_server.requests == []
+
     @pytest.mark.parametrize(
         ("value", "fragment"),
         [
