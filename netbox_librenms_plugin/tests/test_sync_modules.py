@@ -2080,12 +2080,12 @@ class TestModuleBindLockConflicts:
 
         device = seed_mapping(make_device("cascade-contract"), "default", own=85)
         bay = make_module_bay(device, "Contract Bay")
-        module = install_module(device, bay.name, "CONTRACT-CARD")
+        module = install_module(device, bay.name, "CONTRACT-CARD", serial="SN-CONTRACT-CARD")
         InterfaceTemplate.objects.create(module_type=module.module_type, name="c2/1", type="other")
         standalone = make_interface(device, "c2/1")
         primary = make_interface(device, "Ethernet85")
         assert standalone.pk < primary.pk
-        item = _inventory_item(850, module.module_type.model, bay.name)
+        item = _inventory_item(850, module.module_type.model, bay.name, serial=module.serial)
         seed_inventory(
             device,
             [item],
@@ -2303,18 +2303,22 @@ def _apply_types_leave_form(world, user):
 def _move_leave_form(world, user):
     from dcim.models import Module
 
+    from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
+
+    # The card row reports the serial of the module in the outsider, so the page offers its Move.
     moving = Module.objects.create(
         device=world["outsider"],
         module_bay=world["outsider"].modulebays.get(name="Old Bay"),
         module_type=world["card_type"],
-        serial="MOVING-SN",
+        serial=world["serial"],
         status="active",
     )
+    world["seed"]()
     return _leave_url("move_module", world), {
-        "server_key": "default",
         "selected_device_id": str(world["member"].pk),
         "conflict_module_id": str(moving.pk),
         "target_bay_id": str(world["bay"].pk),
+        **move_offer_fields(None, moving, world["bay"].pk, page=world["page"]),
     }
 
 
@@ -7567,9 +7571,9 @@ def _unlink_race_world(form):
     device = seed_mapping(make_device(f"unlink-wait-{form}"), "default", own=87)
     bay = make_module_bay(device, "Unlink Bay")
     model = f"UNLINK-WAIT-{form.upper()}"
-    rows = [_inventory_item(870, model, bay.name)]
+    rows = [_inventory_item(870, model, bay.name, serial=f"SN-{model}")]
     if form == "update-module-interface":
-        install_module(device, bay.name, model)
+        install_module(device, bay.name, model, serial=f"SN-{model}")
     else:
         make_module_type(model)
     if form == "install-branch":
