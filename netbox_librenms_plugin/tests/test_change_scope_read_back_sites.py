@@ -211,6 +211,44 @@ class TestModuleAddScope:
         assert not {model for model, _pk in queued} & {"module"}
         assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
 
+    @pytest.mark.parametrize("action", ["install-branch", "install-selected"])
+    def test_a_child_install_that_moves_its_parent_out_of_the_module_add_scope_is_refused(self, live_librenms, action):
+        from dcim.models import Module, ModuleBayTemplate
+
+        from netbox_librenms_plugin.views.sync.modules import (
+            MODULE_WRITE_OUTSIDE_SCOPE,
+            InstallBranchView,
+            InstallSelectedView,
+        )
+
+        device = make_device_with_module_bays(f"rb-fill-{action}", ["Slot 1"])
+        seed_mapping(device, "default", own=85)
+        card = make_module_type(f"RB-FILL-{action}-CARD".upper())
+        ModuleBayTemplate.objects.create(module_type=card, name="Sub 1")
+        sub = make_module_type(f"RB-FILL-{action}-SUB".upper())
+        child = _row(sub.model, "Sub 1", entPhysicalIndex=ENT_INDEX + 1, entPhysicalContainedIn=ENT_INDEX)
+        seed_module_rows(device, [_row(card.model, "Slot 1"), child], librenms_id=85)
+        html = render_module_tab(device)
+        if action == "install-branch":
+            view_class, (_action, fields) = InstallBranchView, rendered_module_form(html, action, ENT_INDEX)
+        else:
+            _action, fields = rendered_module_form(html, action)
+            view_class, fields = InstallSelectedView, {**fields, "select": [str(ENT_INDEX), str(ENT_INDEX + 1)]}
+        # The child by its type, and the parent only while its bay is empty: each is in the scope when it is created.
+        user = _module_add_user(
+            f"rb-fill-{action}",
+            [
+                {"device__name": device.name, "module_type_id": sub.pk},
+                {"device__name": device.name, "modulebays__installed_module__isnull": True},
+            ],
+        )
+
+        request, queued = _post(view_class, device, fields, user, live_librenms)
+
+        assert not Module.objects.filter(device=device).exists()
+        assert not {model for model, _pk in queued} & {"module"}
+        assert message_texts(request, "error") == [MODULE_WRITE_OUTSIDE_SCOPE]
+
     def test_a_replace_outside_the_module_add_scope_is_refused(self, live_librenms):
         from dcim.models import Module
 
@@ -546,6 +584,35 @@ class TestVirtualChassisNormalization:
         assert not {("interface", parent.pk), ("interface", child.pk)} & queued
         assert messages.ERROR in _levels(request)
         assert messages.SUCCESS not in _levels(request)
+
+    def test_a_rolled_back_rename_is_not_checked_at_the_end_of_the_install(self, live_librenms):
+        from dcim.models import Interface, Module, ModuleBayTemplate
+
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
+
+        first = make_device("rb-vc-undo-first", serial="RB-VC-UNDO-1")
+        device = make_device_with_module_bays("rb-vc-undo-second", ["Slot 1"], serial="RB-VC-UNDO-2")
+        make_virtual_chassis("rb-vc-undo-vc", first, device)
+        device.refresh_from_db()
+        seed_mapping(device, "default", own=86)
+        card = _template_type("RB-VC-UNDO-CARD", "Te1/1/1")
+        ModuleBayTemplate.objects.create(module_type=card, name="Sub 1")
+        sub = make_module_type("RB-VC-UNDO-SUB")
+        child = _row(sub.model, "Sub 1", entPhysicalIndex=ENT_INDEX + 1, entPhysicalContainedIn=ENT_INDEX)
+        inventory = stack_inventory([_row(card.model, "Slot 1"), child], [first, device], on_member={ENT_INDEX: 2})
+        seed_module_rows(device, inventory, librenms_id=86)
+        _action, fields = rendered_module_form(render_module_tab(device), "install-branch", ENT_INDEX)
+        # The generated name only while its module has an empty bay: the rename rolls back, the sub install fills it.
+        user = _install_user(
+            "rb-vc-undo", {"name__startswith": "Te1/", "module__modulebays__installed_module__isnull": True}
+        )
+
+        request, _queued = _post(InstallBranchView, device, fields, user, live_librenms)
+
+        assert set(Module.objects.filter(device=device).values_list("module_type", flat=True)) == {card.pk, sub.pk}
+        assert Interface.objects.get(device=device, module__module_type=card).name == "Te1/1/1"
+        assert _levels(request) == [messages.SUCCESS]
 
 
 class TestUpdateModuleInterface:

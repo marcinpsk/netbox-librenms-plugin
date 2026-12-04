@@ -26,6 +26,7 @@ from netbox_librenms_plugin.interface_diff import type_change_refusal
 from netbox_librenms_plugin.interface_sync import (
     collect_component_writes,
     component_creation,
+    component_row_savepoint,
     record_renamed_channel_children,
 )
 from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
@@ -94,7 +95,6 @@ from netbox_librenms_plugin.sync_cache import (
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
     classify_conflict,
-    row_savepoint,
     saved_in_scope,
     update_existing_row,
 )
@@ -837,7 +837,7 @@ def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, res
     conflict.snapshot()
     conflict.module = module
     try:
-        with row_savepoint():
+        with component_row_savepoint():
             conflict.save(update_fields=["module", "last_updated"])
             if not changeable_interfaces.filter(pk=conflict.pk).exists():
                 raise PermissionsViolation
@@ -846,7 +846,7 @@ def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, res
         return
     result["adopted"] += 1
     try:
-        with row_savepoint():
+        with component_row_savepoint():
             interface.delete()
         result["removed"] += 1
     except Exception as exc:
@@ -928,7 +928,7 @@ def _normalize_module_interface_names_for_vc_member(
         interface.snapshot()
         old_name, interface.name = interface.name, desired_name
         try:
-            with row_savepoint():
+            with component_row_savepoint():
                 interface.full_clean()
                 interface.save(update_fields=["name", "_name", "last_updated"])
                 # A rename out of a constrained change grant rolls back and counts as skipped.
@@ -1101,7 +1101,7 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
 
 
 # Its own savepoint: callers catch a non-conflict error and keep their transaction.
-@row_savepoint()
+@component_row_savepoint()
 def _bind_interface_librenms_id_in_savepoint(device, item, module_pk, server_key, interfaces):
     """Bind the port as ``_bind_interface_librenms_id`` describes; a bind out of the change scope raises."""
     port_id, interface_names = _get_item_port_identity(item)
@@ -1803,7 +1803,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         # Install (lock bay to prevent concurrent installs)
         try:
             # A savepoint whose events stay only when it succeeds: a failure here won't abort the parent tx.
-            with row_savepoint():
+            with component_row_savepoint():
                 locked_bay = (
                     module_bays.select_for_update(of=("self",))
                     .select_related("installed_module")

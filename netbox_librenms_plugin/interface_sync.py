@@ -34,7 +34,13 @@ from netbox_librenms_plugin.utils import (
     convert_speed_to_kbps,
     interface_name_rejection_reason,
 )
-from netbox_librenms_plugin.transactions import first_at_version, outside_change_scope, row_changed, save_at_version
+from netbox_librenms_plugin.transactions import (
+    first_at_version,
+    outside_change_scope,
+    row_changed,
+    row_savepoint,
+    save_at_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -140,6 +146,23 @@ class ComponentWrites:
             self.changed[model].update(pks)
 
     @contextmanager
+    def savepoint(self):
+        """Run the block in ``row_savepoint``, and keep the rows that it records only when its writes stay."""
+        outer = self.created, self.changed
+        self.created, self.changed = defaultdict(set), defaultdict(set)
+        kept = False
+        try:
+            with row_savepoint():
+                yield
+                kept = not transaction.get_rollback()
+        finally:
+            block, (self.created, self.changed) = (self.created, self.changed), outer
+            if kept:
+                for recorded, block_rows in zip(outer, block, strict=True):
+                    for model, pks in block_rows.items():
+                        recorded[model].update(pks)
+
+    @contextmanager
     def creation(self):
         """Count each later save of a row that the block creates as part of the row's creation, while the block runs."""
         self._creation = defaultdict(set)
@@ -225,6 +248,17 @@ def component_creation():
     if (writes := _active_writes.get()) is None:
         raise RuntimeError("A write that creates components must run in collect_component_writes.")
     return writes.creation()
+
+
+@contextmanager
+def component_row_savepoint():
+    """Run the block in ``row_savepoint``; in a collection, a block that rolls back records no row."""
+    if (writes := _active_writes.get()) is None:
+        with row_savepoint():
+            yield
+    else:
+        with writes.savepoint():
+            yield
 
 
 def _has_channels(model):
