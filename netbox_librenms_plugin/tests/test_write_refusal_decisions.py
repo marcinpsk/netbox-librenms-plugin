@@ -3,12 +3,15 @@ Each write action has one refusal decision that its writers and its page call, a
 
 Limits: the scanner reads only the functions that ``ACTIONS`` and ``SCANNED_HELPERS`` name. It cannot prove that a
 page renders the text that it gets, and it does not see drift in the facts that the two sides read. It does not
-follow a refusal that a callee raises. It accepts any re-report of a caught exception, of a parameter and of a field
-of another result, and it reads the bindings of a local name only in the same function. The ``STALE_REFUSALS`` and
-``TRANSPORT_REFUSALS`` lists need a review whenever a name is added. Templates are not scanned.
+follow a refusal that a callee raises. It accepts any re-report of a caught exception, also through a local name
+bound from it, of a parameter and of a field of another result, and it reads the bindings of a local name only in
+the same function. The ``STALE_REFUSALS`` and ``TRANSPORT_REFUSALS`` lists need a review whenever a name is added.
+Templates are not scanned. The Modules tab writers report their success notes through ``_report_write_notes``,
+which reports no refusal and is not scanned. ``KNOWN_GAPS`` lists the write actions that have no decision yet.
 It does not see a binding later in a loop body that reaches a use in the next iteration.
 It reads a name in a subscript or attribute target, such as ``row[reason] = True``, as a binding of that name.
 It does not see that a walrus in an ``if`` test runs before its body, so an earlier binding still counts there.
+It accepts a literal that a handler binds on one branch to a name that it also binds from the caught exception.
 """
 
 import ast
@@ -26,6 +29,9 @@ STACK = "import_utils/virtual_chassis.py"
 DEVICE_IMPORT = "import_utils/device_operations.py"
 BULK_IMPORT = "import_utils/bulk_import.py"
 IMPORT_VIEWS = "views/imports/actions.py"
+MODULE_WRITERS = "views/sync/modules.py"
+MODULES_TAB = "views/base/modules_view.py"
+MODULE_TABLE = "tables/modules.py"
 
 
 @dataclass(frozen=True)
@@ -85,6 +91,41 @@ ACTIONS = {
         writers=((DEVICE_IMPORT, "import_single_device"), (BULK_IMPORT, "bulk_import_devices_shared")),
         pages=((IMPORT_VIEWS, "BulkImportConfirmView.post"),),
     ),
+    "replace a module": Action(
+        "replace_refusal",
+        writers=((MODULE_WRITERS, "ReplaceModuleView.post"),),
+        pages=((MODULE_WRITERS, "ModuleMismatchPreviewView.get"),),
+    ),
+    "move a module": Action(
+        "move_refusal",
+        writers=((MODULE_WRITERS, "MoveModuleView.post"),),
+        pages=((MODULES_TAB, "BaseModuleTableView._offer_moves"), (MODULE_WRITERS, "ModuleMismatchPreviewView.get")),
+    ),
+    "update a module serial": Action(
+        "module_serial_refusal",
+        writers=((MODULE_WRITERS, "UpdateModuleSerialView.post"),),
+        pages=(
+            (MODULES_TAB, "BaseModuleTableView._apply_installed_status"),
+            (MODULES_TAB, "BaseModuleTableView._detect_serial_conflicts"),
+            (MODULE_WRITERS, "ModuleMismatchPreviewView.get"),
+        ),
+    ),
+    "install a module": Action(
+        "install_refusal",
+        writers=(
+            (MODULE_WRITERS, "InstallModuleView.post"),
+            (MODULE_WRITERS, "InstallBranchView.post"),
+            (MODULE_WRITERS, "InstallBranchView._install_branch"),
+            (MODULE_WRITERS, "InstallBranchView._install_single"),
+            (MODULE_WRITERS, "InstallSelectedView.post"),
+        ),
+        pages=(
+            (MODULES_TAB, "BaseModuleTableView._build_row"),
+            (MODULES_TAB, "BaseModuleTableView._decide_installs"),
+            (MODULES_TAB, "_install_refused"),
+        ),
+        readers=((MODULE_WRITERS, "InstallModuleView._row_install_refusal"),),
+    ),
     "import a batch": Action(
         "import_permission_refusal",
         writers=((IMPORT_VIEWS, "BulkImportDevicesView.post"),),
@@ -99,7 +140,27 @@ SCANNED_HELPERS = (
     (DEVICE_FIELDS, "AssignVCSerialView._write_serials"),
     (STACK, "_create_member_devices"),
     (STACK, "members_to_create"),
+    (MODULE_WRITERS, "_GrantedInventory.row"),
+    (MODULE_WRITERS, "_require_posted_module"),
+    (MODULE_WRITERS, "InstallSelectedView._granted_selection"),
 )
+
+# The write actions of the Modules tab that have no decision yet; each one needs a registry line when it gets one.
+KNOWN_GAPS = {
+    "bind a module interface": (
+        (MODULE_WRITERS, "UpdateModuleInterfaceView.post"),
+        (MODULE_TABLE, "LibreNMSModuleTable.render_actions"),
+    ),
+    "mark a built-in unit": (
+        (MODULE_WRITERS, "MarkBuiltInView.post"),
+        (MODULE_TABLE, "LibreNMSModuleTable.render_actions"),
+    ),
+    # The carrier form posts no inventory row, so the writer does not see the row flags that withhold it.
+    "install a carrier": (
+        (MODULE_WRITERS, "InstallModuleView.post"),
+        (MODULE_TABLE, "LibreNMSModuleTable.render_actions"),
+    ),
+}
 
 # "It changed, refresh": the checks that only the writer can make, under its locks.
 STALE_REFUSALS = frozenset(
@@ -111,6 +172,18 @@ STALE_REFUSALS = frozenset(
         "IDENTITY_BUSY_MESSAGE",
         "_serial_taken_message",
         "librenms_id_owned_message",
+        # The Modules tab writers: a grant, an owner lock or a row that changed since the render.
+        "GrantRefusal",
+        "_CHANGED",
+        "MODULE_GONE",
+        "MODULE_BAY_GONE",
+        "MODULE_BAY_OCCUPIED",
+        "BAY_ALREADY_OCCUPIED",
+        "MOVE_STALE",
+        "MOVE_SAVED_OUTSIDE_CHANGE_SCOPE",
+        "REPLACE_HOLDER_CHANGED",
+        "SELECTED_ROWS_REFUSED_MESSAGE",
+        "DESTINATION_UNAVAILABLE",
     }
 )
 # A post that no page offers, or a LibreNMS read that failed.
@@ -132,10 +205,20 @@ TRANSPORT_REFUSALS = frozenset(
         "INVALID_IMPORT_SELECTION",
         "IMPORT_FAILED",
         "BULK_IMPORT_FAILED",
+        "NO_LIBRENMS_SERVER_MESSAGE",
+        "MODULE_ID_INVALID",
+        "MODULE_BAY_TYPE_IDS_INVALID",
+        "MOVE_IDS_INVALID",
+        "PARENT_INDEX_MISSING",
+        "PARENT_INDEX_INVALID",
+        "BRANCH_EMPTY",
+        "NO_MODULES_SELECTED",
+        "SELECTION_INVALID",
+        "NEVER_INSTALLABLE",
     }
 )
 ALLOWED_NAMES = STALE_REFUSALS | TRANSPORT_REFUSALS
-REFUSAL_EXCEPTIONS = frozenset({"_WriteRefused", "StackRefused", "_SerialsRefused"})
+REFUSAL_EXCEPTIONS = frozenset({"_WriteRefused", "StackRefused", "_SerialsRefused", "_ModuleActionRefused"})
 # Callables that show a refusal: the index of the argument that carries the text.
 REPORTERS = {"error": 1, "warning": 1, "add_message": 2, "_report_refusal": 1, "_htmx_error_response": 0}
 
@@ -244,11 +327,26 @@ class _Scope:
             self._walk(child, handlers)
 
 
+def _reports_caught(expr, scope, handlers, seen=frozenset()):
+    """Return whether *expr* names a caught exception, also through a local name bound from one in the same handler."""
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.Name) or node.id in seen:
+            continue
+        if node.id in handlers:
+            return True
+        for value, binding_handlers in scope.reaching(node.id, node):
+            # A binding in a sibling handler names an exception that this handler did not catch.
+            shared = tuple(name for name in binding_handlers if name in handlers)
+            if value is not _PROPAGATED and shared and _reports_caught(value, scope, shared, seen | {node.id}):
+                return True
+    return False
+
+
 def _own_text(expr, scope, handlers, seen=frozenset()):
     """Return the own text in the refusal message *expr*, or None when it carries none."""
     if expr is None or (isinstance(expr, ast.Constant) and expr.value is None):
         return None
-    if any(isinstance(node, ast.Name) and node.id in handlers for node in ast.walk(expr)):
+    if handlers and _reports_caught(expr, scope, handlers):
         # A re-report of the caught exception.
         return None
     if isinstance(expr, ast.Call):
@@ -323,20 +421,29 @@ def calls(function, names):
     return any(isinstance(node, ast.Call) and _callee(node) in names for node in ast.walk(function))
 
 
+def _permission_assignments(nodes):
+    """Yield the values that *nodes* assign to ``required_object_permissions`` or ``self.required_object_permissions``."""
+    for node in nodes:
+        if isinstance(node, ast.Assign) and any(
+            (isinstance(t, ast.Name) and t.id == "required_object_permissions")
+            or (isinstance(t, ast.Attribute) and t.attr == "required_object_permissions")
+            for t in node.targets
+        ):
+            yield node.value
+
+
 def literal_permissions(tree, qualname):
-    """Return the methods of the writer class of *qualname* whose ``required_object_permissions`` is a literal."""
+    """Return the permissions of the writer *qualname*, on its class or set in it, that are a literal, not a call."""
     if "." not in qualname:
         return []
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == qualname.split(".")[0])
+    method = _function(tree, qualname)
     found = []
-    for node in cls.body:
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "required_object_permissions" for t in node.targets
-        ):
-            if not isinstance(node.value, ast.Dict):
-                found.append(ast.unparse(node.value))
-                continue
-            found += [ast.unparse(value) for value in node.value.values if not isinstance(value, ast.Call)]
+    for value in _permission_assignments([*cls.body, *ast.walk(method)]):
+        if not isinstance(value, ast.Dict):
+            found.append(ast.unparse(value))
+            continue
+        found += [ast.unparse(item) for item in value.values if not isinstance(item, ast.Call)]
     return found
 
 
@@ -390,6 +497,9 @@ def test_every_registered_function_exists():
             _function(_tree(path), qualname)
     for path, qualname in SCANNED_HELPERS:
         _function(_tree(path), qualname)
+    for functions in KNOWN_GAPS.values():
+        for path, qualname in functions:
+            _function(_tree(path), qualname)
 
 
 def _parse(source):
@@ -492,6 +602,71 @@ OWN_TEXT_CASES = {
         """,
         False,
     ),
+    "a module writer with its own skip reason": (
+        """
+        def install(item, matched_type):
+            if matched_type is None:
+                return {"status": "skipped", "name": item, "reason": "no matching type"}
+        """,
+        True,
+    ),
+    "a module writer that refuses with its own sentence": (
+        """
+        def post(self, request, serial):
+            if held:
+                raise _ModuleActionRefused(f"Serial '{serial}' is already installed on this device. Nothing was changed.")
+        """,
+        True,
+    ),
+    "a module writer that reports the decision of a local function": (
+        """
+        def install(item):
+            def row_refusal(*, creates):
+                return install_refusal(held=creates)
+
+            if reason := row_refusal(creates=False):
+                return {"status": "skipped", "name": item, "reason": reason}
+        """,
+        False,
+    ),
+    "a failure text bound from the caught exception": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as e:
+                detail = _module_write_failure(e, Module, request.user)
+                messages.error(request, f"Replace failed: {detail}")
+        """,
+        False,
+    ),
+    "a literal refusal beside a re-report in a sibling handler": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+            except LookupError as missing:
+                detail = "The module is gone."
+                messages.error(request, detail)
+        """,
+        True,
+    ),
+    "a conditional literal refusal beside a re-report in a sibling handler": (
+        """
+        def post(self, request, gone):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+            except LookupError as missing:
+                if gone:
+                    detail = "The module is gone."
+                messages.error(request, detail)
+        """,
+        True,
+    ),
     "a re-report of the caught exception": (
         """
         def bulk(device_id, failed_list):
@@ -551,11 +726,20 @@ def test_the_decision_scan_on_its_controls(case):
 
 
 def test_the_permission_scan_on_its_controls():
-    literal = ast.parse('class View:\n    required_object_permissions = {"POST": [("change", Device)]}\n')
-    called = ast.parse('class View:\n    required_object_permissions = {"POST": device_field_permissions()}\n')
+    literal = ast.parse(
+        'class View:\n    required_object_permissions = {"POST": [("change", Device)]}\n    def post(self):\n        pass\n'
+    )
+    called = ast.parse(
+        'class View:\n    required_object_permissions = {"POST": device_field_permissions()}\n'
+        "    def post(self):\n        pass\n"
+    )
+    in_method = ast.parse(
+        'class View:\n    def post(self):\n        self.required_object_permissions = {"POST": [("add", Module)]}\n'
+    )
 
     assert literal_permissions(literal, "View.post") == ["[('change', Device)]"]
     assert literal_permissions(called, "View.post") == []
+    assert literal_permissions(in_method, "View.post") == ["[('add', Module)]"]
 
 
 def test_the_registry_reads_the_installed_sources():

@@ -16,6 +16,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, missing_pk
+from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
 
 pytestmark = pytest.mark.django_db
 
@@ -225,6 +226,9 @@ class TestMoveModule:
                     "selected_device_id": selected_device_id,
                     "conflict_module_id": str(world["moving"].pk),
                     "target_bay_id": str((target_bay or world["empty_bay"]).pk),
+                    **move_offer_fields(
+                        None, world["moving"], (target_bay or world["empty_bay"]).pk, page=world["page"]
+                    ),
                 },
             )
 

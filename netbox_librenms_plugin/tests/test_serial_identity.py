@@ -160,6 +160,14 @@ class TestSerialRuleLanguage:
         with pytest.raises(RuleConfigurationError):
             SerialRules.load().context(None)
 
+    def test_a_serial_rule_is_never_applied_as_a_substitution(self):
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+
+        with pytest.raises(TypeError):
+            NormalizationRule.objects.get(pk=rule.pk).apply("S/N ABC")
+
 
 @pytest.mark.django_db
 class TestKeyAdmission:
@@ -209,6 +217,15 @@ class TestKeyAdmission:
         with CaptureQueriesContext(connection) as queries:
             assert resolve_device(stored, rules=rules).kind is ResolutionKind.ABSENT
         assert len(queries) == 0
+
+    def test_a_module_placeholder_binds_no_module(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_module
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        device = make_device_with_module_bays("module-placeholder", ["Slot 1"])
+        install_module(device, "Slot 1", "PLACEHOLDER-CARD", serial="BUILTIN")
+
+        assert resolve_module("BUILTIN").kind is ResolutionKind.ABSENT
 
     def test_a_rule_whose_output_is_a_placeholder_leaves_no_identity(self):
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_device
@@ -375,23 +392,32 @@ class TestLookup:
             resolve_device_write,
             resolve_devices,
             resolve_devices_write,
+            resolve_module,
+            resolve_modules,
         )
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device, make_device_with_module_bays
 
         _rules_only()
-        device = make_device("lookup-numeric-context")
+        device = make_device_with_module_bays("lookup-numeric-bays", ["Slot 1", "Slot 2"])
         devices = {text: make_device(f"lookup-numeric-{text}", serial=text) for text in ("123", "123.0")}
+        modules = {
+            "123": install_module(device, "Slot 1", "NUMERIC-CARD", serial="123"),
+            "123.0": install_module(device, "Slot 2", "NUMERIC-CARD", serial="123.0"),
+        }
         rules = SerialRules.load()
         context = rules.for_device(device)
 
         reads = resolve_devices(serials, rules=rules)
         writes = resolve_devices_write(serials, context, rules=rules)
+        module_reads = resolve_modules(serials, rules=rules)
         assert {key: result.object for key, result in reads.items()} == devices
         assert {key: result.object for key, result in writes.items()} == devices
+        assert {key: result.object for key, result in module_reads.items()} == modules
 
         for value, key in [(123, "123"), (123.0, "123.0"), (" 123 ", "123")]:
             assert resolve_device(value, rules=rules) == reads[key]
             assert resolve_device_write(value, context, rules=rules) == writes[key]
+            assert resolve_module(value, rules=rules) == module_reads[key]
 
     @pytest.mark.parametrize("lock", [False, True], ids=["read", "locked"])
     def test_a_large_batch_confirms_each_row_only_against_the_values_of_its_key(self, monkeypatch, lock):
@@ -430,6 +456,19 @@ class TestLookup:
             serial: device.pk for serial, device in zip(serials, devices, strict=True)
         }
         assert len(compared) <= 2 * len(serials), len(compared)
+
+    def test_a_module_lookup_counts_only_the_devices_it_names(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_module
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        first = make_device_with_module_bays("module-scope-a", ["Slot 1"])
+        second = make_device_with_module_bays("module-scope-b", ["Slot 1"])
+        on_first = install_module(first, "Slot 1", "SCOPE-CARD", serial="SCOPE-SN1")
+        install_module(second, "Slot 1", "SCOPE-CARD", serial="S/N SCOPE-SN1")
+        _rules_only((SEEDED, r"\1", None))
+
+        assert resolve_module("SCOPE-SN1", device_ids=[first.pk]).object == on_first
+        assert resolve_module("SCOPE-SN1").kind is ResolutionKind.AMBIGUOUS
 
     def test_the_query_and_every_trigram_index_use_one_trimmed_expression(self):
         """The ORM sends the expression that the indexes store; the catalog is read, never a query plan."""
@@ -514,6 +553,22 @@ class TestAmbiguity:
 
         assert resolve_device("EXCL-SN1", exclude_pks=[first.pk]).object == second
 
+    def test_a_read_that_stops_at_two_refuses_an_exclusion_it_cannot_count(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_modules
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        holders = [
+            install_module(
+                make_device_with_module_bays(f"spare-{tag}", ["Slot 1"]), "Slot 1", "SPARE-CARD", serial="SPARE-SN1"
+            )
+            for tag in "abc"
+        ]
+
+        with pytest.raises(RuntimeError):
+            resolve_modules(["SPARE-SN1"])["SPARE-SN1"].excluding([holders[0].pk])
+        found = resolve_modules(["SPARE-SN1"], spare=1)["SPARE-SN1"].excluding([holders[0].pk])
+        assert found.kind is ResolutionKind.AMBIGUOUS
+
     def test_import_validation_blocks_a_duplicate_that_the_user_cannot_see(self):
         from dcim.models import Device
 
@@ -575,23 +630,45 @@ class TestGroupingAndPresentation:
         assert display(" S/N LEGACY-SN1 ") == "S/N LEGACY-SN1"
 
     def test_padding_around_a_matching_stored_serial_is_another_form_that_the_writers_heal(self):
-        from dcim.models import Device
+        from dcim.models import Device, Module
 
-        from netbox_librenms_plugin.serial_identity import SerialRules, device_assignment, stored_form_differs
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.serial_identity import (
+            SerialRules,
+            device_assignment,
+            module_assignment,
+            stored_form_differs,
+        )
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
 
         _rules_only()
         rules = SerialRules.load()
         assert stored_form_differs(" PAD12345 ", "PAD12345", rules.context(None))
         assert not stored_form_differs("PAD12345", " PAD12345 ", rules.context(None))
-        device = make_device("padded-serial")
+        device = make_device_with_module_bays("padded-serial", ["Slot 1"])
+        module = install_module(device, "Slot 1", "PADDED-CARD")
         Device.objects.filter(pk=device.pk).update(serial=" PAD12345 ")
+        Module.objects.filter(pk=module.pk).update(serial="\tCARD12345")
         device.refresh_from_db()
+        module.refresh_from_db()
 
         assert device_assignment(device, "PAD12345", rules=rules).value == "PAD12345"
+        assert module_assignment(module, "CARD12345", rules=rules).value == "CARD12345"
         Device.objects.filter(pk=device.pk).update(serial="PAD12345")
         device.refresh_from_db()
         assert device_assignment(device, " PAD12345 ", rules=rules).value is None
+
+    def test_a_rule_edit_changes_the_freshness_token(self):
+        from netbox_librenms_plugin.serial_identity import SerialRules, freshness_token
+
+        (rule,) = _rules_only((SEEDED, r"\1", None))
+        before = freshness_token("S/N FRESH-SN1", SerialRules.load().context(None))
+        rule.match_pattern = r"^S/N:?\s+(.+)$"
+        rule.save()
+
+        assert freshness_token("S/N FRESH-SN1", SerialRules.load().context(None)) != before
+        assert freshness_token("S/N FRESH-SN2", SerialRules.load().context(None)) != freshness_token(
+            "S/N FRESH-SN1", SerialRules.load().context(None)
+        )
 
 
 @pytest.mark.django_db
@@ -746,6 +823,76 @@ class TestWriters:
         assert result["success"] is False
         assert "IMPORT-RACE" in result["error"]
         assert "import-race-holder" not in result["error"]
+
+
+@pytest.mark.django_db
+class TestHolderOnDevice:
+    """One reader answers whether a Module on a write's target Device holds a serial, for the Modules tab and its writers."""
+
+    @staticmethod
+    def _devices(tag, count=2):
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+        return [make_device_with_module_bays(f"holder-{tag}-{n}", ["Slot 1", "Slot 2"]) for n in range(count)]
+
+    def test_only_a_module_on_the_target_device_holds_the_serial(self):
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only()
+        target, other = self._devices("scope")
+        rules = SerialRules.load()
+        context = rules.for_module_target(target)
+        own = install_module(target, "Slot 1", "HOLDER-CARD", serial="HELD-ON-TARGET")
+        install_module(other, "Slot 1", "HOLDER-CARD", serial="HELD-ELSEWHERE")
+
+        held = held_on_devices(
+            [
+                HolderQuery("HELD-ON-TARGET", target.pk, context),
+                HolderQuery("HELD-ON-TARGET", target.pk, context, (own.pk,)),
+                HolderQuery("HELD-ELSEWHERE", target.pk, context),
+                HolderQuery("NOT-HELD-ANYWHERE", target.pk, context),
+            ],
+            rules=rules,
+        )
+
+        assert [resolution.object if resolution else None for resolution in held] == [own, None, None, None]
+
+    def test_one_read_answers_each_device_of_a_batch(self, django_assert_num_queries):
+        """Rows on two members share one writer context, so one read serves both."""
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only()
+        first, second = self._devices("batch")
+        rules = SerialRules.load()
+        context = rules.for_module_target(first)
+        install_module(second, "Slot 1", "HOLDER-CARD", serial="BATCH-SN1")
+        queries = [HolderQuery("BATCH-SN1", first.pk, context), HolderQuery("BATCH-SN1", second.pk, context)]
+
+        with django_assert_num_queries(1):
+            held = held_on_devices(queries, rules=rules)
+
+        assert [resolution is not None for resolution in held] == [False, True]
+
+    def test_a_legacy_row_on_the_device_holds_the_serial(self):
+        """A row that stores the rule output of the serial can be the same part, so it refuses a write beside it."""
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only((r"^0(.+)$", r"\1", None))
+        (target,) = self._devices("legacy", count=1)
+        legacy = install_module(target, "Slot 1", "HOLDER-CARD")
+        # An earlier release stored the rule output; the rule strips its own output again.
+        Module.objects.filter(pk=legacy.pk).update(serial="0LEGACY123")
+        rules = SerialRules.load()
+
+        (held,) = held_on_devices([HolderQuery("00LEGACY123", target.pk, rules.for_module_target(target))], rules=rules)
+
+        assert held is not None
+        assert [row.pk for row in (*held.matches, *held.uncertain)] == [legacy.pk]
 
 
 @pytest.fixture
@@ -1132,42 +1279,16 @@ def test_the_guard_scan_finds_each_bypass_form():
     assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9]
 
 
-# The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
-_MODULE_TAB_FILES = {"inventory_policy.py", "views/base/modules_view.py", "views/sync/modules.py"}
-_MODULE_TAB_KEYS = {
-    "_Attribution",
-    "chassis_serial_key",
-    "normalize_inventory_serial",
-    "normalize_stack_serial",
-    "vc_serial_key",
-}
-
-
-def _module_tab_key_lines(source):
-    """Return the line numbers of the Modules tab serial key definitions in *source*."""
-    import ast
-
-    return {
-        line
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in _MODULE_TAB_KEYS
-        for line in range(node.lineno, node.end_lineno + 1)
-    }
-
-
 def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column():
     from pathlib import Path
 
     package = Path(__file__).resolve().parents[1]
-    offenders = {}
-    for path in package.rglob("*.py"):
-        name = str(path.relative_to(package))
-        skipped = {"tests", "migrations"} & set(path.relative_to(package).parts) or name in _MODULE_TAB_FILES
-        if skipped or path.name == "serial_identity.py":
-            continue
-        source = path.read_text()
-        exempt = _module_tab_key_lines(source)
-        if found := [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]:
-            offenders[name] = found
+    offenders = {
+        str(path.relative_to(package)): found
+        for path in package.rglob("*.py")
+        if not {"tests", "migrations"} & set(path.relative_to(package).parts)
+        and path.name != "serial_identity.py"
+        and (found := _serial_bypasses(path.read_text()))
+    }
 
     assert offenders == {}

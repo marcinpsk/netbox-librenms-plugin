@@ -123,25 +123,33 @@ class TestNestedBuiltInUnits:
 
     def test_a_unit_below_a_real_module_is_not_matched(self):
         from netbox_librenms_plugin.views.base.modules_view import DeviceIdentity, _check_ignore_rules
-        from netbox_librenms_plugin.utils import normalize_stack_serial
+        from netbox_librenms_plugin.serial_identity import plain_context
 
         rule = model_rule()
         inventory = {item["entPhysicalIndex"]: item for item in ixr_inventory()}
         # A line card of its own model holds the unit, so the unit is a real FRU on that card.
         inventory[SLOT_1] = {**inventory[SLOT_1], "entPhysicalModelName": "3HE16474AA"}
-        identity = DeviceIdentity(type_models=frozenset({PART_NUMBER.casefold()}), serial_key=normalize_stack_serial)
+        identity = DeviceIdentity(
+            type_models=frozenset({PART_NUMBER.casefold()}),
+            serial_context=plain_context(),
+            module_serial_context=plain_context(),
+        )
 
         assert _check_ignore_rules(inventory[MDA], inventory[SLOT_1], [rule], inventory, identity) is None
         assert _check_ignore_rules(inventory[SLOT_1], inventory[CHASSIS], [rule], inventory, identity) is None
 
     def test_a_built_in_chain_must_end_at_the_chassis(self):
         from netbox_librenms_plugin.views.base.modules_view import DeviceIdentity, _check_ignore_rules
-        from netbox_librenms_plugin.utils import normalize_stack_serial
+        from netbox_librenms_plugin.serial_identity import plain_context
 
         rule = model_rule()
         inventory = {item["entPhysicalIndex"]: item for item in ixr_inventory()}
         inventory[SLOT_1] = {**inventory[SLOT_1], "entPhysicalContainedIn": 999}
-        identity = DeviceIdentity(type_models=frozenset({PART_NUMBER.casefold()}), serial_key=normalize_stack_serial)
+        identity = DeviceIdentity(
+            type_models=frozenset({PART_NUMBER.casefold()}),
+            serial_context=plain_context(),
+            module_serial_context=plain_context(),
+        )
 
         assert _check_ignore_rules(inventory[MDA], inventory[SLOT_1], [rule], inventory, identity) is None
 
@@ -264,11 +272,13 @@ class TestCandidate:
     @staticmethod
     def _candidate(index, *, type_models=(), has_bay=False, **changes):
         from netbox_librenms_plugin.views.base.modules_view import DeviceIdentity, built_in_candidate
-        from netbox_librenms_plugin.utils import normalize_stack_serial
+        from netbox_librenms_plugin.serial_identity import plain_context
 
         inventory = {item["entPhysicalIndex"]: item for item in ixr_inventory()}
         inventory[index] = {**inventory[index], **changes}
-        identity = DeviceIdentity(type_models=frozenset(type_models), serial_key=normalize_stack_serial)
+        identity = DeviceIdentity(
+            type_models=frozenset(type_models), serial_context=plain_context(), module_serial_context=plain_context()
+        )
         candidate = built_in_candidate(inventory[index], inventory, identity, has_bay=has_bay)
         return None if candidate is None else (candidate.model, candidate.records_part_number)
 
@@ -359,13 +369,21 @@ class TestMarkBuiltIn:
 
         from netbox_librenms_plugin.models import BUILT_IN_UNITS_RULE
 
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+        from netbox_librenms_plugin.tests.view_test_helpers import queued_events
+
         device = ixr_device("ixr-mark", part_number="")
         assert set(controls(device)) == {SLOT_1, SLOT_A}
+        fields = modal_form(device, SLOT_1)
 
-        mark(device, modal_form(device, SLOT_1))
+        with queued_events(make_superuser("ixr-mark-events")) as queued:
+            mark(device, fields)
+            events = queued()
 
         assert DeviceType.objects.get(pk=device.device_type_id).part_number == PART_NUMBER
         (rule,) = built_in_rules()
+        # The control: the writes that stay send their events.
+        assert {("devicetype", device.device_type_id), ("inventoryignorerule", rule.pk)} <= events
         assert rule.manufacturer_id == device.device_type.manufacturer_id
         assert {field: getattr(rule, field) for field in BUILT_IN_UNITS_RULE} == BUILT_IN_UNITS_RULE
         rows = tab_rows(device)
@@ -423,6 +441,7 @@ class TestMarkBuiltIn:
         from dcim.models import DeviceType, Manufacturer, VirtualChassis
 
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
 
         page = ixr_device("ixr-vc-page", part_number="")
         vendor = Manufacturer.objects.create(name="IXR member vendor", slug="ixr-member-vendor")
@@ -439,7 +458,7 @@ class TestMarkBuiltIn:
             "entPhysicalName": "Member board",
             "entPhysicalModelName": "MEMBER-BOARD",
         }
-        seed_snapshot(page, [*ixr_inventory(), member_board])
+        seed_snapshot(page, stack_inventory([*ixr_inventory(), member_board], [page, member], on_member={90: 2}))
         assert tab_rows(page)[90]["selected_device_id"] == member.pk
 
         fields = modal_form(page, 90)
@@ -451,7 +470,7 @@ class TestMarkBuiltIn:
         assert [rule.manufacturer_id for rule in built_in_rules()] == [vendor.pk]
 
     def test_a_bay_mapped_after_render_refuses_the_mark(self):
-        """A bay mapping is not part of the grant, so the writer matches the row's bay again."""
+        """The policy fingerprint signs the bay mappings, so a mapping added after the render refuses the mark."""
         from netbox_librenms_plugin.models import ModuleBayMapping
         from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.conftest import make_module_bay
@@ -469,12 +488,12 @@ class TestMarkBuiltIn:
 
         refused = mark(device, fields)
 
-        assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
+        assert message_texts(refused, "error") == [GrantRefusal.POLICY.message]
         assert written(device) == before
         assert tab_rows(device)[SLOT_1]["module_bay"] == "System Board"
 
     def test_a_bay_that_two_modules_add_after_render_refuses_the_mark(self):
-        """The table matches a chassis-level row against every bay, a name that two modules define included."""
+        """A name that two modules define places no install, but the table and the mark still count it as a bay."""
         from netbox_librenms_plugin.module_grants import GrantRefusal
         from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
@@ -494,7 +513,46 @@ class TestMarkBuiltIn:
 
         assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
         assert written(device) == before
-        assert tab_rows(device)[SLOT_1]["module_bay"] == "Slot 1"
+        assert tab_rows(device)[SLOT_1]["status"] == "Ambiguous Bay"
+
+    def test_a_position_that_three_bays_share_after_render_refuses_the_mark(self):
+        """The mark decides the bay with the table's function on the table's bays, so a shared position holds it."""
+        from dcim.models import ModuleBay
+
+        from netbox_librenms_plugin.module_grants import GrantRefusal
+        from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.views.base.modules_view import AMBIGUOUS_BAY_POSITION_WARNING
+
+        unit = 91
+        rows = [
+            {"entPhysicalIndex": CHASSIS, "entPhysicalContainedIn": 0, "entPhysicalClass": "chassis",
+             "entPhysicalName": "Chassis", "entPhysicalModelName": PART_NUMBER, "entPhysicalSerialNum": "NS230961125"},
+            {"entPhysicalIndex": 90, "entPhysicalContainedIn": CHASSIS, "entPhysicalClass": "container",
+             "entPhysicalName": "", "entPhysicalModelName": "", "entPhysicalSerialNum": "",
+             "entPhysicalParentRelPos": 1},
+            {"entPhysicalIndex": unit, "entPhysicalContainedIn": 90, "entPhysicalClass": "ioModule",
+             "entPhysicalName": "", "entPhysicalModelName": PART_NUMBER, "entPhysicalSerialNum": "NS230961125"},
+        ]  # fmt: skip
+        device = ixr_device("ixr-shared-position-later", part_number="")
+        for carrier in ("Carrier A", "Carrier B"):
+            make_module_bay(device, carrier)
+        seed_snapshot(device, rows)
+        fields = modal_form(device, unit)
+        make_module_bay(device, "Uniq", position="1")
+        for carrier in ("Carrier A", "Carrier B"):
+            install_module(device, carrier, f"POSITION-CARRIER-{carrier[-1]}", child_bays=["Twin"])
+        ModuleBay.objects.filter(device=device, name="Twin").update(position="1")
+        # The new bays drop the cached snapshot, so cache the same inventory again.
+        seed_snapshot(device, rows)
+        before = written(device)
+
+        refused = mark(device, fields)
+
+        assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
+        assert written(device) == before
+        row = tab_rows(device)[unit]
+        assert (row["status"], row["model_warning"]) == ("Ambiguous Bay", AMBIGUOUS_BAY_POSITION_WARNING)
 
     def test_a_part_number_set_elsewhere_is_never_overwritten(self):
         """A grant signed for a device type that already has a part number still writes nothing."""
@@ -571,7 +629,9 @@ class TestMarkBuiltIn:
         librenms_server.register(
             "/api/v0/devices/101/ports", {"status": "ok", "ports": [{"port_id": 99, "ifName": "1/1/c2"}]}, method="GET"
         )
-        merged, error = view._merge_transceiver_data(inventory)
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        merged, error = view._merge_transceiver_data(inventory, serial_context=SerialRules.load().context(None))
         assert error is None
 
         seed_snapshot(device, merged)
@@ -822,6 +882,7 @@ class TestMarkBuiltInScope:
         from dcim.models import DeviceType
 
         from netbox_librenms_plugin.models import InventoryIgnoreRule
+        from netbox_librenms_plugin.tests.view_test_helpers import queued_events
 
         device = ixr_device("ixr-scope-add", part_number="")
         user = self._user(
@@ -832,9 +893,13 @@ class TestMarkBuiltInScope:
         fields = modal_form(device, SLOT_1, user=user)
         before = written(device)
 
-        mark(device, fields, user=user)
+        with queued_events(user) as queued:
+            mark(device, fields, user=user)
+            events = queued()
 
         assert written(device) == before
+        # The rolled-back writes must not send their events.
+        assert {model for model, _pk in events}.isdisjoint({"devicetype", "inventoryignorerule"})
 
     def test_the_modal_does_not_show_a_reused_rule_outside_the_change_constraint(self):
         from dcim.models import DeviceType
@@ -863,6 +928,7 @@ class TestMarkBuiltInScope:
         from dcim.models import DeviceType
 
         from netbox_librenms_plugin.models import InventoryIgnoreRule
+        from netbox_librenms_plugin.tests.view_test_helpers import queued_events
 
         device = ixr_device("ixr-scope-change", part_number="")
         user = self._user(
@@ -873,9 +939,13 @@ class TestMarkBuiltInScope:
         fields = modal_form(device, SLOT_1, user=user)
         before = written(device)
 
-        mark(device, fields, user=user)
+        with queued_events(user) as queued:
+            mark(device, fields, user=user)
+            events = queued()
 
         assert written(device) == before
+        # The rolled-back writes must not send their events.
+        assert {model for model, _pk in events}.isdisjoint({"devicetype", "inventoryignorerule"})
 
     def test_a_manufacturer_changed_before_the_lock_refuses_the_mark(self):
         from dcim.models import DeviceType, Manufacturer
