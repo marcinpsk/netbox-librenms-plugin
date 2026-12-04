@@ -595,6 +595,26 @@ def test_move_refuses_a_chassis_with_a_member_whose_custom_fields_are_not_an_obj
 
 
 @pytest.mark.django_db
+def test_move_refuses_a_chassis_whose_master_custom_fields_are_not_an_object(client, servers):
+    from netbox_librenms_plugin.mapping_owner import MALFORMED_MESSAGE
+
+    _vc, (master, holder) = _chassis("owner-move-malformed-master")
+    seed_mapping(holder, PRIMARY, own=7072)
+    Device.objects.filter(pk=master.pk).update(custom_field_data=[])
+    client.force_login(make_superuser("owner-move-malformed-master"))
+    before = domain_state()
+
+    problem = client.get(_sync_url(holder)).context["chassis_owner_problem"]
+    response = _move(client, holder)
+
+    assert (problem["problem"], problem["can_move"]) == ("malformed", False)
+    assert [entry["name"] for entry in problem["holders"]] == [master.name]
+    assert response.status_code == 302
+    assert domain_state() == before
+    assert message_texts(response) == [MALFORMED_MESSAGE]
+
+
+@pytest.mark.django_db
 def test_split_mappings_move_to_the_master_and_the_member_page_then_works_on_the_master(client, servers):
     _vc, (master, member) = _chassis("owner-split")
     seed_mapping(master, PRIMARY, own=7080)

@@ -5,8 +5,8 @@ A virtual machine, and a device outside a virtual chassis, holds its own mapping
 chassis has one owner: its master. Every server mapping of the chassis lives on the master: the
 own and OOB IDs of each server, a legacy bare value and the preferred server. A chassis without a
 master has no owner. A chassis in which another member holds mapping data has no owner until
-that data moves to the master. A chassis in which another member has custom fields that are
-not a JSON object has no owner until those fields are repaired. Every reader and writer asks this
+that data moves to the master. A chassis in which a member, the master included, has custom
+fields that are not a JSON object has no owner until those fields are repaired. Every reader and writer asks this
 module for the owner, so no caller decides it again.
 """
 
@@ -55,7 +55,7 @@ class MappingOwnership:
 
     ``owner`` is None when ``problem`` is set. ``master`` is the chassis master, when the chassis
     has one. ``holders`` are the members that are not the master and hold mapping data, in pk order;
-    for a ``MALFORMED`` problem they are the members whose custom fields are not a JSON object.
+    for a ``MALFORMED`` problem they are the members, the master included, whose custom fields are not a JSON object.
     """
 
     owner: object | None
@@ -95,15 +95,13 @@ def chassis_ownership(master_id, members) -> MappingOwnership:
         return MappingOwnership(owner=None, problem=OwnerProblem.NO_MASTER)
     holders, malformed = [], []
     for member in members:
-        if member.pk == master.pk:
-            continue
         try:
             # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # each caller prefetches members
             recorded = read_mapping(member).has_recorded_state
         except MalformedCustomFieldData:
             malformed.append(member)
             continue
-        if recorded:
+        if recorded and member.pk != master.pk:
             holders.append(member)
     # Unreadable custom fields can hold any mapping, so the chassis fails closed before a move or a link.
     if malformed:
