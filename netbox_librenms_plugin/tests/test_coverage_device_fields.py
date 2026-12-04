@@ -233,6 +233,47 @@ class TestUpdateDeviceNameView:
         assert donor.name == "oob-merged-donor"
         assert not _messages(response, "success")
 
+    @pytest.mark.parametrize(
+        "action",
+        [
+            "update_device_name",
+            "update_device_serial",
+            "update_device_type",
+            "update_device_platform",
+            "update_device_location",
+        ],
+    )
+    def test_a_merged_donor_with_an_own_id_syncs_no_field(self, logged_in_client, librenms_server, action):
+        """A hand edit can keep an own ID beside the merge marker; the field syncs refuse the donor before a lookup."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.server_mappings import MERGED_OBJECT, MIGRATED_TO_FIELD
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+        winner = _linked_device(f"own-id-merge-winner-{action}", 6511)
+        marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+        donor = seed_malformed_entry(
+            make_device(f"own-id-merged-donor-{action}"), SERVER_KEY, {"id": 6512, MIGRATED_TO_FIELD: marker}
+        )
+        incoming_type = DeviceType.objects.create(
+            manufacturer=donor.device_type.manufacturer,
+            model=f"Merged Donor Type {action}",
+            slug=f"merged-donor-type-{action}",
+            part_number=f"MERGED-DONOR-HW-{action}",
+        )
+        librenms_server.device_info_response(
+            device_id=6512, hostname="name-of-the-donor-id", hardware=incoming_type.part_number, serial="DONOR-ID-SN"
+        )
+        before = (donor.name, donor.serial, donor.device_type_id, donor.platform_id)
+
+        response = _post(logged_in_client, action, donor)
+
+        donor.refresh_from_db()
+        assert response.status_code == 302
+        assert (donor.name, donor.serial, donor.device_type_id, donor.platform_id) == before
+        assert _messages(response, "error") == [MERGED_OBJECT.format(server=SERVER_KEY)]
+        assert librenms_server.requests == []
+
     def test_live_response_without_a_name_is_informational(self, logged_in_client, librenms_server):
         device = _linked_device("name-without-live-value", 6502)
         librenms_server.register_device_row(6502, 6502, hostname="", sysName="")
