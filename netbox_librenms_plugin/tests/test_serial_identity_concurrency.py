@@ -1514,6 +1514,13 @@ def test_a_replacement_claims_the_serials_of_children_it_deletes(
     )
     user = make_superuser("remove-child-identities-user")
     client.force_login(user)
+    if not external_conflict:
+        # The page offers the child's update only while the parent is the reported module; the replace then needs AAA.
+        Module.objects.filter(pk=parent.pk).update(serial="DDD")
+        update_action, update_fields = rendered_module_form(
+            render_module_tab(device, user=user), "update-module-serial", 8
+        )
+        Module.objects.filter(pk=parent.pk).update(serial="AAA")
     rendered = render_module_tab(device, user=user)
     preview = client.get(rendered_preview_url(rendered, 7))
     assert preview.status_code == 200
@@ -1524,8 +1531,9 @@ def test_a_replacement_claims_the_serials_of_children_it_deletes(
             CacheMixin().get_cache_key(child_device, "inventory", SERVER_KEY),
             trusted_module_inventory_payload(child_device, external_rows),
         )
-        rendered = render_module_tab(child_device, user=user)
-    update_action, update_fields = rendered_module_form(rendered, "update-module-serial", 8)
+        update_action, update_fields = rendered_module_form(
+            render_module_tab(child_device, user=user), "update-module-serial", 8
+        )
     replacing_client, updating_client = Client(), Client()
     replacing_client.force_login(user)
     updating_client.force_login(user)
