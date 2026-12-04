@@ -615,6 +615,34 @@ class TestVirtualChassisNormalization:
         assert _levels(request) == [messages.SUCCESS]
 
 
+def test_a_row_savepoint_whose_release_fails_records_no_row(monkeypatch):
+    from dcim.models import Interface
+    from django.db import DatabaseError, connection
+
+    from netbox_librenms_plugin.interface_sync import collect_component_writes, component_row_savepoint
+
+    interface = make_interface(make_device("rb-release-fails"), "Te1/1/1")
+    release = connection.savepoint_commit
+    calls = []
+
+    def fail_once(sid):
+        calls.append(sid)
+        if len(calls) == 1:
+            raise DatabaseError("release failed")
+        return release(sid)
+
+    with collect_component_writes(None) as writes:
+        with pytest.raises(DatabaseError, match="release failed"):
+            with component_row_savepoint():
+                interface.description = "changed"
+                interface.save()
+                # Only the release of this savepoint fails.
+                monkeypatch.setattr(connection, "savepoint_commit", fail_once)
+
+    assert calls
+    assert Interface not in writes.written
+
+
 class TestUpdateModuleInterface:
     """The Update Interface action binds the row's port and adopts the standalone template interfaces."""
 
