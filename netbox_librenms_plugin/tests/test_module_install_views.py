@@ -738,6 +738,43 @@ def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_instal
     assert not Module.objects.filter(module_type=fan_type).exists()
 
 
+def test_an_installed_row_that_repeats_its_parents_serial_gets_the_writers_serial_update_refusal(live_librenms):
+    """An installed fan reports the serial of its fan tray; the page reads the tray as the holder, as the writer does."""
+    from netbox_librenms_plugin.module_grants import ACTION_UPDATE_SERIAL, installed_module_target
+    from netbox_librenms_plugin.views.base.modules_view import module_serial_refusal
+    from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
+
+    device = make_device_with_module_bays("fan-holder-update", ["Fan Tray"])
+    seed_mapping(device, "default", own=86)
+    tray = install_module(device, "Fan Tray", "FAN-HOLDER-UPDATE-TRAY", serial="ABC123", child_bays=["Fan 1"])
+    fan = install_module(device, "Fan 1", "FAN-HOLDER-UPDATE-FAN", serial="FAN-OLD", parent_module=tray)
+    rows = [
+        _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
+        _item(11, fan.module_type.model, "Fan 1", parent=10, entPhysicalSerialNum="ABC123"),
+    ]
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=86)
+
+    forms = module_tab_forms(render_module_tab(device)).forms
+    table = _modules_table(device)
+    (row,) = [row for row in table.data if row["ent_physical_index"] == 11]
+    target = installed_module_target(fan.pk, fan.module_bay_id)
+    fields = {
+        "server_key": "default",
+        "selected_device_id": str(device.pk),
+        "module_id": str(fan.pk),
+        "ent_index": "11",
+        "inventory_binding": table.grant(ACTION_UPDATE_SERIAL, row, action_target=target),
+    }
+    _view, request, _response = _drive(UpdateModuleSerialView, device, fields, live_librenms)
+
+    assert not [
+        form for form in forms if "update-module-serial" in form["action"] and form["fields"]["ent_index"] == "11"
+    ]
+    assert message_texts(request) == [module_serial_refusal(**row["_serial_update"], held=True)]
+    fan.refresh_from_db()
+    assert fan.serial == "FAN-OLD"
+
+
 @pytest.mark.parametrize(("held", "offered"), [("S/N ABC123", False), ("OTHER123", True)])
 def test_an_empty_bay_offers_no_install_beside_a_legacy_row_that_stores_the_rule_output(live_librenms, held, offered):
     """An earlier release stored "S/N S/N ABC123" as its rule output "S/N ABC123"; the install refuses beside it."""
