@@ -827,10 +827,17 @@ def test_a_child_query_with_a_member_without_a_parent_refuses_the_import(live_li
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    ("case", "device_id"), [("child-of-another-parent", 96356), ("all-with-a-dangling-parent", 96357)]
+    ("case", "device_id"),
+    [
+        ("child-of-another-parent", 96356),
+        ("all-with-a-dangling-parent", 96357),
+        ("all-with-a-self-parented-root", 96358),
+        ("all-with-a-parent-cycle", 96359),
+        ("all-without-the-queried-root", 96360),
+    ],
 )
 def test_a_containment_answer_that_contradicts_its_parent_refuses_the_import(live_librenms, case, device_id):
-    """A child row of another parent, or an /all stack root under an absent index: the row is no standalone device."""
+    """A row or query parent that /all contradicts, or an /all parent cycle: the row is no standalone device."""
     from dcim.models import Device, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
@@ -844,14 +851,24 @@ def test_a_containment_answer_that_contradicts_its_parent_refuses_the_import(liv
         for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
     ]
     prerequisites, row = _importable_row(live_librenms, device_id, f"{case}-{device_id}", members=members)
+    # The root query answers [] in each /all case, so detection reads /all; the last case reads it for stack 1.
+    answers = {}
+    full_inventory = {
+        "all-with-a-dangling-parent": [{**_stack_root(1), "entPhysicalContainedIn": 99}, *members],
+        "all-with-a-self-parented-root": [{**_stack_root(1), "entPhysicalContainedIn": 1}, *members],
+        "all-with-a-parent-cycle": [{**_stack_root(1), "entPhysicalContainedIn": 3}, *members],
+        "all-without-the-queried-root": [
+            _stack_root(10),
+            *({**member, "entPhysicalContainedIn": 10} for member in members),
+        ],
+    }
     if case == "child-of-another-parent":
         answers = {"0": [_stack_root(1)], "1": [members[0], {**members[1], "entPhysicalContainedIn": 99}]}
     else:
-        answers = {}
+        if case == "all-without-the-queried-root":
+            answers = {"0": [_stack_root(1)]}
         live_librenms.server.register(
-            f"/api/v0/inventory/{device_id}/all",
-            {"status": "ok", "inventory": [{**_stack_root(1), "entPhysicalContainedIn": 99}, *members]},
-            method="GET",
+            f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": full_inventory[case]}, method="GET"
         )
 
     def inventory(method, path, query, headers, body):
@@ -878,6 +895,52 @@ def test_a_containment_answer_that_contradicts_its_parent_refuses_the_import(liv
     assert not Device.objects.filter(serial__in=serials).exists()
     detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
     assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+def test_a_chassis_query_answer_with_a_module_row_assigns_no_device_type(live_librenms):
+    """LibreNMS ignores the class filter: the module's model is no chassis evidence for the DeviceType."""
+    from dcim.models import Device, DeviceType
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _libre_device, _prerequisites
+
+    device_id = 96361
+    tag = f"chassis-query-module-{device_id}"
+    prerequisites = _prerequisites(tag)
+    module_type = DeviceType.objects.create(
+        manufacturer=DeviceType.objects.get(pk=prerequisites["device_type_id"]).manufacturer,
+        model=f"MODULE-{device_id}",
+        slug=f"module-{device_id}",
+    )
+    row = _libre_device(device_id, tag, hardware=f"Unmatched hardware {device_id}", location=prerequisites["location"])
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    module = {
+        "entPhysicalIndex": 2,
+        "entPhysicalClass": "module",
+        "entPhysicalSerialNum": f"SN-MODULE-{device_id}",
+        "entPhysicalModelName": module_type.model,
+        "entPhysicalName": f"Module {device_id}",
+        "entPhysicalDescr": "Line card",
+        "entPhysicalContainedIn": 0,
+    }
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": [module]}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={
+            device_id: {key: value for key, value in prerequisites.items() if key != "device_type_id"}
+        },
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"{tag}-user"),
+    )
+
+    assert result["success"] == []
+    assert [entry["device_id"] for entry in result["failed"]] == [device_id]
+    assert not Device.objects.filter(device_type=module_type).exists()
 
 
 @pytest.mark.django_db

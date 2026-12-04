@@ -27,10 +27,21 @@ INVENTORY_PARENT_UNREADABLE = (
     "A LibreNMS inventory row has no readable entPhysicalContainedIn, so the rows of a containment query are unknown."
 )
 INVENTORY_PARENT_CONTRADICTED = (
-    "A LibreNMS inventory row names a parent that its query or its inventory does not have, so the rows of a "
-    "containment query are unknown."
+    "A LibreNMS containment query or inventory row names a parent that the query or the inventory does not have, "
+    "so the rows of a containment query are unknown."
 )
-CONTAINMENT_REFUSALS = (INVENTORY_INDEX_REPEATED, INVENTORY_PARENT_UNREADABLE, INVENTORY_PARENT_CONTRADICTED)
+INVENTORY_PARENT_CYCLE = (
+    "A LibreNMS inventory row is its own parent or ancestor, so the rows of a containment query are unknown."
+)
+INVENTORY_CLASS_CONTRADICTED = (
+    "A LibreNMS inventory row has a class that its query does not ask for, so the rows of the query are unknown."
+)
+CONTAINMENT_REFUSALS = (
+    INVENTORY_INDEX_REPEATED,
+    INVENTORY_PARENT_UNREADABLE,
+    INVENTORY_PARENT_CONTRADICTED,
+    INVENTORY_PARENT_CYCLE,
+)
 
 
 @dataclass(frozen=True)
@@ -333,10 +344,10 @@ def _containment_refusal(rows, params, *, full_inventory):
     """
     Return a failure when the rows cannot answer a containment query, else None.
 
-    A repeated index, a row without a readable parent, or a row whose parent contradicts the answer makes the
-    query ambiguous: for example a stack root or a stack member drops out of the stack, so the stack reads as a
-    standalone device. A filtered answer must hold only children of the queried parent. A full inventory must
-    hold the parent of each row, or the root 0.
+    A repeated index, a row without a readable parent, a row whose parent contradicts the answer, or a parent
+    cycle makes the query ambiguous: for example a stack root or a stack member drops out of the stack, so the
+    stack reads as a standalone device. A filtered answer must hold only children of the queried parent. A full
+    inventory must hold the queried parent and the parent of each row, or the root 0.
     """
     queried = [entity_number(value) for field, value in params if field == "entPhysicalContainedIn"]
     if not queried:
@@ -346,9 +357,34 @@ def _containment_refusal(rows, params, *, full_inventory):
     parents = [entity_number(row.get("entPhysicalContainedIn")) for row in rows]
     if None in parents:
         return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_UNREADABLE)
-    known = {0, *(entity_number(row.get("entPhysicalIndex")) for row in rows)} if full_inventory else set(queried)
-    if not set(parents) <= known:
+    indices = [entity_number(row.get("entPhysicalIndex")) for row in rows]
+    known = {0, *indices} if full_inventory else set(queried)
+    if not {*parents, *queried} <= known:
         return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_CONTRADICTED)
+    if _has_parent_cycle(dict(zip(indices, parents, strict=True))):
+        return Decoded(Outcome.FAILED, reason=INVENTORY_PARENT_CYCLE)
+    return None
+
+
+def _has_parent_cycle(parent_of):
+    """Return whether the parent chain of an index comes back to an index of that chain."""
+    rooted = set()
+    for start in parent_of:
+        chain, node = set(), start
+        while node in parent_of and node not in rooted:
+            if node in chain:
+                return True
+            chain.add(node)
+            node = parent_of[node]
+        rooted |= chain
+    return False
+
+
+def _class_refusal(rows, params):
+    """Return a failure when a row of a class query answer reports another class, else None."""
+    for field, value in params:
+        if field == "entPhysicalClass" and any(row.get(field) not in (None, value) for row in rows):
+            return Decoded(Outcome.FAILED, reason=INVENTORY_CLASS_CONTRADICTED)
     return None
 
 
@@ -357,8 +393,10 @@ def effective_inventory(filtered, full, *, params, http_status) -> Decoded:
     if filtered.outcome is not Outcome.OBTAINED:
         return Decoded(filtered.outcome, reason=filtered.reason)
     if not inventory_fallback_required(filtered, params, http_status):
-        return _containment_refusal(filtered.value, params, full_inventory=False) or Decoded(
-            Outcome.OBTAINED, value=filtered.value
+        return (
+            _class_refusal(filtered.value, params)
+            or _containment_refusal(filtered.value, params, full_inventory=False)
+            or Decoded(Outcome.OBTAINED, value=filtered.value)
         )
     if full is None:
         return Decoded(Outcome.NOT_REQUESTED, reason="The full inventory was not requested.")
