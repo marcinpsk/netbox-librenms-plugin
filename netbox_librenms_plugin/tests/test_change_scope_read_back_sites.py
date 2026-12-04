@@ -443,6 +443,51 @@ class TestVirtualChassisNormalization:
         assert ("interface", standalone.pk) not in queued
         assert messages.WARNING in _levels(request)
 
+    def test_a_rename_onto_a_standalone_interface_never_deletes_an_adopted_interface(self, live_librenms):
+        device = self._member("rb-vc-preexisting")
+        module_type = _template_type("RB-VC-PREEXISTING-CARD", "Te1/1/1")
+        adopted = make_interface(device, "Te1/1/1")
+        adopted.description = "uplink to core"
+        adopted.save()
+        standalone = make_interface(device, "Te2/1/1")
+        user = _install_user("rb-vc-preexisting", None)
+
+        request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        adopted.refresh_from_db()
+        standalone.refresh_from_db()
+        assert adopted.module.module_type == module_type
+        assert (adopted.name, adopted.description) == ("Te1/1/1", "uplink to core")
+        assert standalone.module_id is None
+        assert not _updates(standalone).exists()
+        assert ("interface", standalone.pk) not in queued
+        assert messages.WARNING in _levels(request)
+        assert messages.ERROR not in _levels(request)
+
+    def test_an_adoption_that_ends_the_delete_grant_keeps_the_generated_interface(self, live_librenms):
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+        device = self._member("rb-vc-nodelete")
+        module_type = _template_type("RB-VC-NODELETE-CARD", "Te1/1/1")
+        standalone = make_interface(device, "Te2/1/1")
+        user = make_user_with_perms(
+            "rb-vc-nodelete-user",
+            [("view", Device), ("view", ModuleBay), ("view", ModuleType), ("add", Module), ("add", Interface)],
+        )
+        user = grant(user, "change", Interface)
+        # Each interface only while its device has a standalone interface: the adoption of Te2/1/1 ends that.
+        user = grant(user, "delete", Interface, constraints={"device__interfaces__module__isnull": True})
+
+        request, queued = _carrier_install(device, module_type, user, live_librenms)
+
+        standalone.refresh_from_db()
+        assert standalone.module_id is None
+        assert Interface.objects.filter(device=device, module__module_type=module_type, name="Te1/1/1").exists()
+        assert not _updates(standalone).exists()
+        assert ("interface", standalone.pk) not in queued
+        assert messages.WARNING in _levels(request)
+        assert messages.ERROR not in _levels(request)
+
     def test_a_rename_that_moves_an_adopted_interface_out_of_the_change_scope_refuses_the_install(self, live_librenms):
         from dcim.models import Interface, InterfaceTemplate, Module
 

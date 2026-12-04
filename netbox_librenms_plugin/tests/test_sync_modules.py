@@ -2501,6 +2501,7 @@ class TestVirtualChassisInterfaceNormalization:
             module,
             Interface.objects.all(),
             Interface.objects.all(),
+            set(Interface.objects.filter(module=module).values_list("pk", flat=True)),
         )
 
         interface.refresh_from_db()
@@ -2524,6 +2525,7 @@ class TestVirtualChassisInterfaceNormalization:
             module,
             Interface.objects.all(),
             Interface.objects.all(),
+            set(Interface.objects.filter(module=module).values_list("pk", flat=True)),
         )
 
         standalone.refresh_from_db()
@@ -2558,7 +2560,7 @@ class TestVirtualChassisInterfaceNormalization:
         with pytest.raises(OperationalError) as caught, transaction.atomic():
             with failing_statement(lambda sql, params: sql.startswith(statement), "40P01"):
                 _normalize_module_interface_names_for_vc_member(
-                    device, module, Interface.objects.all(), Interface.objects.all()
+                    device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
                 )
 
         assert classify_conflict(caught.value)
@@ -2575,7 +2577,7 @@ class TestVirtualChassisInterfaceNormalization:
 
         with failing_statement(lambda sql, params: sql.startswith('UPDATE "dcim_interface"'), "23505"):
             result = _normalize_module_interface_names_for_vc_member(
-                device, module, Interface.objects.all(), Interface.objects.all()
+                device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
             )
 
         assert result == {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 1}
@@ -2604,7 +2606,7 @@ class TestVirtualChassisInterfaceNormalization:
         try:
             with failing_statement(target_delete, "23503") as failed:
                 result = _normalize_module_interface_names_for_vc_member(
-                    device, module, Interface.objects.all(), Interface.objects.all()
+                    device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
                 )
             queued = {(event["object_type"].model, event["object_id"]) for event in events_queue.get().values()}
         finally:
