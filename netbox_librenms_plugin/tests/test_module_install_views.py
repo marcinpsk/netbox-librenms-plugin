@@ -575,6 +575,52 @@ def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupi
     assert read_mapping(interface).own_id("default") == (7801 if bound else None)
 
 
+@pytest.mark.parametrize("child_serial", ["ABC123", "TAG ABC123"], ids=["same-serial", "rule-form"])
+def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_install_refusal(live_librenms, child_serial):
+    """A fan reports the serial of its installed fan tray; the page reads the tray as the holder, as the writer does."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.module_grants import ACTION_INSTALL_MODULE
+    from netbox_librenms_plugin.views.base.modules_view import INSTALL_HELD, install_refusal
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+    from netbox_librenms_plugin.views.sync.modules import InstallModuleView
+
+    tag = f"fan-holder-{len(child_serial)}"
+    device = make_device_with_module_bays(tag, ["Fan Tray"])
+    seed_mapping(device, "default", own=79)
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^TAG (.+)$", replacement=r"\1", manufacturer=device.device_type.manufacturer
+    )
+    tray = install_module(device, "Fan Tray", f"{tag.upper()}-TRAY", serial="ABC123", child_bays=["Fan 1"])
+    fan_type = make_module_type(f"{tag.upper()}-FAN")
+    rows = [
+        _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
+        _item(11, fan_type.model, "Fan 1", parent=10, entPhysicalSerialNum=child_serial),
+    ]
+    seed_inventory(_view_for_seed(), device, rows, librenms_id=79)
+
+    forms = module_tab_forms(render_module_tab(device)).forms
+    request = make_request("get", {"server_key": "default"}, user=make_superuser(), path="/modules/")
+    view = DeviceModuleTableView()
+    view.setup(request, pk=device.pk)
+    view.cache_only = True
+    table = view.get_context_data(request, device, server_key="default")["table"]
+    (row,) = [row for row in table.data if row["ent_physical_index"] == 11]
+    page_refusal = install_refusal(
+        **row["_install"], type_usable=True, bay_found=True, held=row.get("install_held", False)
+    )
+    target = {"module_bay_id": row["module_bay_id"], "module_type_id": row["module_type_id"]}
+    fields = {"server_key": "default", "ent_index": "11", "selected_device_id": str(device.pk), **target}
+    fields["inventory_binding"] = table.grant(ACTION_INSTALL_MODULE, row, action_target=target)
+    _view, post_request, _response = _drive(InstallModuleView, device, fields, live_librenms)
+
+    assert not [form for form in forms if "install-module" in form["action"] and form["fields"]["ent_index"] == "11"]
+    assert page_refusal == INSTALL_HELD.format(serial=child_serial)
+    assert message_texts(post_request) == [page_refusal]
+    assert not Module.objects.filter(module_type=fan_type).exists()
+
+
 @pytest.mark.parametrize(("held", "offered"), [("S/N ABC123", False), ("OTHER123", True)])
 def test_an_empty_bay_offers_no_install_beside_a_legacy_row_that_stores_the_rule_output(live_librenms, held, offered):
     """An earlier release stored "S/N S/N ABC123" as its rule output "S/N ABC123"; the install refuses beside it."""

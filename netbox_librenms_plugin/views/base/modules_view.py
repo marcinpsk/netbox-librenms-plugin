@@ -5150,7 +5150,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           can_move_from: True if the bay is empty and ``move_refusal`` allows the Move of that module into it
 
         More than one match sets ``serial_conflict_ambiguous`` and picks nothing.
-        A holder on the row's target Device clears ``can_install``.
+        A holder on the row's target Device clears ``can_install``, also for a row that repeats an ancestor's serial.
 
         Args:
             table_data (list): The table rows to check and update.
@@ -5158,11 +5158,38 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             serial_rules (SerialRules | None): The page's serial rules; None reads them.
 
         """
-        from dcim.models import ModuleBay
-
         rows = self._identity_candidate_rows(table_data, index_map)
-        if not rows:
-            return
+        if rows:
+            self._find_serial_conflicts(rows, serial_rules)
+        # The writers read the holder on the target Device with the same reader, under their locks. A row that repeats
+        # an ancestor's serial is no evidence of a conflict, but the writers still meet the ancestor's module as holder.
+        writes = [
+            row
+            for row in table_data
+            if row.get("selected_device_id") is not None
+            and display(row.get("serial"))
+            and ((row.get("_install") and not row.get("installed_module_id")) or row.get("can_update_serial"))
+        ]
+        queries = [
+            HolderQuery(
+                row["serial"],
+                row["selected_device_id"],
+                row["_serial_context"],
+                (row["installed_module_id"],) if row.get("installed_module_id") else (),
+            )
+            for row in writes
+        ]
+        for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
+            if row.get("_install") and not row.get("installed_module_id"):
+                row["install_held"] = held is not None
+                # The bays below an empty bay come with its module, so a branch below a held install has none.
+                row["install_withheld"] = held is not None and bool(row.get("can_install"))
+            if row.get("_serial_update"):
+                row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=held is not None)
+
+    def _find_serial_conflicts(self, rows, serial_rules):
+        """Name the one other Module that holds the serial of each row in *rows*, and offer the Moves it allows."""
+        from dcim.models import ModuleBay
 
         # Existence is read unrestricted: a module the operator cannot see still occupies the
         # serial. Which of them may be NAMED is decided separately, below.
@@ -5198,27 +5225,3 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         if scoped:
             self._offer_moves(move_candidates, serial_rules)
-
-        # The writers read the holder on the target Device with the same reader, under their locks.
-        writes = [
-            row
-            for row in rows
-            if row.get("selected_device_id") is not None
-            and ((row.get("_install") and not row.get("installed_module_id")) or row.get("can_update_serial"))
-        ]
-        queries = [
-            HolderQuery(
-                row["serial"],
-                row["selected_device_id"],
-                row["_serial_context"],
-                (row["installed_module_id"],) if row.get("installed_module_id") else (),
-            )
-            for row in writes
-        ]
-        for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
-            if row.get("_install") and not row.get("installed_module_id"):
-                row["install_held"] = held is not None
-                # The bays below an empty bay come with its module, so a branch below a held install has none.
-                row["install_withheld"] = held is not None and bool(row.get("can_install"))
-            if row.get("_serial_update"):
-                row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=held is not None)
