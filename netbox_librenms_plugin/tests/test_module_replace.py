@@ -935,7 +935,10 @@ def test_the_move_helper_signs_only_a_positive_row_index(index):
         module_inventory_snapshot_digest,
         read_module_grant,
     )
-    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+    from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
     from netbox_librenms_plugin.views.mixins import CacheMixin
 
     source, target = make_device(f"move-helper-source-{index}"), make_device(f"move-helper-target-{index}")
@@ -957,13 +960,15 @@ def test_the_move_helper_signs_only_a_positive_row_index(index):
     grant = read_module_grant(
         fields["inventory_binding"], action=ACTION_MOVE_MODULE, page_device_id=target.pk, server_key="default"
     )
-    inventory = cached_module_inventory(cache.get(key))
+    inventory = module_inventory(target)
     # The cached row keeps its place, so the helper read the seeded snapshot.
-    assert inventory[0] == row
+    assert {field: value for field, value in inventory[0].items() if not field.startswith("_")} == row
     # The grant signs a row of the cached snapshot that reports the moved serial, and that snapshot itself.
     signed = [item for item in inventory if item.get("entPhysicalIndex") == grant.ent_index]
     assert [item.get("entPhysicalSerialNum") for item in signed] == [moving.serial]
-    assert grant.inventory_digest == module_inventory_snapshot_digest(inventory)
+    assert grant.inventory_digest == module_inventory_snapshot_digest(
+        inventory, source=source_cache.read(target, Resource.MODULES, "default")
+    )
     # A positive cached row is reused; a row at index 0 gets one added row with a positive index.
     assert len(inventory) == (2 if index == 0 else 1)
     assert grant.ent_index == (index or 1)
