@@ -20,7 +20,7 @@ from ..constants import (
 )
 from ..inventory_tree import entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
-from ..inventory_identity import inventory_parents, select_vc_parent_index
+from ..inventory_identity import inventory_parents, physical_class, select_vc_parent_index
 from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -246,7 +246,7 @@ def _is_junos_vc_chassis(row: dict) -> bool:
     """Return whether *row* is a chassis row whose description names a Junos Virtual Chassis."""
     descr = row.get("entPhysicalDescr")
     return (
-        row.get("entPhysicalClass") == "chassis"
+        physical_class(row) == "chassis"
         and isinstance(descr, str)
         and JUNOS_VC_ROOT_DESCR_MARKER.casefold() in descr.casefold()
     )
@@ -280,7 +280,7 @@ def _is_junos_fpc(row: dict) -> bool:
     # The anonymizer reads the trimmed description, so live inventory and replay agree.
     descr = librenms_text(row.get("entPhysicalDescr"))
     return (
-        row.get("entPhysicalClass") == "container"
+        physical_class(row) == "container"
         and descr.startswith(JUNOS_FPC_DESCR_PREFIX)
         and junos_fpc_named_slot(descr) is None
     )
@@ -610,14 +610,9 @@ def _is_root(row) -> bool:
     return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
-def _names_a_stack(row: dict) -> bool:
-    """Return whether *row* names a stack: a ``stack`` row or a Junos Virtual Chassis row."""
-    return row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)
-
-
 def _is_unreadable_stack_root(row) -> bool:
-    """Return whether *row* names a stack but has no parent or root index."""
-    if not isinstance(row, dict) or not _names_a_stack(row):
+    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
+    if not isinstance(row, dict) or not (physical_class(row) == "stack" or _is_junos_vc_chassis(row)):
         return False
     parent = entity_number(row.get("entPhysicalContainedIn"))
     return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
@@ -641,7 +636,7 @@ def _stack_shape_rows(rows: list) -> tuple:
     root = stack_roots[0]
     parent_index = entity_number(root.get("entPhysicalIndex"))
     children = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == parent_index]
-    chassis = [row for row in children if row.get("entPhysicalClass") == "chassis"]
+    chassis = [row for row in children if physical_class(row) == "chassis"]
     if len(chassis) >= 2:
         return root, children, VC_MEMBER_SHAPE_CHASSIS, chassis
     if _is_junos_vc_root(root):
@@ -650,7 +645,7 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def _stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether *rows* repeat an ENTITY index, the stack root or a member row has none, or a stack child has no class."""
+    """Return whether *rows* repeat an ENTITY index, the stack root or a member row has none, or a root or root child has no class."""
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
         return True
@@ -661,12 +656,10 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     if any(_is_unreadable_stack_root(row) for row in rows):
         return True
     root, children, _shape, candidates = _stack_shape_rows(rows)
-    if root is None:
-        return False
-    # A child of a stack root without a class can be a member, so the rows prove no member count.
-    if _names_a_stack(root) and any(not row.get("entPhysicalClass") for row in children):
+    # A root or root child without a class can be the stack root or a member, so the rows prove no stack shape.
+    if any(not physical_class(row) for row in (*filter(_is_root, rows), *children)):
         return True
-    if not candidates:
+    if root is None or not candidates:
         return False
     return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
 
