@@ -1396,7 +1396,12 @@ def edit_server(
     value[server] = {}
     if oob is not None:
         value = _with_oob(value, server, oob, oob_type, obj)
-    elif entry is not None and entry.oob_recorded and entry.oob_id is None and entry.oob_type == oob_type:
+    elif (
+        entry is not None
+        and entry.oob_recorded
+        and entry.oob_id is None
+        and _edited_fields(entry)[2] == (oob_type or None)
+    ):
         # The form shows an OOB entry without an ID as its type only, so an unchanged type keeps the entry.
         value[server]["oob"] = copy.deepcopy(stored[server]["oob"])
     if own is not None:
