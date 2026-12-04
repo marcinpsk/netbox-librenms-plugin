@@ -987,6 +987,30 @@ class TestAssignVCSerialView:
         assert member.serial == ""
         assert _messages(response, "error") == ["Device not found in LibreNMS"]
 
+    def test_a_merged_master_with_an_own_id_assigns_no_serial(self, logged_in_client, librenms_server):
+        """A hand edit can keep an own ID beside the merge marker of the master; the writer reads no inventory."""
+        from netbox_librenms_plugin.server_mappings import MERGED_OBJECT, MIGRATED_TO_FIELD
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+        first = make_device("vc-serial-merged-first")
+        second = make_device("vc-serial-merged-second")
+        make_virtual_chassis("vc-serial-merged", first, second)
+        winner = _linked_device("vc-serial-merged-winner", 6513)
+        marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+        seed_malformed_entry(first, SERVER_KEY, {"id": 6514, MIGRATED_TO_FIELD: marker})
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            first,
+            {"librenms_serial_1": "MERGED-MASTER-SERIAL", "member_id_1": str(second.pk)},
+        )
+
+        second.refresh_from_db()
+        assert second.serial == ""
+        assert _messages(response, "error") == [MERGED_OBJECT.format(server=SERVER_KEY)]
+        assert librenms_server.requests == []
+
     def test_an_unreadable_inventory_assigns_no_serial(self, logged_in_client, librenms_server):
         """The dialog shows no member for an inventory that it cannot read, so Sync All writes none."""
         from netbox_librenms_plugin.views.sync.device_fields import VC_INVENTORY_UNREADABLE
