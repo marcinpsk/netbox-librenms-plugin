@@ -567,7 +567,7 @@ def test_a_viewer_without_change_permission_gets_no_form(client, servers):
 
 @pytest.mark.django_db
 def test_an_unmapped_page_with_a_server_key_offers_the_form(client, servers):
-    """The server selection refuses the key of an unmapped server, but the page still lets the user create the mapping."""
+    """An object without a mapping opens on the requested server, and the page lets the user create the mapping."""
     target = make_device("edit-unmapped-server-key")
     client.force_login(make_superuser("edit-unmapped-server-key-writer"))
 

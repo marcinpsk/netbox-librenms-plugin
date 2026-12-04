@@ -589,6 +589,30 @@ class TestSyncPageAnswers:
         assert links
         assert all(parse_qs(link.query) == {"server_key": ["default"]} for link in links)
 
+    @KINDS
+    def test_a_status_row_of_an_unmapped_object_opens_the_link_proposal(self, linker, server, kind):
+        """The row link names the checked server, and an object without a mapping opens the page on it."""
+        from urllib.parse import urlsplit
+
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+        obj = _matched(kind, f"status-unmapped-{kind}", server, "203.0.113.145", 9970)
+
+        response = status_list(linker, kind, q=obj.name)
+
+        assert _status_rows(response)[obj.pk].state == "match"
+        name = "device_librenms_sync" if kind == "device" else "vm_librenms_sync"
+        sync_path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs={"pk": obj.pk})
+        links = [urlsplit(tag["href"]) for tag in open_tags(response.content.decode(), "a") if tag.get("href")]
+        links = [href for href in links if href.path == sync_path]
+        assert links
+        for href in links:
+            page = linker.get(f"{href.path}?{href.query}")
+            assert page.status_code == 200
+            proposal = page.context["link"]
+            assert (proposal["state"], proposal["server_key"], proposal["librenms_id"]) == ("match", "default", 9970)
+            assert proposal["token"]
+
     def test_a_refused_stored_value_asks_for_repair_and_makes_no_lookup(self, linker, server):
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
 
