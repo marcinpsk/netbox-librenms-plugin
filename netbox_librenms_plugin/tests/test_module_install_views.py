@@ -800,6 +800,30 @@ def test_no_write_acts_on_a_child_bay_of_a_carrier_that_is_not_the_reported_one(
     assert _device_modules(device) == modules
 
 
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_a_dialog_move_refuses_an_occupant_whose_serial_changed_after_the_preview(live_librenms, changed):
+    """The offer signs the occupant's serial, so a serial edit after the preview deletes and moves nothing."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
+
+    view_class, device, _carrier, _query, fields = _child_bay_write(f"occupant-serial-{changed}", 92, "dialog-move")
+    occupant = Module.objects.get(pk=fields["module_id"])
+    if changed:
+        Module.objects.filter(pk=occupant.pk).update(serial="CHILD-SERIAL-9")
+    modules = _device_modules(device)
+
+    _view, request, _response = _drive(view_class, device, fields, live_librenms)
+
+    if changed:
+        assert message_texts(request, "error") == [MOVE_STALE]
+        assert _device_modules(device) == modules
+    else:
+        assert message_texts(request, "error") == []
+        assert not Module.objects.filter(pk=occupant.pk).exists()
+        assert Module.objects.get(serial="CHILD-SERIAL-1").module_bay_id == occupant.module_bay_id
+
+
 @pytest.mark.parametrize("holder_index", ["", "11"], ids=["missing", "changed"])
 @pytest.mark.parametrize("action", ["move", "replace", "update-serial"])
 def test_a_child_bay_write_refuses_a_holder_index_that_the_page_did_not_sign(live_librenms, action, holder_index):
