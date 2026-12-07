@@ -517,6 +517,40 @@ class TestHostSlotWrites:
         assert not Platform.objects.filter(name="a3-idrac-os").exists()
         assert _OOB_CONTROLLER_ROW in response.content.decode()
 
+    def test_create_platform_never_assigns_the_controller_os_to_the_vm(self, librenms, client):
+        """Only the stored OOB ID of the VM refuses the row; the VM pk differs from the LibreNMS ID."""
+        from dcim.models import Platform
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+
+        vm = seed_mapping(make_vm("a3-vm-create-platform"), oob=5545, oob_type="idrac")
+        assert vm.pk != 5545
+        _serve(librenms, _row(5545, "a3-vm-bmc", os="idrac", ip=""))
+        validation = _search(librenms, clear_cache=True)[5545]
+        assert (validation["existing_device"], validation["existing_match_type"], validation.get("serial_action")) == (
+            vm,
+            "librenms_id",
+            None,
+        )
+        client.force_login(make_superuser("a3-vm-create-platform"))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[5545]),
+            {
+                "server_key": "default",
+                "device_pk": str(vm.pk),
+                "platform_name": "a3-vm-idrac-os",
+                "librenms_os": "idrac",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+
+        vm.refresh_from_db()
+        assert vm.platform_id is None
+        assert not Platform.objects.filter(name="a3-vm-idrac-os").exists()
+        assert _OOB_CONTROLLER_ROW in response.content.decode()
+
     @pytest.mark.parametrize("action", ["link", "update", "sync_name", "sync_platform", "migrate_librenms_id"])
     def test_an_action_never_writes_the_controller_id_as_the_vm(self, librenms, client, action):
         """A VM found through its OOB mapping has no OOB match type, so only the stored OOB ID refuses the row."""
