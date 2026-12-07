@@ -454,9 +454,11 @@ def test_an_overlong_serial_leaves_the_confirmed_replacement_unwritten(client, s
     token = _offered_token(_post_action(client, 54201, device, "update", server=server))
     response = _post_confirmation(client, 54201, token, server=server)
 
+    refusal = stored_form_refusal(overlong_serial, Device)
     assert response.status_code == 200
     # The serial pre-check names the length; a save-time error of another field does not.
-    assert stored_form_refusal(overlong_serial, Device) in unescape(response.content.decode())
+    assert refusal
+    assert refusal in unescape(response.content.decode())
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 54101}
     assert device.serial == "SN-ORIGINAL"
