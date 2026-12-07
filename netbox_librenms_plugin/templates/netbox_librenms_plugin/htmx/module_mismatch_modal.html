@@ -27,12 +27,12 @@
             <td><strong>Module Type</strong></td>
             <td{% if type_mismatch %} class="text-danger fw-semibold"{% endif %}>
                 {% if installed_module %}
-                    <a href="{{ installed_module.module_type.get_absolute_url }}">{{ installed_module.module_type.model }}</a>
+                    {% if installed_type_url %}<a href="{{ installed_type_url }}">{{ installed_type_name }}</a>{% else %}{{ installed_type_name }}{% endif %}
                 {% else %}-{% endif %}
             </td>
             <td{% if type_mismatch %} class="text-danger fw-semibold"{% endif %}>
                 {{ librenms_model }}
-                {% if type_matched %}<i class="mdi mdi-check-decagram text-success ms-1" role="img" title="Recognised as NetBox module type {{ installed_module.module_type.model }}" aria-label="Recognised as NetBox module type {{ installed_module.module_type.model }}"></i>{% endif %}
+                {% if type_matched %}<i class="mdi mdi-check-decagram text-success ms-1" role="img" title="Recognised as NetBox module type {{ installed_type_name }}" aria-label="Recognised as NetBox module type {{ installed_type_name }}"></i>{% endif %}
             </td>
         </tr>
         <tr>

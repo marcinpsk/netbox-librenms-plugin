@@ -119,6 +119,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
     DeviceIdentity,
+    ModuleDisplay,
     _get_item_port_identity,
     _inventory_item_key,
     _is_holder,
@@ -142,7 +143,6 @@ from netbox_librenms_plugin.views.base.modules_view import (
     mismatch_preview_permissions,
     module_serial_refusal,
     permission_refusal,
-    viewable_bay_names,
     viewable_modules,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -2213,9 +2213,11 @@ class UpdateModuleSerialView(
                 module.serial = assignment.value
                 module.full_clean()
                 module.save(update_fields=["serial", "last_updated"])
+            shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
             messages.success(
                 request,
-                f"Updated serial for {module.module_type.model} in {module.module_bay.name} to '{serial}'.",
+                f"Updated serial for {shown.name('type', module.module_type_id)} in "
+                f"{shown.name('bay', module.module_bay_id)} to '{serial}'.",
             )
             if server_key:
                 _schedule_module_cache_mutation(request, page_device, server_key)
@@ -2324,7 +2326,8 @@ class UpdateModuleInterfaceView(
         if bind_result is None:
             messages.error(request, "No LibreNMS interface identity is available for this row.")
         elif bind_result.get("status") == "bound":
-            location = f"{module.module_type.model} in {module.module_bay.name}"
+            shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
+            location = f"{shown.name('type', module.module_type_id)} in {shown.name('bay', module.module_bay_id)}"
             messages.success(request, _module_interface_update_message(bind_result, location))
             if _module_bind_result_changed(bind_result):
                 _schedule_module_cache_mutation(request, page_device, server_key)
@@ -2756,11 +2759,13 @@ def _serial_holder_token(elsewhere):
     return keyed_token([elsewhere.kind.value, *place])
 
 
-def _removal_note(view, trees):
+def _removal_note(view, trees, shown):
     """Return what the dialog states about the modules of *trees* that a write deletes; it names only viewable ones."""
     # The trees can overlap: the installed module can hold the serial holder.
     pks = {pk for tree in trees for pk, _serial in tree}
-    names = list(viewable_modules(view).filter(pk__in=pks).order_by("pk").values_list("module_type__model", flat=True))
+    type_ids = list(viewable_modules(view).filter(pk__in=pks).order_by("pk").values_list("module_type_id", flat=True))
+    shown.prefetch(type_ids=type_ids)
+    names = [shown.name("type", type_id) for type_id in type_ids]
     return {"count": len(pks), "names": names, "hidden": len(pks) - len(names)}
 
 
@@ -2911,8 +2916,13 @@ class ModuleMismatchPreviewView(
         )
         deletable = self.restricted_queryset(Module, "delete")
         # Move deletes the installed tree first; Replace deletes it and the holder's tree.
-        move_removal = _removal_note(self, [installed_tree])
-        replace_removal = _removal_note(self, [installed_tree, *holder_trees])
+        shown = ModuleDisplay(
+            self,
+            bay_ids=[installed_module.module_bay_id, getattr(serial_conflict, "module_bay_id", None)],
+            type_ids=[installed_module.module_type_id],
+        )
+        move_removal = _removal_note(self, [installed_tree], shown)
+        replace_removal = _removal_note(self, [installed_tree, *holder_trees], shown)
         # The serial update and Replace refuse beside a legacy row on the device; each excludes what it removes.
         replace_removes = tuple(pk for tree in [installed_tree, *holder_trees] for pk, _serial in tree)
         held_for_update, held_for_replace = held_on_devices(
@@ -2938,7 +2948,9 @@ class ModuleMismatchPreviewView(
             {
                 "device_pk": pk,
                 "installed_module": installed_module,
-                "bay_name": installed_module.module_bay.name,
+                "bay_name": shown.name("bay", installed_module.module_bay_id),
+                "installed_type_name": shown.name("type", installed_module.module_type_id),
+                "installed_type_url": shown.url("type", installed_module.module_type_id),
                 "target_bay_id": installed_module.module_bay_id,
                 "installed_serial": installed_serial,
                 "librenms_model": librenms_model,
@@ -2973,7 +2985,7 @@ class ModuleMismatchPreviewView(
                 "serial_conflict": serial_conflict,
                 "serial_conflict_bay": ""
                 if serial_conflict is None
-                else viewable_bay_names(self, [serial_conflict.module_bay_id])[serial_conflict.module_bay_id],
+                else shown.name("bay", serial_conflict.module_bay_id),
                 # A Move needs the visible holder, and deletes the module in this bay and the modules below it first.
                 "can_move_from": serial_conflict is not None
                 and not move_refusal(
@@ -3222,8 +3234,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
 
                 # Read bay/type from locked row to avoid stale snapshot
                 target_bay = installed_module.module_bay
-                old_type_name = installed_module.module_type.model
-                old_bay_name = target_bay.name
+                shown = ModuleDisplay(self, bay_ids=[target_bay.pk], type_ids=[installed_module.module_type_id])
+                old_type_name = shown.name("type", installed_module.module_type_id)
+                old_bay_name = shown.name("bay", target_bay.pk)
                 serial_context = locked_type_context(target_device, rules=serial_rules)
                 new_module = expected_component_ids = None
                 if type_usable and not fit_refusal:
@@ -3290,8 +3303,8 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
 
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
-                    c_model = conflict_module.module_type.model
-                    c_bay = viewable_bay_names(self, [conflict_module.module_bay_id])[conflict_module.module_bay_id]
+                    c_model = shown.name("type", conflict_module.module_type_id)
+                    c_bay = shown.name("bay", conflict_module.module_bay_id)
                     conflict_device = conflict_module.device
                     c_device = conflict_device.name
                     conflict_module.delete()
@@ -3441,6 +3454,7 @@ class MoveModuleView(
         self.restrict_object_or_404(ModuleBay, pk=target_bay_id, device=target_device)
 
         occupant_removed_msg = from_device = from_bay = None
+        shown = ModuleDisplay(self, bay_ids=[target_bay_id])
 
         movable = movable_modules(self).filter(pk=conflict_module_id)
         same_device_move = movable.filter(device=target_device).exists()
@@ -3506,10 +3520,11 @@ class MoveModuleView(
             if holder.kind is not ResolutionKind.UNIQUE or holder.object.pk != module.pk:
                 raise _ModuleActionRefused(MOVE_STALE)
             if occupant is not None:
-                occupant_removed_msg = f"Removed {occupant.module_type.model} from {target_bay.name}."
+                occupant_type = shown.name("type", occupant.module_type_id)
+                occupant_removed_msg = f"Removed {occupant_type} from {shown.name('bay', target_bay.pk)}."
                 occupant.delete()
             from_device = module.device.name
-            from_bay = viewable_bay_names(self, [module.module_bay_id])[module.module_bay_id]
+            from_bay = shown.name("bay", module.module_bay_id)
             module.module_bay = target_bay
             module.device = target_device
 
@@ -3563,10 +3578,10 @@ class MoveModuleView(
 
             if occupant_removed_msg:
                 messages.info(request, occupant_removed_msg)
-            moved_msg = f"Moved {conflict_module.module_type.model}"
+            moved_msg = f"Moved {shown.name('type', conflict_module.module_type_id)}"
             if from_device != target_device.name:
                 moved_msg += f" from {from_device}"
-            moved_msg += f"/{from_bay} to {target_bay.name}."
+            moved_msg += f"/{from_bay} to {shown.name('bay', target_bay.pk)}."
             messages.success(request, moved_msg)
             _schedule_module_cache_mutation(request, page_device, server_key)
         except GrantRefused as exc:

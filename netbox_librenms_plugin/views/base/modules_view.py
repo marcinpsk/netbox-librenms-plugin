@@ -455,17 +455,59 @@ def viewable_modules(view):
     return view.restricted_queryset(Module).filter(device__in=view.restricted_queryset(Device))
 
 
-# A viewable module can sit in a bay that the user cannot view; its place shows this text for that bay.
+# A bay or a module type that the user cannot view shows this text in place of its name, and no link.
 RESTRICTED_BAY_LABEL = "restricted module bay"
+RESTRICTED_TYPE_LABEL = "restricted module type"
 
 
-def viewable_bay_names(view, bay_ids) -> dict:
-    """Return each bay of *bay_ids* by pk with its name when the user of *view* may view it, else the restricted label."""
-    from dcim.models import ModuleBay
+class ModuleDisplay:
+    """
+    Name and link a ModuleBay or a ModuleType only when the user of *view* may view it.
 
-    ids = set(bay_ids)
-    names = dict(view.restricted_queryset(ModuleBay).filter(pk__in=ids).values_list("pk", "name")) if ids else {}
-    return {pk: names.get(pk, RESTRICTED_BAY_LABEL) for pk in ids}
+    The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
+    display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
+    """
+
+    # kind -> (model name, name field, label)
+    _KINDS = {
+        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
+        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
+    }
+
+    def __init__(self, view, *, bay_ids=(), type_ids=()):
+        self._view = view
+        self._asked = {kind: set() for kind in self._KINDS}
+        self._names = {kind: {} for kind in self._KINDS}
+        self.prefetch(bay_ids=bay_ids, type_ids=type_ids)
+
+    def prefetch(self, *, bay_ids=(), type_ids=()):
+        """Read the names of the bays in *bay_ids* and the types in *type_ids* that the user may view."""
+        from dcim import models
+
+        for kind, pks in (("bay", bay_ids), ("type", type_ids)):
+            missing = {pk for pk in pks if pk is not None} - self._asked[kind]
+            if missing:
+                self._asked[kind] |= missing
+                model_name, field_name, _label = self._KINDS[kind]
+                viewable = self._view.restricted_queryset(getattr(models, model_name)).filter(pk__in=missing)
+                self._names[kind].update(viewable.values_list("pk", field_name))
+
+    def shows(self, kind, pk) -> bool:
+        """Return True when the user may view the object *pk* of *kind* (``"bay"`` or ``"type"``)."""
+        if pk is None:
+            return False
+        self.prefetch(**{f"{kind}_ids": [pk]})
+        return pk in self._names[kind]
+
+    def name(self, kind, pk) -> str:
+        """Return the name of the object *pk* of *kind*, or the restricted label."""
+        return self._names[kind][pk] if self.shows(kind, pk) else self._KINDS[kind][2]
+
+    def url(self, kind, pk) -> str:
+        """Return the URL of the object *pk* of *kind*, or an empty string."""
+        from django.urls import reverse
+
+        return reverse(f"dcim:{self._KINDS[kind][0].lower()}", args=[pk]) if self.shows(kind, pk) else ""
 
 
 def tree_holds(tree, module_pk) -> bool:
@@ -1816,7 +1858,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Bulk-detect serial conflicts for rows that can be replaced/installed
         self._detect_serial_conflicts(table_data, index_map, serial_rules=policy.serial_identity_rules)
-        self._decide_installs(table_data)
+        shown = self._module_display(table_data)
+        self._decide_installs(table_data, shown)
+        self._show_viewable_bays_and_types(table_data, shown)
         self._mark_grant_rows(table_data, grants_enabled=not index_ambiguous)
         if pin_to is None:
             self._mark_verify_rows(table_data)
@@ -1868,20 +1912,49 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
 
-    def _decide_installs(self, table_data):
-        """Offer the Install of each row that ``install_refusal`` allows, and the carriers of types the user may view."""
-        from dcim.models import ModuleType
+    def _module_display(self, table_data):
+        """Return the ModuleDisplay of the bays and types that *table_data* names: one query for each model."""
+        options = [option for row in table_data for option in row.get("carrier_install_options", ())]
+        bay_ids = [row.get("module_bay_id") for row in table_data] + [option["bay_id"] for option in options]
+        bay_ids += [
+            row["serial_conflict_module"].module_bay_id for row in table_data if row.get("serial_conflict_visible")
+        ]
+        type_ids = [row.get("module_type_id") for row in table_data] + [option["module_type_id"] for option in options]
+        type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
+        return ModuleDisplay(self, bay_ids=bay_ids, type_ids=type_ids)
 
-        type_ids = {row["module_type_id"] for row in table_data if row.get("_install") and row.get("module_type_id")}
-        type_ids |= {
-            option["module_type_id"] for row in table_data for option in row.get("carrier_install_options", ())
-        }
-        # The writers install only a type that the user may view.
-        usable = set(self.restricted_queryset(ModuleType).filter(pk__in=type_ids).values_list("pk", flat=True))
+    def _show_viewable_bays_and_types(self, table_data, shown):
+        """Name and link the bays and types of *table_data* that the user may view; show the others as restricted."""
+        for row in table_data:
+            if (bay_id := row.get("module_bay_id")) is not None:
+                row["module_bay"] = shown.name("bay", bay_id)
+                row["module_bay_url"] = shown.url("bay", bay_id)
+                if not shown.shows("bay", bay_id):
+                    # The Move form posts the bay pk, and the Move refuses a bay that the user cannot view.
+                    row["can_move_from"] = False
+                    if suggestion := row.get("type_suggestion"):
+                        item = {"entPhysicalModelName": row["model"], "entPhysicalDescr": row["description"]}
+                        suggestion["description"] = self._suggest_type_mapping(item, None)["description"]
+            if (type_id := row.get("module_type_id")) is not None:
+                row["module_type"] = shown.name("type", type_id)
+                row["module_type_url"] = shown.url("type", type_id)
+            if row.get("model_incomplete") and not shown.shows("type", row["model_incomplete_target_pk"]):
+                # The Fix Model badge names the installed type and posts its pk.
+                for key in [key for key in row if key.startswith("model_incomplete")]:
+                    del row[key]
+            if row.get("serial_conflict_visible"):
+                row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
+
+    def _decide_installs(self, table_data, shown):
+        """Offer the Install of each row that ``install_refusal`` allows, and the carriers of types the user may view."""
         for row in table_data:
             if "carrier_install_options" in row:
-                # A carrier type outside the view scope is neither named nor offered.
-                options = [option for option in row["carrier_install_options"] if option["module_type_id"] in usable]
+                # The writers install only into a bay and of a type that the user may view, and the form posts both pks.
+                options = [
+                    option
+                    for option in row["carrier_install_options"]
+                    if shown.shows("type", option["module_type_id"]) and shown.shows("bay", option["bay_id"])
+                ]
                 if options:
                     row["carrier_install_options"] = options
                 else:
@@ -1890,11 +1963,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if facts is None:
                 continue
             # A missing type can come before the install, so only a resolved type outside the scope refuses.
-            row["_install_type_usable"] = row.get("module_type_id") is None or row["module_type_id"] in usable
+            row["_install_type_usable"] = row.get("module_type_id") is None or shown.shows(
+                "type", row["module_type_id"]
+            )
             if row.get("can_install") and install_refusal(
                 **facts,
                 type_usable=row["_install_type_usable"],
-                bay_found=True,
+                bay_found=shown.shows("bay", row.get("module_bay_id")),
                 held=row.get("install_held", False),
             ):
                 row["can_install"] = False
@@ -5304,10 +5379,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     move_candidates.append((row, conflict, bay_owners.get(row.get("module_bay_id"))))
             elif found.kind is ResolutionKind.AMBIGUOUS:
                 row["serial_conflict_ambiguous"] = True
-        named = [row for row in rows if row.get("serial_conflict_visible")]
-        bay_names = viewable_bay_names(self, [row["serial_conflict_module"].module_bay_id for row in named])
-        for row in named:
-            row["serial_conflict_bay_name"] = bay_names[row["serial_conflict_module"].module_bay_id]
 
         if scoped:
             self._offer_moves(move_candidates, serial_rules)

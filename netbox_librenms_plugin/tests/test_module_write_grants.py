@@ -1153,6 +1153,191 @@ def test_the_write_message_names_the_holder_bay_only_with_view_on_that_bay(clien
     assert (RESTRICTED_BAY_LABEL in texts) is (bay_view == "misses")
 
 
+@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+def test_the_unmatched_bay_cell_names_the_holder_bay_only_with_view_on_that_bay(client, c8300, bay_view):
+    """A row without a bay states where its serial is installed; the holder bay is named only with view on it."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL
+
+    device, entities = c8300
+    holder = _holder_in_a_named_bay(device, entities, installed=False)
+    ModuleBay.objects.filter(device=device, name=_bay_name(entities, REAL_NIM)).delete()
+    bay_scope = None if bay_view == "covers" else {"device": device.pk}
+    client.force_login(_module_writer(f"unmatched-bay-scope-{bay_view}", bay_scope=bay_scope))
+
+    html = render(client, device)
+
+    assert holder.get_absolute_url() in html
+    assert (HIDDEN_SOURCE_BAY in html) is (bay_view == "covers")
+    assert (RESTRICTED_BAY_LABEL in html) is (bay_view == "misses")
+    assert holder.module_bay.get_absolute_url() not in html
+
+
+HIDDEN_TYPE = "Scoped NIM Type"
+
+
+def _nim_bay(device, entities):
+    from dcim.models import ModuleBay
+
+    return ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+
+
+def _all_but(model, *hidden):
+    """Return a constraint that covers every object of *model* except *hidden*."""
+    return {"pk__in": list(model.objects.exclude(pk__in=[obj.pk for obj in hidden]).values_list("pk", flat=True))}
+
+
+def _posted_values(html, name):
+    return {form["fields"].get(name) for form in module_tab_forms(html).forms}
+
+
+@pytest.mark.parametrize("scope", ["covers", "misses"])
+@pytest.mark.parametrize("hidden", ["bay", "type"])
+def test_the_table_names_links_and_posts_the_matched_bay_and_type_only_with_view_on_them(client, c8300, hidden, scope):
+    """The bay match and the type match read every object; the table names, links and posts only viewable ones."""
+    from dcim.models import ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.models import ModuleTypeMapping
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+
+    device, entities = c8300
+    # The NetBox model differs from the LibreNMS model, so only the type match puts it on the page.
+    module_type = ModuleType.objects.get(model=_nim(entities)[0])
+    ModuleType.objects.filter(pk=module_type.pk).update(model=HIDDEN_TYPE)
+    ModuleTypeMapping.objects.create(librenms_model=_nim(entities)[0], netbox_module_type=module_type)
+    if hidden == "bay":
+        obj, model, label, field = _nim_bay(device, entities), ModuleBay, RESTRICTED_BAY_LABEL, "module_bay_id"
+    else:
+        obj, model, label, field = module_type, ModuleType, RESTRICTED_TYPE_LABEL, "module_type_id"
+    name = obj.name if hidden == "bay" else HIDDEN_TYPE
+    constraint = None if scope == "covers" else _all_but(model, obj)
+    client.force_login(_module_writer(f"table-{hidden}-{scope}", **{f"{hidden}_scope": constraint}))
+
+    html = render(client, device)
+
+    assert (name in html) is (scope == "covers")
+    assert (obj.get_absolute_url() in html) is (scope == "covers")
+    assert (str(obj.pk) in _posted_values(html, field)) is (scope == "covers")
+    assert (label in html) is (scope == "misses")
+
+
+@pytest.mark.parametrize("hidden", ["none", "bay", "type"])
+def test_the_dialog_names_and_links_the_bay_and_the_types_only_with_view_on_them(client, c8300, hidden):
+    """The dialog names the bay and type of the installed module and the types that Replace deletes."""
+    from dcim.models import Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+
+    device, entities = c8300
+    holder = _holder_in_a_named_bay(device, entities, installed=True)
+    bay = _nim_bay(device, entities)
+    installed = Module.objects.get(module_bay=bay)
+    types = [installed.module_type, holder.module_type]
+    client.force_login(
+        _module_writer(
+            f"dialog-scope-{hidden}",
+            bay_scope=_all_but(ModuleBay, bay) if hidden == "bay" else None,
+            type_scope=_all_but(ModuleType, *types) if hidden == "type" else None,
+        )
+    )
+
+    html = _preview_html(client, device)
+
+    assert len(_replace_forms(html)) == 1
+    assert (bay.name in html) is (hidden != "bay")
+    assert (RESTRICTED_BAY_LABEL in html) is (hidden == "bay")
+    assert [module_type.model in html for module_type in types] == [hidden != "type"] * 2
+    assert (installed.module_type.get_absolute_url() in html) is (hidden != "type")
+    assert (RESTRICTED_TYPE_LABEL in html) is (hidden == "type")
+
+
+@pytest.mark.parametrize("hidden", ["none", "bay", "type"])
+def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on_the_bay_and_type(rf, hidden):
+    """The Fix Model badge, the carrier install and the type mapping text name a bay or a type and post its pk."""
+    from dcim.models import ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    device = make_device_with_module_bays("display-scope", ["Scoped Carrier Slot"])
+    bay = ModuleBay.objects.get(device=device)
+    module_type = make_module_type_with_bays("SCOPED-CARRIER")
+    view = DeviceModuleTableView()
+    view.request = rf.get("/")
+    view.request.user = _module_writer(
+        f"display-scope-{hidden}",
+        bay_scope=_all_but(ModuleBay, bay) if hidden == "bay" else None,
+        type_scope=_all_but(ModuleType, module_type) if hidden == "type" else None,
+    )
+    item = {"entPhysicalModelName": "LIBRENMS-PID", "entPhysicalDescr": "A card"}
+    rows = [
+        {"module_bay_id": bay.pk, "model": "LIBRENMS-PID", "description": "A card", "can_move_from": True},
+        {"model_incomplete": True, "model_incomplete_target_pk": module_type.pk, "model_incomplete_name": "x"},
+        {"carrier_install_options": [{"bay_id": bay.pk, "module_type_id": module_type.pk}]},
+    ]
+    rows[0]["type_suggestion"] = DeviceModuleTableView._suggest_type_mapping(item, bay)
+
+    shown = view._module_display(rows)
+    view._decide_installs(rows, shown)
+    view._show_viewable_bays_and_types(rows, shown)
+
+    assert (bay.name in rows[0]["type_suggestion"]["description"]) is (hidden != "bay")
+    assert rows[0]["can_move_from"] is (hidden != "bay")
+    assert ("model_incomplete_target_pk" in rows[1]) is (hidden != "type")
+    assert ("carrier_install_options" in rows[2]) is (hidden == "none")
+
+
+def _messages_after(client, device, entities, action, hidden):
+    """Log in with *hidden* withheld, post *action*, and return the messages with the bays and types they name."""
+    from dcim.models import Module, ModuleBay, ModuleType
+
+    bay = _nim_bay(device, entities)
+    if action in ("replace", "move"):
+        holder = _holder_in_a_named_bay(device, entities, installed=True)
+        types = [Module.objects.get(module_bay=bay).module_type, holder.module_type]
+    else:
+        install_module(device, bay.name, *_nim(entities, "OLD" if action == "serial" else None))
+        types = [ModuleType.objects.get(model=_nim(entities)[0])]
+    client.force_login(
+        _module_writer(
+            f"message-scope-{action}-{hidden}",
+            bay_scope=_all_but(ModuleBay, bay) if hidden == "bay" else None,
+            type_scope=_all_but(ModuleType, *types) if hidden == "type" else None,
+        )
+    )
+    if action == "move":
+        form = _previewed_move_form(client, device)
+    elif action == "replace":
+        form = _previewed_replace_form(client, device)
+    else:
+        form = rendered_module_form(render(client, device), "update-module-serial", REAL_NIM)
+    return " ".join(messages_of(post(client, *form))), bay, types
+
+
+@pytest.mark.parametrize(
+    ("action", "hidden"),
+    [(action, hidden) for action in ("replace", "serial") for hidden in ("none", "bay", "type")]
+    + [("move", "none"), ("move", "type")],
+)
+def test_the_write_messages_name_the_bay_and_the_types_only_with_view_on_them(client, c8300, action, hidden):
+    """Replace, Move and the serial update report the bay and the types they wrote; each needs view on the object."""
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+
+    if action == "move" and not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+
+    texts, bay, types = _messages_after(client, device, entities, action, hidden)
+
+    assert [module_type.model in texts for module_type in types] == [hidden != "type"] * len(types)
+    assert (RESTRICTED_TYPE_LABEL in texts) is (hidden == "type")
+    # Move fills a bay that the user may view; the source bay has its own test.
+    assert (bay.name in texts) is (hidden != "bay")
+    assert (RESTRICTED_BAY_LABEL in texts) is (hidden == "bay")
+
+
 def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(client, c8300):
     from dcim.models import Module
     from users.models import ObjectPermission
