@@ -5236,6 +5236,21 @@ def test_stack_inventory_gives_a_member_to_the_row_of_its_serial_before_a_serial
     assert positions == {1: 2, 2: 1}
 
 
+@pytest.mark.parametrize("index", [9000, "9000", 9004, "9004"], ids=["root", "root-text", "member", "member-text"])
+def test_stack_inventory_refuses_a_row_index_that_it_generates(index):
+    """The page reads each index as an int, so a text index is the same index as the generated one."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    assert int(index) in (STACK_ROOT_INDEX, STACK_ROOT_INDEX + 1 + 3)
+    members = [SimpleNamespace(serial="AAA123", vc_position=3)]
+    row = {"entPhysicalIndex": index, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="stack_inventory needs a free index"):
+        stack_inventory([row], members)
+
+
 def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():
     """The helper reads only the serial and the position of a member, so plain values stand in for the devices."""
     from types import SimpleNamespace

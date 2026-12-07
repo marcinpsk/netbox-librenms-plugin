@@ -350,6 +350,9 @@ def _forwards_caught(value, binding_handlers, scope, handlers, seen):
 
 def _reports_caught(expr, scope, handlers, seen=frozenset()):
     """Return whether *expr* names a caught exception, also through a local name that every reaching binding forwards."""
+    if isinstance(expr, ast.IfExp):
+        # Each arm can run, so an arm with its own text is no re-report.
+        return all(_reports_caught(arm, scope, handlers, seen) for arm in (expr.body, expr.orelse))
     for node in ast.walk(expr):
         if not isinstance(node, ast.Name) or node.id in seen:
             continue
@@ -830,6 +833,38 @@ OWN_TEXT_CASES = {
                     cleanup()
                 except LookupError as exc:
                     messages.error(request, f"Failed: {detail}")
+        """,
+        False,
+    ),
+    "a literal refusal in one arm of a conditional re-report": (
+        """
+        def post(self, request, detailed):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc) if detailed else "Device is gone"
+                messages.error(request, detail)
+        """,
+        True,
+    ),
+    "a literal refusal in one arm of a conditional report": (
+        """
+        def post(self, request, detailed):
+            try:
+                write()
+            except ValidationError as exc:
+                messages.error(request, str(exc) if detailed else "Device is gone")
+        """,
+        True,
+    ),
+    "a conditional re-report in both arms": (
+        """
+        def post(self, request, detailed):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc) if detailed else exception_text_for(exc)
+                messages.error(request, detail)
         """,
         False,
     ),

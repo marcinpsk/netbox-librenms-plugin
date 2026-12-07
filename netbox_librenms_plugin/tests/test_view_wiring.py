@@ -3164,7 +3164,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             resolved, _reason = AddAsOOBView._resolve_oob_interface(request, device)
         assert resolved is None  # outside the grant, so it is not handed back for the OOB attach
 
-    @pytest.mark.parametrize("outside", ["occupant", "occupant-child"])
+    @pytest.mark.parametrize("outside", ["occupant", "occupant-child", "occupant-root"])
     def test_module_move_refuses_to_delete_a_bay_occupant_outside_the_grant(self, outside):
         """MoveModuleView deletes whatever occupies the target bay; the bay filter proves where that row sits, not that the delete grant covers it."""
         from dcim.models import Device, Module, ModuleBay
@@ -3173,7 +3173,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
         from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
         from netbox_librenms_plugin.views.base.modules_view import MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
-        from netbox_librenms_plugin.views.sync.modules import MoveModuleView
+        from netbox_librenms_plugin.views.sync.modules import MOVE_STALE, MoveModuleView
 
         if not netbox_relocates_module_subtree():
             pytest.skip("NetBox moves a module from 4.7.")
@@ -3188,7 +3188,8 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         occupant = Module.objects.create(device=page_device, module_bay=target_bay, module_type=mtype)
         child_bay = ModuleBay.objects.create(device=page_device, module=occupant, name="Sub 1")
         child = Module.objects.create(device=page_device, module_bay=child_bay, module_type=mtype)
-        deletable = conflict_module.pk if outside == "occupant" else occupant.pk
+        # "occupant-root": the grant covers the child below the occupant, but not the occupant itself.
+        deletable = {"occupant": [conflict_module.pk], "occupant-child": [occupant.pk], "occupant-root": [child.pk]}
 
         user = self._user(
             f"scope-moveocc-{outside}",
@@ -3196,7 +3197,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
                 (Device, "view", {"pk": page_device.pk}),
                 (ModuleBay, "view", None),
                 (Module, "change", None),  # the module being moved IS covered
-                (Module, "delete", {"pk": deletable}),
+                (Module, "delete", {"pk__in": deletable[outside]}),
             ],
         )
         view = MoveModuleView()
@@ -3217,6 +3218,9 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         if outside == "occupant-child":
             # The occupant is visible to the delete grant, so the token matches and the tree scope decides.
             assert message_texts(request, "error") == [MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE]
+        if outside == "occupant-root":
+            # The delete grant hides the occupant, so the scoped lookup finds no occupant that the offer signed.
+            assert message_texts(request, "error") == [MOVE_STALE]
 
     def test_interface_delete_refuses_an_interface_outside_the_grant(self):
         """DeleteNetBoxInterfacesView deletes ids straight from the POST; the device check proves ownership, not the grant."""
@@ -3548,7 +3552,7 @@ class TestModuleWriterOwnership:
 
     @classmethod
     def _write_after_failed_lock(cls, lock, parents, calls, order):
-        """Return whether a write runs in a handler of a failed owner lock, or after a handler that falls through."""
+        """Return whether a write runs in a handler or ``finally`` of a failed owner lock, or after a fall-through handler."""
         import ast
 
         for depth, parent in enumerate(parents):
@@ -3561,7 +3565,7 @@ class TestModuleWriterOwnership:
             for call, node, call_parents in calls:
                 if call not in cls.DOWNSTREAM or order[id(node)] < order[id(lock)]:
                     continue
-                in_handler = any(any(p is h for h in parent.handlers) for p in call_parents)
+                in_handler = any(any(p is h for h in [*parent.handlers, *parent.finalbody]) for p in call_parents)
                 after = not any(p is parent for p in call_parents)
                 if in_handler or (after and falls_through):
                     return True
@@ -3644,6 +3648,9 @@ class TestModuleWriterOwnership:
             "    log()\nModule().save()",
             "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
             "    Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nfinally:\n    Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    return refusal\nfinally:\n    if dirty:\n        Module().save()",
         ],
         ids=[
             "missing",
@@ -3660,6 +3667,8 @@ class TestModuleWriterOwnership:
             "write-in-annotated-assignment-value",
             "write-after-a-handler-that-falls-through",
             "write-in-the-handler-of-a-failed-lock",
+            "write-in-the-finally-of-a-failed-lock",
+            "nested-write-in-the-finally-of-a-failed-lock",
         ],
     )
     def test_guard_rejects_known_omissions(self, body):
@@ -3681,6 +3690,19 @@ class TestModuleWriterOwnership:
             f"        {leave}\n"
             "    Module().save()\n"
         )
+        assert not self._violations(tree, {"writer"})
+
+    @pytest.mark.parametrize(
+        "tail",
+        ["finally:\n    log()\nModule().save()", "except ValidationError:\n    raise\nelse:\n    Module().save()"],
+        ids=["write-after-a-finally-without-write", "write-in-the-else-of-the-lock"],
+    )
+    def test_guard_accepts_a_write_that_runs_only_after_the_lock(self, tail):
+        import ast
+        import textwrap
+
+        body = "try:\n    lock_module_write(observe_module_write(device_ids=targets))\n" + tail
+        tree = ast.parse("def writer():\n" + textwrap.indent(body, "    "))
         assert not self._violations(tree, {"writer"})
 
     def test_guard_accepts_complete_scope_outside_the_install_loop(self):

@@ -152,7 +152,7 @@ class TestModuleMismatchPreviewView:
         assert any("update-module-serial" in action for action in actions) is offered
         assert any("replace-module" in action for action in actions) is offered
 
-    @pytest.mark.parametrize(("serial", "identity"), [("12", False), ("NEW123", True)])
+    @pytest.mark.parametrize(("serial", "identity"), [("12", False), ("", False), ("NEW123", True)])
     def test_the_preview_says_why_a_serial_without_identity_offers_no_serial_update(self, serial, identity):
         """The serial-only form is hidden for a serial that identifies no hardware, and its alert names the reason."""
         import re
@@ -161,11 +161,11 @@ class TestModuleMismatchPreviewView:
         from django.utils.html import escape
 
         from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
-        from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_NO_IDENTITY
+        from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_NO_IDENTITY, NO_INCOMING_SERIAL_MESSAGE
 
-        reported = make_module_type(f"REPORTED-identity-{identity}")
+        reported = make_module_type(f"REPORTED-identity-{serial or 'blank'}")
         device, installed, request, view, inventory = self._setup(
-            f"identity-{identity}", librenms_model=reported.model, serial=serial
+            f"identity-{serial or 'blank'}", librenms_model=reported.model, serial=serial
         )
         # The page offers the dialog for the type mismatch; the module gets the reported type before the dialog opens.
         cache_key = _cache_preview(view, device, inventory, request)
@@ -182,7 +182,8 @@ class TestModuleMismatchPreviewView:
         alert = re.search(r"data-serial-refusal>(.*?)</div>\s*</div>", html, re.S)
         assert (alert is not None) is (not identity)
         if not identity:
-            assert escape(MODULE_SERIAL_NO_IDENTITY.format(serial=serial)) in alert.group(1)
+            reason = MODULE_SERIAL_NO_IDENTITY.format(serial=serial) if serial else NO_INCOMING_SERIAL_MESSAGE
+            assert escape(reason) in alert.group(1)
 
     @pytest.mark.parametrize(("serial", "fits"), [("N" * 50, True), ("N" * 51, False)])
     def test_the_preview_offers_no_serial_write_for_a_serial_that_does_not_fit(self, serial, fits):

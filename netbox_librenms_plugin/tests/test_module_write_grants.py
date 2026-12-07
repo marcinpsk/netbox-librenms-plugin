@@ -1662,7 +1662,7 @@ def test_a_move_without_the_offer_token_moves_nothing(ui, token):
 
     module.refresh_from_db()
     assert module.module_bay_id == (source_bay_id if not token else target_bay.pk)
-    assert (MOVE_STALE in messages_of(response)) is not token
+    assert (MOVE_STALE in messages_of(response)) is (not token)
 
 
 @pytest.mark.parametrize(
@@ -2201,6 +2201,16 @@ def vc_grants(settings, recording_server):
         return page, member
 
     return build
+
+
+@pytest.mark.parametrize("rows", [[], None], ids=["empty", "default"])
+def test_the_vc_fixture_serves_an_explicit_empty_inventory(ui, vc_grants, rows):
+    """An empty *rows* is an inventory without rows; only None serves the default cards and optics."""
+    page, _member = vc_grants(rows=rows)
+
+    indexes = re.findall(r'<tr[^>]*data-ent-index="(\d+)"', render(ui, page))
+
+    assert bool(indexes) is (rows is None)
 
 
 def _rule(name, pattern, manufacturer):
