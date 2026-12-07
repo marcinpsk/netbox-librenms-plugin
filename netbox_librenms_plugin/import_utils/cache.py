@@ -4,9 +4,11 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping
+from contextlib import nullcontext
 from datetime import datetime, timezone
 
 from django.core.cache import cache
+from django.db import DatabaseError, connection, transaction
 
 logger = logging.getLogger(__name__)
 
@@ -209,16 +211,27 @@ def get_active_cached_searches_for_servers(servers: Mapping[str, str], serial_ru
     return active_searches
 
 
-def serial_rules_version(serial_rules=None) -> str:
-    """Return the serial rule version that the cached stack detection keys on; None reads the rules."""
+def serial_rules_version(serial_rules=None, *, reader="a cached search") -> str | None:
+    """
+    Return the serial rule version that the cached stack detection keys on; None *serial_rules* reads the rules.
+
+    Return None when NetBox cannot read the rules; the read runs in a savepoint, so the caller's transaction continues.
+    """
     from netbox_librenms_plugin.serial_identity import SerialRules
 
-    return (serial_rules or SerialRules.load()).digest[:16]
+    rules = serial_rules or SerialRules.load()
+    try:
+        with transaction.atomic() if connection.in_atomic_block else nullcontext():
+            return rules.digest[:16]
+    except DatabaseError:
+        logger.exception("NetBox could not read the serial rules for %s", reader)
+        return None
 
 
 def search_metadata_is_current(metadata, serial_rules=None) -> bool:
     """Return whether cached search *metadata* exists for the serial rules that its cached stack detection keys on."""
-    return isinstance(metadata, dict) and metadata.get("serial_rules") == serial_rules_version(serial_rules)
+    version = serial_rules_version(serial_rules)
+    return version is not None and isinstance(metadata, dict) and metadata.get("serial_rules") == version
 
 
 def get_import_device_cache_key(device_id: int | str, server_key: str) -> str:

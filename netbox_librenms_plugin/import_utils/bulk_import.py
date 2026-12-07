@@ -8,7 +8,6 @@ from typing import List
 
 from dcim.models import Device, VirtualChassis
 from django.core.cache import cache
-from django.db import DatabaseError, connection, transaction
 
 from ..import_validation_helpers import apply_role_to_validation
 from ..librenms_api import LibreNMSAPI
@@ -90,17 +89,6 @@ def _is_job_cancelled(job) -> bool:
     except Exception:
         logger.warning("Unexpected error checking RQ job cancellation state", exc_info=True)
         return False
-
-
-def _serial_rules_unreadable(serial_rules, reader) -> bool:
-    """Read the serial rules in a savepoint; return True when NetBox cannot read them for *reader*."""
-    try:
-        with transaction.atomic() if connection.in_atomic_block else nullcontext():
-            _ = serial_rules.digest
-    except DatabaseError:
-        logger.exception("NetBox could not read the serial rules for %s", reader)
-        return True
-    return False
 
 
 def detect_collisions_for_device_ids(
@@ -207,8 +195,9 @@ def detect_collisions_for_device_ids(
             # id is (correctly) recorded unresolved above.
             devices_cache[device_id] = libre_device
         # A VM row matches no serial and detects no stack, so it does not read the serial rules.
-        if device_id not in vm_id_set and _serial_rules_unreadable(
-            serial_rules, f"the pre-check of device {device_id}"
+        if (
+            device_id not in vm_id_set
+            and serial_rules_version(serial_rules, reader=f"the pre-check of device {device_id}") is None
         ):
             unresolved[device_id] = NETBOX_ROW_UNREADABLE
             continue
@@ -898,7 +887,8 @@ def process_device_filters(  # noqa: C901
     # Always store metadata when we have validated devices, even if from_cache
     # This ensures metadata is available for countdown display
     # The metadata stamps the serial rule version; a version that NetBox cannot read is not published.
-    if validated_devices and not _serial_rules_unreadable(serial_rules, "the search metadata"):
+    rules_version = serial_rules_version(serial_rules, reader="the search metadata") if validated_devices else None
+    if rules_version is not None:
         from datetime import datetime, timezone
 
         # Check if metadata already exists to preserve original timestamp
@@ -921,7 +911,7 @@ def process_device_filters(  # noqa: C901
                 "use_sysname": use_sysname,
                 "strip_domain": strip_domain,
                 "device_count": len(validated_devices),
-                "serial_rules": serial_rules_version(serial_rules),
+                "serial_rules": rules_version,
             }
             cache.set(cache_metadata_key, cache_metadata, timeout=api.cache_timeout)
 

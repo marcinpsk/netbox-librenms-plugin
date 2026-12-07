@@ -1077,6 +1077,34 @@ class TestImportListRequest:
         assert search["serial_rules"] == serial_rules_version(snapshot)
 
     @pytest.mark.django_db
+    def test_a_cached_search_shows_its_rows_when_netbox_cannot_read_the_serial_rule_version(
+        self, client, django_user_model, librenms_server
+    ):
+        """A VM row reads no serial rule; only the countdown and the search links read the rule version."""
+        from django.db import connection
+
+        from netbox_librenms_plugin.tests.conftest import make_vm
+
+        vm = make_vm("page-stamp-unreadable-vm")
+        row = {**_device(5303), "hostname": vm.name, "sysName": vm.name, "serial": "-", "ip": ""}
+        _register_devices(librenms_server, [row])
+        client.force_login(_create_user(django_user_model, "page-stamp-unreadable"))
+        params = _search_params(librenms_hostname=vm.name, enable_vc_detection="0")
+        assert client.get(_import_url(), params).status_code == 200
+
+        def fail_serial_rule_reads(execute, sql, sql_params, many, context):
+            if '"netbox_librenms_plugin_normalizationrule"' in sql and "serial" in (sql_params or ()):
+                return execute("SELECT 1/0", None, many, context)
+            return execute(sql, sql_params, many, context)
+
+        with connection.execute_wrapper(fail_serial_rule_reads):
+            response = client.get(_import_url(), params)
+
+        assert response.status_code == 200
+        assert [device["device_id"] for device in response.context["table"].data] == [5303]
+        assert response.context["cached_searches"] == []
+
+    @pytest.mark.django_db
     def test_a_job_with_exclude_existing_keeps_every_row_for_its_results_page(
         self, client, django_user_model, librenms_server
     ):
