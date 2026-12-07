@@ -36,6 +36,7 @@ def _broken_serial_rule(tag, *, manufacturer=None):
     )
     # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
     NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+    rule.refresh_from_db()
     return rule
 
 
