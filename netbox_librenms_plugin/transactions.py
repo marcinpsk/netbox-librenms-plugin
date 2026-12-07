@@ -35,7 +35,6 @@ from django.db.models.expressions import RawSQL
 from django.db.transaction import TransactionManagementError
 from netbox.context import events_queue
 from utilities.exceptions import AbortRequest
-from utilities.serialization import serialize_object
 
 logger = logging.getLogger(__name__)
 
@@ -233,6 +232,9 @@ def _refreshes_payload(event):
 
 def _holds_saved_state(event):
     """Return True when the instance that NetBox serializes for *event* still matches the snapshot of its last save."""
+    # A module-level import loads ContentType, so importing this module before the app registry is ready fails.
+    from utilities.serialization import serialize_object
+
     # EventContext reads this source for the payload; the public "object" can be an older instance.
     source = event._serialization_source or event["object"]
     current = source.serialize_object() if hasattr(source, "serialize_object") else serialize_object(source)
