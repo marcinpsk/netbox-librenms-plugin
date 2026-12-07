@@ -7,6 +7,7 @@ from threading import Barrier
 import pytest
 from django.db import close_old_connections, connection
 
+from netbox_librenms_plugin.serial_identity import _LOCK_PREFIX
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
     configure_librenms_servers,
@@ -17,6 +18,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+from netbox_librenms_plugin.utils import advisory_lock_key
 
 SERVER_KEY = "default"
 
@@ -42,18 +44,25 @@ def _seeded_rule():
 
 
 def _post_serial_update(device_pk, user_pk, barrier):
-    """POST Update Serial for one device in this thread's own database session; wait at the first identity lock."""
+    """
+    POST Update Serial for one device in this thread's own database session; wait at the first identity lock.
+
+    Return the status, the messages and the advisory lock keys that the session took.
+    """
     from django.contrib.auth import get_user_model
     from django.test import Client
     from django.urls import reverse
 
     waited = False
+    locks = []
 
     def meet_at_the_lock(execute, sql, params, many, context):
         nonlocal waited
-        if "pg_advisory_xact_lock" in sql and not waited:
-            waited = True
-            barrier.wait(timeout=10)
+        if "pg_advisory_xact_lock" in sql:
+            locks.extend(params)
+            if not waited:
+                waited = True
+                barrier.wait(timeout=10)
         return execute(sql, params, many, context)
 
     close_old_connections()
@@ -67,7 +76,7 @@ def _post_serial_update(device_pk, user_pk, barrier):
                 reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device_pk}),
                 {"server_key": SERVER_KEY},
             )
-        return response.status_code, messages_on(response.wsgi_request)
+        return response.status_code, messages_on(response.wsgi_request), locks
     finally:
         connection.close()
 
@@ -96,7 +105,10 @@ def test_two_sessions_that_assign_rule_equivalent_serials_store_one_of_them(libr
         timeout=60,
     )
 
-    assert [status for status, _messages in results] == [302, 302]
+    assert [status for status, _messages, _locks in results] == [302, 302]
+    # Both sessions wait on one identity claim, so the second reads the first's committed serial.
+    claim = advisory_lock_key(f"{_LOCK_PREFIX}:dcim.device:RACE-SERIAL")
+    assert [claim in locks for _status, _messages, locks in results] == [True, True]
     stored = sorted(Device.objects.filter(pk__in=[first.pk, second.pk]).values_list("serial", flat=True))
     assert stored in (["", "S/N RACE-SERIAL"], ["", "RACE-SERIAL"]), stored
     devices = [Device.objects.get(pk=first.pk), Device.objects.get(pk=second.pk)]
