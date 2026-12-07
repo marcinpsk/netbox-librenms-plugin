@@ -532,6 +532,7 @@ class TestLibreNMSChanges:
         """A read with a one-second timeout replaces the older row, or deletes it when its own lifetime has elapsed."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
         from netbox_librenms_plugin.import_utils import filters
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
 
         row = _row(375, "warm-short-timeout", serial="SN-OLD-375", ip="")
         _serve(librenms, row)
@@ -545,7 +546,9 @@ class TestLibreNMSChanges:
             for module in (filters, cache_module):
                 patch.setattr(f"{module.__name__}.fetch_time", lambda: next(clock, read_at + store_delay))
             _search(librenms)
+        stored = cache.get(get_import_device_cache_key(375, "default"))
 
+        assert (stored and stored["serial"]) == ("SN-NEW-375" if store_delay < 1 else None)
         assert _import(client, row).serial == "SN-NEW-375"
 
     def test_a_fetch_that_cannot_store_its_raw_rows_drops_the_older_row(self, client, librenms, monkeypatch):
