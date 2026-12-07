@@ -94,13 +94,13 @@ def _is_job_cancelled(job) -> bool:
         return False
 
 
-def _serial_rules_unreadable(serial_rules, device_id) -> bool:
-    """Read the batch's serial rules in a savepoint; return True when NetBox cannot read them, for this row only."""
+def _serial_rules_unreadable(serial_rules, reader) -> bool:
+    """Read the serial rules in a savepoint; return True when NetBox cannot read them for *reader*."""
     try:
         with transaction.atomic() if connection.in_atomic_block else nullcontext():
             _ = serial_rules.digest
     except DatabaseError:
-        logger.exception("Collision pre-check could not read the serial rules for device %s", device_id)
+        logger.exception("NetBox could not read the serial rules for %s", reader)
         return True
     return False
 
@@ -209,7 +209,9 @@ def detect_collisions_for_device_ids(
             # id is (correctly) recorded unresolved above.
             devices_cache[device_id] = libre_device
         # A VM row matches no serial and detects no stack, so it does not read the serial rules.
-        if device_id not in vm_id_set and _serial_rules_unreadable(serial_rules, device_id):
+        if device_id not in vm_id_set and _serial_rules_unreadable(
+            serial_rules, f"the pre-check of device {device_id}"
+        ):
             unresolved[device_id] = NETBOX_ROW_UNREADABLE
             continue
         validation = validate_device_for_import(
@@ -901,7 +903,8 @@ def process_device_filters(  # noqa: C901
     # This enables countdown display regardless of background job vs synchronous execution
     # Always store metadata when we have validated devices, even if from_cache
     # This ensures metadata is available for countdown display
-    if validated_devices:
+    # The metadata stamps the serial rule version; a version that NetBox cannot read is not published.
+    if validated_devices and not _serial_rules_unreadable(serial_rules, "the search metadata"):
         from datetime import datetime, timezone
 
         # Check if metadata already exists to preserve original timestamp

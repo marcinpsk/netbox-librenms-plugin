@@ -425,3 +425,27 @@ class TestCachedLibreNMSInputs:
         assert librenms.server.requests == []
         assert warm[5530]["virtual_chassis"]["is_stack"] is True
         assert warm[5531]["device_type"]["found"] is True
+
+
+class TestSearchMetadata:
+    """The search metadata records the serial rule version that the cached stack detection keys on."""
+
+    def test_a_search_keeps_its_rows_when_the_serial_rule_version_cannot_be_read(self, librenms):
+        """A VM row reads no serial rule, so only the metadata stamp reads them; its failure skips only the metadata."""
+        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key
+        from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
+
+        vm = make_vm("search-stamp-unreadable-vm")
+        _serve(librenms, _row(5550, vm.name, serial="-", ip=""))
+
+        with aborting_statement(
+            lambda sql, params: '"netbox_librenms_plugin_normalizationrule"' in sql and "serial" in (params or ())
+        ) as failed:
+            rows = process_device_filters(
+                librenms.api, {}, vc_detection_enabled=False, clear_cache=True, show_disabled=True
+            )
+
+        assert failed
+        assert [(row["device_id"], row["_validation"]["existing_device"]) for row in rows] == [(5550, vm)]
+        assert cache.get(get_cache_metadata_key("default", {}, False)) is None
