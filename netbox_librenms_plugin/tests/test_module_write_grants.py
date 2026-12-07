@@ -2745,6 +2745,34 @@ def test_a_selected_install_offers_no_bay_that_only_a_change_grant_shows(client,
     assert _installed(page) == set()
 
 
+@pytest.mark.parametrize("action", ["selected", "branch"])
+def test_a_batch_install_writes_nothing_when_the_carrier_brings_a_child_bay_outside_the_view(client, vc_grants, action):
+    """The carrier's install creates the optic's bay, which the user may not view, so the request installs nothing."""
+    from dcim.models import Module, ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+    from netbox_librenms_plugin.views.sync.modules import CHILD_BAY_HIDDEN
+
+    page, _member = vc_grants()
+    ModuleBay.objects.filter(name__in=["Cage 1", "Cage 2"]).delete()
+    specs = [spec for spec in install_permissions() if spec != ("view", ModuleBay)]
+    user = make_user_with_perms(f"device-bays-only-{action}", specs)
+    client.force_login(grant(user, "view", ModuleBay, constraints={"module__isnull": True}))
+    content = render(client, page)
+
+    if action == "selected":
+        assert not re.search(rf'name="select" value="{OPTIC_1}"[^>]* disabled', content)
+        url, fields = rendered_module_form(content, "install-selected")
+        fields = {**fields, "select": [str(CARRIER), str(OPTIC_1)]}
+    else:
+        url, fields = rendered_module_form(content, "install-branch", CARRIER)
+    response = post(client, url, fields)
+
+    assert CHILD_BAY_HIDDEN.format(row="Optic 1") in messages_of(response)
+    assert not Module.objects.exists()
+
+
 def test_a_child_attributed_to_another_member_installs_there_by_default(ui, vc_grants):
     """J1: the member-only rule names the parent, which the page device's rules judge."""
     page, member = vc_grants(optic_1_on_member=True)

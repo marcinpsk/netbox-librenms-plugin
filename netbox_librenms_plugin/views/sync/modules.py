@@ -185,6 +185,8 @@ SELECTED_ROWS_REFUSED_MESSAGE = (
     "Nothing was installed: the Modules table does not offer {rows} for install on the chosen member. "
     "Refresh Modules and try again."
 )
+# A batch install refuses the whole request when a module that it installs brings a row's bay outside the view.
+CHILD_BAY_HIDDEN = "Nothing was installed: you cannot view the module bay that {row} needs."
 
 
 def _modules_redirect_response(request, sync_url, server_key=None):
@@ -1161,7 +1163,7 @@ def _never_installable_reason(item):
 
 
 class _ModuleActionRefused(Exception):
-    """Leave a module write transaction before any write, with the text the page shows."""
+    """Leave a module write transaction with no write kept, with the text the page shows."""
 
     def __init__(self, message, level=messages.ERROR):
         self.message = message
@@ -1529,6 +1531,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                             changeable_interfaces,
                         )
                         bound_any = _record_bind_outcome(bind_result, result, skipped) or bound_any
+        except _ModuleActionRefused as exc:
+            exc.report(request)
+            return
         except (AbortRequest, ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise
@@ -1796,8 +1801,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         A matched bay counts while it still fits the module type. A row whose bay comes with an ancestor row's
         module goes only into a bay of the module that this request installed for its parent row, and only when
         this request also installed the provider and the parent's module sits in the provider's. The table's bay
-        decision runs over all bays of that module, as a fresh table does once the parent is installed, and a
-        bay outside the user's view places nothing.
+        decision runs over all bays of that module, as a fresh table does once the parent is installed. A decided
+        bay outside the user's view refuses the request, so the request does not keep the parent without the row.
 
         Args:
             device (Device): The device being installed onto.
@@ -1816,6 +1821,9 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
         Returns:
             ModuleBay | None: The bay to install into.
+
+        Raises:
+            _ModuleActionRefused: The decided bay of a new module is outside the user's view.
 
         """
         from dcim.models import ModuleBay
@@ -1846,7 +1854,10 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         )
         if decision.bay is None:
             return None
-        return next((bay for bay in bays if bay.pk == decision.bay.pk), None)
+        if (bay := next((bay for bay in bays if bay.pk == decision.bay.pk), None)) is None:
+            name = librenms_text(item.get("entPhysicalName")) or librenms_text(item.get("entPhysicalModelName"))
+            raise _ModuleActionRefused(CHILD_BAY_HIDDEN.format(row=name))
+        return bay
 
     @staticmethod
     def _module_is_within(module_id, ancestor_id, holder_of):

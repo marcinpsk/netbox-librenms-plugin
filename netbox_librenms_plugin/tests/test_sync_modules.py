@@ -5842,13 +5842,14 @@ def test_an_ambiguous_row_offers_no_install_carrier_and_no_device_type_fix(setti
 
 @pytest.mark.django_db
 def test_a_provider_install_decides_the_bay_over_every_bay_of_the_new_module(client, settings):
-    """A fresh table sends "Front" to "Cage" by its mapping; the user's view of "Front" alone places nothing."""
+    """A fresh table sends "Front" to "Cage" by its mapping; the hidden "Cage" refuses the request, not "Front"."""
     from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
     from netbox_librenms_plugin.models import ModuleBayMapping
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
     from netbox_librenms_plugin.views.base.modules_view import install_permissions
+    from netbox_librenms_plugin.views.sync.modules import CHILD_BAY_HIDDEN
 
     configure_librenms_servers(
         settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
@@ -5868,10 +5869,10 @@ def test_a_provider_install_decides_the_bay_over_every_bay_of_the_new_module(cli
         user = grant(user, action, model, constraints=constraints)
     assert {Device, Interface, Module, ModuleType} <= {model for _action, model in install_permissions()}
 
-    _post_selected(client, device, rows, user, (1, 2))
+    response, _html = _post_selected(client, device, rows, user, (1, 2))
 
-    new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
-    assert not Module.objects.filter(module_bay__module=new_card).exists()
+    assert CHILD_BAY_HIDDEN.format(row="Front") in message_texts(response.wsgi_request)
+    assert not Module.objects.filter(device=device).exists()
 
 
 @pytest.mark.django_db
