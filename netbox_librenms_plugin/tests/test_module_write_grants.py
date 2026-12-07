@@ -1322,7 +1322,7 @@ def test_the_table_sends_the_installed_module_pk_only_with_view_on_that_module(c
 @pytest.mark.parametrize("hidden", ["none", "bay", "type", "bay-change", "type-change"])
 def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on_the_bay_and_type(rf, hidden):
     """The Fix Model badge, the carrier install and the type mapping text name a bay or a type and post its pk."""
-    from dcim.models import ModuleBay, ModuleType
+    from dcim.models import ModuleBay, ModuleBayTemplate, ModuleType
 
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
     from netbox_librenms_plugin.tests.view_test_helpers import grant
@@ -1342,11 +1342,20 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
     # A change grant shows a bay or a type, but the Move and Install writers read only the view scope.
     if hidden.endswith("-change"):
         user = grant(user, "change", ModuleBay if hidden.startswith("bay") else ModuleType)
-    view.request.user = user
+    # Without the target pk, this grant makes the badge a link to the type URL.
+    view.request.user = grant(user, "add", ModuleBayTemplate)
+    view._active_server_key = "default"
     item = {"entPhysicalModelName": "LIBRENMS-PID", "entPhysicalDescr": "A card"}
+    type_url = module_type.get_absolute_url()
     rows = [
         {"module_bay_id": bay.pk, "model": "LIBRENMS-PID", "description": "A card", "can_move_from": True},
-        {"model_incomplete": True, "model_incomplete_target_pk": module_type.pk, "model_incomplete_name": "x"},
+        {
+            "status": "Installed",
+            "model_incomplete": True,
+            "model_incomplete_target_pk": module_type.pk,
+            "model_incomplete_name": str(module_type),
+            "model_incomplete_url": type_url,
+        },
         {"carrier_install_options": [{"bay_id": bay.pk, "module_type_id": module_type.pk}]},
     ]
     rows[0]["type_suggestion"] = DeviceModuleTableView._suggest_type_mapping(item, bay)
@@ -1358,8 +1367,16 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
 
     assert (bay.name in rows[0]["type_suggestion"]["description"]) is (hidden != "bay")
     assert rows[0]["can_move_from"] is not hidden.startswith("bay")
-    assert ("model_incomplete_target_pk" in rows[1]) is (hidden != "type")
     assert ("carrier_install_options" in rows[2]) is (hidden == "none")
+    cell = str(view.get_table(rows, device).rows[1].get_cell("status"))
+    fix_model = [link["hx-get"] for link in module_tab_forms(cell).links if link["action"] == "fix-model"]
+    if hidden == "type":
+        assert 'data-action="fix-model"' not in cell
+        assert module_type.model not in cell
+        assert type_url not in cell
+    else:
+        assert module_type.model in cell
+        assert parse_qs(urlsplit(*fix_model).query)["target_pk"] == [str(module_type.pk)]
 
 
 def _messages_after(client, device, entities, action, hidden):
