@@ -724,7 +724,8 @@ def validate_search_row(
     """
     Validate one row of an import search against the current NetBox state.
 
-    A search and the completed-job page call it for every row. Only the LibreNMS data comes from the cache.
+    A search and the completed-job page call it for every row. The NetBox matches are read fresh; the LibreNMS
+    data and the NetBox role, cluster and rack choices come from the cache.
     """
     validation = validate_device_for_import(
         device,

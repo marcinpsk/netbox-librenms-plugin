@@ -38,7 +38,9 @@ description: Background job architecture, import workflow, and task management p
 - **`ImportDevicesJob`** — background device/VM import. Calls `bulk_import_devices_shared()` for devices and `bulk_import_vms()` for VMs. `job.data` keys: `imported_device_pks`, `imported_vm_pks`, `imported_libre_device_ids`, `imported_libre_vm_ids`, `server_key`, `total`, `success_count`, `failed_count`, `skipped_count`, `virtual_chassis_created`, `errors`, `completed`.
 
 ## Shared Cache Key Pattern
-- Only LibreNMS data is cached: the device list, the stack detection and the raw row of each device. Every search and `_load_job_results()` validate each row again with `validate_search_row()`, so a cached row never shows an old NetBox match.
+- The LibreNMS data is cached: the device list, the stack detection and the raw row of each device. Every search and `_load_job_results()` validate each row again with `validate_search_row()`, so a cached row never shows an old NetBox match.
+- The fetch of a device list replaces the raw row of each device. A search that reads its list from the cache only fills a missing raw row, so an older cached search never replaces a newer row that the import reads.
+- Validation also caches NetBox reference data: the role and cluster choices and the racks of each site. These choices keep their values until the cache timeout or a cache clear, so a new role, cluster or rack can be absent from the dropdowns until then.
 - `get_active_cached_searches()` manages multi-search cache to let users run and switch between searches.
 - Never hardcode cache key formats; always use the helper functions.
 
