@@ -2773,6 +2773,34 @@ def test_a_batch_install_writes_nothing_when_the_carrier_brings_a_child_bay_outs
     assert not Module.objects.exists()
 
 
+@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+def test_an_installed_carrier_offers_install_branch_only_for_a_child_bay_in_the_view(client, vc_grants, bay_view):
+    """The only child of the installed carrier matches an empty bay; outside the view scope it gives no branch."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    rows = [row for row in _vc_rows("VCA-0001", "VCB-0001") if row["entPhysicalIndex"] not in (22, OPTIC_2, CARD)]
+    page, _member = vc_grants(rows=rows)
+    ModuleBay.objects.filter(device=page, module__isnull=True, name__in=["Cage 1", "Cage 2"]).delete()
+    carrier = install_in_bay(page, "Carrier Slot", "GR-CARRIER", serial="SN-CARRIER")
+    cage = ModuleBay.objects.get(module=carrier, name="Cage 1")
+    hidden = [cage] if bay_view == "misses" else []
+    specs = [spec for spec in install_permissions() if spec != ("view", ModuleBay)]
+    user = make_user_with_perms(f"branch-child-bay-{bay_view}", specs)
+    client.force_login(grant(user, "view", ModuleBay, constraints=_all_but(ModuleBay, *hidden)))
+
+    forms = [
+        form
+        for form in _row_forms(module_tab_forms(render(client, page)), CARRIER)
+        if "install-branch" in form["action"]
+    ]
+
+    assert len(forms) == (bay_view == "covers")
+
+
 def test_a_child_attributed_to_another_member_installs_there_by_default(ui, vc_grants):
     """J1: the member-only rule names the parent, which the page device's rules judge."""
     page, member = vc_grants(optic_1_on_member=True)

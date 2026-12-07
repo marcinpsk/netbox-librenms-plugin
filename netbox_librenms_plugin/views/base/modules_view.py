@@ -2050,7 +2050,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         A row is selectable when it is main inventory with a positive index that one row alone shows, it is
         not Integrated, and it is not on a member that the user may not view. A branch list holds the
-        top-level row and its sub-rows that are selectable, in table order, each with its write target.
+        top-level row and its sub-rows that are selectable, in table order, each with its write target. A
+        top-level row offers Install Branch only when its branch list holds an installable sub-row.
         """
         emitted = Counter(coerce_positive_int(row.get("ent_physical_index")) for row in table_data)
         branch = None
@@ -2079,12 +2080,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
             if row.get("depth", 0) == 0:
+                top = row
+                top["has_installable_children"] = False
                 branch = row["branch_rows"] = []
                 # The bays of the children of a matched empty bay come with its module, which the holder refuses.
                 if row.get("install_withheld"):
                     branch = None
             if branch is not None and row["selectable"]:
                 branch.append([index, row["selected_device_id"], *Placement.of(row).columns])
+                if row.get("_branch_installable"):
+                    top["has_installable_children"] = True
 
     @staticmethod
     def _mark_verify_rows(table_data):
@@ -2905,7 +2910,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # A child that no member reported can sit on any member, so it installs with no branch.
             installs_here = sub_selected_device == selected_device and not sub_row["member_unattributed"]
             if installs_here and sub_row.get("can_install"):
-                table_data[parent_row_idx]["has_installable_children"] = True
+                sub_row["_branch_installable"] = True
             # When parent bay is uninstalled, sub-rows have empty bays so
             # can_install is False, but module_type_id is still resolved.
             # Use it to enable "Install Branch" without a second resolve pass.
@@ -2917,7 +2922,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # The bays of such a child come with its parent, so a parent that cannot be created gives none.
                 and not _install_refused(table_data[parent_row_idx])
             ):
-                table_data[parent_row_idx]["has_installable_children"] = True
+                sub_row["_branch_installable"] = True
 
         # If the installed module's type has no bay templates but has LibreNMS
         # sub-items, flag the parent row so the table can render a "Fix Model"
