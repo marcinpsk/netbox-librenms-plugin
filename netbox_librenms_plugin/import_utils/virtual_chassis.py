@@ -1205,20 +1205,25 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
             *refusals,
             *serial_refusals,
             *fit_refusals,
-            *_serial_twins(others, context),
+            *_serial_twins(others, context, taken),
             *_taken_names(named_rows, exclude_pks),
             *_shared_names(members_info, master_member, named_rows, master_name, pattern),
         ]
     )
 
 
-def _serial_twins(members, context) -> list:
+def _serial_twins(members, context, taken) -> list:
     """Return a refusal for each stack member whose serial names the hardware of an earlier member, also a held one."""
     seen = SerialGroups(context)
+    # A serial that the master's rules give no identity can still resolve to one existing Device under its rules.
+    holders = {}
     refusals = []
     for _member, position, serial in members:
+        holder = taken[serial].object
         if earlier := seen.find(serial):
             refusals.append(member_serial_twin_refusal(position, serial, earlier[0]))
+        elif holder is not None and (held_by := holders.setdefault(holder.pk, position)) != position:
+            refusals.append(member_serial_twin_refusal(position, serial, held_by))
         seen.add(serial, position)
     return refusals
 
