@@ -1481,12 +1481,12 @@ def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c83
 
 
 @pytest.mark.parametrize(
-    "remote_view, holder_view",
-    [(False, True), (True, True), (True, False)],
-    ids=["remote-change-only", "remote-view", "holder-not-viewable"],
+    "remote_view, remote_change, holder_view",
+    [(False, True, True), (True, True, True), (True, True, False), (False, False, True)],
+    ids=["remote-change-only", "remote-view", "holder-not-viewable", "remote-hidden"],
 )
 def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_scope(
-    client, c8300, remote_view, holder_view
+    client, c8300, remote_view, remote_change, holder_view
 ):
     """The dialog offers no Replace that its writer refuses: a Device change grant alone does not authorize it."""
     from dcim.models import Device, Module
@@ -1498,11 +1498,19 @@ def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_sc
     device_scope = {"pk__in": [device.pk, holder.device_id] if remote_view else [device.pk]}
     module_scope = None if holder_view else _all_but(Module, holder)
     user = _module_writer(
-        f"replace-offer-remote-{remote_view}-{holder_view}", device_scope=device_scope, view_scope=module_scope
+        f"replace-offer-remote-{remote_view}-{remote_change}-{holder_view}",
+        device_scope=device_scope,
+        view_scope=module_scope,
     )
-    client.force_login(grant(user, "change", Device, constraints={"pk": holder.device_id}))
+    if remote_change:
+        user = grant(user, "change", Device, constraints={"pk": holder.device_id})
+    client.force_login(user)
 
-    assert len(_replace_forms(_preview_html(client, device))) == (remote_view and holder_view)
+    html = _preview_html(client, device)
+
+    assert len(_replace_forms(html)) == (remote_view and holder_view)
+    # A view or change grant on the remote device shows its name; Replace still needs the view grant.
+    assert (holder.device.name in html) is (remote_view or remote_change)
 
 
 def _previewed_move_form(client, device):
