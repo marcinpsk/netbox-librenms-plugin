@@ -60,6 +60,23 @@ needs_payload_refresh = pytest.mark.skipif(
 )
 
 
+def test_the_payload_refresh_check_matches_the_installed_netbox_release():
+    """The check gates the freeze and skips its tests, so it must follow the release that has the refresh."""
+    import re
+
+    from django.conf import settings
+    from extras import events
+
+    release = tuple(int(part) for part in re.match(r"(\d+)\.(\d+)\.(\d+)", settings.RELEASE.version).groups())
+    event_context = getattr(events, "EventContext", None)
+
+    # NetBox 4.5.2 added the lazy EventContext, and NetBox 4.5.7 added its refresh after a later save.
+    assert (event_context is not None) is (release >= (4, 5, 2))
+    assert _lazy_payloads_are_refreshed() is (release >= (4, 5, 7) or release < (4, 5, 2))
+    if event_context is not None:
+        assert _refreshes_payload(event_context) is (release >= (4, 5, 7))
+
+
 def _context_sqlstates(exc):
     """Return every SQLSTATE in the implicit ``__context__`` chain of *exc*."""
     found = set()
