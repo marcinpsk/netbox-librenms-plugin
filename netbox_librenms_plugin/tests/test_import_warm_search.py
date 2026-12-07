@@ -517,6 +517,46 @@ class TestHostSlotWrites:
         assert not Platform.objects.filter(name="a3-idrac-os").exists()
         assert _OOB_CONTROLLER_ROW in response.content.decode()
 
+    @pytest.mark.parametrize("action", ["link", "update", "sync_name", "sync_platform", "migrate_librenms_id"])
+    def test_an_action_never_writes_the_controller_id_as_the_vm(self, librenms, client, action):
+        """A VM found through its OOB mapping has no OOB match type, so only the stored OOB ID refuses the row."""
+        from dcim.models import Platform
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+
+        vm = seed_mapping(make_vm(f"a3-vm-{action}"), oob=5545, oob_type="idrac")
+        Platform.objects.create(name="idrac", slug="idrac")
+        _serve(librenms, _row(5545, "a3-vm-bmc", os="idrac", ip=""))
+        validation = _search(librenms, clear_cache=True)[5545]
+        assert (validation["existing_device"], validation["existing_match_type"], validation.get("serial_action")) == (
+            vm,
+            "librenms_id",
+            None,
+        )
+
+        def vm_state():
+            vm.refresh_from_db()
+            return (stored_mapping_for_test(vm), vm.name, vm.platform_id)
+
+        before = vm_state()
+        client.force_login(make_superuser(f"a3-vm-{action}"))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5545]),
+            {
+                "server_key": "default",
+                "action": action,
+                "existing_device_id": str(vm.pk),
+                "existing_device_type": "virtualmachine",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert vm_state() == before
+        assert _OOB_CONTROLLER_ROW in response.content.decode()
+
     def test_every_write_of_the_matched_device_runs_below_the_controller_gate(self):
         """The gate is a top-level statement of each post(), above the action dispatch and the platform write."""
         import ast
