@@ -5038,16 +5038,16 @@ def test_the_table_offers_no_install_of_a_type_outside_the_users_view(settings):
 @pytest.mark.django_db
 @pytest.mark.parametrize("held", [False, True], ids=["free", "held"])
 def test_a_branch_row_whose_serial_the_device_holds_is_not_selectable(settings, held):
-    """The optic's bay comes with the card, and another module on the device stores the optic's serial."""
-    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
+    """The optic's bay comes with the card; a held optic leaves the card's branch without a child to install."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser, module_tab_forms
 
     device, rows = _install_tab(settings, f"install-branch-{held}", held_optic=held)
 
     html = _rendered_tab(device, rows, make_superuser())
 
     assert (" disabled" in _checkbox(html, 2)) is held
-    _action, fields = rendered_module_form(html, "install-branch", 1)
-    assert fields["parent_index"] == "1"
+    branches = [form for form in module_tab_forms(html).forms if "install-branch" in form["action"]]
+    assert [form["fields"]["parent_index"] for form in branches] == ([] if held else ["1"])
 
 
 @pytest.mark.django_db

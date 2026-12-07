@@ -530,8 +530,7 @@ class SingleModuleVerifyView(
             "branch_rows": [entry for entry in row.get("branch_rows", []) if entry[0] in page_rows],
             "verify_rows": page_rows,
         }
-        if not any(entry[0] != ent_physical_index for entry in row["branch_rows"]):
-            row["has_installable_children"] = False
+        BaseModuleTableView._mark_install_branch_offers([row], table.data)
         if row.get("selectable") and table.selection_allowed:
             row["selection_grant"] = table.selection_override(row)
         formatted_row = table.format_module_data(row)

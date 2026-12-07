@@ -2650,6 +2650,31 @@ def test_a_second_verify_keeps_the_rows_the_page_table_hides_out_of_the_branch(u
     assert _installed(member) == {("Carrier Slot", "GR-CARRIER"), ("Cage 1", "GR-OPTIC")}
 
 
+@pytest.mark.parametrize("optic_2_rule", [False, True], ids=["shown", "hidden"])
+def test_a_verified_branch_offers_install_only_while_the_page_shows_an_installable_child(ui, vc_grants, optic_2_rule):
+    """The member holds the carrier and Optic 1, so only Optic 2 installs; a page rule that hides it hides the offer."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
+
+    page, member = vc_grants()
+    ModuleBay.objects.filter(device=member, module__isnull=True, name__in=["Cage 1", "Cage 2"]).delete()
+    carrier = install_in_bay(member, "Carrier Slot", "GR-CARRIER", serial="SN-CARRIER")
+    install_in_bay(member, "Cage 1", "GR-OPTIC", serial="SN-O1X1", parent_module=carrier)
+    if optic_2_rule:
+        _rule("Page vendor hides optic 2", "Optic 2", page.device_type.manufacturer)
+
+    response = verify(ui, render(ui, page), page, member, CARRIER)
+
+    assert response.status_code == 200, response.content
+    forms = [
+        form
+        for form in _row_forms(module_tab_forms(response.json()["formatted_row"]["actions"]), CARRIER)
+        if "install-branch" in form["action"]
+    ]
+    assert len(forms) == (not optic_2_rule)
+
+
 def test_verify_refuses_a_grant_of_another_snapshot(ui, vc_grants):
     from netbox_librenms_plugin.module_grants import GrantRefusal
 

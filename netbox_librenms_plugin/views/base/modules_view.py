@@ -2080,16 +2080,24 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
             if row.get("depth", 0) == 0:
-                top = row
-                top["has_installable_children"] = False
                 branch = row["branch_rows"] = []
                 # The bays of the children of a matched empty bay come with its module, which the holder refuses.
                 if row.get("install_withheld"):
                     branch = None
             if branch is not None and row["selectable"]:
                 branch.append([index, row["selected_device_id"], *Placement.of(row).columns])
-                if row.get("_branch_installable"):
-                    top["has_installable_children"] = True
+        BaseModuleTableView._mark_install_branch_offers(
+            [row for row in table_data if row.get("depth", 0) == 0], table_data
+        )
+
+    @staticmethod
+    def _mark_install_branch_offers(top_rows, table_data):
+        """Offer Install Branch on each top-level row whose branch list names a sub-row marked installable."""
+        installable = {
+            coerce_positive_int(row.get("ent_physical_index")) for row in table_data if row.get("_branch_installable")
+        }
+        for top in top_rows:
+            top["has_installable_children"] = any(entry[0] in installable for entry in top.get("branch_rows", []))
 
     @staticmethod
     def _mark_verify_rows(table_data):
