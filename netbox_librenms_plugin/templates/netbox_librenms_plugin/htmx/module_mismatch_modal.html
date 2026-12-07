@@ -85,7 +85,7 @@
     <div>
         <strong>Serial conflict:</strong> <code>{{ librenms_serial }}</code> is currently installed at
         <strong>{{ serial_conflict.device.name }}</strong> /
-        Bay: <strong>{{ serial_conflict.module_bay.name }}</strong>.
+        Bay: <strong>{{ serial_conflict_bay }}</strong>.
         <br><small>
             {% if not replace_refusal %}
             <span data-replace-also-removes><em>Replace</em> will also remove it from that location.</span>
@@ -156,7 +156,7 @@
         <input type="hidden" name="server_key" value="{{ server_key }}">
         <input type="hidden" name="selected_device_id" value="{{ selected_device_id }}">
         <button type="submit" class="btn btn-info">
-            <i class="mdi mdi-arrow-right me-1"></i>Move from {{ serial_conflict.module_bay.name }}
+            <i class="mdi mdi-arrow-right me-1"></i>Move from {{ serial_conflict_bay }}
         </button>
     </form>
     {% endif %}

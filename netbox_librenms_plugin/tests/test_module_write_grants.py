@@ -765,7 +765,9 @@ def _move_forms(html):
     return [form for form in module_tab_forms(html).forms if "move-module" in form["action"]]
 
 
-def _module_writer(name, *, device_scope=None, delete_scope=None, change_scope=None, view_scope=None, type_scope=None):
+def _module_writer(
+    name, *, device_scope=None, delete_scope=None, change_scope=None, view_scope=None, type_scope=None, bay_scope=None
+):
     """Create a user with the Replace and Move permissions; a scope constrains Device views or a model's grants."""
     from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
 
@@ -775,8 +777,8 @@ def _module_writer(name, *, device_scope=None, delete_scope=None, change_scope=N
     user = grant(user, "delete", Module, constraints=delete_scope, name=f"{name}-module-delete")
     user = grant(user, "view", Module, constraints=view_scope)
     user = grant(user, "view", ModuleType, constraints=type_scope)
-    for action, model in [("view", ModuleBay), ("add", Module)]:
-        user = grant(user, action, model)
+    user = grant(user, "view", ModuleBay, constraints=bay_scope)
+    user = grant(user, "add", Module)
     user = grant(user, "change", Module, constraints=change_scope)
     for action, model in [("add", Interface), ("change", Interface), ("delete", Interface)]:
         user = grant(user, action, model)
@@ -1087,6 +1089,68 @@ def test_the_preview_names_no_holder_on_a_device_the_user_cannot_view(client, c8
     assert holder.device.name not in html
     assert _replace_forms(html) == []
     assert _move_forms(html) == []
+
+
+HIDDEN_SOURCE_BAY = "Bay Scope Source"
+
+
+def _holder_in_a_named_bay(device, entities, *, installed):
+    """Hold the NIM serial on another device in the bay HIDDEN_SOURCE_BAY; *installed* fills the NIM bay too."""
+    from netbox_librenms_plugin.tests.conftest import install_module as install_in_bay
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    remote = make_device_with_module_bays("bay-scope-holder", [HIDDEN_SOURCE_BAY])
+    holder = install_in_bay(remote, HIDDEN_SOURCE_BAY, "BAY-SCOPE-CARD", serial=_nim(entities)[1])
+    if installed:
+        install_module(device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD")
+    return holder
+
+
+@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+@pytest.mark.parametrize("where", ["table", "dialog"])
+def test_the_table_and_the_dialog_name_the_holder_bay_only_with_view_on_that_bay(client, c8300, where, bay_view):
+    """The user may view the holder and its device; the bay of the holder is named only when the bay grant covers it."""
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL
+
+    if where == "table" and not netbox_relocates_module_subtree():
+        pytest.skip("The table names the holder bay only on its Move, which NetBox offers from 4.7.")
+    device, entities = c8300
+    holder = _holder_in_a_named_bay(device, entities, installed=where == "dialog")
+    # The bay grant covers the destination bays on the page device only.
+    bay_scope = None if bay_view == "covers" else {"device": device.pk}
+    client.force_login(_module_writer(f"bay-scope-{where}-{bay_view}", bay_scope=bay_scope))
+
+    html = render(client, device) if where == "table" else _preview_html(client, device)
+
+    assert holder.device.name in html
+    assert (HIDDEN_SOURCE_BAY in html) is (bay_view == "covers")
+    assert (RESTRICTED_BAY_LABEL in html) is (bay_view == "misses")
+    assert holder.module_bay.get_absolute_url() not in html
+    if netbox_relocates_module_subtree():
+        assert [form["fields"].get("conflict_module_id") for form in _move_forms(html)] == [str(holder.pk)]
+
+
+@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+@pytest.mark.parametrize("action", ["replace", "move"])
+def test_the_write_message_names_the_holder_bay_only_with_view_on_that_bay(client, c8300, action, bay_view):
+    """Replace and Move report the place of the holder; its bay is named only when the bay grant covers it."""
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL
+
+    if action == "move" and not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder = _holder_in_a_named_bay(device, entities, installed=True)
+    bay_scope = None if bay_view == "covers" else {"device": device.pk}
+    client.force_login(_module_writer(f"bay-scope-{action}-{bay_view}", bay_scope=bay_scope))
+    form = _previewed_move_form(client, device) if action == "move" else _previewed_replace_form(client, device)
+
+    texts = " ".join(messages_of(post(client, *form)))
+
+    assert holder.device.name in texts
+    assert (HIDDEN_SOURCE_BAY in texts) is (bay_view == "covers")
+    assert (RESTRICTED_BAY_LABEL in texts) is (bay_view == "misses")
 
 
 def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(client, c8300):
@@ -3160,6 +3224,7 @@ def _flag_guard_records():
             "can_move_from": True,
             "serial_conflict_module": conflict,
             "serial_conflict_visible": True,
+            "serial_conflict_bay_name": conflict.module_bay.name,
             "module_bay_id": 7,
             "ent_physical_index": 78,
         },

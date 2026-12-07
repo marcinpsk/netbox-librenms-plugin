@@ -455,6 +455,19 @@ def viewable_modules(view):
     return view.restricted_queryset(Module).filter(device__in=view.restricted_queryset(Device))
 
 
+# A viewable module can sit in a bay that the user cannot view; its place shows this text for that bay.
+RESTRICTED_BAY_LABEL = "restricted module bay"
+
+
+def viewable_bay_names(view, bay_ids) -> dict:
+    """Return each bay of *bay_ids* by pk with its name when the user of *view* may view it, else the restricted label."""
+    from dcim.models import ModuleBay
+
+    ids = set(bay_ids)
+    names = dict(view.restricted_queryset(ModuleBay).filter(pk__in=ids).values_list("pk", "name")) if ids else {}
+    return {pk: names.get(pk, RESTRICTED_BAY_LABEL) for pk in ids}
+
+
 def tree_holds(tree, module_pk) -> bool:
     """Return True when the ``(pk, serial)`` module *tree* holds the Module *module_pk*."""
     return module_pk is not None and any(pk == module_pk for pk, _serial in tree)
@@ -5291,6 +5304,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     move_candidates.append((row, conflict, bay_owners.get(row.get("module_bay_id"))))
             elif found.kind is ResolutionKind.AMBIGUOUS:
                 row["serial_conflict_ambiguous"] = True
+        named = [row for row in rows if row.get("serial_conflict_visible")]
+        bay_names = viewable_bay_names(self, [row["serial_conflict_module"].module_bay_id for row in named])
+        for row in named:
+            row["serial_conflict_bay_name"] = bay_names[row["serial_conflict_module"].module_bay_id]
 
         if scoped:
             self._offer_moves(move_candidates, serial_rules)

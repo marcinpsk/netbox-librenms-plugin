@@ -434,7 +434,7 @@ class LibreNMSModuleTable(tables.Table):
             '<span class="text-warning">No matching bay; installed at <a href="{}">{} / {}</a></span>',
             conflict.get_absolute_url(),
             conflict.device.name,
-            conflict.module_bay.name,
+            record["serial_conflict_bay_name"],
         )
 
     def render_module_bay(self, value, record):
@@ -1111,7 +1111,7 @@ class LibreNMSModuleTable(tables.Table):
                         "move",
                         "btn-info",
                         mark_safe(' type="submit"'),
-                        f"Move module from {conflict_module.device.name} / {conflict_module.module_bay.name} to this bay",
+                        f"Move module from {conflict_module.device.name} / {record['serial_conflict_bay_name']} to this bay",
                         "mdi-arrow-right",
                         "Move",
                     ),

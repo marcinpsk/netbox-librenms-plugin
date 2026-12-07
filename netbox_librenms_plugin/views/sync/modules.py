@@ -142,6 +142,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     mismatch_preview_permissions,
     module_serial_refusal,
     permission_refusal,
+    viewable_bay_names,
     viewable_modules,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -2970,6 +2971,9 @@ class ModuleMismatchPreviewView(
                     held=held_for_replace is not None,
                 ),
                 "serial_conflict": serial_conflict,
+                "serial_conflict_bay": ""
+                if serial_conflict is None
+                else viewable_bay_names(self, [serial_conflict.module_bay_id])[serial_conflict.module_bay_id],
                 # A Move needs the visible holder, and deletes the module in this bay and the modules below it first.
                 "can_move_from": serial_conflict is not None
                 and not move_refusal(
@@ -3287,7 +3291,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
                     c_model = conflict_module.module_type.model
-                    c_bay = conflict_module.module_bay.name
+                    c_bay = viewable_bay_names(self, [conflict_module.module_bay_id])[conflict_module.module_bay_id]
                     conflict_device = conflict_module.device
                     c_device = conflict_device.name
                     conflict_module.delete()
@@ -3504,7 +3508,8 @@ class MoveModuleView(
             if occupant is not None:
                 occupant_removed_msg = f"Removed {occupant.module_type.model} from {target_bay.name}."
                 occupant.delete()
-            from_device, from_bay = module.device.name, module.module_bay.name
+            from_device = module.device.name
+            from_bay = viewable_bay_names(self, [module.module_bay_id])[module.module_bay_id]
             module.module_bay = target_bay
             module.device = target_device
 

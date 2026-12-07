@@ -678,6 +678,7 @@ class TestActionRendering:
             "can_move_from": True,
             "serial_conflict_module": conflict,
             "serial_conflict_visible": True,
+            "serial_conflict_bay_name": conflict.module_bay.name,
             "module_bay_id": 7,
             "ent_physical_index": 42,
         }
