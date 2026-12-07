@@ -232,14 +232,14 @@ class TestKeyAdmission:
 
 
 def _member_with_broken_rule(tag, *, broken, with_module):
-    """Return a non-master chassis member and a clean new DeviceType; the rule of the *broken* side does not conform."""
+    """Return a non-master chassis member and a new DeviceType; the rule of the *broken* side does not conform."""
     from dcim.models import VirtualChassis
 
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay, make_virtual_chassis
 
     master_maker, member_maker, new_maker = (_manufacturer(f"{tag}-{part}") for part in ("m", "s", "n"))
-    (rule,) = _rules_only((SEEDED, r"\1", master_maker if broken == "master" else member_maker))
+    (rule,) = _rules_only((SEEDED, r"\1", {"master": master_maker, "member": member_maker, "new": new_maker}[broken]))
     # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
     NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
     master = _device_of(master_maker, f"{tag}-master", "MASTER-RETYPE")
@@ -692,7 +692,7 @@ class TestWriters:
         assert retype_conflict(master, same_rules_type, rules=rules, scope=scope) is False
         assert retype_scope(member).devices == ()
 
-    @pytest.mark.parametrize("broken", ["master", "member"])
+    @pytest.mark.parametrize("broken", ["master", "member", "new"])
     def test_a_member_type_change_without_modules_reads_no_serial_rule(self, broken):
         """A member keeps the master's context and has no Module serials, so the change decides no serial."""
         from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_held, retype_scope
