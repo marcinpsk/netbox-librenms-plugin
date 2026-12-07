@@ -59,6 +59,7 @@ from netbox_librenms_plugin.import_utils import (
     validate_device_for_import,
     visible_object_label,
 )
+from netbox_librenms_plugin.import_utils.cache import row_fetched_at, store_device_rows
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
     import_permission_refusal,
@@ -1911,11 +1912,10 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     # Cache the raw LibreNMS payload only. This key is shared by every user, and
                     # the validation it would otherwise carry holds matches from unrestricted
                     # searches; the row table and the modal scope or recompute it per request.
-                    cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-                    cache.set(
-                        cache_key,
-                        {key: value for key, value in libre_device.items() if key != "_validation"},
-                        self.librenms_api.cache_timeout,
+                    raw = {key: value for key, value in libre_device.items() if key != "_validation"}
+                    # The row keeps its own read time, so it never replaces a later read.
+                    store_device_rows(
+                        [raw], row_fetched_at(raw), self.librenms_api.server_key, self.librenms_api.cache_timeout
                     )
 
                     refreshed_devices.append(libre_device)
@@ -2825,33 +2825,12 @@ class AddDeviceTypeMappingView(
         ):
             return error
 
-        # Repopulate (rather than clear) the cache with the LibreNMS device we already fetched
-        # at the top of this request. Re-validation reads the new mapping from the NetBox DB, so
-        # the cached LibreNMS payload stays correct; keeping it means the modal/row refresh below
-        # never issues a second LibreNMS round-trip — and a transient LibreNMS outage after the
-        # commit can no longer downgrade the refresh to a stale/"not found" state (issue #66).
-        # Preserve the entry's REMAINING TTL rather than granting a fresh full window: the
-        # snapshot may be minutes old, and re-arming it full-length would keep serving it to
-        # the bulk-import seed long after the original expiry. When the entry has already
-        # expired mid-request, leave it expired (next read fetches live); when the backend
-        # can't report TTLs (non-Redis, e.g. tests' LocMemCache), keep the full-timeout
-        # repopulate — NetBox deployments are Redis-backed, so that branch is test-only.
-        from netbox_librenms_plugin.utils import cache_remaining_ttl
-
-        cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-        remaining_ttl = cache_remaining_ttl(cache, cache_key)
-        if remaining_ttl is None:
-            cache.set(cache_key, libre_device, timeout=self.librenms_api.cache_timeout)
-        elif remaining_ttl > 0:
-            cache.set(cache_key, libre_device, timeout=remaining_ttl)
-
         # Re-render the modal content as an OOB swap so it updates in place.
         # The inner views render via Django templates (auto-escaped), so the
         # decoded content is already safe HTML; wrap with format_html + mark_safe
         # to compose the OOB envelope without introducing new escape boundaries
         # (CodeQL trust-assertion pattern, see plugin docs).
-        # The cache repopulation above keeps DeviceValidationDetailsView.get's
-        # fetch_device_with_cache a cache hit, so no extra LibreNMS call is made.
+        # fetch_device_with_cache above read or stored the shared row, so the detail view makes no LibreNMS call.
         detail_view = DeviceValidationDetailsView()
         detail_view._librenms_api = self._librenms_api
         modal_html = detail_view._render_for_bound_server(request, device_id).content.decode("utf-8")

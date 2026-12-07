@@ -64,8 +64,9 @@ from ..utils import (
     match_librenms_hardware_to_device_type,
     parse_location_for_import,
     resolve_location_mapping,
+    row_identity_matches,
 )
-from .cache import fetch_time, get_import_device_cache_key, store_device_rows
+from .cache import DEVICE_ROW_FETCHED_AT, fetch_time, get_import_device_cache_key, store_device_rows
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
@@ -2353,7 +2354,8 @@ def fetch_device_with_cache(
         libre_devices_cache: Optional pre-fetched device cache dict
 
     Returns:
-        Device dict from LibreNMS, or None if not found
+        Device dict from LibreNMS, or None if not found. A row of the Django cache or the API carries its read
+        time; an API payload that names another device is None.
 
     Example:
         >>> # Simple usage
@@ -2382,9 +2384,13 @@ def fetch_device_with_cache(
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
-        libre_device = get_librenms_device_by_id(api, device_id, use_cache=False)
-        if libre_device:
-            store_device_rows([libre_device], fetch_time(), server_key or api.server_key, api.cache_timeout)
+        live = get_librenms_device_by_id(api, device_id, use_cache=False)
+        # A payload of another device is no read of this one: it stores nothing.
+        if not row_identity_matches(live, device_id):
+            return None
+        fetched_at = fetch_time()
+        libre_device = {**live, DEVICE_ROW_FETCHED_AT: fetched_at}
+        store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)
 
     return libre_device
 

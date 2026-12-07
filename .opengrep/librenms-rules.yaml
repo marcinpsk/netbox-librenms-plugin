@@ -2016,3 +2016,34 @@ rules:
       - pattern-not-inside: |
           class MemberSerials:
               ...
+
+  - id: import-device-row-through-store
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This writes the shared raw LibreNMS row of a device directly. A direct write can replace a later
+      read with an older or unstamped row, and the import then uses the old row. Call
+      import_utils.cache.store_device_rows() with the read time of the row. Limits: it matches a key that
+      comes from get_import_device_cache_key() in the call or in a local of the same function.
+    metadata:
+      category: correctness
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/import_utils/cache.py"
+    patterns:
+      - pattern-either:
+          - pattern: $CACHE.$WRITE($MOD.get_import_device_cache_key(...), ...)
+          - pattern: $CACHE.$WRITE(get_import_device_cache_key(...), ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $KEY = get_import_device_cache_key(...)
+                      ...
+                  - pattern-inside: |
+                      $KEY = $MOD.get_import_device_cache_key(...)
+                      ...
+              - pattern: $CACHE.$WRITE($KEY, ...)
+      - metavariable-regex:
+          metavariable: $WRITE
+          regex: ^(set|add|get_or_set)$

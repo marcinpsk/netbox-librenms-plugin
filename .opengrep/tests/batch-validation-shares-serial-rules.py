@@ -37,3 +37,27 @@ def reloaded_batch(rows, api):
         validate_device_for_import(row, api=api, serial_rules=SerialRules.load())
         # ruleid: batch-validation-shares-serial-rules
         validate_device_for_import(row, api=api, serial_rules=serial_identity.SerialRules.load())
+
+
+# import-device-row-through-store: the shared raw row of a device moves only through store_device_rows().
+def written_back_row(cache, device_id, server_key, row):
+    cache_key = get_import_device_cache_key(device_id, server_key)
+    # ruleid: import-device-row-through-store
+    cache.set(cache_key, row, timeout=300)
+
+
+def written_row_inline(cache, device_id, row):
+    # ruleid: import-device-row-through-store
+    cache.set(get_import_device_cache_key(device_id, "default"), row, 300)
+    # ruleid: import-device-row-through-store
+    cache.add(import_cache.get_import_device_cache_key(device_id, "default"), row)
+
+
+def stored_row(cache, device_id, server_key, row, fetched_at):
+    cache_key = get_import_device_cache_key(device_id, server_key)
+    # ok: import-device-row-through-store
+    cache.delete(cache_key)
+    # ok: import-device-row-through-store
+    store_device_rows([row], fetched_at, server_key, 300)
+    # ok: import-device-row-through-store
+    cache.set(get_import_search_cache_key(server_key, {}, {}), [row], 300)

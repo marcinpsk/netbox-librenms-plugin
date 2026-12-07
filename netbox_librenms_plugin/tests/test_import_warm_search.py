@@ -529,6 +529,54 @@ class TestLibreNMSChanges:
 
         assert _import(client, row).serial == "SN-NEW-364"
 
+    def test_a_mapping_action_keeps_the_read_time_of_the_row_that_it_reads(self, client, librenms):
+        """The DeviceType mapping action reads the row live after the shared row expired; an older search stays older."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        row = _row(369, "warm-mapping-row", serial="SN-OLD-369", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        _serve(librenms, {**row, "serial": "SN-NEW-369"})
+        cache.delete(get_import_device_cache_key(369, "default"))
+        client.force_login(make_superuser("warm-mapping-user"))
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": 369}),
+            {"device_type_id": str(_shared_infra()[2].pk), "server_key": "default"},
+            headers={"HX-Request": "true"},
+        )
+        assert response.status_code == 200
+
+        _search(librenms)
+
+        assert _import(client, row).serial == "SN-NEW-369"
+
+    def test_two_forms_of_one_device_id_share_one_row(self, client, librenms):
+        """LibreNMS can report the ID 366 as the text "0366"; both forms are one device, so the newer row wins."""
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
+
+        row = _row(366, "warm-padded-id", serial="SN-OLD-366", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+
+        librenms.server.vc_inventory_callable("0366", [], {})
+        store_device_rows([{**row, "device_id": "0366", "serial": "SN-NEW-366"}], fetch_time(), "default", 300)
+
+        assert _import(client, row).serial == "SN-NEW-366"
+
+    def test_a_detail_read_that_names_another_device_stores_no_row(self, client, librenms):
+        """LibreNMS answers the read of device 367 with the row of device 368; the row of 368 stays as it was."""
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        row = _row(368, "warm-other-detail", serial="SN-RIGHT-368", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        librenms.server.register("/api/v0/devices/367", {"status": "ok", "devices": [{**row, "serial": "SN-WRONG"}]})
+
+        assert fetch_device_with_cache(367, librenms.api) is None
+        assert _import(client, row).serial == "SN-RIGHT-368"
+
 
 class TestCachedLibreNMSInputs:
     """A warm search reads the device list and the stack detection from the cache."""

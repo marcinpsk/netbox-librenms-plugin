@@ -508,7 +508,7 @@ class TestDeviceFetching:
 
         assert result["hostname"] == "cache-after-live"
         stored = cache.get(get_import_device_cache_key(5206, SERVER_KEY))
-        assert stored.pop(DEVICE_ROW_FETCHED_AT) > 0
+        assert stored[DEVICE_ROW_FETCHED_AT] > 0
         assert stored == result
 
 

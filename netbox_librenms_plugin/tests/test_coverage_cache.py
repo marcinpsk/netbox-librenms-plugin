@@ -137,6 +137,19 @@ class TestCacheKeyContracts:
             "librenms_devices_import_primary_"
         )
 
+    @pytest.mark.parametrize("device_id", ["0042", " 42 ", "+42"])
+    def test_every_form_of_one_device_id_gives_one_import_device_key(self, device_id):
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        assert get_import_device_cache_key(device_id, "primary") == get_import_device_cache_key(42, "primary")
+
+    @pytest.mark.parametrize("device_id", [True, 0, -4, 4.2, "4.2", "abc", None])
+    def test_a_device_id_that_is_no_librenms_id_gives_no_import_device_key(self, device_id):
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        with pytest.raises(ValueError):
+            get_import_device_cache_key(device_id, "primary")
+
 
 class TestGetActiveCachedSearches:
     def test_missing_or_empty_index_returns_no_searches(self, server_key):

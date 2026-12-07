@@ -385,7 +385,8 @@ def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, sec
     )
 
     assert response.status_code == 200
-    assert b"proposed LibreNMS host ID changed" in response.content
+    # The live read of 53801 names 53802, so the import reads no row and refuses the confirmation.
+    assert response.headers.get("HX-Reswap") == "none"
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53701}
 

@@ -4134,8 +4134,6 @@ class TestDeviceConflictActionBranches:
                 ],
             },
         )
-        # fetch_device_with_cache accepts a live dictionary without re-checking its own device_id.
-        # Validation can therefore bind the real row by hostname before the action rejects the bad ID.
         self.librenms_server.vc_inventory_callable(invalid_payload_id, [], {})
         request = self._request(
             "link",
@@ -4145,7 +4143,8 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "Invalid or missing LibreNMS device_id in payload")
+        # fetch_device_with_cache refuses a live payload that does not name device 42, so nothing is written.
+        assert response.headers.get("HX-Reswap") == "none"
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-invalid-payload-id-target"
         assert stored_mapping_for_test(reloaded) is None

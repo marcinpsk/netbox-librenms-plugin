@@ -10,6 +10,8 @@ from datetime import datetime, timezone
 from django.core.cache import cache
 from django.db import DatabaseError, connection, transaction
 
+from ..librenms_ids import coerce_librenms_id
+
 logger = logging.getLogger(__name__)
 
 # The time that the plugin read a LibreNMS device row; the shared raw row of a device only moves to a later read.
@@ -243,17 +245,23 @@ def get_import_device_cache_key(device_id: int | str, server_key: str) -> str:
     the import workflow.
 
     Args:
-        device_id: LibreNMS device ID
+        device_id: LibreNMS device ID, as an int or its text; every form of one ID gives one key.
         server_key: LibreNMS server identifier for multi-server setups. Required.
 
     Returns:
         str: Cache key for the device data
 
+    Raises:
+        ValueError: *device_id* is not a LibreNMS device ID.
+
     Example:
         >>> get_import_device_cache_key(123, "production")
         'import_device_data_production_123'
     """
-    return f"import_device_data_{server_key}_{device_id}"
+    parsed = coerce_librenms_id(device_id)
+    if parsed is None:
+        raise ValueError(f"Not a LibreNMS device ID: {device_id!r}")
+    return f"import_device_data_{server_key}_{parsed}"
 
 
 def get_import_search_cache_key(server_key: str, api_filters: dict, client_filters: dict) -> str:
@@ -292,13 +300,13 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     newer = {
         key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
         for key, row in keyed.items()
-        if fetched_at >= _fetched_at(stored.get(key))
+        if fetched_at >= row_fetched_at(stored.get(key))
     }
     if newer:
         cache.set_many(newer, timeout=timeout)
 
 
-def _fetched_at(row) -> float:
+def row_fetched_at(row) -> float:
     """Return when the plugin read the stored *row*; an unstamped row is older than every stamped row."""
     if not isinstance(row, dict):
         return float("-inf")
