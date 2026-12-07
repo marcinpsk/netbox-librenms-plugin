@@ -147,8 +147,7 @@ class TestCacheKeyContracts:
     def test_a_device_id_that_is_no_librenms_id_gives_no_import_device_key(self, device_id):
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
 
-        with pytest.raises(ValueError):
-            get_import_device_cache_key(device_id, "primary")
+        assert get_import_device_cache_key(device_id, "primary") is None
 
 
 class TestGetActiveCachedSearches:

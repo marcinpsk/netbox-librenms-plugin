@@ -2354,8 +2354,9 @@ def fetch_device_with_cache(
         libre_devices_cache: Optional pre-fetched device cache dict
 
     Returns:
-        Device dict from LibreNMS, or None if not found. A row of the Django cache or the API carries its read
-        time; an API payload that names another device is None.
+        Device dict from LibreNMS, or None if not found or *device_id* is not a LibreNMS device ID. A row of the
+        Django cache or the API carries its read time; a cached row of another device is read live again, and an
+        API payload that names another device is None.
 
     Example:
         >>> # Simple usage
@@ -2377,9 +2378,12 @@ def fetch_device_with_cache(
 
     # Check Django cache
     cache_key = get_import_device_cache_key(device_id, server_key or api.server_key)
+    if cache_key is None:
+        return None
     libre_device = cache.get(cache_key)
 
-    if not libre_device:
+    # A cached row of another device is a miss, as a live read of another device is.
+    if not row_identity_matches(libre_device, device_id):
         # Fallback to API fetch. Read LIVE: both this function's caches (the pre-fetched dict and the
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —

@@ -23,6 +23,7 @@ from .bulk_import import (
     process_device_filters,
 )
 from .cache import (
+    forget_device_row,
     get_active_cached_searches,
     get_active_cached_searches_for_servers,
     get_cache_index_key,

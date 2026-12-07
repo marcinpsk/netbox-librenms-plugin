@@ -236,7 +236,7 @@ def search_metadata_is_current(metadata, serial_rules=None) -> bool:
     return version is not None and isinstance(metadata, dict) and metadata.get("serial_rules") == version
 
 
-def get_import_device_cache_key(device_id: int | str, server_key: str) -> str:
+def get_import_device_cache_key(device_id: int | str, server_key: str) -> str | None:
     """
     Generate cache key for raw LibreNMS device data.
 
@@ -249,19 +249,20 @@ def get_import_device_cache_key(device_id: int | str, server_key: str) -> str:
         server_key: LibreNMS server identifier for multi-server setups. Required.
 
     Returns:
-        str: Cache key for the device data
-
-    Raises:
-        ValueError: *device_id* is not a LibreNMS device ID.
+        str | None: Cache key for the device data; None when *device_id* is not a LibreNMS device ID.
 
     Example:
         >>> get_import_device_cache_key(123, "production")
         'import_device_data_production_123'
     """
     parsed = coerce_librenms_id(device_id)
-    if parsed is None:
-        raise ValueError(f"Not a LibreNMS device ID: {device_id!r}")
-    return f"import_device_data_{server_key}_{parsed}"
+    return None if parsed is None else f"import_device_data_{server_key}_{parsed}"
+
+
+def forget_device_row(device_id, server_key: str) -> None:
+    """Delete the shared raw row of *device_id*; a value that is not a LibreNMS device ID has no row."""
+    if key := get_import_device_cache_key(device_id, server_key):
+        cache.delete(key)
 
 
 def get_import_search_cache_key(server_key: str, api_filters: dict, client_filters: dict) -> str:
@@ -294,8 +295,11 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
+    A row without a LibreNMS device ID gets no entry.
     """
-    keyed = {get_import_device_cache_key(row["device_id"], server_key): row for row in rows}
+    keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
+    if not keyed:
+        return
     stored = cache.get_many(list(keyed))
     newer = {
         key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}

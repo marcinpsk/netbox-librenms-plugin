@@ -517,6 +517,64 @@ class TestLibreNMSChanges:
         assert _import(client, row).serial == "SN-NEW-363"
         assert shown is None
 
+    def test_a_row_without_a_librenms_id_leaves_the_search_and_its_valid_rows(self, librenms):
+        """LibreNMS rows without a valid ID get no shared row; the valid row is returned and stored for the import."""
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.filters import get_librenms_devices_for_import
+
+        row = _row(371, "warm-valid-row", hardware="Valid hardware", ip="")
+        missing = {key: value for key, value in _row(372, "warm-no-id", ip="").items() if key != "device_id"}
+        invalid = {**_row(372, "warm-bad-id", ip=""), "device_id": "abc"}
+        _serve(librenms, row)
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [missing, row, invalid]})
+
+        rows = get_librenms_devices_for_import(librenms.api, filters={"hardware": "Valid hardware"}, force_refresh=True)
+
+        assert [found["device_id"] for found in rows] == [371]
+        assert cache.get(get_import_device_cache_key(371, "default"))["hostname"] == row["hostname"]
+
+    def test_a_cached_row_of_another_device_is_read_live(self, librenms):
+        """The cache holds the row of 368 under the key of 367; the fetch of 367 reads 367 from LibreNMS."""
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        right = _row(367, "warm-right-row", serial="SN-RIGHT-367", ip="")
+        wrong = _row(368, "warm-wrong-row", serial="SN-WRONG-368", ip="")
+        _serve(librenms, right)
+        cache.set(get_import_device_cache_key(367, "default"), wrong, timeout=300)
+
+        fetched = fetch_device_with_cache(367, librenms.api)
+
+        assert (fetched["device_id"], fetched["serial"]) == (367, "SN-RIGHT-367")
+        assert cache.get(get_import_device_cache_key(367, "default"))["device_id"] == 367
+
+    def test_a_selection_that_is_no_librenms_id_is_refused_without_a_server_error(self, client, librenms):
+        """The confirmation refuses "0" and "-1" visibly and keeps the valid selection; the import writes nothing."""
+        from dcim.models import Device
+        from django.urls import reverse
+
+        row = _row(370, "warm-bad-selection", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        role = _shared_infra()[3]
+        client.force_login(make_superuser("warm-bad-selection-user"))
+        data = {"server_key": "default", "select": ["0", "-1", "370"], "role_370": str(role.pk)}
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"), data, HTTP_HX_REQUEST="true"
+        )
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert '<input type="hidden" name="select" value="370">' in content
+        assert '<input type="hidden" name="select" value="0">' not in content
+        assert response.context["device_count"] == 1
+        assert len(response.context["errors"]) == 2
+        assert all(error in content for error in response.context["errors"])
+        imported = client.post(reverse("plugins:netbox_librenms_plugin:bulk_import_devices"), data)
+        assert imported.status_code == 302
+        assert not Device.objects.filter(name=row["hostname"]).exists()
+
     def test_a_row_that_a_client_filter_drops_gives_the_import_its_new_serial(self, client, librenms):
         """A hardware search reads every device from LibreNMS; the row it does not show still stores its new serial."""
         row = _row(364, "warm-filtered-row", serial="SN-OLD-364", ip="")

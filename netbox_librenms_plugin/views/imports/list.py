@@ -175,7 +175,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         # The job cached the raw LibreNMS rows; each row is validated again as a search validates it.
         devices = []
         for device_id in device_ids:
-            device = cache.get(get_import_device_cache_key(device_id, server_key))
+            key = get_import_device_cache_key(device_id, server_key)
+            device = cache.get(key) if key else None
             if not row_identity_matches(device, device_id):
                 logger.warning(f"Device {device_id} from job {job_id} not in cache (may have expired)")
                 continue
