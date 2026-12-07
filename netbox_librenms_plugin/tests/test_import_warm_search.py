@@ -341,6 +341,29 @@ class TestNameMatches:
         )
         assert validation["merge_candidates"] is None
 
+    @pytest.mark.parametrize("serial", [True, ["B2-HELD"], {"serial": "B2-HELD"}], ids=["bool", "list", "object"])
+    def test_a_serial_that_is_no_serial_value_leaves_the_raw_name_match(self, client, librenms, serial):
+        """The text of a JSON bool, list or object is no serial: the Device that stores that text is no match."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+
+        named = make_device("192.0.2.16", librenms_cf={"default": 9916})
+        text_holder = make_device("b2-text-holder", serial=str(serial))
+        _serve(librenms, _row(5544, "192.0.2.16", sysName="leaf-b2", serial=serial, ip=""))
+
+        validation = _search(librenms, clear_cache=True)[5544]
+
+        assert (validation["existing_device"], validation["existing_match_type"]) == (named, "hostname")
+        client.force_login(make_superuser("b2-text-holder-updater"))
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 5544}),
+            {"action": "update", "existing_device_id": text_holder.pk, "server_key": "default"},
+            headers={"HX-Request": "true"},
+        )
+        text_holder.refresh_from_db()
+        assert (text_holder.name, stored_mapping_for_test(text_holder)) == ("b2-text-holder", None)
+
 
 class TestLibreNMSChanges:
     """A LibreNMS change that the next device list reports shows like a fresh search."""

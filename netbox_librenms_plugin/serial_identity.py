@@ -113,14 +113,15 @@ def _counted(matches: tuple, *, complete: bool = True, uncertain: tuple = ()) ->
 _ABSENT = Resolution(ResolutionKind.ABSENT)
 
 
-def _text(value) -> str:
-    """Return a LibreNMS or NetBox value as trimmed text; LibreNMS sends an all-digit serial as a JSON number."""
-    return "" if value is None else str(value).strip()
-
-
 def is_serial_value(value) -> bool:
     """Return whether a LibreNMS serial field has a serial's shape: absent, text, or a JSON number."""
     return value is None or (isinstance(value, (str, int, float)) and not isinstance(value, bool))
+
+
+def _text(value) -> str:
+    """Return a LibreNMS or NetBox value as trimmed text; LibreNMS sends an all-digit serial as a JSON number."""
+    # A JSON bool, list or object is no serial, so its text has no identity.
+    return str(value).strip() if value is not None and is_serial_value(value) else ""
 
 
 def _stored_text(value) -> str:
