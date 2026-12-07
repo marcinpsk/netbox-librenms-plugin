@@ -5251,21 +5251,44 @@ def test_stack_inventory_refuses_a_row_index_that_it_generates(index):
         stack_inventory([row], members)
 
 
-@pytest.mark.parametrize("index", ["missing", None], ids=["missing", "none"])
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
 def test_stack_inventory_keeps_a_row_without_an_index(index):
-    """The table skips a row without an index, so the collision check skips it too."""
+    """The table skips a row without a positive int index, so the collision check skips it too."""
     from types import SimpleNamespace
 
     from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
 
     members = [SimpleNamespace(serial="AAA123", vc_position=1)]
     row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "module", "entPhysicalName": "no-index"}
-    if index is None:
-        row["entPhysicalIndex"] = None
+    if index != "missing":
+        row["entPhysicalIndex"] = index
 
     stacked = stack_inventory([row], members)
 
     assert [r for r in stacked if r.get("entPhysicalName") == "no-index"] == [row]
+
+
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
+def test_stack_inventory_moves_a_chassis_row_without_an_index_under_the_stack_root(index):
+    """A chassis row without an index takes its member, and the other member gets a generated chassis row."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "chassis", "entPhysicalSerialNum": "AAA123"}
+    if index != "missing":
+        row["entPhysicalIndex"] = index
+    module = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    stacked = stack_inventory([row, module], members, on_member={5: 2})
+
+    below_root = [r for r in stacked if r.get("entPhysicalContainedIn") == STACK_ROOT_INDEX]
+    assert [(r.get("entPhysicalIndex", "missing"), r["entPhysicalParentRelPos"]) for r in below_root] == [
+        (index, 1),
+        (STACK_ROOT_INDEX + 1 + 2, 2),
+    ]
+    assert next(r for r in stacked if r.get("entPhysicalIndex") == 5)["entPhysicalContainedIn"] == STACK_ROOT_INDEX + 3
 
 
 def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():

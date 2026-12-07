@@ -516,6 +516,8 @@ def stack_inventory(rows, members, *, on_member=None):
     serial-less chassis row, so the stack names every member. *on_member* maps a row index to a
     member position: that row moves under the member's chassis row.
     """
+    from netbox_librenms_plugin.utils import coerce_positive_int
+
     rows = [dict(row) for row in rows]
     free = list(members)
     chassis = [
@@ -535,8 +537,8 @@ def stack_inventory(rows, members, *, on_member=None):
             assert free, "stack_inventory needs a member for each root chassis row"
             owners[id(row)] = free.pop(0)
         row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owners[id(row)].vc_position)
-    # The page reads each index as an int, so "9000" and 9000 are the same index; it skips a row without one.
-    used = {int(index) for row in rows if (index := row.get("entPhysicalIndex")) is not None}
+    # The page reads each index as a positive int, so "9000" and 9000 are the same index; it skips any other value.
+    used = {index for row in rows if (index := coerce_positive_int(row.get("entPhysicalIndex"))) is not None}
     assert STACK_ROOT_INDEX not in used, "stack_inventory needs a free index for the stack root"
     extra = []
     for member in free:
@@ -556,6 +558,7 @@ def stack_inventory(rows, members, *, on_member=None):
         row["entPhysicalParentRelPos"]: row["entPhysicalIndex"]
         for row in [*rows, *extra]
         if row.get("entPhysicalContainedIn") == STACK_ROOT_INDEX
+        and coerce_positive_int(row.get("entPhysicalIndex")) is not None
     }
     for row in rows:
         if row.get("entPhysicalIndex") in (on_member or {}):

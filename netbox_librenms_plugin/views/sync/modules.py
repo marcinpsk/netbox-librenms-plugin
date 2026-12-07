@@ -4285,9 +4285,8 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         if candidate is None:
             raise GrantRefused(GrantRefusal.STALE)
         if candidate.records_part_number and (device_type.part_number or "").strip():
-            raise _ModuleActionRefused(
-                f"Device type {device_type} already has a part number. Add an Inventory Rule instead."
-            )
+            name = ModuleDisplay(self, device_type_ids=[device_type.pk]).name("device_type", device_type.pk)
+            raise _ModuleActionRefused(f"Device type {name} already has a part number. Add an Inventory Rule instead.")
         return _BuiltInPlan(
             target=target,
             device_type=device_type,
@@ -4358,7 +4357,6 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         except GrantRefused as exc:
             return HttpResponse(exc.refusal.message, status=400)
         except _ModuleActionRefused as exc:
-            # The refusal names the device type, which a user can edit.
             return HttpResponse(escape(exc.message), status=400)
         self.required_object_permissions = {"GET": self._permissions(plan)}
         if error := self.require_object_permissions("GET"):
@@ -4367,12 +4365,16 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         rules = self.restricted_queryset(InventoryIgnoreRule, "change")
         if plan.rule is not None and not rules.filter(pk=plan.rule.pk).exists():
             return HttpResponse("The rule that covers this device type is outside your permission scope.", status=403)
+        # The dialog can open without a grant on the device type, when the mark leaves it unchanged.
+        shown = ModuleDisplay(self, device_type_ids=[plan.device_type.pk])
         return render(
             request,
             "netbox_librenms_plugin/htmx/mark_built_in_modal.html",
             {
                 "device_pk": page_device.pk,
-                "device_type": plan.device_type,
+                "device_type_name": shown.name("device_type", plan.device_type.pk),
+                "device_type_url": shown.url("device_type", plan.device_type.pk),
+                "manufacturer": plan.device_type.manufacturer,
                 "model": plan.model,
                 "records_part_number": plan.records_part_number,
                 "rule": plan.rule,

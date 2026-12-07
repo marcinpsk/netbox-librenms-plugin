@@ -3159,6 +3159,32 @@ def test_a_stack_row_that_no_member_reported_offers_no_device_type_fix_or_bay_ma
     assert ('data-action="map-existing-bay"' in row) is (not withheld)
 
 
+@pytest.mark.parametrize("device_type_grant", ["none", "view", "change"])
+def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_change_on_it(
+    client, vc_grants, device_type_grant
+):
+    """The Fix Device Type badge names the device type and posts its pk, so a hidden device type has no badge."""
+    from dcim.models import DeviceType, ModuleBayTemplate
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    page, _member = vc_grants(
+        card={"entPhysicalName": "Fan Tray 9", "entPhysicalDescr": "Fan Tray 9", "entPhysicalSerialNum": ""}
+    )
+    user = grant(_module_writer(f"fix-device-type-{device_type_grant}"), "add", ModuleBayTemplate)
+    if device_type_grant != "none":
+        user = grant(user, device_type_grant, DeviceType)
+    client.force_login(user)
+
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', render(client, page), flags=re.S)
+
+    shown = device_type_grant != "none"
+    assert "No Bay" in row
+    assert ('data-action="fix-device-type"' in row) is shown
+    assert (page.device_type.model in row) is shown
+    assert (f"target_pk={page.device_type.pk}&" in row.replace("&amp;", "&")) is shown
+
+
 @pytest.mark.parametrize(
     ("card", "withheld"),
     [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],

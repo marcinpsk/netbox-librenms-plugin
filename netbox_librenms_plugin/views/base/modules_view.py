@@ -1948,8 +1948,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ]
         type_ids = [row.get("module_type_id") for row in table_data] + [option["module_type_id"] for option in options]
         type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
+        device_type_ids = [row.get("device_type_incomplete_target_pk") for row in table_data]
         module_ids = [row.get("installed_module_id") for row in table_data]
-        return ModuleDisplay(self, bay_ids=bay_ids, type_ids=type_ids, module_ids=module_ids)
+        return ModuleDisplay(
+            self, bay_ids=bay_ids, type_ids=type_ids, device_type_ids=device_type_ids, module_ids=module_ids
+        )
 
     def _show_viewable_objects(self, table_data, shown):
         """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
@@ -1972,6 +1975,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if row.get("model_incomplete") and not shown.shows("type", row["model_incomplete_target_pk"]):
                 # The Fix Model badge names the installed type and posts its pk.
                 for key in [key for key in row if key.startswith("model_incomplete")]:
+                    del row[key]
+            if row.get("device_type_incomplete") and not shown.shows(
+                "device_type", row["device_type_incomplete_target_pk"]
+            ):
+                # The Fix Device Type badge names the device type and posts its pk.
+                for key in [key for key in row if key.startswith("device_type_incomplete")]:
                     del row[key]
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)

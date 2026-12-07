@@ -782,6 +782,30 @@ class TestMarkBuiltInRefusalText:
         assert "<img" not in body
         assert "&lt;img src=x onerror=alert(1)&gt;" in body
 
+    @pytest.mark.parametrize("device_type_grant", ["none", "view"])
+    def test_the_modal_refusal_names_the_device_type_only_with_view_on_it(self, device_type_grant):
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.models import InventoryIgnoreRule
+        from netbox_librenms_plugin.tests.view_test_helpers import get, grant, make_request
+        from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_DEVICE_TYPE_LABEL
+        from netbox_librenms_plugin.views.sync.modules import MarkBuiltInView
+
+        name = f"ixr-refusal-scope-{device_type_grant}"
+        device = ixr_device(name, part_number="3HE00000AAAA01")
+        user = user_with(name, ("add", InventoryIgnoreRule))
+        if device_type_grant == "view":
+            user = grant(user, "view", DeviceType)
+
+        response = get(
+            MarkBuiltInView(), make_request("get", signed_mark_query(device, SLOT_1), user=user), pk=device.pk
+        )
+
+        body = response.content.decode()
+        assert response.status_code == 400
+        assert (device.device_type.model in body) is (device_type_grant == "view")
+        assert (RESTRICTED_DEVICE_TYPE_LABEL in body) is (device_type_grant == "none")
+
 
 class TestMarkBuiltInPermissions:
     """The writer needs change on the device type and add (or change, when it reuses one) on the rule."""
@@ -1075,6 +1099,32 @@ class TestMarkBuiltInRuleOnly:
         assert rule.manufacturer_id == device.device_type.manufacturer_id
         assert DeviceType.objects.filter(pk=device.device_type_id).values().get() == type_before
         assert set(tab_rows(device)) == {OPTIC}
+
+    @pytest.mark.parametrize("device_type_grant", ["none", "view", "change"])
+    def test_the_modal_names_and_links_the_device_type_only_with_view_or_change_on_it(self, device_type_grant):
+        """The rule-only mark needs no grant on the device type, so the modal shows it only to a user who may see it."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.models import InventoryIgnoreRule
+        from netbox_librenms_plugin.tests.view_test_helpers import get, grant, make_request
+        from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_DEVICE_TYPE_LABEL
+        from netbox_librenms_plugin.views.sync.modules import MarkBuiltInView
+
+        name = f"ixr-rule-only-shown-{device_type_grant}"
+        device = ixr_device(name)
+        user = user_with(name, ("add", InventoryIgnoreRule))
+        if device_type_grant != "none":
+            user = grant(user, device_type_grant, DeviceType)
+        _tag, _path, query = controls(device, user=user)[SLOT_1]
+
+        response = get(MarkBuiltInView(), make_request("get", query, user=user), pk=device.pk)
+
+        body = response.content.decode()
+        shown = device_type_grant != "none"
+        assert response.status_code == 200
+        assert (device.device_type.model in body) is shown
+        assert (device.device_type.get_absolute_url() in body) is shown
+        assert (RESTRICTED_DEVICE_TYPE_LABEL in body) is (not shown)
 
     def test_the_rule_only_action_needs_the_add_permission(self):
         from dcim.models import DeviceType
