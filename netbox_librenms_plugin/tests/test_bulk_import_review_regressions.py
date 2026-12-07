@@ -1144,9 +1144,8 @@ def test_hardware_text_that_reads_like_an_unavailable_serial_stops_no_import(liv
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("serial", ["", "STAMP-UNMATCHED-SERIAL"], ids=["vc-cache-stamp", "serial-lookup"])
-def test_collision_precheck_continues_when_the_vc_cache_stamp_cannot_read_rules(live_librenms, serial):
-    """A blank serial reads the rules first in the VC cache stamp; an unmatched serial reads them in its lookup."""
+def test_collision_precheck_continues_when_it_cannot_read_the_serial_rules(live_librenms):
+    """The pre-check reads the rules before a row; a row whose read fails gets a NetBox reason, and the next continues."""
     from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_ROW_UNREADABLE, detect_collisions_for_device_ids
     from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
     from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
@@ -1156,7 +1155,6 @@ def test_collision_precheck_continues_when_the_vc_cache_stamp_cannot_read_rules(
     members = [_chassis(100, "STAMP-AAA", position=1), _chassis(200, "STAMP-BBB", position=2)]
     _, first = _importable_row(live_librenms, first_id, "vc-stamp-first", members=members)
     _, second = _importable_row(live_librenms, second_id, "vc-stamp-second")
-    first["serial"] = serial
     live_librenms.api.cache_timeout = 300
     assert get_virtual_chassis_data(live_librenms.api, first_id, force_refresh=True)["is_stack"]
     live_librenms.server.requests.clear()
@@ -1176,6 +1174,48 @@ def test_collision_precheck_continues_when_the_vc_cache_stamp_cannot_read_rules(
         f"/api/v0/inventory/{second_id}",
         f"/api/v0/inventory/{second_id}/all",
     }
+
+
+@pytest.mark.django_db
+def test_collision_precheck_gives_a_netbox_reason_when_the_serial_lookup_fails(live_librenms):
+    """The rules read succeeds and the serial lookup of the row fails, so validation stops at a NetBox error."""
+    from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_ROW_UNREADABLE, detect_collisions_for_device_ids
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
+
+    device_id = 96219
+    _, row = _importable_row(live_librenms, device_id, "serial-lookup-fails")
+    row["serial"] = "LOOKUP-UNMATCHED-SERIAL"
+
+    with aborting_statement(
+        lambda sql, params: sql.startswith("SELECT") and '"dcim_device"' in sql and "LIKE ANY" in sql
+    ) as failed:
+        collisions, unresolved = detect_collisions_for_device_ids(
+            [device_id], live_librenms.api, libre_devices_cache={device_id: row}
+        )
+
+    assert failed
+    assert (collisions, unresolved) == ([], {device_id: NETBOX_ROW_UNREADABLE})
+
+
+@pytest.mark.django_db
+def test_stack_detection_gives_a_netbox_failure_when_its_cache_key_cannot_read_the_rules(live_librenms):
+    """The detection keys its cache on the rule digest; a failed rule read is a NetBox failure, and reads no LibreNMS."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
+    from netbox_librenms_plugin.serial_identity import SerialRules
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
+
+    device_id = 96218
+    _importable_row(live_librenms, device_id, "vc-key-rules")
+    live_librenms.server.requests.clear()
+
+    with aborting_statement(
+        lambda sql, params: sql.startswith("SELECT") and '"netbox_librenms_plugin_normalizationrule"' in sql
+    ) as failed:
+        data = get_virtual_chassis_data(live_librenms.api, device_id, serial_rules=SerialRules.load())
+
+    assert failed
+    assert (data["detection_failed"], data.get("netbox_failed")) == (True, True)
+    assert list(live_librenms.server.requests) == []
 
 
 @pytest.mark.django_db
@@ -1363,11 +1403,13 @@ def test_the_writer_refuses_a_serial_that_does_not_fit_with_the_text_of_the_bulk
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     user, job = _stack_import_viewer(viewer, f"decision-fit-{viewer}")
 
-    offered, content = _bulk_form(client, make_superuser(f"decision-fit-form-{viewer}"), device_id, None)
+    form_user = make_superuser(f"decision-fit-form-{viewer}")
+    offered, content = _bulk_form(client, form_user, device_id, prerequisites["device_role_id"])
     result = _bulk_write(device_id, row, user, prerequisites, job=job)
 
     refusal = stored_form_refusal(row["serial"], Device)
     assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
     assert result["failed"] == [{"device_id": device_id, "error": refusal}]
     assert not Device.objects.filter(name=row["hostname"]).exists()
 
