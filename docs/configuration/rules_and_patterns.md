@@ -147,6 +147,8 @@ For this rule, `3HE16474AARA01` becomes `3HE16474AA`.
 
 A `serial` rule decides which part of a serial identifies the hardware. When its match pattern matches the whole serial, the serial becomes one capture group of the match; otherwise the serial does not change. The replacement must be exactly one reference to a group that the pattern defines: `\1` to `\99`, `\g<1>` or `\g<name>`. The plugin refuses any other replacement for a serial rule, such as `X\1`. The rules of the manufacturer run first, then the global rules, each in priority order. The result is the serial key.
 
+These serial keys apply to device import, to virtual chassis members and to the device serial on the LibreNMS Sync page. In this release, the Modules tab keeps its earlier behavior: it applies each `serial` rule as a substitution, also when the pattern matches only part of the serial, and it stores and compares the result.
+
 A serial key never identifies hardware when:
 
 - the serial is a placeholder, such as `-`, `N/A` or `unknown`, before or after the rules
