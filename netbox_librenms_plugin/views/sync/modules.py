@@ -1452,10 +1452,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             is not None
         )
 
-        granted = _authorize_module_grant(
-            self, page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding")
-        )
-
         # Preload all ModuleBayMappings once to avoid N+1 per-item queries.
         # Filter by device manufacturer so vendor-scoped mappings only apply to
         # matching vendors and mismatched ones are skipped.
@@ -1470,6 +1466,11 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
         norm_rules_bay = preload_normalization_rules("module_bay")
         type_bay_types = load_module_type_bay_types()
+
+        # The final check comes after the mapping and rule reads, so it covers the placement inputs.
+        granted = _authorize_module_grant(
+            self, page_device, server_key, ACTION_INSTALL_BRANCH, request.POST.get("inventory_binding")
+        )
 
         # Install top-down: each install may create new child bays
         installed = []

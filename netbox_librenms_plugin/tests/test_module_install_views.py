@@ -295,6 +295,38 @@ class TestInstallBranchView:
         assert read_mapping(interface).own_id("default") == 6501
         assert any("Installed" in text for text in message_texts(request, "success"))
 
+    def test_a_mapping_edit_before_the_branch_reads_the_mappings_refuses_the_branch(self, live_librenms):
+        """The final grant check comes after the mapping reads, so an edit that lands before them installs nothing."""
+        from unittest.mock import patch
+
+        from dcim.models import Module
+
+        from netbox_librenms_plugin import utils
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.module_grants import GrantRefusal
+        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
+
+        device = make_device_with_module_bays("branch-mapping-edit", ["Slot 1"])
+        seed_mapping(device, "default", own=93)
+        module_type = make_module_type("BRANCH-MAPPING-EDIT-CARD")
+        rows = _with_installable_child([_item(10, module_type.model, "Slot 1")], 10, "branch-mapping-edit")
+        view = InstallBranchView()
+        view._librenms_api = live_librenms.api
+        seed_inventory(view, device, rows, librenms_id=93)
+        request = make_request("post", _branch_post(device, 10), user=make_superuser(), path="/modules/")
+        load_bay_mappings = utils.load_bay_mappings
+
+        def edit_then_load():
+            # Another request commits a mapping edit before this read.
+            ModuleBayMapping.objects.get_or_create(librenms_name="Slot 9", netbox_bay_name="Slot 1")
+            return load_bay_mappings()
+
+        with patch("netbox_librenms_plugin.utils.load_bay_mappings", side_effect=edit_then_load):
+            view_post(view, request, pk=device.pk)
+
+        assert message_texts(request, "error") == [GrantRefusal.POLICY.message]
+        assert not Module.objects.filter(device=device).exists()
+
     def test_a_bind_failure_is_reported_next_to_the_install(self, live_librenms):
         from dcim.models import Module
 
