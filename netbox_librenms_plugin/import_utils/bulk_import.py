@@ -887,8 +887,9 @@ def process_device_filters(  # noqa: C901
             serial_rules=serial_rules,
             serial_discoveries=serial_discoveries,
         )
-        # The dialog and the completed-job page read this raw row, so they describe the row that the table shows.
-        cache.set(get_import_device_cache_key(device_id, api.server_key), dict(device), timeout=api.cache_timeout)
+        # The dialog, the import and the completed-job page read this raw row; a cached list only fills a missing entry.
+        store = cache.add if from_cache else cache.set
+        store(get_import_device_cache_key(device_id, api.server_key), dict(device), timeout=api.cache_timeout)
 
         if exclude_existing and validation["existing_device"]:
             continue

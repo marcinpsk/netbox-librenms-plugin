@@ -375,6 +375,34 @@ class TestLibreNMSChanges:
         assert warm[361]["existing_device"] == renamed_target
         assert cache.get(get_import_device_cache_key(361, "default"))["hostname"] == "warm-raw-row-b"
 
+    def test_reopening_an_older_cached_search_keeps_the_newer_row_for_the_import(self, librenms):
+        """Search A caches the old serial, search B fetches the new one; reopening A gives the import no old row."""
+        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        row = _row(362, "warm-reopen-row", serial="SN-OLD-362", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        _serve(librenms, {**row, "serial": "SN-NEW-362"})
+        process_device_filters(
+            librenms.api,
+            {"hardware": row["hardware"]},
+            vc_detection_enabled=True,
+            clear_cache=False,
+            show_disabled=True,
+        )
+        librenms.server.requests.clear()
+
+        _search(librenms)
+
+        assert librenms.server.requests == []
+        assert fetch_device_with_cache(362, librenms.api)["serial"] == "SN-NEW-362"
+        # A cached search still fills a missing entry for the dialog.
+        cache.delete(get_import_device_cache_key(362, "default"))
+        _search(librenms)
+        assert cache.get(get_import_device_cache_key(362, "default"))["serial"] == "SN-OLD-362"
+
 
 class TestCachedLibreNMSInputs:
     """A warm search reads the device list and the stack detection from the cache."""
