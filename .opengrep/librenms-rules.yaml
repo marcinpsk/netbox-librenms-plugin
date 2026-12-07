@@ -2058,7 +2058,7 @@ rules:
       request can store a fresh snapshot under the key after this read, and the delete removes it.
       Return the empty result and leave the key alone. Limits: the key must be the same variable or
       expression as in the cache.get() of the same function; the stale-snapshot handler has no read
-      in scope, so every delete in it matches.
+      in scope, so every delete in its body matches, and a delete in the try body does not.
     metadata:
       category: correctness
     paths:
@@ -2082,7 +2082,8 @@ rules:
               try:
                   ...
               except _StaleInventorySnapshot:
-                  ...
+                  $...HANDLER
+          - focus-metavariable: $...HANDLER
           - pattern: cache.delete(...)
 
   - id: event-aware-block-inside-plain-atomic

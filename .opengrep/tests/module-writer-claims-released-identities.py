@@ -143,6 +143,19 @@ def refresh_failed(cache_key):
     cache.delete(cache_key)
 
 
+def clear_selection_then_build(cache_key, selection_key):
+    try:
+        # ok: module-snapshot-reader-keeps-the-snapshot
+        cache.delete(selection_key)
+        return build_table_context()
+    except _StaleInventorySnapshot:
+        return {"table": None}
+    except ValueError:
+        # ok: module-snapshot-reader-keeps-the-snapshot
+        cache.delete(cache_key)
+        raise
+
+
 def move_module(queryset, apply):
     with transaction.atomic():
         # ruleid: event-aware-block-inside-plain-atomic
