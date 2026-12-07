@@ -2721,6 +2721,30 @@ def test_a_selected_install_offers_no_type_that_only_a_change_grant_shows(client
     assert _installed(page) == set()
 
 
+def test_a_selected_install_offers_no_bay_that_only_a_change_grant_shows(client, vc_grants):
+    """The writer reads the bays through the view scope, so a bay that only a change grant shows is not found."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    page, _member = vc_grants()
+    card_bay = ModuleBay.objects.get(device=page, name="Card Slot")
+    specs = [spec for spec in install_permissions() if spec != ("view", ModuleBay)]
+    user = make_user_with_perms("change-only-bay", specs)
+    user = grant(user, "view", ModuleBay, constraints=_all_but(ModuleBay, card_bay))
+    client.force_login(grant(user, "change", ModuleBay))
+    content = render(client, page)
+    action, fields = rendered_module_form(content, "install-selected")
+
+    assert re.search(rf'name="select" value="{CARD}"[^>]* disabled', content)
+    assert not re.search(rf'name="select" value="{CARRIER}"[^>]* disabled', content)
+    response = post(client, action, {**fields, "select": [str(CARRIER), str(CARD)]})
+
+    assert any(text.startswith("Nothing was installed") for text in messages_of(response))
+    assert _installed(page) == set()
+
+
 def test_a_child_attributed_to_another_member_installs_there_by_default(ui, vc_grants):
     """J1: the member-only rule names the parent, which the page device's rules judge."""
     page, member = vc_grants(optic_1_on_member=True)

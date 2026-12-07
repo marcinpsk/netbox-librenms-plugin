@@ -308,7 +308,8 @@ def _install_refused(row) -> bool:
 
     Such an install writes the row only where the table placed it: its matched bay, or a bay of the module that
     it installs for the row's provider. It resolves the type again, so only a resolved type that the user may
-    not use refuses. Before the holders are read, the row reads as not held.
+    not use refuses, and a matched bay counts only in the view scope. Before the holders are read, the row reads
+    as not held.
     """
     facts = row.get("_install")
     if facts is None:
@@ -317,7 +318,7 @@ def _install_refused(row) -> bool:
         install_refusal(
             **facts,
             type_usable=row.get("_install_type_usable", True),
-            bay_found=bool(Placement.of(row)),
+            bay_found=bool(Placement.of(row)) and row.get("_install_bay_usable", True),
             held=row.get("install_held", False),
         )
     )
@@ -2032,6 +2033,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             row["_install_type_usable"] = row.get("module_type_id") is None or usable.accepts_type(
                 row["module_type_id"]
             )
+            # A provider brings the bay with its module, so only a matched bay outside the scope refuses.
+            row["_install_bay_usable"] = row.get("module_bay_id") is None or usable.accepts_bay(row["module_bay_id"])
             if row.get("can_install") and install_refusal(
                 **facts,
                 type_usable=row["_install_type_usable"],
