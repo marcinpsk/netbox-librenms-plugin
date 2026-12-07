@@ -135,7 +135,8 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         return _clone_virtual_chassis_data(empty)
 
     if detection_data.get("detection_failed"):
-        return _clone_virtual_chassis_data(detection_data)
+        # A fresh payload that is never cached; it keeps netbox_failed, which the clone drops.
+        return detection_data
 
     if "detection_error" not in detection_data:
         detection_data["detection_error"] = None
@@ -712,7 +713,10 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
     except Exception as e:
         logger.exception("Error detecting virtual chassis for device %s: %s", device_id, e)
         # The detection result has no viewer: it is cached and shown to any import user.
-        return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None) or type(e).__name__)
+        return _failed_virtual_chassis_data(
+            exception_text_for(e, VirtualChassis, None) or type(e).__name__,
+            netbox_failed=isinstance(e, (DatabaseError, RuleConfigurationError)),
+        )
 
 
 def _load_vc_member_name_pattern() -> str:
@@ -1014,11 +1018,14 @@ def create_virtual_chassis_with_members(
             def named(_member, position, serial):
                 return _member_name(original_master_name, position, serial, vc_pattern, context)
 
-            created = list(members_to_create(others, taken, context, named))
             # Rename the master device with its own position, from its member entry like every other member
             master_device_new_name = _member_name(
                 original_master_name, master_pos, master_member.get("serial"), vc_pattern, context
             )
+            rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
+            # A renamed master vacates its name for a member; the planned names are checked against its new name.
+            vacated = [master_device.pk] if rename_master else []
+            created = list(members_to_create(others, taken, context, named, exclude_pks=vacated))
             # The import validation reads the same decision, so the form shows this text before the import.
             if refusal := stack_refusal(
                 members_info,
@@ -1033,8 +1040,6 @@ def create_virtual_chassis_with_members(
             master_device.device_type = member_type
             master_device.snapshot()
 
-            # Check if renamed master conflicts with existing device
-            rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
             if rename_master:
                 master_device.name = master_device_new_name
             else:
@@ -1122,7 +1127,7 @@ def stack_members(members_info, master_member) -> list[tuple]:
     ]
 
 
-def members_to_create(members, taken, context, name_of):
+def members_to_create(members, taken, context, name_of, *, exclude_pks=()):
     """
     Yield ``(member, position, serial, name)`` for each stack member that the import creates, in order.
 
@@ -1131,6 +1136,7 @@ def members_to_create(members, taken, context, name_of):
         taken: The ``resolve_devices_write`` result of their serials.
         context: The serial context of the chassis master.
         name_of: Return the name of a member from its ``(member, position, serial)``.
+        exclude_pks: The Devices whose current names a member may take, because the write renames them.
 
     """
     created_members = SerialGroups(context)
@@ -1139,7 +1145,7 @@ def members_to_create(members, taken, context, name_of):
             logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
             continue
         member_name = name_of(member, position, serial)
-        if Device.objects.filter(name=member_name).exists():
+        if Device.objects.filter(name=member_name).exclude(pk__in=exclude_pks).exists():
             logger.warning(f"Device with name '{member_name}' already exists, skipping VC member creation")
             continue
         created_members.add(serial, member)
@@ -1160,10 +1166,18 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
         master_name: The name that the import gives the chassis master.
 
     """
+    created = {id(member) for member, *_rest in planned}
+    unnamed = unnamed_members(members_info, pattern, context)
+    # A member that the writer skips gets no row, so its name does not refuse the stack; the master is renamed.
     refusals = [
         unnamed_member_refusal(position, member.get("serial"), pattern)
-        for member, position in unnamed_members(members_info, pattern, context)
+        for member, position in unnamed
+        if member is master_member or id(member) in created
     ]
+    # An unnamed member has its own refusal; the fallback name of the pattern is no name to compare.
+    unnamed_ids = {id(member) for member, _position in unnamed}
+    named_rows = [row for row in planned if id(row[0]) not in unnamed_ids]
+    master_name = "" if id(master_member) in unnamed_ids else master_name
     others = stack_members(members_info, master_member)
     # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
     serial_refusals = [
@@ -1171,7 +1185,6 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
         for _member, position, serial in others
         if (refusal := member_serial_refusal(serial, taken[serial]))
     ]
-    created = {id(member) for member, *_rest in planned}
     # The text comes from the LibreNMS members only: the lookup is unrestricted, so it selects and names nothing.
     fit_refusals = [
         f"Stack member {position}: {refusal}"
@@ -1183,7 +1196,7 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
             *refusals,
             *serial_refusals,
             *fit_refusals,
-            *_shared_names(members_info, master_member, planned, master_name, pattern),
+            *_shared_names(members_info, master_member, named_rows, master_name, pattern),
         ]
     )
 

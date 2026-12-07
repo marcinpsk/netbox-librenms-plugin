@@ -1078,6 +1078,30 @@ def test_collision_precheck_gives_a_netbox_reason_for_a_broken_serial_rule(live_
 
 
 @pytest.mark.django_db
+def test_collision_precheck_gives_a_netbox_reason_when_stack_detection_meets_a_broken_rule(live_librenms):
+    """A blank device serial reads no rule in validation; the member names of the stack read the broken rule."""
+    from netbox_librenms_plugin.import_utils.bulk_import import NETBOX_ROW_UNREADABLE, detect_collisions_for_device_ids
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{serial}")
+    device_id = 96217
+    members = [_chassis(100, "DETECT-AAA", position=1), _chassis(200, "DETECT-BBB", position=2)]
+    _, row = _importable_row(live_librenms, device_id, "detect-broken-rule", members=members)
+    row["serial"] = ""
+    rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)-BROKEN$", replacement=r"\1")
+    # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+
+    collisions, unresolved = detect_collisions_for_device_ids(
+        [device_id], live_librenms.api, libre_devices_cache={device_id: row}
+    )
+
+    assert (collisions, unresolved) == ([], {device_id: NETBOX_ROW_UNREADABLE})
+
+
+@pytest.mark.django_db
 def test_collision_precheck_checks_a_vm_row_without_the_serial_rules(live_librenms):
     """A VM row needs no serial rule, so a failing rule read does not drop it from the batch."""
     from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
@@ -1465,3 +1489,136 @@ def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_lo
     )
     assert not VirtualChassis.objects.exists()
     assert list(Device.objects.values_list("name", flat=True)) == ["shared-planned"]
+
+
+def _device_of_new_maker(name, serial, tag):
+    """Create a Device whose DeviceType has its own manufacturer, so no serial rule of the shared one applies."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    maker = Manufacturer.objects.create(name=f"Stack maker {tag}", slug=f"stack-maker-{tag}")
+    device_type = DeviceType.objects.create(manufacturer=maker, model=f"Stack model {tag}", slug=f"stack-model-{tag}")
+    device = make_device(name, serial=serial)
+    Device.objects.filter(pk=device.pk).update(device_type=device_type)
+    return device_type
+
+
+def _blanking_rule(device_type_id):
+    """Scope a serial rule to the manufacturer of *device_type_id* that gives an "AB-..." serial no identity."""
+    from dcim.models import DeviceType
+
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    maker = DeviceType.objects.get(pk=device_type_id).manufacturer
+    NormalizationRule.objects.create(scope="serial", manufacturer=maker, match_pattern=r"^(AB)-.+$", replacement=r"\1")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("master_renamed", [True, False], ids=["renamed", "retained"])
+def test_a_member_takes_the_name_that_the_renamed_master_vacates(master_renamed):
+    """Under {serial:.{position}} the master at 1 gets "<name>M" and the member at 0 the master's old name."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("{serial:.{position}}")
+    master = make_device("vacated-edge", serial="MASTERX1")
+    if not master_renamed:
+        make_device("vacated-edgeM")
+    members = [
+        {"serial": "MASTERX1", "position": 1, "model": "WS-C3750X", "name": "Switch 1"},
+        {"serial": "PEERX2", "position": 0, "model": "WS-C3750X", "name": "Switch 0"},
+    ]
+
+    chassis = create_virtual_chassis_with_members(master, members, {"device_id": 96441}, master_member=members[0])
+
+    created = dict(chassis.members.values_list("vc_position", "name"))
+    # A master that keeps its name keeps it from the member too, so that member is skipped.
+    assert created == ({1: "vacated-edgeM", 0: "vacated-edge"} if master_renamed else {1: "vacated-edge"})
+    assert Device.objects.filter(serial="PEERX2").exists() is master_renamed
+
+
+@pytest.mark.django_db
+def test_an_unnamed_member_that_another_device_holds_does_not_refuse_the_stack(client, live_librenms):
+    """The master's rule gives "AB-HELD-1" no name; a Device of another maker holds it, so the writer skips it."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{serial}")
+    device_id = 96442
+    members = [_chassis(100, "MASTER-HELD1", position=1), _chassis(200, "AB-HELD-1", position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "unnamed-held", members=members)
+    _blanking_rule(prerequisites["device_type_id"])
+    _device_of_new_maker("unnamed-held-holder", "AB-HELD-1", "unnamed-held")
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("unnamed-held-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    assert offered is True, content
+    assert [entry["device_id"] for entry in result["success"]] == [device_id], result["failed"]
+    chassis = VirtualChassis.objects.get(domain=f"librenms-default-{device_id}")
+    assert list(Device.objects.filter(virtual_chassis=chassis).values_list("serial", flat=True)) == ["MASTER-HELD1"]
+    assert Device.objects.filter(serial="AB-HELD-1").count() == 1
+
+
+@pytest.mark.django_db
+def test_the_import_decides_the_stack_under_the_device_type_override(live_librenms):
+    """The matched type's rule gives "AB-OVR-2" no name; under the selected type it has one, so the stack imports."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import unnamed_member_refusal
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    _name_pattern("-{serial}")
+    device_id = 96443
+    members = [_chassis(100, "MASTER-OVR1", position=1), _chassis(200, "AB-OVR-2", position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "stack-override-names", members=members)
+    _blanking_rule(prerequisites["device_type_id"])
+    override = _device_of_new_maker("stack-override-seed", "", "stack-override-names")
+    user = make_superuser("stack-override-names-user")
+
+    matched = _bulk_write(device_id, row, user, prerequisites)
+    assert matched["failed"] == [{"device_id": device_id, "error": unnamed_member_refusal(2, "AB-OVR-2", "-{serial}")}]
+    result = _bulk_write(device_id, row, user, {**prerequisites, "device_type_id": override.pk})
+
+    assert [entry["device_id"] for entry in result["success"]] == [device_id], result["failed"]
+    chassis = VirtualChassis.objects.get(domain=f"librenms-default-{device_id}")
+    assert dict(Device.objects.filter(virtual_chassis=chassis).values_list("serial", "name")) == {
+        "MASTER-OVR1": f"{row['hostname']}-MASTER-OVR1",
+        "AB-OVR-2": f"{row['hostname']}-AB-OVR-2",
+    }
+
+
+@pytest.mark.django_db
+def test_a_blank_member_serial_under_an_indexed_serial_pattern_refuses_in_the_form_and_the_writer(
+    client, live_librenms
+):
+    """{serial[0]} gives a member without a serial no name; the form and the writer read one refusal."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import unnamed_member_refusal
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    pattern = "{serial[0]}-{position}"
+    _name_pattern(pattern)
+    device_id = 96444
+    members = [_chassis(100, "MASTER-IDX1", position=1), _chassis(200, "", position=2)]
+    prerequisites, row = _importable_row(live_librenms, device_id, "indexed-blank", members=members)
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser("indexed-blank-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = unnamed_member_refusal(2, "", pattern)
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial="MASTER-IDX1").exists()

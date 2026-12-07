@@ -69,6 +69,8 @@ from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, 
 from .virtual_chassis import (
     _existing_member_name,
     _load_vc_member_name_pattern,
+    _member_name,
+    _member_positions,
     empty_virtual_chassis_data,
     existing_member_name_refusal,
     get_virtual_chassis_data,
@@ -687,12 +689,15 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     }
 
 
-def _stack_import(result, incoming_serial, serial_rules) -> tuple[bool, str]:
-    """Return whether the import creates a chassis for the stack of *result*, and the :func:`stack_refusal` of it."""
-    vc = result.get("virtual_chassis") or {}
+def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tuple[bool, str]:
+    """
+    Return whether the import creates a chassis for the stack of *validation*, and the :func:`stack_refusal` of it.
+
+    *device_type* is the DeviceType that the row imports as; its serial rules decide the master and the member names.
+    """
+    vc = validation.get("virtual_chassis") or {}
     if not vc.get("is_stack"):
         return False, ""
-    device_type = effective_import_device_type(result["device_type"].get("device_type"))
     context = serial_rules.for_device_type(device_type)
     master = identify_vc_master(vc["members"], incoming_serial, context)
     # A stack without an identified master imports as one device and creates no member.
@@ -700,10 +705,16 @@ def _stack_import(result, incoming_serial, serial_rules) -> tuple[bool, str]:
         return False, ""
     members = stack_members(vc["members"], master)
     taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
-    planned = list(
-        members_to_create(members, taken, context, lambda member, _position, _serial: member.get("suggested_name"))
-    )
     pattern = _load_vc_member_name_pattern()
+    base_name = validation["resolved_name"]
+
+    # The stack writer names the members and the master of this stack in the same way.
+    def named(_member, position, serial):
+        return _member_name(base_name, position, serial, pattern, context)
+
+    planned = list(members_to_create(members, taken, context, named))
+    positions = _member_positions([member.get("position") for member in vc["members"]])
+    master_position = next(pos for member, pos in zip(vc["members"], positions, strict=True) if member is master)
     return True, stack_refusal(
         vc["members"],
         master,
@@ -711,7 +722,7 @@ def _stack_import(result, incoming_serial, serial_rules) -> tuple[bool, str]:
         context=context,
         taken=taken,
         planned=planned,
-        master_name=master.get("suggested_name"),
+        master_name=named(master, master_position, master.get("serial")),
     )
 
 
@@ -1839,7 +1850,9 @@ def validate_device_for_import(  # noqa: C901
             if not import_as_vm and (refusal := stored_form_refusal(incoming_serial, Device)):
                 result["write_refusals"].append(refusal)
             if not import_as_vm:
-                result["creates_chassis"], refusal = _stack_import(result, incoming_serial, serial_rules)
+                # The preview reads the matched DeviceType; import_refusal decides again under the one that imports.
+                device_type = effective_import_device_type(result["device_type"].get("device_type"))
+                result["creates_chassis"], refusal = _stack_import(result, incoming_serial, serial_rules, device_type)
                 if refusal:
                     result["write_refusals"].append(refusal)
             result["issues"].extend(result["write_refusals"])
@@ -1934,7 +1947,9 @@ def import_permission_refusal(missing) -> str:
     return f"You do not have the permissions that the import needs (missing: {', '.join(missing)})." if missing else ""
 
 
-def import_refusal(validation, device_id, incoming_serial, *, missing_permissions, site, device_type, role) -> str:
+def import_refusal(
+    validation, device_id, incoming_serial, *, missing_permissions, site, device_type, role, serial_rules
+) -> str:
     """
     Return why the import writer refuses the Device row of *validation* before any write, else "".
 
@@ -1968,8 +1983,11 @@ def import_refusal(validation, device_id, incoming_serial, *, missing_permission
         return DEVICE_TYPE_REQUIRED
     if not role:
         return DEVICE_ROLE_REQUIRED
-    # The serial that does not fit the field, and the stack that the stack writer refuses.
-    return next(iter(validation["write_refusals"]), "")
+    # The serial that does not fit the field, and the stack that the stack writer refuses under this DeviceType.
+    return (
+        stored_form_refusal(incoming_serial, Device)
+        or _stack_import(validation, incoming_serial, serial_rules, device_type)[1]
+    )
 
 
 def import_single_device(  # noqa: C901
@@ -2098,6 +2116,7 @@ def import_single_device(  # noqa: C901
             site=site,
             device_type=device_type,
             role=device_role,
+            serial_rules=serial_rules,
         ):
             detection_failed = validation.get("virtual_chassis", {}).get("detection_failed")
             return {

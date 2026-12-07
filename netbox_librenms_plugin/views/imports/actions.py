@@ -1363,6 +1363,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     site=validation["site"].get("site"),
                     device_type=effective_import_device_type(validation["device_type"].get("device_type")),
                     role=role or validation["device_role"].get("role"),
+                    serial_rules=serial_rules,
                 )
             ):
                 refused.append({"device_id": device_id, "device_name": device_name, "validation": validation})
