@@ -1448,6 +1448,7 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
 )
 def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c8300, remote_view, holder_view):
     """Replace deletes a holder only on a Device the user views, and only a holder in the Module view scope."""
+    from core.models import ObjectType
     from dcim.models import Device, Module
     from users.models import ObjectPermission
 
@@ -1463,9 +1464,9 @@ def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c83
     if not remote_view:
         ObjectPermission.objects.filter(name__startswith=f"{name}-view-device").update(constraints={"pk": device.pk})
     if not holder_view:
-        ObjectPermission.objects.filter(name__startswith=f"{name}-view-module").update(
-            constraints=_all_but(Module, holder)
-        )
+        ObjectPermission.objects.filter(
+            users__username=name, actions=["view"], object_types=ObjectType.objects.get_for_model(Module)
+        ).update(constraints=_all_but(Module, holder))
     removed = remote_view and holder_view
     before = written_state(device)
 
