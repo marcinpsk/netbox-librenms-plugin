@@ -128,10 +128,12 @@ def test_the_installer_skips_the_bay_that_the_table_refuses(librenms_server, ser
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
     from netbox_librenms_plugin.tests.view_test_helpers import make_request, message_texts, post, rendered_module_form
-    from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
+    from netbox_librenms_plugin.views.sync.modules import SELECTED_ROWS_REFUSED_MESSAGE, InstallSelectedView
 
+    recording = _mx_recording()
+    (re_row,) = (row for row in _inventory(recording) if row["entPhysicalIndex"] == RE_ROWS[0])
     device = _setup(
-        "installer", _mx_recording(), server_key, librenms_server, re_bay_types=("mx-re",), cb_bay_types=("mx-scb",)
+        "installer", recording, server_key, librenms_server, re_bay_types=("mx-re",), cb_bay_types=("mx-scb",)
     )
     response, _module_sync = _refresh(device, server_key)
     content = response.content.decode()
@@ -148,7 +150,7 @@ def test_the_installer_skips_the_bay_that_the_table_refuses(librenms_server, ser
     (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{RE_ROWS[0]}"[^>]*>', content)
     assert " disabled" in checkbox
     assert not Module.objects.filter(device=device).exists()
-    assert message_texts(request, "error"), message_texts(request)
+    assert message_texts(request, "error") == [SELECTED_ROWS_REFUSED_MESSAGE.format(rows=re_row["entPhysicalName"])]
 
 
 @pytest.mark.parametrize("entity_class", ["other", ""], ids=["class-scoped", "classless"])

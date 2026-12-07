@@ -3164,28 +3164,39 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             resolved, _reason = AddAsOOBView._resolve_oob_interface(request, device)
         assert resolved is None  # outside the grant, so it is not handed back for the OOB attach
 
-    def test_module_move_refuses_to_delete_a_bay_occupant_outside_the_grant(self):
+    @pytest.mark.parametrize("outside", ["occupant", "occupant-child"])
+    def test_module_move_refuses_to_delete_a_bay_occupant_outside_the_grant(self, outside):
         """MoveModuleView deletes whatever occupies the target bay; the bay filter proves where that row sits, not that the delete grant covers it."""
         from dcim.models import Device, Module, ModuleBay
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+        from netbox_librenms_plugin.views.base.modules_view import MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE
         from netbox_librenms_plugin.views.sync.modules import MoveModuleView
 
-        page_device = make_device("scope-moveocc-page")
+        if not netbox_relocates_module_subtree():
+            pytest.skip("NetBox moves a module from 4.7.")
+        page_device = make_device(f"scope-moveocc-page-{outside}")
         mtype = make_module_type("MT-scope-moveocc")
         source_bay = make_module_bay(page_device, "Slot 1")
         target_bay = make_module_bay(page_device, "Slot 2")
-        conflict_module = Module.objects.create(device=page_device, module_bay=source_bay, module_type=mtype)
+        conflict_module = Module.objects.create(
+            device=page_device, module_bay=source_bay, module_type=mtype, serial="SCOPE-MOVEOCC-1"
+        )
         # The bay's current occupant sits on the page device, so only the delete grant excludes it.
         occupant = Module.objects.create(device=page_device, module_bay=target_bay, module_type=mtype)
+        child_bay = ModuleBay.objects.create(device=page_device, module=occupant, name="Sub 1")
+        child = Module.objects.create(device=page_device, module_bay=child_bay, module_type=mtype)
+        deletable = conflict_module.pk if outside == "occupant" else occupant.pk
 
         user = self._user(
-            "scope-moveocc",
+            f"scope-moveocc-{outside}",
             [
                 (Device, "view", {"pk": page_device.pk}),
                 (ModuleBay, "view", None),
                 (Module, "change", None),  # the module being moved IS covered
-                (Module, "delete", {"pk": conflict_module.pk}),  # the occupant is NOT
+                (Module, "delete", {"pk": deletable}),
             ],
         )
         view = MoveModuleView()
@@ -3202,7 +3213,10 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         view.setup(request)
         view.post(request, pk=page_device.pk)
 
-        assert Module.objects.filter(pk=occupant.pk).exists()  # outside the delete grant, so kept
+        assert Module.objects.filter(pk__in=[occupant.pk, child.pk]).count() == 2  # outside the delete grant, so kept
+        if outside == "occupant-child":
+            # The occupant is visible to the delete grant, so the token matches and the tree scope decides.
+            assert message_texts(request, "error") == [MOVE_REMOVAL_OUTSIDE_DELETE_SCOPE]
 
     def test_interface_delete_refuses_an_interface_outside_the_grant(self):
         """DeleteNetBoxInterfacesView deletes ids straight from the POST; the device check proves ownership, not the grant."""

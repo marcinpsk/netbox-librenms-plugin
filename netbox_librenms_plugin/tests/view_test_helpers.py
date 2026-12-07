@@ -536,6 +536,7 @@ def stack_inventory(rows, members, *, on_member=None):
             owners[id(row)] = free.pop(0)
         row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owners[id(row)].vc_position)
     used = {row.get("entPhysicalIndex") for row in rows}
+    assert STACK_ROOT_INDEX not in used, "stack_inventory needs a free index for the stack root"
     extra = []
     for member in free:
         index = STACK_ROOT_INDEX + 1 + member.vc_position

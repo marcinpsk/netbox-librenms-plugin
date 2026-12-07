@@ -944,7 +944,8 @@ class TestHolderOnDevice:
             rules=rules,
         )
 
-        assert [resolution.object if resolution else None for resolution in held] == [own, None, None, None]
+        assert held[0] is not None and held[0].object == own
+        assert held[1:] == [None, None, None]
 
     def test_one_read_answers_each_device_of_a_batch(self, django_assert_num_queries):
         """Rows on two members share one writer context, so one read serves both."""

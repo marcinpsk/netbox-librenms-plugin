@@ -538,14 +538,22 @@ def _user_with_permissions(name, permissions):
     return user
 
 
-@pytest.mark.parametrize("missing", [None, 6, 1], ids=["every-grant", "no-interface-change", "no-type-view"])
+@pytest.mark.parametrize(
+    "missing",
+    [None, ("change", "Interface"), ("view", "ModuleType")],
+    ids=["every-grant", "no-interface-change", "no-type-view"],
+)
 def test_the_dialog_offers_replace_only_with_every_permission_of_its_writer(client, c8300, missing):
     """The Replace writer needs the Interface grants and the type view, so the dialog offers Replace only with them."""
+    from django.apps import apps
+
     from netbox_librenms_plugin.views.sync.modules import replace_permissions
 
     device, entities = c8300
     install_module(device, _bay_name(entities, REAL_NIM), entities[SERVICE_MODULE]["entPhysicalModelName"], "OLD")
-    permissions = [grant for position, grant in enumerate(replace_permissions()) if position != missing]
+    omitted = missing and (missing[0], apps.get_model("dcim", missing[1]))
+    assert omitted is None or omitted in replace_permissions()
+    permissions = [grant for grant in replace_permissions() if grant != omitted]
     client.force_login(_user_with_permissions(f"replace-grants-{missing}", permissions))
 
     # The user still may update the serial, so the table opens the dialog for each of them.
@@ -1556,7 +1564,8 @@ def test_an_open_move_form_refuses_when_a_rule_gives_its_serial_a_second_holder(
     assert holder.module_bay_id == holder_bay_id
 
 
-def test_a_move_without_the_offer_token_moves_nothing(ui):
+@pytest.mark.parametrize("token", [True, False], ids=["offer-token", "no-token"])
+def test_a_move_without_the_offer_token_moves_nothing(ui, token):
     """Only the token ties the Move to the LibreNMS serial that the offer compared, so a post without it is refused."""
     from dcim.models import ModuleBay
     from django.urls import reverse
@@ -1573,7 +1582,8 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
     source_bay_id = module.module_bay_id
     target_bay = ModuleBay.objects.get(device=device, name="Slot 2")
     fields = move_offer_fields(None, module, target_bay.pk)
-    del fields["move_token"]
+    if not token:
+        del fields["move_token"]
 
     response = post(
         ui,
@@ -1587,8 +1597,8 @@ def test_a_move_without_the_offer_token_moves_nothing(ui):
     )
 
     module.refresh_from_db()
-    assert module.module_bay_id == source_bay_id
-    assert MOVE_STALE in messages_of(response)
+    assert module.module_bay_id == (source_bay_id if not token else target_bay.pk)
+    assert (MOVE_STALE in messages_of(response)) is not token
 
 
 @pytest.mark.parametrize(
@@ -2107,9 +2117,10 @@ def vc_grants(settings, recording_server):
         make_module_type_with_bays("GR-CARRIER", bay_names=["Cage 1", "Cage 2"])
         make_module_type_with_bays("GR-OPTIC")
         make_module_type_with_bays("GR-CARD")
-        rows = rows or _vc_rows(
-            page.serial, member.serial, optic_1_serial=member.serial if optic_1_on_member else "SN-O1X1", card=card
-        ) + list(extra_rows)
+        if rows is None:
+            rows = _vc_rows(
+                page.serial, member.serial, optic_1_serial=member.serial if optic_1_on_member else "SN-O1X1", card=card
+            ) + list(extra_rows)
         recording = {
             "device_id": VC_LIBRENMS_ID,
             "responses": {
@@ -2645,7 +2656,8 @@ def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_memb
     (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 2}".*?</tr>', content, flags=re.S)
     assert f'<option value="{page.pk}" selected>' in on_page
     assert ("data-member-unattributed" in row) is withheld
-    assert bool(_row_forms(parsed, CARD + 2)) is (not withheld)
+    forms = _row_forms(parsed, CARD + 2)
+    assert [form["fields"].get("selected_device_id") for form in forms] == ([] if withheld else [str(member.pk)])
 
 
 @pytest.mark.parametrize("occupant", [None, "GR-OTHER", "GR-CARD"], ids=["empty-bay", "other-type", "same-type"])
