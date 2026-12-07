@@ -5291,6 +5291,23 @@ def test_stack_inventory_moves_a_chassis_row_without_an_index_under_the_stack_ro
     assert next(r for r in stacked if r.get("entPhysicalIndex") == 5)["entPhysicalContainedIn"] == STACK_ROOT_INDEX + 3
 
 
+@pytest.mark.parametrize("index", ["missing", None, ""], ids=["missing", "none", "blank"])
+def test_stack_inventory_refuses_a_row_on_a_member_whose_chassis_row_has_no_index(index):
+    """A row cannot sit under a chassis row without an index, so the helper refuses that input."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1), SimpleNamespace(serial="BBB456", vc_position=2)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "chassis", "entPhysicalSerialNum": "AAA123"}
+    if index != "missing":
+        row["entPhysicalIndex"] = index
+    module = {"entPhysicalIndex": 5, "entPhysicalContainedIn": 0, "entPhysicalClass": "module"}
+
+    with pytest.raises(AssertionError, match="member 1 has no chassis row with an index"):
+        stack_inventory([row, module], members, on_member={5: 1})
+
+
 def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():
     """The helper reads only the serial and the position of a member, so plain values stand in for the devices."""
     from types import SimpleNamespace

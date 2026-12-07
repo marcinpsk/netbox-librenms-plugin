@@ -562,7 +562,9 @@ def stack_inventory(rows, members, *, on_member=None):
     }
     for row in rows:
         if row.get("entPhysicalIndex") in (on_member or {}):
-            row["entPhysicalContainedIn"] = member_rows[on_member[row["entPhysicalIndex"]]]
+            position = on_member[row["entPhysicalIndex"]]
+            assert position in member_rows, f"stack_inventory: member {position} has no chassis row with an index"
+            row["entPhysicalContainedIn"] = member_rows[position]
     return [stack_root_row(), *rows, *extra]
 
 

@@ -1262,7 +1262,7 @@ def test_the_dialog_names_and_links_the_bay_and_the_types_only_with_view_on_them
     assert (RESTRICTED_TYPE_LABEL in html) is (hidden == "type")
 
 
-@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+@pytest.mark.parametrize("bay_view", ["covers", "misses", "change-only"])
 def test_the_dialog_offers_move_only_into_a_bay_that_the_user_may_view(client, c8300, bay_view):
     """The Move form of the dialog posts the destination bay pk, so a bay that the user cannot view gets no Move."""
     from dcim.models import ModuleBay
@@ -1275,7 +1275,13 @@ def test_the_dialog_offers_move_only_into_a_bay_that_the_user_may_view(client, c
     holder = _holder_in_a_named_bay(device, entities, installed=True)
     bay = _nim_bay(device, entities)
     bay_scope = None if bay_view == "covers" else _all_but(ModuleBay, bay)
-    client.force_login(_module_writer(f"dialog-move-bay-{bay_view}", bay_scope=bay_scope))
+    user = _module_writer(f"dialog-move-bay-{bay_view}", bay_scope=bay_scope)
+    if bay_view == "change-only":
+        from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+        # The Move writer reads the bay through the view scope, so a change grant on it is not enough.
+        user = grant(user, "change", ModuleBay)
+    client.force_login(user)
 
     html = _preview_html(client, device)
 
@@ -1312,12 +1318,14 @@ def test_the_table_sends_the_installed_module_pk_only_with_view_on_that_module(c
     assert (str(installed.pk) in _module_ids(html)) is (module_view == "covers")
 
 
-@pytest.mark.parametrize("hidden", ["none", "bay", "type"])
+@pytest.mark.parametrize("hidden", ["none", "bay", "type", "bay-change", "type-change"])
 def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on_the_bay_and_type(rf, hidden):
     """The Fix Model badge, the carrier install and the type mapping text name a bay or a type and post its pk."""
     from dcim.models import ModuleBay, ModuleType
 
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+    from netbox_librenms_plugin.views.base.modules_view import WriteScope
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     device = make_device_with_module_bays("display-scope", ["Scoped Carrier Slot"])
@@ -1325,11 +1333,15 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
     module_type = make_module_type_with_bays("SCOPED-CARRIER")
     view = DeviceModuleTableView()
     view.request = rf.get("/")
-    view.request.user = _module_writer(
+    user = _module_writer(
         f"display-scope-{hidden}",
-        bay_scope=_all_but(ModuleBay, bay) if hidden == "bay" else None,
-        type_scope=_all_but(ModuleType, module_type) if hidden == "type" else None,
+        bay_scope=_all_but(ModuleBay, bay) if hidden.startswith("bay") else None,
+        type_scope=_all_but(ModuleType, module_type) if hidden.startswith("type") else None,
     )
+    # A change grant shows a bay or a type, but the Move and Install writers read only the view scope.
+    if hidden.endswith("-change"):
+        user = grant(user, "change", ModuleBay if hidden.startswith("bay") else ModuleType)
+    view.request.user = user
     item = {"entPhysicalModelName": "LIBRENMS-PID", "entPhysicalDescr": "A card"}
     rows = [
         {"module_bay_id": bay.pk, "model": "LIBRENMS-PID", "description": "A card", "can_move_from": True},
@@ -1339,11 +1351,12 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
     rows[0]["type_suggestion"] = DeviceModuleTableView._suggest_type_mapping(item, bay)
 
     shown = view._module_display(rows)
-    view._decide_installs(rows, shown)
-    view._show_viewable_objects(rows, shown)
+    writable = WriteScope(view, rows)
+    view._decide_installs(rows, writable)
+    view._show_viewable_objects(rows, shown, writable)
 
     assert (bay.name in rows[0]["type_suggestion"]["description"]) is (hidden != "bay")
-    assert rows[0]["can_move_from"] is (hidden != "bay")
+    assert rows[0]["can_move_from"] is not hidden.startswith("bay")
     assert ("model_incomplete_target_pk" in rows[1]) is (hidden != "type")
     assert ("carrier_install_options" in rows[2]) is (hidden == "none")
 
@@ -2681,6 +2694,30 @@ def test_a_selected_row_without_a_member_field_installs_onto_its_rendered_member
     post(ui, action, {**fields, "select": [str(OPTIC_1)]})
 
     assert _installed(member) == {("Cage 1", "GR-OPTIC")}
+    assert _installed(page) == set()
+
+
+def test_a_selected_install_offers_no_type_that_only_a_change_grant_shows(client, vc_grants):
+    """The writer reads the types through the view scope, so a type that only a change grant shows is not usable."""
+    from dcim.models import ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    page, _member = vc_grants()
+    card_type = ModuleType.objects.get(model="GR-CARD")
+    specs = [spec for spec in install_permissions() if spec != ("view", ModuleType)]
+    user = make_user_with_perms("change-only-type", specs)
+    user = grant(user, "view", ModuleType, constraints=_all_but(ModuleType, card_type))
+    client.force_login(grant(user, "change", ModuleType))
+    content = render(client, page)
+    action, fields = rendered_module_form(content, "install-selected")
+
+    assert re.search(rf'name="select" value="{CARD}"[^>]* disabled', content)
+    assert not re.search(rf'name="select" value="{CARRIER}"[^>]* disabled', content)
+    response = post(client, action, {**fields, "select": [str(CARRIER), str(CARD)]})
+
+    assert any(text.startswith("Nothing was installed") for text in messages_of(response))
     assert _installed(page) == set()
 
 

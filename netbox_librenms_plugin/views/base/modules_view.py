@@ -480,6 +480,31 @@ def replace_removable_holders(view):
     return authorized_modules(view, "delete").filter(pk__in=view.restricted_queryset(Module).values("pk"))
 
 
+class WriteScope:
+    """The bays and module types that the Install and Move writers accept: the view scope, never the display rule."""
+
+    def __init__(self, view, table_data):
+        from dcim.models import ModuleBay, ModuleType
+
+        options = [option for row in table_data for option in row.get("carrier_install_options", ())]
+        bay_ids = {row.get("module_bay_id") for row in table_data} | {option["bay_id"] for option in options}
+        type_ids = {row.get("module_type_id") for row in table_data} | {option["module_type_id"] for option in options}
+        self._bays = set(
+            view.restricted_queryset(ModuleBay).filter(pk__in=bay_ids - {None}).values_list("pk", flat=True)
+        )
+        self._types = set(
+            view.restricted_queryset(ModuleType).filter(pk__in=type_ids - {None}).values_list("pk", flat=True)
+        )
+
+    def accepts_bay(self, pk) -> bool:
+        """Return True when a writer may write into the bay *pk*."""
+        return pk in self._bays
+
+    def accepts_type(self, pk) -> bool:
+        """Return True when a writer may write a module of the type *pk*."""
+        return pk in self._types
+
+
 # A bay, a module type or a device type that the user cannot see shows this text in place of its name, and no link.
 RESTRICTED_BAY_LABEL = "restricted module bay"
 RESTRICTED_TYPE_LABEL = "restricted module type"
@@ -1886,8 +1911,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Bulk-detect serial conflicts for rows that can be replaced/installed
         self._detect_serial_conflicts(table_data, index_map, serial_rules=policy.serial_identity_rules)
         shown = self._module_display(table_data)
-        self._decide_installs(table_data, shown)
-        self._show_viewable_objects(table_data, shown)
+        writable = WriteScope(self, table_data)
+        self._decide_installs(table_data, writable)
+        self._show_viewable_objects(table_data, shown, writable)
         self._mark_grant_rows(table_data, grants_enabled=not index_ambiguous)
         if pin_to is None:
             self._mark_verify_rows(table_data)
@@ -1954,7 +1980,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             self, bay_ids=bay_ids, type_ids=type_ids, device_type_ids=device_type_ids, module_ids=module_ids
         )
 
-    def _show_viewable_objects(self, table_data, shown):
+    def _show_viewable_objects(self, table_data, shown, writable):
         """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
         for row in table_data:
             if row.get("installed_module_id") and not shown.shows("module", row["installed_module_id"]):
@@ -1963,9 +1989,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if (bay_id := row.get("module_bay_id")) is not None:
                 row["module_bay"] = shown.name("bay", bay_id)
                 row["module_bay_url"] = shown.url("bay", bay_id)
-                if not shown.shows("bay", bay_id):
-                    # The Move form posts the bay pk, and the Move refuses a bay that the user cannot view.
+                if not writable.accepts_bay(bay_id):
+                    # The Move form posts the bay pk, and the Move refuses a bay outside the view scope.
                     row["can_move_from"] = False
+                if not shown.shows("bay", bay_id):
                     if suggestion := row.get("type_suggestion"):
                         item = {"entPhysicalModelName": row["model"], "entPhysicalDescr": row["description"]}
                         suggestion["description"] = self._suggest_type_mapping(item, None)["description"]
@@ -1985,15 +2012,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
 
-    def _decide_installs(self, table_data, shown):
-        """Offer the Install of each row that ``install_refusal`` allows, and the carriers of types the user may view."""
+    def _decide_installs(self, table_data, usable):
+        """Offer the Install of each row that ``install_refusal`` allows, and the carriers that *usable* accepts."""
         for row in table_data:
             if "carrier_install_options" in row:
-                # The writers install only into a bay and of a type that the user may view, and the form posts both pks.
                 options = [
                     option
                     for option in row["carrier_install_options"]
-                    if shown.shows("type", option["module_type_id"]) and shown.shows("bay", option["bay_id"])
+                    if usable.accepts_type(option["module_type_id"]) and usable.accepts_bay(option["bay_id"])
                 ]
                 if options:
                     row["carrier_install_options"] = options
@@ -2003,13 +2029,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if facts is None:
                 continue
             # A missing type can come before the install, so only a resolved type outside the scope refuses.
-            row["_install_type_usable"] = row.get("module_type_id") is None or shown.shows(
-                "type", row["module_type_id"]
+            row["_install_type_usable"] = row.get("module_type_id") is None or usable.accepts_type(
+                row["module_type_id"]
             )
             if row.get("can_install") and install_refusal(
                 **facts,
                 type_usable=row["_install_type_usable"],
-                bay_found=shown.shows("bay", row.get("module_bay_id")),
+                bay_found=usable.accepts_bay(row.get("module_bay_id")),
                 held=row.get("install_held", False),
             ):
                 row["can_install"] = False

@@ -2815,7 +2815,7 @@ class ModuleMismatchPreviewView(
     """
 
     def get(self, request, pk):
-        from dcim.models import Device, Module
+        from dcim.models import Device, Module, ModuleBay
 
         self.required_object_permissions = {"GET": mismatch_preview_permissions()}
         if error := self.require_object_permissions("GET"):
@@ -2995,7 +2995,7 @@ class ModuleMismatchPreviewView(
                 else shown.name("bay", serial_conflict.module_bay_id),
                 # A Move posts the pks of the holder and this bay, and first deletes the module tree in this bay.
                 "can_move_from": serial_conflict is not None
-                and shown.shows("bay", installed_module.module_bay_id)
+                and self.restricted_queryset(ModuleBay).filter(pk=installed_module.module_bay_id).exists()
                 and not move_refusal(
                     permission_refusal=permission_refusal(request.user, move_permissions()),
                     relocates=netbox_relocates_module_subtree(),
