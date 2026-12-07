@@ -299,8 +299,10 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     A row without a LibreNMS device ID gets no entry. When the cache fails, the rows of this read lose their entries
     if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
     """
+    # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
+    remaining = int(timeout - (fetch_time() - fetched_at))
     keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
-    if not keyed:
+    if not keyed or remaining < 1:
         return
     try:
         stored = cache.get_many(list(keyed))
@@ -310,7 +312,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
             if fetched_at >= row_fetched_at(stored.get(key))
         }
         if newer:
-            cache.set_many(newer, timeout=timeout)
+            cache.set_many(newer, timeout=remaining)
     except RedisError:
         logger.warning("Import device row store failed; dropping the stored rows of this read", exc_info=True)
         try:

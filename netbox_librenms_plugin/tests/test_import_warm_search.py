@@ -506,6 +506,27 @@ class TestLibreNMSChanges:
         assert librenms.server.requests == []
         assert _import(client, row).serial == "SN-NEW-362"
 
+    def test_reopening_a_cached_search_keeps_the_expiry_time_of_its_read(self, librenms, monkeypatch):
+        """A search read at T stays cached until T + 300; a reopen at T + 299 must not give its row a new 300 seconds."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key, get_import_search_cache_key
+
+        row_key = get_import_device_cache_key(374, "default")
+        _serve(librenms, _row(374, "warm-reopen-expiry", ip=""))
+        _search(librenms)
+        read_at = cache.get(get_import_search_cache_key("default", {}, {}))["fetched_at"]
+        assert cache.ttl(row_key) > 290
+
+        cache.delete(row_key)
+        monkeypatch.setattr(cache_module, "fetch_time", lambda: read_at + 299)
+        _search(librenms)
+        assert 0 < cache.ttl(row_key) <= 1
+
+        cache.delete(row_key)
+        monkeypatch.setattr(cache_module, "fetch_time", lambda: read_at + 300)
+        _search(librenms)
+        assert cache.get(row_key) is None
+
     def test_a_fetch_that_cannot_store_its_raw_rows_drops_the_older_row(self, client, librenms, monkeypatch):
         """The page shows the new serial; the import must not read the old raw row, so it reads the row live."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
