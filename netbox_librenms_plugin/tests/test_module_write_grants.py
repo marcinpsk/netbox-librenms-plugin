@@ -1441,9 +1441,13 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
     assert set(Module.objects.filter(pk__in=kept).values_list("pk", flat=True)) == kept
 
 
-@pytest.mark.parametrize("remote_view", [False, True], ids=["remote-change-only", "remote-view"])
-def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c8300, remote_view):
-    """A Device change grant shows the holder's place, but Replace deletes a holder only on a Device the user views."""
+@pytest.mark.parametrize(
+    "remote_view, holder_view",
+    [(False, True), (True, True), (True, False)],
+    ids=["remote-change-only", "remote-view", "holder-not-viewable"],
+)
+def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c8300, remote_view, holder_view):
+    """Replace deletes a holder only on a Device the user views, and only a holder in the Module view scope."""
     from dcim.models import Device, Module
     from users.models import ObjectPermission
 
@@ -1452,38 +1456,52 @@ def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c83
 
     device, entities = c8300
     holder, installed, child = _remote_holder_with_child(device, entities, "holder")
-    name = f"replace-remote-{'view' if remote_view else 'change'}"
+    name = f"replace-remote-{'view' if remote_view else 'change'}-{holder_view}"
     client.force_login(grant(_module_writer(name), "change", Device, constraints={"pk": holder.device_id}))
     form = _previewed_replace_form(client, device)
     assert form[1]["conflict_module_id"] == str(holder.pk)
     if not remote_view:
         ObjectPermission.objects.filter(name__startswith=f"{name}-view-device").update(constraints={"pk": device.pk})
+    if not holder_view:
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-module").update(
+            constraints=_all_but(Module, holder)
+        )
+    removed = remote_view and holder_view
     before = written_state(device)
 
     response = post(client, *form)
 
     texts = messages_of(response)
-    assert (REPLACE_HOLDER_UNAVAILABLE.format(serial=_nim(entities)[1]) in texts) is (not remote_view)
-    assert (written_state(device) == before) is (not remote_view)
+    assert (REPLACE_HOLDER_UNAVAILABLE.format(serial=_nim(entities)[1]) in texts) is (not removed)
+    assert (written_state(device) == before) is (not removed)
     assert set(Module.objects.filter(pk__in=[holder.pk, child.pk]).values_list("pk", flat=True)) == (
-        set() if remote_view else {holder.pk, child.pk}
+        set() if removed else {holder.pk, child.pk}
     )
 
 
-@pytest.mark.parametrize("remote_view", [False, True], ids=["remote-change-only", "remote-view"])
-def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_scope(client, c8300, remote_view):
+@pytest.mark.parametrize(
+    "remote_view, holder_view",
+    [(False, True), (True, True), (True, False)],
+    ids=["remote-change-only", "remote-view", "holder-not-viewable"],
+)
+def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_scope(
+    client, c8300, remote_view, holder_view
+):
     """The dialog offers no Replace that its writer refuses: a Device change grant alone does not authorize it."""
-    from dcim.models import Device
+    from dcim.models import Device, Module
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant
 
     device, entities = c8300
     holder, _installed, _child = _remote_holder_with_child(device, entities, "holder")
-    view_scope = {"pk__in": [device.pk, holder.device_id] if remote_view else [device.pk]}
-    user = _module_writer(f"replace-offer-remote-{remote_view}", device_scope=view_scope)
+    device_scope = {"pk__in": [device.pk, holder.device_id] if remote_view else [device.pk]}
+    module_scope = None if holder_view else _all_but(Module, holder)
+    user = _module_writer(
+        f"replace-offer-remote-{remote_view}-{holder_view}", device_scope=device_scope, view_scope=module_scope
+    )
     client.force_login(grant(user, "change", Device, constraints={"pk": holder.device_id}))
 
-    assert len(_replace_forms(_preview_html(client, device))) == remote_view
+    assert len(_replace_forms(_preview_html(client, device))) == (remote_view and holder_view)
 
 
 def _previewed_move_form(client, device):
