@@ -1,8 +1,10 @@
 import json
 import logging
+import operator
 import re
 from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field
+from functools import reduce
 
 from django.contrib import messages
 from django.core.cache import cache
@@ -462,38 +464,42 @@ RESTRICTED_TYPE_LABEL = "restricted module type"
 
 class ModuleDisplay:
     """
-    Name and link a ModuleBay or a ModuleType only when the user of *view* may view it.
+    Name and link a ModuleBay or a ModuleType, and send the pk of a Module, only when the user of *view* may see it.
 
     The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label)
+    # kind -> (model name, name field, label, actions); a Module has no name, so only ``shows`` reads it.
     _KINDS = {
-        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
-        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
+        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL, ("view",)),
+        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL, ("view",)),
+        # The writers that post a module pk accept a change grant, and NetBox's edit form shows the module to it.
+        "module": ("Module", "pk", None, ("view", "change")),
     }
 
-    def __init__(self, view, *, bay_ids=(), type_ids=()):
+    def __init__(self, view, *, bay_ids=(), type_ids=(), module_ids=()):
         self._view = view
         self._asked = {kind: set() for kind in self._KINDS}
         self._names = {kind: {} for kind in self._KINDS}
-        self.prefetch(bay_ids=bay_ids, type_ids=type_ids)
+        self.prefetch(bay_ids=bay_ids, type_ids=type_ids, module_ids=module_ids)
 
-    def prefetch(self, *, bay_ids=(), type_ids=()):
-        """Read the names of the bays in *bay_ids* and the types in *type_ids* that the user may view."""
+    def prefetch(self, *, bay_ids=(), type_ids=(), module_ids=()):
+        """Read the bays in *bay_ids*, the types in *type_ids* and the modules in *module_ids* that the user may see."""
         from dcim import models
 
-        for kind, pks in (("bay", bay_ids), ("type", type_ids)):
+        for kind, pks in (("bay", bay_ids), ("type", type_ids), ("module", module_ids)):
             missing = {pk for pk in pks if pk is not None} - self._asked[kind]
             if missing:
                 self._asked[kind] |= missing
-                model_name, field_name, _label = self._KINDS[kind]
-                viewable = self._view.restricted_queryset(getattr(models, model_name)).filter(pk__in=missing)
+                model_name, field_name, _label, actions = self._KINDS[kind]
+                model = getattr(models, model_name)
+                scope = reduce(operator.or_, (self._view.restricted_queryset(model, action) for action in actions))
+                viewable = scope.filter(pk__in=missing)
                 self._names[kind].update(viewable.values_list("pk", field_name))
 
     def shows(self, kind, pk) -> bool:
-        """Return True when the user may view the object *pk* of *kind* (``"bay"`` or ``"type"``)."""
+        """Return True when the user may see the object *pk* of *kind* (``"bay"``, ``"type"`` or ``"module"``)."""
         if pk is None:
             return False
         self.prefetch(**{f"{kind}_ids": [pk]})
@@ -1860,7 +1866,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         self._detect_serial_conflicts(table_data, index_map, serial_rules=policy.serial_identity_rules)
         shown = self._module_display(table_data)
         self._decide_installs(table_data, shown)
-        self._show_viewable_bays_and_types(table_data, shown)
+        self._show_viewable_objects(table_data, shown)
         self._mark_grant_rows(table_data, grants_enabled=not index_ambiguous)
         if pin_to is None:
             self._mark_verify_rows(table_data)
@@ -1913,7 +1919,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ]
 
     def _module_display(self, table_data):
-        """Return the ModuleDisplay of the bays and types that *table_data* names: one query for each model."""
+        """Return the ModuleDisplay of the bays, types and modules of *table_data*: one query for each model."""
         options = [option for row in table_data for option in row.get("carrier_install_options", ())]
         bay_ids = [row.get("module_bay_id") for row in table_data] + [option["bay_id"] for option in options]
         bay_ids += [
@@ -1921,11 +1927,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         ]
         type_ids = [row.get("module_type_id") for row in table_data] + [option["module_type_id"] for option in options]
         type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
-        return ModuleDisplay(self, bay_ids=bay_ids, type_ids=type_ids)
+        module_ids = [row.get("installed_module_id") for row in table_data]
+        return ModuleDisplay(self, bay_ids=bay_ids, type_ids=type_ids, module_ids=module_ids)
 
-    def _show_viewable_bays_and_types(self, table_data, shown):
-        """Name and link the bays and types of *table_data* that the user may view; show the others as restricted."""
+    def _show_viewable_objects(self, table_data, shown):
+        """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
         for row in table_data:
+            if row.get("installed_module_id") and not shown.shows("module", row["installed_module_id"]):
+                # Each control of an installed module sends its pk, so a module that the user cannot see has none.
+                del row["installed_module_id"]
             if (bay_id := row.get("module_bay_id")) is not None:
                 row["module_bay"] = shown.name("bay", bay_id)
                 row["module_bay_url"] = shown.url("bay", bay_id)
@@ -4390,7 +4400,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if hasattr(matched_bay, "installed_module") and matched_bay.installed_module:
                 installed = matched_bay.installed_module
                 row["installed_module"] = installed
-                row["module_url"] = installed.get_absolute_url()
                 row["installed_module_id"] = installed.pk
                 row["_own_module"] = is_row_module(installed, getattr(matched_type, "pk", None), serial, serial_context)
                 self._apply_installed_status(row, installed, matched_type, serial, serial_context)

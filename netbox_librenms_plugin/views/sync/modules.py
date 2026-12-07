@@ -2986,8 +2986,9 @@ class ModuleMismatchPreviewView(
                 "serial_conflict_bay": ""
                 if serial_conflict is None
                 else shown.name("bay", serial_conflict.module_bay_id),
-                # A Move needs the visible holder, and deletes the module in this bay and the modules below it first.
+                # A Move posts the pks of the holder and this bay, and first deletes the module tree in this bay.
                 "can_move_from": serial_conflict is not None
+                and shown.shows("bay", installed_module.module_bay_id)
                 and not move_refusal(
                     permission_refusal=permission_refusal(request.user, move_permissions()),
                     relocates=netbox_relocates_module_subtree(),
@@ -3096,6 +3097,9 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 status=400,
             )
 
+        shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
+        diagnostic["module_type_model"] = shown.name("type", module.module_type_id)
+        diagnostic["module_bay_name"] = shown.name("bay", module.module_bay_id)
         return render(
             request,
             "netbox_librenms_plugin/htmx/vc_normalization_report.html",

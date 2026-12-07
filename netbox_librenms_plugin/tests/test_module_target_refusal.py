@@ -199,6 +199,32 @@ class TestVCNormalizationReport:
         assert response.status_code == 200
         assert _TEMPLATE_NAME in response.context["report_markdown"]
 
+    @pytest.mark.parametrize("hidden", ["none", "bay", "type"])
+    def test_the_report_names_the_bay_and_the_type_only_with_view_on_them(self, client, hidden):
+        from dcim.models import Module, ModuleBay, ModuleType
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant
+        from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+
+        tag = f"tgt-report-scope-{hidden}"
+        world = _world(tag)
+        module = world["module"]
+        user = _user(world, tag, [("view", Module)])
+        for kind, model, obj in (("bay", ModuleBay, module.module_bay), ("type", ModuleType, module.module_type)):
+            excluded = [obj.pk] if kind == hidden else []
+            visible = list(model.objects.exclude(pk__in=excluded).values_list("pk", flat=True))
+            user = grant(user, "view", model, constraints={"pk__in": visible})
+        client.force_login(user)
+
+        response = client.get(_url("vc_normalization_report", world["page"]), {"module_id": str(module.pk)})
+
+        assert response.status_code == 200
+        report = response.context["report_markdown"]
+        assert (f"`{module.module_bay.name}`" in report) is (hidden != "bay")
+        assert (RESTRICTED_BAY_LABEL in report) is (hidden == "bay")
+        assert (module.module_type.model in report) is (hidden != "type")
+        assert (RESTRICTED_TYPE_LABEL in report) is (hidden == "type")
+
     @pytest.mark.parametrize("kind", INVALID_TARGETS)
     def test_an_invalid_target_is_refused(self, client, kind):
         world = _world(f"tgt-report-{kind}")

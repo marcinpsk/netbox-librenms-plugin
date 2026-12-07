@@ -177,7 +177,8 @@ def _serial_form(client, device, entities):
     return rendered_module_form(render(client, device), "update-module-serial", REAL_NIM)
 
 
-def _interface_form(client, device, entities):
+def _adoptable_nim(device, entities):
+    """Install the NIM beside a standalone interface of its template name, which Update Interface adopts."""
     from dcim.models import Interface, InterfaceTemplate, ModuleType
 
     model, serial = _nim(entities)
@@ -187,8 +188,11 @@ def _interface_form(client, device, entities):
     module = install_module(
         device, entities[entities[REAL_NIM]["entPhysicalContainedIn"]]["entPhysicalName"], model, serial
     )
-    # A standalone interface of the template name is what Update Interface adopts.
     Interface.objects.filter(module=module).update(module=None)
+
+
+def _interface_form(client, device, entities):
+    _adoptable_nim(device, entities)
     return rendered_module_form(render(client, device), "update-module-interface", REAL_NIM)
 
 
@@ -1252,6 +1256,56 @@ def test_the_dialog_names_and_links_the_bay_and_the_types_only_with_view_on_them
     assert (RESTRICTED_TYPE_LABEL in html) is (hidden == "type")
 
 
+@pytest.mark.parametrize("bay_view", ["covers", "misses"])
+def test_the_dialog_offers_move_only_into_a_bay_that_the_user_may_view(client, c8300, bay_view):
+    """The Move form of the dialog posts the destination bay pk, so a bay that the user cannot view gets no Move."""
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder = _holder_in_a_named_bay(device, entities, installed=True)
+    bay = _nim_bay(device, entities)
+    bay_scope = None if bay_view == "covers" else _all_but(ModuleBay, bay)
+    client.force_login(_module_writer(f"dialog-move-bay-{bay_view}", bay_scope=bay_scope))
+
+    html = _preview_html(client, device)
+
+    expected = [(str(holder.pk), str(bay.pk))] if bay_view == "covers" else []
+    assert [(form["fields"]["conflict_module_id"], form["fields"]["target_bay_id"]) for form in _move_forms(html)] == (
+        expected
+    )
+    assert (str(bay.pk) in _posted_values(html, "target_bay_id")) is (bay_view == "covers")
+
+
+def _module_ids(html):
+    """Return the module pks that the forms post and the hx-get controls send."""
+    tab = module_tab_forms(html)
+    linked = {parse_qs(urlsplit(link["hx-get"]).query).get("module_id", [None])[0] for link in tab.links}
+    return ({form["fields"].get("module_id") for form in tab.forms} | linked) - {None}
+
+
+@pytest.mark.parametrize("module_view", ["covers", "misses"])
+@pytest.mark.parametrize("mismatch", ["type", "serial"])
+def test_the_table_sends_the_installed_module_pk_only_with_view_on_that_module(client, c8300, mismatch, module_view):
+    """The comparison and the serial controls send the installed module pk; each needs view or change on it."""
+    from dcim.models import Module
+
+    device, entities = c8300
+    model = entities[SERVICE_MODULE if mismatch == "type" else REAL_NIM]["entPhysicalModelName"]
+    installed = install_module(device, _bay_name(entities, REAL_NIM), model, "OLD")
+    scope = None if module_view == "covers" else _all_but(Module, installed)
+    client.force_login(_module_writer(f"installed-view-{mismatch}-{module_view}", view_scope=scope, change_scope=scope))
+
+    html = render(client, device)
+
+    comparisons = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link["hx-get"]]
+    assert bool(comparisons) is (module_view == "covers")
+    assert (str(installed.pk) in _module_ids(html)) is (module_view == "covers")
+
+
 @pytest.mark.parametrize("hidden", ["none", "bay", "type"])
 def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on_the_bay_and_type(rf, hidden):
     """The Fix Model badge, the carrier install and the type mapping text name a bay or a type and post its pk."""
@@ -1280,7 +1334,7 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
 
     shown = view._module_display(rows)
     view._decide_installs(rows, shown)
-    view._show_viewable_bays_and_types(rows, shown)
+    view._show_viewable_objects(rows, shown)
 
     assert (bay.name in rows[0]["type_suggestion"]["description"]) is (hidden != "bay")
     assert rows[0]["can_move_from"] is (hidden != "bay")
@@ -1297,7 +1351,10 @@ def _messages_after(client, device, entities, action, hidden):
         holder = _holder_in_a_named_bay(device, entities, installed=True)
         types = [Module.objects.get(module_bay=bay).module_type, holder.module_type]
     else:
-        install_module(device, bay.name, *_nim(entities, "OLD" if action == "serial" else None))
+        if action == "interface":
+            _adoptable_nim(device, entities)
+        else:
+            install_module(device, bay.name, *_nim(entities, "OLD"))
         types = [ModuleType.objects.get(model=_nim(entities)[0])]
     client.force_login(
         _module_writer(
@@ -1311,17 +1368,17 @@ def _messages_after(client, device, entities, action, hidden):
     elif action == "replace":
         form = _previewed_replace_form(client, device)
     else:
-        form = rendered_module_form(render(client, device), "update-module-serial", REAL_NIM)
+        form = rendered_module_form(render(client, device), f"update-module-{action}", REAL_NIM)
     return " ".join(messages_of(post(client, *form))), bay, types
 
 
 @pytest.mark.parametrize(
     ("action", "hidden"),
-    [(action, hidden) for action in ("replace", "serial") for hidden in ("none", "bay", "type")]
+    [(action, hidden) for action in ("replace", "serial", "interface") for hidden in ("none", "bay", "type")]
     + [("move", "none"), ("move", "type")],
 )
 def test_the_write_messages_name_the_bay_and_the_types_only_with_view_on_them(client, c8300, action, hidden):
-    """Replace, Move and the serial update report the bay and the types they wrote; each needs view on the object."""
+    """Replace, Move, the serial update and Update Interface report the bay and the types; each needs view on it."""
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
 

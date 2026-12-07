@@ -2496,6 +2496,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             "scope-modserial",
             [
                 (Device, "view", {"pk": page_device.pk}),
+                (Module, "view", None),
                 (Module, "change", {"pk": decoy.pk}),
             ],
         )
