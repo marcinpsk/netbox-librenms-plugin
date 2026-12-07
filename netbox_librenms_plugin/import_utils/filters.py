@@ -6,7 +6,7 @@ from typing import List
 from django.core.cache import cache
 
 from ..librenms_api import LibreNMSAPI, LibreNMSUnreachable
-from .cache import get_import_device_cache_key, get_import_search_cache_key
+from .cache import fetch_time, get_import_search_cache_key, store_device_rows
 
 logger = logging.getLogger(__name__)
 
@@ -219,9 +219,12 @@ def get_librenms_devices_for_import(  # noqa: C901
             except Exception:
                 logger.warning("Import device cache read failed; fetching fresh", exc_info=True)
                 cached_result = None
-            if cached_result is not None:
+            # A cached value of another shape has no read time, so it is a miss.
+            if isinstance(cached_result, dict):
                 # No need to deepcopy - cached data isn't mutated
-                devices = cached_result
+                devices = cached_result["devices"]
+                # The dialog and the import never read a row older than a list that a search shows.
+                store_device_rows(devices, cached_result["fetched_at"], api.server_key, api.cache_timeout)
                 from_cache = True
                 if return_cache_status:
                     return devices, from_cache
@@ -234,6 +237,10 @@ def get_librenms_devices_for_import(  # noqa: C901
             # failure here is never "no devices matched". Caching it as [] hid a live outage.
             raise LibreNMSUnreachable(str(devices) or "LibreNMS did not answer")
 
+        # Each row that LibreNMS returned is the newest read of its device, also a row that a client filter drops.
+        fetched_at = fetch_time()
+        store_device_rows(devices, fetched_at, api.server_key, api.cache_timeout)
+
         # Apply client-side filters if any
         if client_filters:
             devices = _apply_client_filters(devices, client_filters)
@@ -241,11 +248,7 @@ def get_librenms_devices_for_import(  # noqa: C901
         # Cache using configured timeout (default 300s)
         # No need to deepcopy - Django's cache backend handles serialization
         try:
-            cache.set(cache_key, devices, timeout=api.cache_timeout)
-            # A fresh observation replaces the shared raw row of each device; a cached list only fills a missing one.
-            for device in devices:
-                key = get_import_device_cache_key(device["device_id"], api.server_key)
-                cache.set(key, dict(device), timeout=api.cache_timeout)
+            cache.set(cache_key, {"devices": devices, "fetched_at": fetched_at}, timeout=api.cache_timeout)
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
 

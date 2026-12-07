@@ -29,7 +29,6 @@ from ..utils import (
 from .cache import (
     get_cache_index_key,
     get_cache_metadata_key,
-    get_import_device_cache_key,
     search_metadata_is_current,
     serial_rules_version,
 )
@@ -879,7 +878,6 @@ def process_device_filters(  # noqa: C901
             job.logger.info(f"Job stopped at device {idx}/{total}. Exiting gracefully.")
             return _empty_return(return_cache_status)
 
-        device_id = device["device_id"]
         validation = validate_search_row(
             api,
             device,
@@ -889,9 +887,6 @@ def process_device_filters(  # noqa: C901
             serial_rules=serial_rules,
             serial_discoveries=serial_discoveries,
         )
-        # The dialog, the import and the completed-job page read this raw row; the fetch stored a fresh one.
-        cache.add(get_import_device_cache_key(device_id, api.server_key), dict(device), timeout=api.cache_timeout)
-
         if exclude_existing and validation["existing_device"]:
             continue
 

@@ -1,5 +1,7 @@
 """A warm import search validates every row as a fresh search does; only LibreNMS data comes from the cache."""
 
+import contextlib
+
 import pytest
 from django.core.cache import cache
 
@@ -9,6 +11,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_interface,
     make_ip,
+    make_superuser,
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -74,6 +77,54 @@ def _search(librenms, *, clear_cache=False, exclude_existing=False, strip_domain
         strip_domain=strip_domain,
     )
     return {row["device_id"]: row["_validation"] for row in rows}
+
+
+def _search_hardware(librenms, hardware):
+    """Run a hardware-only import search; LibreNMS returns every device, and the search keeps the matching rows."""
+    from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+
+    process_device_filters(
+        librenms.api, {"hardware": hardware}, vc_detection_enabled=True, clear_cache=False, show_disabled=True
+    )
+
+
+def _import(client, row):
+    """Import *row* through the bulk import form with the shared role; return the Device that the import created."""
+    from dcim.models import Device
+    from django.urls import reverse
+
+    role = _shared_infra()[3]
+    client.force_login(make_superuser(f"warm-import-{row['device_id']}"))
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+        {"server_key": "default", "select": [str(row["device_id"])], f"role_{row['device_id']}": str(role.pk)},
+    )
+    assert response.status_code == 302
+    return Device.objects.get(name=row["hostname"])
+
+
+class _FailFirstRowWrite:
+    """The Django cache, but the first write of *key* raises, as a cache outage does."""
+
+    def __init__(self, key):
+        self.key = key
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(cache, name)
+
+    def _fail_once(self, keys):
+        if self.key in keys and not self.failed:
+            self.failed = True
+            raise ConnectionError("the cache write failed")
+
+    def set(self, key, *args, **kwargs):
+        self._fail_once({key})
+        return cache.set(key, *args, **kwargs)
+
+    def set_many(self, data, *args, **kwargs):
+        self._fail_once(set(data))
+        return cache.set_many(data, *args, **kwargs)
 
 
 class TestNetBoxChanges:
@@ -396,9 +447,8 @@ class TestLibreNMSChanges:
         assert warm[361]["existing_device"] == renamed_target
         assert cache.get(get_import_device_cache_key(361, "default"))["hostname"] == "warm-raw-row-b"
 
-    def test_reopening_an_older_cached_search_keeps_the_newer_row_for_the_import(self, librenms):
+    def test_reopening_an_older_cached_search_keeps_the_newer_row_for_the_import(self, client, librenms):
         """Search A caches the old serial, search B fetches the new one; reopening A gives the import no old row."""
-        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
 
@@ -406,23 +456,55 @@ class TestLibreNMSChanges:
         _serve(librenms, row)
         _search(librenms)
         _serve(librenms, {**row, "serial": "SN-NEW-362"})
-        process_device_filters(
-            librenms.api,
-            {"hardware": row["hardware"]},
-            vc_detection_enabled=True,
-            clear_cache=False,
-            show_disabled=True,
-        )
+        _search_hardware(librenms, row["hardware"])
         librenms.server.requests.clear()
 
         _search(librenms)
 
         assert librenms.server.requests == []
         assert fetch_device_with_cache(362, librenms.api)["serial"] == "SN-NEW-362"
-        # A cached search still fills a missing entry for the dialog.
+        # The shared row expires: reopening A stores its old row, and reopening B stores the newer one again.
         cache.delete(get_import_device_cache_key(362, "default"))
         _search(librenms)
         assert cache.get(get_import_device_cache_key(362, "default"))["serial"] == "SN-OLD-362"
+        _search_hardware(librenms, row["hardware"])
+        assert librenms.server.requests == []
+        assert _import(client, row).serial == "SN-NEW-362"
+
+    def test_a_fetch_that_cannot_store_its_raw_rows_shows_no_row(self, client, librenms, monkeypatch):
+        """A page that showed the new serial while the import read the old raw row would import the old serial."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils import filters
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        row = _row(363, "warm-partial-write", serial="SN-OLD-363", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        _librenms_now_reports(librenms, {**row, "serial": "SN-NEW-363"})
+        failing = _FailFirstRowWrite(get_import_device_cache_key(363, "default"))
+        shown = None
+        with monkeypatch.context() as patch:
+            for module in (filters, cache_module):
+                patch.setattr(module, "cache", failing)
+            with contextlib.suppress(ConnectionError):
+                shown = _search(librenms)
+
+        assert failing.failed
+        _search(librenms)
+        assert _import(client, row).serial == "SN-NEW-363"
+        assert shown is None
+
+    def test_a_row_that_a_client_filter_drops_gives_the_import_its_new_serial(self, client, librenms):
+        """A hardware search reads every device from LibreNMS; the row it does not show still stores its new serial."""
+        row = _row(364, "warm-filtered-row", serial="SN-OLD-364", ip="")
+        other = _row(365, "warm-filtered-other", hardware="Other hardware", ip="")
+        _serve(librenms, row, other)
+        _search(librenms)
+        _serve(librenms, {**row, "serial": "SN-NEW-364"}, other)
+
+        _search_hardware(librenms, "Other hardware")
+
+        assert _import(client, row).serial == "SN-NEW-364"
 
 
 class TestCachedLibreNMSInputs:

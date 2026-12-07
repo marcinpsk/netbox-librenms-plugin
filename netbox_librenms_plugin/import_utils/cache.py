@@ -4,10 +4,14 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
 from django.core.cache import cache
 
 logger = logging.getLogger(__name__)
+
+# The time that the plugin read a LibreNMS device row; the shared raw row of a device only moves to a later read.
+DEVICE_ROW_FETCHED_AT = "_fetched_at"
 
 
 def _build_filter_hash(filters: dict) -> str:
@@ -257,3 +261,32 @@ def get_import_search_cache_key(server_key: str, api_filters: dict, client_filte
     return (
         f"librenms_devices_import_{server_key}_{_build_filter_hash(api_filters)}_{_build_filter_hash(client_filters)}"
     )
+
+
+def fetch_time() -> float:
+    """Return the time of a LibreNMS read, to store with the rows of that read."""
+    return datetime.now(timezone.utc).timestamp()
+
+
+def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None:
+    """
+    Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
+
+    The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
+    """
+    keyed = {get_import_device_cache_key(row["device_id"], server_key): row for row in rows}
+    stored = cache.get_many(list(keyed))
+    newer = {
+        key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
+        for key, row in keyed.items()
+        if fetched_at >= _fetched_at(stored.get(key))
+    }
+    if newer:
+        cache.set_many(newer, timeout=timeout)
+
+
+def _fetched_at(row) -> float:
+    """Return when the plugin read the stored *row*; an unstamped row is older than every stamped row."""
+    if not isinstance(row, dict):
+        return float("-inf")
+    return row.get(DEVICE_ROW_FETCHED_AT, 0.0)

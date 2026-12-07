@@ -39,7 +39,7 @@ description: Background job architecture, import workflow, and task management p
 
 ## Shared Cache Key Pattern
 - The LibreNMS data is cached: the device list, the stack detection and the raw row of each device. Every search and `_load_job_results()` validate each row again with `validate_search_row()`, so a cached row never shows an old NetBox match.
-- The fetch of a device list replaces the raw row of each device. A search that reads its list from the cache only fills a missing raw row, so an older cached search never replaces a newer row that the import reads.
+- `store_device_rows()` stores the raw row of a device with the time of its LibreNMS read (`DEVICE_ROW_FETCHED_AT`), and replaces it only with a row of the same read or a later one. The cached device list keeps the time of its read. `get_librenms_devices_for_import()` stores every row that LibreNMS returned (also the rows that a client filter drops), and the rows of a cached list each time it returns that list. So the dialog and the import never read a row older than the row that the page shows.
 - Validation also caches NetBox reference data: the role and cluster choices and the racks of each site. These choices keep their values until the cache timeout or a cache clear, so a new role, cluster or rack can be absent from the dropdowns until then.
 - `get_active_cached_searches()` manages multi-search cache to let users run and switch between searches.
 - Never hardcode cache key formats; always use the helper functions.

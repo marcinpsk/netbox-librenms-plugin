@@ -625,7 +625,7 @@ class TestProcessDeviceFilters:
 
     def test_live_list_is_cached_and_validated_again(self, live_librenms):
         from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, get_import_device_cache_key
 
         live_librenms.api.cache_timeout = 300
         existing = make_device("filter-existing")
@@ -648,8 +648,9 @@ class TestProcessDeviceFilters:
             show_disabled=True,
             return_cache_status=True,
         )
-        key = get_import_device_cache_key(row["device_id"], live_librenms.api.server_key)
-        assert cache.get(key) == row
+        stored = cache.get(get_import_device_cache_key(row["device_id"], live_librenms.api.server_key))
+        assert stored.pop(DEVICE_ROW_FETCHED_AT) > 0
+        assert stored == row
         request_count = len(live_librenms.server.requests)
         existing.name = "filter-existing-renamed"
         existing.save(update_fields=["name"])

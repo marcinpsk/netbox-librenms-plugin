@@ -498,7 +498,7 @@ class TestDeviceFetching:
         assert cache.get(get_import_device_cache_key(5205, "other-server")) is None
 
     def test_http_fallback_populates_the_import_cache(self, librenms_api):
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
 
         api, server = librenms_api
@@ -507,7 +507,9 @@ class TestDeviceFetching:
         result = fetch_device_with_cache(5206, api)
 
         assert result["hostname"] == "cache-after-live"
-        assert cache.get(get_import_device_cache_key(5206, SERVER_KEY)) == result
+        stored = cache.get(get_import_device_cache_key(5206, SERVER_KEY))
+        assert stored.pop(DEVICE_ROW_FETCHED_AT) > 0
+        assert stored == result
 
 
 @pytest.mark.django_db

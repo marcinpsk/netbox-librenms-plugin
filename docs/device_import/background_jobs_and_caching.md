@@ -45,6 +45,8 @@ The cache includes both LibreNMS device data AND NetBox reference data used in t
 
 Every search matches each row against NetBox again. A device that you add, rename, link or delete in NetBox shows in the next search without a cache clear.
 
+The import and the device details dialog use the newest device details that the plugin read from LibreNMS, also when you open an older cached search. For example, a search reads a new serial after an earlier cached search shows the old serial. An import from the earlier search then stores the new serial.
+
 This means if you add a new role, create a new rack, or add a new cluster in NetBox, those changes won't appear in the import table dropdowns until you clear the cache or wait for it to expire (the configured cache timeout). Host Device choices use NetBox's live selector instead of this cached reference data.
 
 ### Controlling Cache

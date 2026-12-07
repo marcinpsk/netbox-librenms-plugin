@@ -65,7 +65,7 @@ from ..utils import (
     parse_location_for_import,
     resolve_location_mapping,
 )
-from .cache import get_import_device_cache_key
+from .cache import fetch_time, get_import_device_cache_key, store_device_rows
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
@@ -2384,8 +2384,7 @@ def fetch_device_with_cache(
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
         libre_device = get_librenms_device_by_id(api, device_id, use_cache=False)
         if libre_device:
-            # Cache for future use
-            cache.set(cache_key, libre_device, timeout=api.cache_timeout)
+            store_device_rows([libre_device], fetch_time(), server_key or api.server_key, api.cache_timeout)
 
     return libre_device
 
