@@ -364,28 +364,20 @@ def test_an_expired_confirmation_is_refused(client, secondary_server, monkeypatc
 
 @pytest.mark.django_db
 def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, secondary_server):
-    """LibreNMS reporting a different host ID blocks the confirmed replacement."""
-    from django.core.cache import cache
-
-    from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+    """A valid read of the requested host ID that is not the signed proposed host ID blocks the replacement."""
+    from dataclasses import replace
 
     device = make_device("replace-drifted-device", librenms_cf={"secondary": 53701})
     client.force_login(make_superuser("identity-replacement-drift"))
+    server = _serve_secondary(secondary_server, 53801, device.name)
+    offered = load_identity_replacement_intent(
+        _offered_token(_post_action(client, 53801, device, "link", server=server))
+    )
+    token = sign_identity_replacement_intent(replace(offered, proposed_host_id=53802))
 
-    token = _offered_token(
-        _post_action(client, 53801, device, "link", server=_serve_secondary(secondary_server, 53801, device.name))
-    )
-    # Expire only this device's cached payload, so LibreNMS is re-queried on the confirmation.
-    cache.delete(get_import_device_cache_key(53801, "secondary"))
-    response = _post_confirmation(
-        client,
-        53801,
-        token,
-        server=_serve_secondary(secondary_server, 53801, device.name, reported_device_id=53802),
-    )
+    response = _post_confirmation(client, 53801, token, server=server)
 
     assert response.status_code == 200
-    # The live read of 53801 names 53802, so the import reads no row and refuses the confirmation.
     assert response.headers.get("HX-Reswap") == "none"
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53701}

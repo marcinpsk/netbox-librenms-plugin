@@ -1296,6 +1296,15 @@ class TestVirtualChassisInventory:
 
         assert form["fields"].get("member") == submitted
 
+    def test_the_form_parser_submits_no_field_of_a_disabled_select(self):
+        """A browser omits a disabled select, also when it holds an enabled, selected option."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+        options = '<option value="42" selected>A</option><option value="43">B</option>'
+        (form,) = module_tab_forms(f'<form action="/x/"><select name="member" disabled>{options}</select></form>').forms
+
+        assert form["fields"] == {}
+
     def test_the_serials_form_submits_the_active_server_and_tab(self, logged_in_client, librenms_server):
         """AssignVCSerialView can only preserve the context the rendered form posts."""
         _vc, members = make_virtual_chassis_members("inventory-form-context", count=2)

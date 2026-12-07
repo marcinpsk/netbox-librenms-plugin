@@ -1618,17 +1618,21 @@ def test_an_unnamed_member_that_another_device_holds_does_not_refuse_the_stack(c
     from dcim.models import Device, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.virtual_chassis import member_serial_twin_refusal
+    from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
     _name_pattern("-{serial}")
     device_id = 96450 if twin else 96442
     members = [_chassis(100, "MASTER-HELD1", position=1), _chassis(200, "AB-HELD-1", position=2)]
-    # "twin": a third position reports the same serial, so two positions would collapse into the one holder.
-    members += [_chassis(300, "AB-HELD-1", position=3)] if twin else []
+    # "twin": a third position reports another text that the holder's rule keys to the same Device.
+    members += [_chassis(300, "AB-HELD-1/0", position=3)] if twin else []
     prerequisites, row = _importable_row(live_librenms, device_id, "unnamed-held", members=members)
     _blanking_rule(prerequisites["device_type_id"])
-    _device_of_new_maker("unnamed-held-holder", "AB-HELD-1", "unnamed-held")
+    holder_type = _device_of_new_maker("unnamed-held-holder", "AB-HELD-1", "unnamed-held")
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=holder_type.manufacturer, match_pattern=r"^(AB-HELD-1)/0$", replacement=r"\1"
+    )
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     user = make_superuser("unnamed-held-user")
 
@@ -1636,7 +1640,7 @@ def test_an_unnamed_member_that_another_device_holds_does_not_refuse_the_stack(c
     result = _bulk_write(device_id, row, user, prerequisites)
 
     if twin:
-        refusal = member_serial_twin_refusal(3, "AB-HELD-1", 2)
+        refusal = member_serial_twin_refusal(3, "AB-HELD-1/0", 2)
         assert offered is False
         assert f"Device ID {device_id} cannot be imported: {refusal}" in content
         assert result["failed"] == [{"device_id": device_id, "error": refusal}]

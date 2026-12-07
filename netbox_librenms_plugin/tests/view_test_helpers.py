@@ -237,7 +237,9 @@ class _ModuleTabParser(HTMLParser):
 
     @staticmethod
     def _submit_select(select):
-        # A browser selects the last selected option, else the first enabled one; it never submits a disabled option.
+        # A browser omits a disabled select; else it submits the last selected option, or the first enabled one.
+        if not select["shown"]["enabled"]:
+            return
         chosen = next((option for option in reversed(select["options"]) if option["selected"]), None)
         if chosen is None:
             chosen = next((option for option in select["options"] if not option["disabled"]), None)
