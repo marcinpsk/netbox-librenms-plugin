@@ -459,11 +459,25 @@ def displayable(view, model):
     return reduce(operator.or_, (view.restricted_queryset(model, action) for action in DISPLAY_ACTIONS))
 
 
-def viewable_modules(view):
-    """Return the Modules whose location the user of *view* may see: the Module and its Device are both shown."""
+def displayable_modules(view):
+    """Return the Modules whose location the user of *view* may see; only a display reads it, never a writer."""
     from dcim.models import Device, Module
 
     return displayable(view, Module).filter(device__in=displayable(view, Device))
+
+
+def authorized_modules(view, action):
+    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a viewable Device."""
+    from dcim.models import Device, Module
+
+    return view.restricted_queryset(Module, action).filter(device__in=view.restricted_queryset(Device))
+
+
+def replace_removable_holders(view):
+    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a viewable Device."""
+    from dcim.models import Module
+
+    return authorized_modules(view, "delete").filter(pk__in=view.restricted_queryset(Module).values("pk"))
 
 
 # A bay, a module type or a device type that the user cannot see shows this text in place of its name, and no link.
@@ -506,7 +520,7 @@ class ModuleDisplay:
                 model_name, field_name, _label = self._KINDS[kind]
                 # A Module shows with its location, so its Device must show too.
                 scope = (
-                    viewable_modules(self._view)
+                    displayable_modules(self._view)
                     if kind == "module"
                     else displayable(self._view, getattr(models, model_name))
                 )
@@ -550,13 +564,6 @@ def trees_in_scope(scope, trees) -> set:
 def all_trees_in_scope(scope, trees) -> bool:
     """Return True when the queryset *scope* holds every module of the ``(pk, serial)`` *trees*."""
     return len(trees_in_scope(scope, dict(enumerate(trees)))) == len(trees)
-
-
-def movable_modules(view):
-    """Return the Modules that the user of *view* may move: in the Module change scope, on a Device they may view."""
-    from dcim.models import Device, Module
-
-    return view.restricted_queryset(Module, "change").filter(device__in=view.restricted_queryset(Device))
 
 
 # The refusals of Move; the table and the mismatch dialog offer no Move that one of them refuses.
@@ -5276,7 +5283,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Set ``can_move_from`` on each ``(row, holder, bay owner)`` candidate that ``move_refusal`` allows."""
         # A Move changes every module of the holder's tree and refuses a bay of that tree; one walk serves all rows.
         trees = module_subtrees({holder.pk for _row, holder, _owner in move_candidates})
-        movable = trees_in_scope(movable_modules(self), trees) if trees else set()
+        movable = trees_in_scope(authorized_modules(self, "change"), trees) if trees else set()
         # A cross-device Move refuses beside a destination row that holds a moved identity; one read per Device.
         crossing = defaultdict(list)
         for row, holder, _owner in move_candidates:
@@ -5382,7 +5389,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         scoped = matched_pks and getattr(self, "request", None) is not None
         if scoped:
             # A module is named only when the user may view it and its device.
-            visible_conflict_pks = set(viewable_modules(self).filter(pk__in=matched_pks).values_list("pk", flat=True))
+            visible_conflict_pks = set(
+                displayable_modules(self).filter(pk__in=matched_pks).values_list("pk", flat=True)
+            )
         bay_ids = {row["module_bay_id"] for row in rows if row.get("module_bay_id")}
         bay_owners = dict(ModuleBay.objects.filter(pk__in=bay_ids).values_list("pk", "module_id")) if bay_ids else {}
         move_candidates = []

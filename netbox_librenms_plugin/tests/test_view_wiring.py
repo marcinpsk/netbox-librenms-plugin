@@ -3770,3 +3770,42 @@ class TestModuleWriterOwnership:
             "        Module().save()\n"
         )
         assert not self._violations(tree, {"InstallSelectedView.post"})
+
+
+class TestWritersDoNotReadTheDisplayRule:
+    """A writer authorizes with its own scopes; the view-or-change display rule decides only what a page shows."""
+
+    DISPLAY_RULE = {"displayable", "displayable_modules"}
+
+    def _calls(self, tree):
+        """Return the line of each direct display-rule call in a ``post`` method, and the count of ``post`` methods."""
+        import ast
+
+        posts = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "post"]
+        lines = [
+            call.lineno
+            for post in posts
+            for call in ast.walk(post)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in self.DISPLAY_RULE
+        ]
+        return lines, len(posts)
+
+    def test_the_guard_finds_a_display_rule_call_in_a_writer(self):
+        import ast
+
+        tree = ast.parse("class W:\n    def post(self):\n        displayable_modules(self).filter(pk=1).delete()\n")
+        assert self._calls(tree) == ([3], 1)
+
+    def test_no_writer_reads_the_display_rule(self):
+        import ast
+
+        views = Path(__file__).resolve().parent.parent / "views"
+        offenders, posts = {}, 0
+        for source_file in sorted(views.rglob("*.py")):
+            lines, count = self._calls(ast.parse(source_file.read_text(encoding="utf-8")))
+            posts += count
+            if lines:
+                offenders[str(source_file.relative_to(views))] = lines
+
+        assert posts > 10
+        assert offenders == {}, f"use authorized_modules or the writer's restricted_queryset: {offenders}"

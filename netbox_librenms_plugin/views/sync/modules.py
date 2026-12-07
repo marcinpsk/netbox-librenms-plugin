@@ -128,7 +128,6 @@ from netbox_librenms_plugin.views.base.modules_view import (
     built_in_candidate,
     reusable_built_in_rule,
     all_trees_in_scope,
-    movable_modules,
     select_module_interface,
     subtree_owns_bay,
     tree_holds,
@@ -143,7 +142,9 @@ from netbox_librenms_plugin.views.base.modules_view import (
     mismatch_preview_permissions,
     module_serial_refusal,
     permission_refusal,
-    viewable_modules,
+    authorized_modules,
+    displayable_modules,
+    replace_removable_holders,
 )
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
@@ -2902,7 +2903,7 @@ class ModuleMismatchPreviewView(
         if elsewhere.kind is ResolutionKind.UNIQUE:
             # The dialog names only a holder that the user may view.
             serial_conflict = (
-                viewable_modules(self)
+                displayable_modules(self)
                 .filter(pk=elsewhere.object.pk)
                 .select_related("module_type", "module_bay", "device")
                 .first()
@@ -2979,7 +2980,9 @@ class ModuleMismatchPreviewView(
                     holder_other=holder_other,
                     serial=librenms_serial,
                     holder=elsewhere.kind,
-                    holder_removable=serial_conflict is not None and deletable.filter(pk=serial_conflict.pk).exists(),
+                    # The offer reads the writer's own scope, so it offers no Replace that the writer refuses.
+                    holder_removable=serial_conflict is not None
+                    and replace_removable_holders(self).filter(pk=serial_conflict.pk).exists(),
                     holder_owns_bay=serial_conflict_owns_bay,
                     type_usable=_replacement_type_usable(self, matched_type),
                     fit_refusal=stored_form_refusal(incoming, Module),
@@ -2999,7 +3002,7 @@ class ModuleMismatchPreviewView(
                     holder_other=holder_other,
                     identity=module_move_identity(incoming, serial_conflict.serial, serial_context),
                     into_own_subtree=serial_conflict_owns_bay,
-                    tree_movable=all_trees_in_scope(movable_modules(self), holder_trees),
+                    tree_movable=all_trees_in_scope(authorized_modules(self, "change"), holder_trees),
                     occupant_holds_module=tree_holds(installed_tree, serial_conflict.pk),
                     occupant_deletable=all_trees_in_scope(deletable, [installed_tree]),
                     relocation_held=serial_conflict.device_id != target_device.pk
@@ -3191,10 +3194,10 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     incoming, serial_rules.for_module_target(target_device), rules=serial_rules, exclude_pk=module_id
                 )
                 previous = held.object
-                # A holder that the dialog can show refuses before the write walks it or locks its Device.
+                # A holder in the writer's view scope refuses before the write walks it or locks its Device.
                 # A hidden holder keeps the stale-grant answer after the lock, so the refusal does not disclose it.
-                visible = previous is not None and viewable_modules(self).filter(pk=previous.pk).exists()
-                removable = visible and self.restricted_queryset(Module, "delete").filter(pk=previous.pk).exists()
+                visible = previous is not None and authorized_modules(self, "view").filter(pk=previous.pk).exists()
+                removable = visible and replace_removable_holders(self).filter(pk=previous.pk).exists()
                 if previous is not None and (removable or not visible):
                     removals[previous.pk] = module_subtree_serials(previous.pk)
                 # Before the locks the write knows only the holder; the other facts are read under the locks.
@@ -3284,10 +3287,9 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     )
                 )
                 if elsewhere.kind is ResolutionKind.UNIQUE:
-                    # The success message names the holder's place, so the user must also see it.
                     conflict_module = (
-                        self.restricted_queryset(Module, "delete")
-                        .filter(pk=elsewhere.object.pk, pk__in=viewable_modules(self).values("pk"))
+                        replace_removable_holders(self)
+                        .filter(pk=elsewhere.object.pk)
                         .select_for_update(of=("self",))
                         .select_related("module_type", "module_bay", "device")
                         .first()
@@ -3471,7 +3473,7 @@ class MoveModuleView(
         occupant_removed_msg = from_device = from_bay = None
         shown = ModuleDisplay(self, bay_ids=[target_bay_id])
 
-        movable = movable_modules(self).filter(pk=conflict_module_id)
+        movable = authorized_modules(self, "change").filter(pk=conflict_module_id)
         same_device_move = movable.filter(device=target_device).exists()
         same_device_empty_bay = same_device_move and not Module.objects.filter(module_bay_id=target_bay_id).exists()
 
@@ -3514,7 +3516,7 @@ class MoveModuleView(
                 ),
                 identity=module_move_identity(incoming, module.serial, destination),
                 into_own_subtree=subtree_owns_bay(moved_tree, target_bay.module_id),
-                tree_movable=all_trees_in_scope(movable_modules(self), [moved_tree]),
+                tree_movable=all_trees_in_scope(authorized_modules(self, "change"), [moved_tree]),
                 occupant_holds_module=occupant is not None and tree_holds(removing, module.pk),
                 occupant_deletable=occupant is None
                 or all_trees_in_scope(self.restricted_queryset(Module, "delete"), [removing]),
@@ -3588,7 +3590,9 @@ class MoveModuleView(
                 except Module.DoesNotExist:
                     raise _ModuleActionRefused(MODULE_GONE) from None
                 # A change constraint can name the old place, so the saved rows must still be in scope.
-                if not all_trees_in_scope(movable_modules(self), [module_subtree_serials(conflict_module.pk)]):
+                if not all_trees_in_scope(
+                    authorized_modules(self, "change"), [module_subtree_serials(conflict_module.pk)]
+                ):
                     raise _ModuleActionRefused(MOVE_SAVED_OUTSIDE_CHANGE_SCOPE)
 
             if occupant_removed_msg:

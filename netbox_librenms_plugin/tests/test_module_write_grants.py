@@ -1428,6 +1428,51 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
     assert set(Module.objects.filter(pk__in=kept).values_list("pk", flat=True)) == kept
 
 
+@pytest.mark.parametrize("remote_view", [False, True], ids=["remote-change-only", "remote-view"])
+def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c8300, remote_view):
+    """A Device change grant shows the holder's place, but Replace deletes a holder only on a Device the user views."""
+    from dcim.models import Device, Module
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+    from netbox_librenms_plugin.views.sync.modules import REPLACE_HOLDER_UNAVAILABLE
+
+    device, entities = c8300
+    holder, installed, child = _remote_holder_with_child(device, entities, "holder")
+    name = f"replace-remote-{'view' if remote_view else 'change'}"
+    client.force_login(grant(_module_writer(name), "change", Device, constraints={"pk": holder.device_id}))
+    form = _previewed_replace_form(client, device)
+    assert form[1]["conflict_module_id"] == str(holder.pk)
+    if not remote_view:
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-device").update(constraints={"pk": device.pk})
+    before = written_state(device)
+
+    response = post(client, *form)
+
+    texts = messages_of(response)
+    assert (REPLACE_HOLDER_UNAVAILABLE.format(serial=_nim(entities)[1]) in texts) is (not remote_view)
+    assert (written_state(device) == before) is (not remote_view)
+    assert set(Module.objects.filter(pk__in=[holder.pk, child.pk]).values_list("pk", flat=True)) == (
+        set() if remote_view else {holder.pk, child.pk}
+    )
+
+
+@pytest.mark.parametrize("remote_view", [False, True], ids=["remote-change-only", "remote-view"])
+def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_scope(client, c8300, remote_view):
+    """The dialog offers no Replace that its writer refuses: a Device change grant alone does not authorize it."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    device, entities = c8300
+    holder, _installed, _child = _remote_holder_with_child(device, entities, "holder")
+    view_scope = {"pk__in": [device.pk, holder.device_id] if remote_view else [device.pk]}
+    user = _module_writer(f"replace-offer-remote-{remote_view}", device_scope=view_scope)
+    client.force_login(grant(user, "change", Device, constraints={"pk": holder.device_id}))
+
+    assert len(_replace_forms(_preview_html(client, device))) == remote_view
+
+
 def _previewed_move_form(client, device):
     forms = _move_forms(_preview_html(client, device))
     assert len(forms) == 1, forms
