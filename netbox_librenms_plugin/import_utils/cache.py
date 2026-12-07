@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from django.core.cache import cache
 from django.db import DatabaseError, connection, transaction
+from redis.exceptions import RedisError
 
 from ..librenms_ids import coerce_librenms_id
 
@@ -295,19 +296,27 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
-    A row without a LibreNMS device ID gets no entry.
+    A row without a LibreNMS device ID gets no entry. When the cache fails, the rows of this read lose their entries
+    if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
     """
     keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
     if not keyed:
         return
-    stored = cache.get_many(list(keyed))
-    newer = {
-        key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
-        for key, row in keyed.items()
-        if fetched_at >= row_fetched_at(stored.get(key))
-    }
-    if newer:
-        cache.set_many(newer, timeout=timeout)
+    try:
+        stored = cache.get_many(list(keyed))
+        newer = {
+            key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
+            for key, row in keyed.items()
+            if fetched_at >= row_fetched_at(stored.get(key))
+        }
+        if newer:
+            cache.set_many(newer, timeout=timeout)
+    except RedisError:
+        logger.warning("Import device row store failed; dropping the stored rows of this read", exc_info=True)
+        try:
+            cache.delete_many(list(keyed))
+        except RedisError:
+            logger.warning("Import device row drop failed; the cache is unavailable", exc_info=True)
 
 
 def row_fetched_at(row) -> float:

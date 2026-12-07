@@ -1,7 +1,5 @@
 """A warm import search validates every row as a fresh search does; only LibreNMS data comes from the cache."""
 
-import contextlib
-
 import pytest
 from django.core.cache import cache
 
@@ -103,6 +101,18 @@ def _import(client, row):
     return Device.objects.get(name=row["hostname"])
 
 
+class _DeadCache:
+    """A cache whose every operation raises, as Redis does when it is down."""
+
+    def __getattr__(self, name):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        def fail(*_args, **_kwargs):
+            raise RedisConnectionError("redis is down")
+
+        return fail
+
+
 class _FailFirstRowWrite:
     """The Django cache, but the first write of *key* raises, as a cache outage does."""
 
@@ -114,9 +124,11 @@ class _FailFirstRowWrite:
         return getattr(cache, name)
 
     def _fail_once(self, keys):
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
         if self.key in keys and not self.failed:
             self.failed = True
-            raise ConnectionError("the cache write failed")
+            raise RedisConnectionError("the cache write failed")
 
     def set(self, key, *args, **kwargs):
         self._fail_once({key})
@@ -494,8 +506,8 @@ class TestLibreNMSChanges:
         assert librenms.server.requests == []
         assert _import(client, row).serial == "SN-NEW-362"
 
-    def test_a_fetch_that_cannot_store_its_raw_rows_shows_no_row(self, client, librenms, monkeypatch):
-        """A page that showed the new serial while the import read the old raw row would import the old serial."""
+    def test_a_fetch_that_cannot_store_its_raw_rows_drops_the_older_row(self, client, librenms, monkeypatch):
+        """The page shows the new serial; the import must not read the old raw row, so it reads the row live."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
         from netbox_librenms_plugin.import_utils import filters
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
@@ -505,17 +517,28 @@ class TestLibreNMSChanges:
         _search(librenms)
         _librenms_now_reports(librenms, {**row, "serial": "SN-NEW-363"})
         failing = _FailFirstRowWrite(get_import_device_cache_key(363, "default"))
-        shown = None
         with monkeypatch.context() as patch:
             for module in (filters, cache_module):
                 patch.setattr(module, "cache", failing)
-            with contextlib.suppress(ConnectionError):
-                shown = _search(librenms)
+            shown = _search(librenms)
 
         assert failing.failed
-        _search(librenms)
+        assert list(shown) == [363]
         assert _import(client, row).serial == "SN-NEW-363"
-        assert shown is None
+
+    def test_a_full_cache_outage_still_returns_the_fetched_rows(self, librenms, monkeypatch):
+        """Redis is down for the device list and for the raw row store; the search still shows what LibreNMS holds."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils import filters
+        from netbox_librenms_plugin.import_utils.filters import get_librenms_devices_for_import
+
+        _serve(librenms, _row(373, "warm-cache-down", ip=""))
+        for module in (filters, cache_module):
+            monkeypatch.setattr(module, "cache", _DeadCache())
+
+        assert [row["device_id"] for row in get_librenms_devices_for_import(librenms.api, filters={})] == [373]
+        rows = get_librenms_devices_for_import(librenms.api, filters={}, force_refresh=True)
+        assert [row["device_id"] for row in rows] == [373]
 
     def test_a_row_without_a_librenms_id_leaves_the_search_and_its_valid_rows(self, librenms):
         """LibreNMS rows without a valid ID get no shared row; the valid row is returned and stored for the import."""
