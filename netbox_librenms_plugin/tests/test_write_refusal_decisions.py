@@ -4,14 +4,13 @@ Each write action has one refusal decision that its writers and its page call, a
 Limits: the scanner reads only the functions that ``ACTIONS`` and ``SCANNED_HELPERS`` name. It cannot prove that a
 page renders the text that it gets, and it does not see drift in the facts that the two sides read. It does not
 follow a refusal that a callee raises. It accepts any re-report of a caught exception, also through a local name
-bound from it, of a parameter and of a field of another result, and it reads the bindings of a local name only in
-the same function. The ``STALE_REFUSALS`` and ``TRANSPORT_REFUSALS`` lists need a review whenever a name is added.
+that each reaching binding binds from it in the same handler, of a parameter and of a field of another result, and it
+reads the bindings of a local name only in the same function. The ``STALE_REFUSALS`` and ``TRANSPORT_REFUSALS`` lists need a review whenever a name is added.
 Templates are not scanned. The Modules tab writers report their success notes through ``_report_write_notes``,
 which reports no refusal and is not scanned. ``KNOWN_GAPS`` lists the write actions that have no decision yet.
 It does not see a binding later in a loop body that reaches a use in the next iteration.
 It reads a name in a subscript or attribute target, such as ``row[reason] = True``, as a binding of that name.
 It does not see that a walrus in an ``if`` test runs before its body, so an earlier binding still counts there.
-It accepts a literal that a handler binds on one branch to a name that it also binds from the caught exception.
 """
 
 import ast
@@ -320,7 +319,7 @@ class _Scope:
                 if arg is not None:
                     self._bind(arg.arg, _position(node), _PROPAGATED, handlers, [node])
         if isinstance(node, ast.ExceptHandler) and node.name:
-            handlers = (*handlers, node.name)
+            handlers = (*handlers, node)
         self.handlers[id(node)] = handlers
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
             # A walrus can sit in an operand that does not run, so it rebinds no later use.
@@ -342,18 +341,26 @@ class _Scope:
             self._walk(child, handlers)
 
 
+def _forwards_caught(value, binding_handlers, scope, handlers, seen):
+    """Return whether one binding *value* forwards an exception that a handler of *handlers* caught."""
+    # A sibling handler with the same exception name caught another exception.
+    shared = tuple(handler for handler in binding_handlers if any(handler is own for own in handlers))
+    return value is not _PROPAGATED and bool(shared) and _reports_caught(value, scope, shared, seen)
+
+
 def _reports_caught(expr, scope, handlers, seen=frozenset()):
-    """Return whether *expr* names a caught exception, also through a local name bound from one in the same handler."""
+    """Return whether *expr* names a caught exception, also through a local name that every reaching binding forwards."""
     for node in ast.walk(expr):
         if not isinstance(node, ast.Name) or node.id in seen:
             continue
-        if node.id in handlers:
+        if any(node.id == handler.name for handler in handlers):
             return True
-        for value, binding_handlers in scope.reaching(node.id, node):
-            # A binding in a sibling handler names an exception that this handler did not catch.
-            shared = tuple(name for name in binding_handlers if name in handlers)
-            if value is not _PROPAGATED and shared and _reports_caught(value, scope, shared, seen | {node.id}):
-                return True
+        bindings = scope.reaching(node.id, node)
+        if bindings and all(
+            _forwards_caught(value, binding_handlers, scope, handlers, seen | {node.id})
+            for value, binding_handlers in bindings
+        ):
+            return True
     return False
 
 
@@ -762,6 +769,69 @@ OWN_TEXT_CASES = {
                 messages.error(request, detail)
         """,
         True,
+    ),
+    "a literal that a handler binds on one branch over its re-report": (
+        """
+        def post(self, request, gone):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                if gone:
+                    detail = "Module is gone"
+                messages.error(request, detail)
+        """,
+        True,
+    ),
+    "a formatted literal on one branch over a re-report": (
+        """
+        def post(self, request, gone):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                if gone:
+                    detail = "Module is gone"
+                messages.error(request, f"Failed: {detail}")
+        """,
+        True,
+    ),
+    "an alias that only forwards the caught exception": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                messages.error(request, f"Failed: {detail}")
+        """,
+        False,
+    ),
+    "a sibling handler with the same exception name": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+            except LookupError as exc:
+                messages.error(request, f"The module is gone: {detail}")
+        """,
+        True,
+    ),
+    "a re-report from a shared enclosing handler": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                try:
+                    cleanup()
+                except LookupError as exc:
+                    messages.error(request, f"Failed: {detail}")
+        """,
+        False,
     ),
     "a re-report of the caught exception": (
         """

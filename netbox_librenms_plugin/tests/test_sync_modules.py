@@ -4283,10 +4283,20 @@ def _plain_transactions(source):
     """Return the lines that open a plain transaction.atomic() block, by a with-statement or a decorator."""
     import ast
 
+    tree = ast.parse(source)
+    # The names that a direct import from django.db.transaction binds to its atomic.
+    direct = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module == "django.db.transaction"
+        for alias in node.names
+        if alias.name == "atomic"
+    }
     return sorted(
         node.lineno
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Attribute) and ast.unparse(node) == "transaction.atomic"
+        for node in ast.walk(tree)
+        if (isinstance(node, ast.Attribute) and ast.unparse(node) == "transaction.atomic")
+        or (isinstance(node, ast.Name) and node.id in direct)
     )
 
 
@@ -4314,6 +4324,20 @@ def test_the_plain_transaction_scan_finds_each_form_and_passes_the_event_aware_h
     )
 
     assert _plain_transactions(source) == [1, 3]
+
+
+def test_the_plain_transaction_scan_finds_a_directly_imported_atomic():
+    """The control: a plain atomic that the module imports by name, also under an alias, is a plain transaction."""
+    source = (
+        "from django.db.transaction import atomic\n"
+        "from django.db.transaction import atomic as plain\n"
+        "def _write(self):\n"
+        "    with atomic():\n"
+        "        with plain(), atomic_with_events():\n"
+        "            save()\n"
+    )
+
+    assert _plain_transactions(source) == [4, 5]
 
 
 @pytest.mark.parametrize("decorator", ["atomic_with_events()", "transaction.atomic"])

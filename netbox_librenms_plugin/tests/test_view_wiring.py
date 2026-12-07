@@ -3537,6 +3537,37 @@ class TestModuleWriterOwnership:
         return ast.iter_child_nodes(node)
 
     @classmethod
+    def _owner_lock_order(cls, lock, parents, calls, order):
+        """Return the failures of the downstream calls that can run before the owner lock or after it failed."""
+        failures = []
+        if any(call in cls.DOWNSTREAM and order[id(node)] < order[id(lock)] for call, node, _parents in calls):
+            failures.append("downstream lock or write precedes owner lock")
+        if cls._write_after_failed_lock(lock, parents, calls, order):
+            failures.append("a write can run after a failed owner lock")
+        return failures
+
+    @classmethod
+    def _write_after_failed_lock(cls, lock, parents, calls, order):
+        """Return whether a write runs in a handler of a failed owner lock, or after a handler that falls through."""
+        import ast
+
+        for depth, parent in enumerate(parents):
+            if not isinstance(parent, (ast.Try, ast.TryStar)):
+                continue
+            child = parents[depth + 1] if depth + 1 < len(parents) else lock
+            if not any(statement is child for statement in parent.body):
+                continue
+            falls_through = any(not isinstance(h.body[-1], (ast.Return, ast.Raise)) for h in parent.handlers)
+            for call, node, call_parents in calls:
+                if call not in cls.DOWNSTREAM or order[id(node)] < order[id(lock)]:
+                    continue
+                in_handler = any(any(p is h for h in parent.handlers) for p in call_parents)
+                after = not any(p is parent for p in call_parents)
+                if in_handler or (after and falls_through):
+                    return True
+        return False
+
+    @classmethod
     def _violations(cls, tree, writers):
         import ast
 
@@ -3572,8 +3603,7 @@ class TestModuleWriterOwnership:
                 failures.append(f"{name}: owner lock is conditional or incremental")
             if not any(call == "observe_module_write" for call, _node, _parents in calls):
                 failures.append(f"{name}: missing observation")
-            if any(call in cls.DOWNSTREAM and order[id(node)] < order[id(lock)] for call, node, _parents in calls):
-                failures.append(f"{name}: downstream lock or write precedes owner lock")
+            failures += [f"{name}: {failure}" for failure in cls._owner_lock_order(lock, parents, calls, order)]
             if type_guard := cls.TYPE_GUARDS.get(name):
                 claims = [(node, parents) for call, node, parents in calls if call == type_guard]
                 if len(claims) != 1:
@@ -3610,6 +3640,10 @@ class TestModuleWriterOwnership:
             "Module().save()",
             "target[lock_module_write(observe_module_write(device_ids=targets))] = Module().save()",
             "target[lock_module_write(observe_module_write(device_ids=targets))]: object = Module().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    log()\nModule().save()",
+            "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
+            "    Module().save()",
         ],
         ids=[
             "missing",
@@ -3624,6 +3658,8 @@ class TestModuleWriterOwnership:
             "owner-in-match-case",
             "write-in-assignment-value",
             "write-in-annotated-assignment-value",
+            "write-after-a-handler-that-falls-through",
+            "write-in-the-handler-of-a-failed-lock",
         ],
     )
     def test_guard_rejects_known_omissions(self, body):
@@ -3632,6 +3668,20 @@ class TestModuleWriterOwnership:
 
         tree = ast.parse("def writer():\n" + textwrap.indent(body, "    "))
         assert self._violations(tree, {"writer"})
+
+    @pytest.mark.parametrize("leave", ["return refusal", "raise"])
+    def test_guard_accepts_a_handler_that_leaves_before_the_write(self, leave):
+        import ast
+
+        tree = ast.parse(
+            "def writer():\n"
+            "    try:\n"
+            "        lock_module_write(observe_module_write(device_ids=targets))\n"
+            "    except ValidationError:\n"
+            f"        {leave}\n"
+            "    Module().save()\n"
+        )
+        assert not self._violations(tree, {"writer"})
 
     def test_guard_accepts_complete_scope_outside_the_install_loop(self):
         import ast
