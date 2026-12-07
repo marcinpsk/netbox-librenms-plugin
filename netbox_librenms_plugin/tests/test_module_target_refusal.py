@@ -199,8 +199,9 @@ class TestVCNormalizationReport:
         assert response.status_code == 200
         assert _TEMPLATE_NAME in response.context["report_markdown"]
 
-    @pytest.mark.parametrize("hidden", ["none", "bay", "type"])
+    @pytest.mark.parametrize("hidden", ["none", "bay", "type", "bay-change"])
     def test_the_report_names_the_bay_and_the_type_only_with_view_on_them(self, client, hidden):
+        """A view or a change grant shows the bay or the type; *bay-change* hides the bay from view, not change."""
         from dcim.models import Module, ModuleBay, ModuleType
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant
@@ -211,9 +212,11 @@ class TestVCNormalizationReport:
         module = world["module"]
         user = _user(world, tag, [("view", Module)])
         for kind, model, obj in (("bay", ModuleBay, module.module_bay), ("type", ModuleType, module.module_type)):
-            excluded = [obj.pk] if kind == hidden else []
+            excluded = [obj.pk] if hidden.startswith(kind) else []
             visible = list(model.objects.exclude(pk__in=excluded).values_list("pk", flat=True))
             user = grant(user, "view", model, constraints={"pk__in": visible})
+        if hidden == "bay-change":
+            user = grant(user, "change", ModuleBay, constraints={"pk": module.module_bay.pk})
         client.force_login(user)
 
         response = client.get(_url("vc_normalization_report", world["page"]), {"module_id": str(module.pk)})

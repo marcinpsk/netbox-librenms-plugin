@@ -470,12 +470,13 @@ class ModuleDisplay:
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label, actions); a Module has no name, so only ``shows`` reads it.
+    # NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
+    _ACTIONS = ("view", "change")
+    # kind -> (model name, name field, label); a Module has no name, so only ``shows`` reads it.
     _KINDS = {
-        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL, ("view",)),
-        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL, ("view",)),
-        # The writers that post a module pk accept a change grant, and NetBox's edit form shows the module to it.
-        "module": ("Module", "pk", None, ("view", "change")),
+        "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
+        "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
+        "module": ("Module", "pk", None),
     }
 
     def __init__(self, view, *, bay_ids=(), type_ids=(), module_ids=()):
@@ -492,9 +493,9 @@ class ModuleDisplay:
             missing = {pk for pk in pks if pk is not None} - self._asked[kind]
             if missing:
                 self._asked[kind] |= missing
-                model_name, field_name, _label, actions = self._KINDS[kind]
+                model_name, field_name, _label = self._KINDS[kind]
                 model = getattr(models, model_name)
-                scope = reduce(operator.or_, (self._view.restricted_queryset(model, action) for action in actions))
+                scope = reduce(operator.or_, (self._view.restricted_queryset(model, a) for a in self._ACTIONS))
                 viewable = scope.filter(pk__in=missing)
                 self._names[kind].update(viewable.values_list("pk", field_name))
 
