@@ -1122,19 +1122,26 @@ def test_collision_precheck_checks_a_vm_row_without_the_serial_rules(live_libren
 
 
 @pytest.mark.django_db
-def test_hardware_text_that_reads_like_an_unavailable_serial_stops_no_import(live_librenms):
-    """Only the serial lookup marks a row unavailable; a missing-type issue that quotes the hardware does not."""
+def test_issue_text_that_reads_like_an_unavailable_serial_stops_no_import(live_librenms):
+    """Only the serial lookup marks a row unavailable; an issue that quotes row text with that wording does not."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
 
-    device_id = 96217
+    device_id, duplicate_id = 96217, 96220
     prerequisites, row = _importable_row(live_librenms, device_id, "hardware-text")
     row["hardware"] = "Vendor cannot be matched: rev B"
     row["serial"] = "HW-TEXT-96217"
+    # The collision-only pass stops before the hardware lookup, so a duplicate-serial issue carries the text there.
+    _, duplicate_row = _importable_row(live_librenms, duplicate_id, "duplicate-text")
+    duplicate_row["serial"] = "DUP cannot be matched: 96220"
+    make_device("duplicate-text-a", serial=duplicate_row["serial"])
+    make_device("duplicate-text-b", serial=duplicate_row["serial"])
 
     collisions, unresolved = detect_collisions_for_device_ids(
-        [device_id], live_librenms.api, libre_devices_cache={device_id: row}
+        [device_id, duplicate_id],
+        live_librenms.api,
+        libre_devices_cache={device_id: row, duplicate_id: duplicate_row},
     )
     result = _bulk_write(device_id, row, make_superuser("hardware-text-user"), prerequisites)
 
