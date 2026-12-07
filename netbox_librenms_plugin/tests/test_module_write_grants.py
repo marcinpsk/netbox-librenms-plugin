@@ -1917,7 +1917,20 @@ def _break_serial_replacement():
     return rule, "replacement"
 
 
-BREAKAGES = {"primary-regex": _break_primary_regex, "serial-replacement": _break_serial_replacement}
+def _store_prefixed_serial_replacement():
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N (\S+)$", replacement=r"\1")
+    # An earlier release stored a template with text around the group; clean() refuses it today.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"MEMBER-\1")
+    return rule, "replacement"
+
+
+BREAKAGES = {
+    "primary-regex": _break_primary_regex,
+    "serial-replacement": _break_serial_replacement,
+    "serial-prefixed-replacement": _store_prefixed_serial_replacement,
+}
 
 
 @pytest.mark.parametrize("breakage", list(BREAKAGES))
