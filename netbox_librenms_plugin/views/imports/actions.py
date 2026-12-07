@@ -605,6 +605,17 @@ _SERIAL_MATCH_LOST = "The serial no longer identifies this device alone. Refresh
 _OOB_CONTROLLER_LINK = "This LibreNMS device is the OOB controller of the NetBox device. Do not link it as the host."
 
 
+def _host_slot_refusal(validation, mapping, server_key, librenms_id) -> HttpResponse | None:
+    """Return an error response when *librenms_id* is the OOB controller of the Device and not its host."""
+    if (
+        validation.get("serial_action") in ("oob_candidate", "oob_already_linked")
+        or validation.get("existing_match_type") == "librenms_oob"
+        or mapping.oob_id(server_key) == librenms_id
+    ):
+        return _htmx_error_response(_OOB_CONTROLLER_LINK)
+    return None
+
+
 def _hold_device_row(device_pk) -> None:
     """Lock the Device row *device_pk* ``FOR NO KEY UPDATE`` until the transaction ends; a deleted row locks nothing."""
     from dcim.models import Device
@@ -2378,9 +2389,6 @@ class DeviceConflictActionView(
             return _htmx_error_response("Missing validated conflict target")
         if validated_existing.pk != existing_device.pk or type(validated_existing) is not type(existing_device):
             return _htmx_error_response("Device ID mismatch: existing_device_id does not match validated device")
-        # The role decision found the OOB controller of the Device, so the row never links as its host.
-        if action == "link" and validation.get("serial_action") in ("oob_candidate", "oob_already_linked"):
-            return _htmx_error_response(_OOB_CONTROLLER_LINK)
 
         # Require force flag when device type mismatches, but only for actions that use it
         force = replacement_intent.force if replacement_intent is not None else request.POST.get("force") == "on"
@@ -2453,6 +2461,9 @@ class DeviceConflictActionView(
                     )
                 if current_mapping.container is ContainerStatus.INVALID:
                     return _htmx_error_response("The existing LibreNMS mapping has an invalid format.")
+                # Each action writes the host slot, so none of them writes the ID of the OOB controller there.
+                if err := _host_slot_refusal(validation, current_mapping, server_key, librenms_id):
+                    return err
 
                 try:
                     mapping_change = link_import(

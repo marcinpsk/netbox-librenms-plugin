@@ -413,6 +413,64 @@ class TestNameMatches:
         assert (text_holder.name, stored_mapping_for_test(text_holder)) == ("b2-text-holder", None)
 
 
+class TestHostSlotWrites:
+    """Each conflict action writes the host slot of the mapping, so each refuses the ID of the OOB controller."""
+
+    @staticmethod
+    def _post(client, device_id, host, action, user):
+        from django.urls import reverse
+
+        client.force_login(make_superuser(user))
+        return client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[device_id]),
+            {"server_key": "default", "action": action, "existing_device_id": str(host.pk)},
+            HTTP_HX_REQUEST="true",
+        )
+
+    @pytest.mark.parametrize("action", ["link", "update", "update_serial"])
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping"])
+    def test_an_action_never_writes_the_controller_id_as_the_host(self, librenms, client, controller, action):
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_LINK
+
+        host = make_device("a3-server", serial="A3-CHASSIS")
+        if controller == "oob-mapping":
+            seed_mapping(host, oob=5545, oob_type="idrac")
+            row = _row(5545, "a3-server-bmc", os="idrac", serial="A3-BMC", ip="")
+            expected = (host, "librenms_oob", None)
+        else:
+            row = _row(5545, "a3-server-idrac", os="idrac", serial="A3-CHASSIS", ip="")
+            expected = (host, "serial", "oob_candidate")
+        _serve(librenms, row)
+        validation = _search(librenms, clear_cache=True)[5545]
+        assert (validation["existing_device"], validation["existing_match_type"], validation["serial_action"]) == (
+            expected
+        )
+        host.refresh_from_db()
+        before = (stored_mapping_for_test(host), host.name, host.serial)
+
+        response = self._post(client, 5545, host, action, f"a3-{controller}-{action}")
+
+        host.refresh_from_db()
+        assert (stored_mapping_for_test(host), host.name, host.serial) == before
+        assert _OOB_CONTROLLER_LINK in response.content.decode()
+
+    @pytest.mark.parametrize("action", ["link", "update", "update_serial"])
+    def test_the_host_row_still_links_next_to_its_controller(self, librenms, client, action):
+        from netbox_librenms_plugin.server_mappings import read_mapping
+
+        host = make_device("a3-host", serial="A3-HOST-SN")
+        seed_mapping(host, oob=5547, oob_type="idrac")
+        _serve(librenms, _row(5546, "a3-host", serial="A3-HOST-SN", ip=""))
+        assert _search(librenms, clear_cache=True)[5546]["existing_device"] == host
+
+        self._post(client, 5546, host, action, f"a3-host-{action}")
+
+        host.refresh_from_db()
+        mapping = read_mapping(host)
+        assert (mapping.own_id("default"), mapping.oob_id("default"), host.serial) == (5546, 5547, "A3-HOST-SN")
+
+
 class TestLibreNMSChanges:
     """A LibreNMS change that the next device list reports shows like a fresh search."""
 
