@@ -29,6 +29,7 @@ from netbox_librenms_plugin.transactions import (
     CommittedFollowUpError,
     ConcurrentRowChange,
     TransactionConflict,
+    _refreshes_payload,
     classify_conflict,
     database_error_sqlstate,
     run_transaction,
@@ -44,6 +45,19 @@ from netbox_librenms_plugin.utils import DATABASE_ERROR_MESSAGE, exception_text_
 
 # Long enough for a blocked statement to be a real lock wait, short enough for two attempts.
 LOCK_TIMEOUT_MS = 200
+
+
+def _lazy_payloads_are_refreshed():
+    from extras import events
+
+    event_context = getattr(events, "EventContext", None)
+    return event_context is None or _refreshes_payload(event_context)
+
+
+# NetBox 4.5.2 to 4.5.6 do not refresh a lazy payload after a later save, so the plugin does not freeze it there.
+needs_payload_refresh = pytest.mark.skipif(
+    not _lazy_payloads_are_refreshed(), reason="NetBox does not refresh a lazy event payload in this version"
+)
 
 
 def _context_sqlstates(exc):
@@ -515,6 +529,7 @@ def _run_site_steps(name, steps, *, in_blocks, separate=False):
     )
 
 
+@needs_payload_refresh
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     "steps",
@@ -528,6 +543,7 @@ def test_two_blocks_that_write_one_object_coalesce_its_events_as_netbox_does_in_
     assert _run_site_steps(f"blocks-{name}", steps, in_blocks=True, separate=separate) == netbox
 
 
+@needs_payload_refresh
 @pytest.mark.django_db
 @pytest.mark.parametrize("nested", [False, True], ids=["next-block", "inside-a-committed-block"])
 def test_a_dropped_block_leaves_the_earlier_event_of_its_object_unchanged(nested):
@@ -559,6 +575,36 @@ def test_a_dropped_block_leaves_the_earlier_event_of_its_object_unchanged(nested
     assert (Site.objects.get(pk=site.pk).description, payload["description"]) == ("kept", "kept")
 
 
+@needs_payload_refresh
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner"])
+def test_a_dropped_block_leaves_the_event_of_an_earlier_direct_save_unchanged(entry):
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    def write_and_refuse():
+        _write_site(site, "rolled back")
+        raise _Refused()
+
+    site = _site("direct-save-then-block")
+    with _netbox_request_context():
+        _write_site(site, "kept")
+        with pytest.raises(_Refused):
+            if entry == "runner":
+                run_transaction(write_and_refuse)
+            else:
+                with atomic_with_events():
+                    write_and_refuse()
+
+        payload = _the_one_event(site)["data"]
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == ("kept", "kept")
+
+
+@needs_payload_refresh
 @transactional_db_with_all_apps()
 @pytest.mark.parametrize("instance", ["same", "separate"])
 def test_a_dropped_block_keeps_another_sessions_later_values_out_of_a_committed_event(instance):
@@ -586,6 +632,7 @@ def test_a_dropped_block_keeps_another_sessions_later_values_out_of_a_committed_
     assert payload["description"] == "kept"
 
 
+@needs_payload_refresh
 @pytest.mark.django_db
 def test_a_block_that_drops_inside_the_open_writer_keeps_the_writers_payload():
     from netbox_librenms_plugin.transactions import atomic_with_events
@@ -605,6 +652,7 @@ def test_a_block_that_drops_inside_the_open_writer_keeps_the_writers_payload():
     assert payload["description"] == "kept"
 
 
+@needs_payload_refresh
 @pytest.mark.django_db
 @pytest.mark.parametrize("later_save", [False, True], ids=["outer-save", "successful-inner-save"])
 def test_a_failed_savepoint_without_events_keeps_the_last_saved_payload(later_save):
@@ -684,7 +732,8 @@ def test_a_direct_save_refreshes_an_already_frozen_event_in_the_same_queue():
             _write_site(site, "second")
 
         event = _the_one_event(site)
-        assert "data" in event
+        # The plugin freezes a payload only where NetBox refreshes it after a later save.
+        assert ("data" in event) is _lazy_payloads_are_refreshed()
         assert event["data"]["description"] == "second"
 
 

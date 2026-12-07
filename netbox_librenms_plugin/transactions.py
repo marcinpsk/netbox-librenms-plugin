@@ -221,10 +221,30 @@ class _EventQueue(dict):
 
     def freeze(self):
         for key in tuple(self._pending):
-            event = self.get(key)
-            if event is not None and "data" not in event:
-                _ = event["data"]
+            if (event := self.get(key)) is not None:
+                _freeze_payload(event)
             self._pending.discard(key)
+
+
+def _refreshes_payload(event):
+    """Return True when NetBox serializes *event* lazily and serializes it again after a later save (NetBox 4.5.7+)."""
+    return hasattr(event, "refresh_serialization_source")
+
+
+def _freeze_payload(event):
+    """Serialize the pending payload of *event* now, so a later rollback cannot change it."""
+    if "data" not in event and _refreshes_payload(event):
+        _ = event["data"]
+
+
+def _freeze_enclosing_events(open_queues, enclosing):
+    """Serialize the pending payloads of the open blocks and of the *enclosing* queue before nested work."""
+    for queue in open_queues:
+        queue.freeze()
+    if not isinstance(enclosing, _EventQueue):
+        # NetBox's own queue does not record which events are pending.
+        for event in enclosing.values():
+            _freeze_payload(event)
 
 
 def _run_attempt(work, connection):
@@ -237,7 +257,7 @@ def _run_attempt(work, connection):
 
     recorder = _ConflictRecorder()
     recorder_token = _active_recorder.set(recorder)
-    open_queues = _open_queues.get()
+    open_queues, enclosing = _open_queues.get(), events_queue.get()
     attempt_queue = _EventQueue()
     open_token = _open_queues.set((*open_queues, attempt_queue))
     queue_token = events_queue.set(attempt_queue)
@@ -246,8 +266,7 @@ def _run_attempt(work, connection):
         with transaction.atomic(durable=True):
             transaction.on_commit(mark_committed)
             with connection.execute_wrapper(recorder):
-                for queue in open_queues:
-                    queue.freeze()
+                _freeze_enclosing_events(open_queues, enclosing)
                 try:
                     result = work()
                 except TransactionManagementError:
@@ -293,8 +312,8 @@ def atomic_with_events():
     events in a queue of its own. They join the enclosing queue when the block commits (outermost) or
     releases its savepoint. They are dropped on any exception, a failed commit included, and when a
     caught error left the block marked for rollback. A commit callback that fails after the commit
-    does not drop them, as in ``run_transaction``. Pending events are serialized before nested work
-    and before they leave the open blocks.
+    does not drop them, as in ``run_transaction``. Pending payloads, also those of the enclosing queue,
+    are serialized before nested work and before they leave the open blocks (NetBox 4.5.7 and later).
     """
     connection = transaction.get_connection()
     outermost = not connection.in_atomic_block
@@ -306,8 +325,7 @@ def atomic_with_events():
 
     open_queues = _open_queues.get()
     if not connection.needs_rollback:
-        for queue in open_queues:
-            queue.freeze()
+        _freeze_enclosing_events(open_queues, events_queue.get())
     leaves_open_blocks = not any(queue is events_queue.get() for queue in open_queues)
     block_queue = _EventQueue()
     tokens = events_queue.set(block_queue), _open_queues.set((*open_queues, block_queue))
@@ -362,7 +380,7 @@ def _keep_events(block_events):
             if "object_change_ids" in older and "object_change_ids" in event:
                 kept = list(older["object_change_ids"])
                 event["object_change_ids"] = kept + [i for i in event["object_change_ids"] if i not in kept]
-            if hasattr(older, "refresh_serialization_source"):
+            if _refreshes_payload(older):
                 # The newer event keeps its own payload source; NetBox keeps the older public object.
                 event["object"] = older["object"]
         queue[key] = event
