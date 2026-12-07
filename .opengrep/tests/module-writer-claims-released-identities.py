@@ -102,6 +102,33 @@ def get_cached_module_snapshot(cache_key):
     return cached_payload
 
 
+def get_cached_module_snapshot_by_expression(device):
+    cached_payload = cache.get(get_cache_key(device, "inventory"))
+    if cached_module_inventory(cached_payload) is None or not snapshot_matches(cached_payload, device):
+        # ruleid: module-snapshot-reader-keeps-the-snapshot
+        cache.delete(get_cache_key(device, "inventory"))
+        return None
+    return cached_payload
+
+
+def read_inventory(cache_key):
+    cached_payload = cache.get(cache_key)
+    inventory = cached_module_inventory(cached_payload)
+    if inventory is None:
+        # ruleid: module-snapshot-reader-keeps-the-snapshot
+        cache.delete(cache_key)
+    return inventory
+
+
+def read_inventory_and_clear_selection(cache_key, selection_key):
+    cached_payload = cache.get(cache_key)
+    inventory = cached_module_inventory(cached_payload)
+    if inventory is None:
+        # ok: module-snapshot-reader-keeps-the-snapshot
+        cache.delete(selection_key)
+    return inventory
+
+
 def build_context(cache_key):
     try:
         return build_table_context()

@@ -2056,30 +2056,34 @@ rules:
     message: >-
       A reader of the module inventory snapshot deletes the snapshot that it rejected. Another
       request can store a fresh snapshot under the key after this read, and the delete removes it.
-      Return the empty result and leave the key alone.
+      Return the empty result and leave the key alone. Limits: the key must be the same variable or
+      expression as in the cache.get() of the same function; the stale-snapshot handler has no read
+      in scope, so every delete in it matches.
     metadata:
       category: correctness
     paths:
       include: ["**/netbox_librenms_plugin/views/**/*.py", "**/netbox_librenms_plugin/sync_cache.py"]
-    patterns:
-      - pattern-either:
+    pattern-either:
+      - patterns:
           - pattern-inside: |
-              def $F(...):
+              $PAYLOAD = cache.get($KEY)
+              ...
+          - pattern-either:
+              - pattern-inside: |
+                  $INVENTORY = cached_module_inventory($PAYLOAD)
                   ...
-                  $INVENTORY = cached_module_inventory(...)
-                  ...
-          - pattern-inside: |
-              def $F(...):
-                  ...
-                  if cached_module_inventory(...) is None:
+              - pattern-inside: |
+                  if <... cached_module_inventory($PAYLOAD) ...>:
                       ...
                   ...
+          - pattern: cache.delete($KEY)
+      - patterns:
           - pattern-inside: |
               try:
                   ...
               except _StaleInventorySnapshot:
                   ...
-      - pattern: cache.delete(...)
+          - pattern: cache.delete(...)
 
   - id: event-aware-block-inside-plain-atomic
     languages: [python]
