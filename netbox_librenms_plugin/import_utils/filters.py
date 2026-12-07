@@ -6,7 +6,7 @@ from typing import List
 from django.core.cache import cache
 
 from ..librenms_api import LibreNMSAPI, LibreNMSUnreachable
-from .cache import get_import_search_cache_key
+from .cache import get_import_device_cache_key, get_import_search_cache_key
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +242,10 @@ def get_librenms_devices_for_import(  # noqa: C901
         # No need to deepcopy - Django's cache backend handles serialization
         try:
             cache.set(cache_key, devices, timeout=api.cache_timeout)
+            # A fresh observation replaces the shared raw row of each device; a cached list only fills a missing one.
+            for device in devices:
+                key = get_import_device_cache_key(device["device_id"], api.server_key)
+                cache.set(key, dict(device), timeout=api.cache_timeout)
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
 
