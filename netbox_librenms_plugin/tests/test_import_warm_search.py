@@ -269,6 +269,27 @@ class TestNameMatches:
         assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
         assert validation["can_import"] is False
 
+    @pytest.mark.parametrize("holder", ["other", "named", "none", "shared"])
+    def test_the_serial_wins_over_a_raw_name_that_names_another_device(self, librenms, holder):
+        """A raw name binds only when the serial names no other Device; two other holders fail closed."""
+        named = make_device("192.0.2.15", serial="LEAF123" if holder == "named" else "", librenms_cf={"default": 9915})
+        count = {"other": 1, "shared": 2}.get(holder, 0)
+        holders = [make_device(f"a2-serial-holder-{index}", serial="LEAF123") for index in range(count)]
+        _serve(librenms, _row(5543, "192.0.2.15", sysName="leaf-new", serial="LEAF123", ip=""))
+
+        validation = _search(librenms, clear_cache=True)[5543]
+
+        if holder == "other":
+            expected = (holders[0], "serial", False)
+        elif holder == "shared":
+            expected = (None, None, True)
+        else:
+            expected = (named, "hostname", False)
+        assert (validation["existing_device"], validation["existing_match_type"], validation["serial_duplicate"]) == (
+            expected
+        )
+        assert validation["merge_candidates"] is None
+
 
 class TestLibreNMSChanges:
     """A LibreNMS change that the next device list reports shows like a fresh search."""

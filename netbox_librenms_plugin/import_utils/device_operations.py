@@ -1,5 +1,6 @@
 """Device validation, import, and fetch operations."""
 
+import functools
 import logging
 from collections.abc import Callable
 
@@ -173,6 +174,23 @@ def _name_match(names) -> str:
         if any(model.objects.filter(name__iexact=name).exists() for model in (Device, VirtualMachine))
     )
     return next(held, names[0] if names else "")
+
+
+def _discover_serial(incoming_serial, serial_discoveries, serial_rules):
+    """Return the serial lookup of one row: from the batch lookup of its search when there is one."""
+    serial = display(incoming_serial)
+    if serial and serial_discoveries is not None:
+        return serial_discoveries()[serial]
+    return resolve_device(incoming_serial, rules=serial_rules)
+
+
+def _serial_overrides_name(discovery, name) -> bool:
+    """Return whether the serial *discovery* names a Device other than the one that carries *name*, or cannot tell."""
+    if discovery.kind in (ResolutionKind.ABSENT, ResolutionKind.NO_MATCH):
+        return False
+    if discovery.kind is ResolutionKind.UNIQUE:
+        return not Device.objects.filter(pk=discovery.object.pk, name__iexact=name).exists()
+    return True
 
 
 def _describe_existing_librenms_link(obj, server_key):
@@ -1136,8 +1154,21 @@ def validate_device_for_import(  # noqa: C901
         # The name that an existing NetBox object carries: the resolved name, the raw hostname or the raw sysName.
         matched_name = hostname
         cross_model_warning = None
+        serial = display(incoming_serial)
+        # The raw name check and the serial match below share one lookup.
+        serial_discovery = functools.cache(
+            functools.partial(_discover_serial, incoming_serial, serial_discoveries, serial_rules)
+        )
+
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
+            # A raw name binds only when the serial names no other Device; else the serial lookup below decides.
+            if (
+                matched_name != hostname
+                and not import_as_vm
+                and _serial_overrides_name(serial_discovery(), matched_name)
+            ):
+                matched_name = hostname
             # Check by hostname/name - Check both VMs and Devices for conflicts
             existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
             existing_device = Device.objects.filter(name__iexact=matched_name).first()
@@ -1235,7 +1266,6 @@ def validate_device_for_import(  # noqa: C901
                 result["can_import"] = False
 
             # Check by serial number (strong physical match - hardware identity)
-            serial = display(incoming_serial)
             serial_matches = []
             if not result["existing_device"]:
                 if not import_as_vm:
@@ -1244,10 +1274,7 @@ def validate_device_for_import(  # noqa: C901
                     # random device. Require a unique match before binding, mirroring the
                     # merge-peer [:2] guard (issue #101). The owner counts equivalent rows under
                     # the serial rules, also rows that the user cannot see.
-                    if serial and serial_discoveries is not None:
-                        discovery = serial_discoveries()[serial]
-                    else:
-                        discovery = resolve_device(incoming_serial, rules=serial_rules)
+                    discovery = serial_discovery()
                     serial_matches = list(discovery.matches)
                     if discovery.kind is ResolutionKind.UNAVAILABLE:
                         # The row stays unresolved: a weaker IP match must not bind it.
