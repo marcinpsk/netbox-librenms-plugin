@@ -152,6 +152,38 @@ class TestModuleMismatchPreviewView:
         assert any("update-module-serial" in action for action in actions) is offered
         assert any("replace-module" in action for action in actions) is offered
 
+    @pytest.mark.parametrize(("serial", "identity"), [("12", False), ("NEW123", True)])
+    def test_the_preview_says_why_a_serial_without_identity_offers_no_serial_update(self, serial, identity):
+        """The serial-only form is hidden for a serial that identifies no hardware, and its alert names the reason."""
+        import re
+
+        from dcim.models import Module
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+        from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_NO_IDENTITY
+
+        reported = make_module_type(f"REPORTED-identity-{identity}")
+        device, installed, request, view, inventory = self._setup(
+            f"identity-{identity}", librenms_model=reported.model, serial=serial
+        )
+        # The page offers the dialog for the type mismatch; the module gets the reported type before the dialog opens.
+        cache_key = _cache_preview(view, device, inventory, request)
+        Module.objects.filter(pk=installed.pk).update(module_type=reported)
+        try:
+            response = view_get(view, request, pk=device.pk)
+        finally:
+            cache.delete(cache_key)
+
+        assert response.status_code == 200
+        html = response.content.decode()
+        actions = [form["action"] for form in module_tab_forms(html).forms]
+        assert any("update-module-serial" in action for action in actions) is identity
+        alert = re.search(r"data-serial-refusal>(.*?)</div>\s*</div>", html, re.S)
+        assert (alert is not None) is (not identity)
+        if not identity:
+            assert escape(MODULE_SERIAL_NO_IDENTITY.format(serial=serial)) in alert.group(1)
+
     @pytest.mark.parametrize(("serial", "fits"), [("N" * 50, True), ("N" * 51, False)])
     def test_the_preview_offers_no_serial_write_for_a_serial_that_does_not_fit(self, serial, fits):
         """The serial field holds 50 characters, and both the serial update and Replace store the LibreNMS text."""

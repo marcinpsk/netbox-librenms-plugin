@@ -112,8 +112,10 @@ from netbox_librenms_plugin.views.base.modules_view import (
     BAY_HOLDER_OTHER,
     INTERFACE_MODULE_OTHER,
     MODULE_SERIAL_HELD,
+    MODULE_SERIAL_NO_IDENTITY,
     MODULE_SERIAL_UNCHANGED,
     MOVE_OUTSIDE_CHANGE_SCOPE,
+    NO_INCOMING_SERIAL_MESSAGE,
     UNLINKED_OPTIC_REFUSAL,
     BaseModuleTableView,
     DeviceIdentity,
@@ -2945,9 +2947,14 @@ class ModuleMismatchPreviewView(
                 # The serial update and Replace store the LibreNMS text, so a serial that does not fit offers neither.
                 "serial_fit_refusal": stored_form_refusal(incoming, Module),
                 "serial_refusal": serial_refusal,
-                # Only a holder on the device needs its own note: the alerts above name a type or a fit.
-                "serial_held_refusal": serial_refusal
-                if serial_refusal == MODULE_SERIAL_HELD.format(serial=librenms_serial)
+                # A holder on the device or a serial without identity needs its own note; other alerts name the rest.
+                "serial_note_refusal": serial_refusal
+                if serial_refusal
+                in (
+                    MODULE_SERIAL_HELD.format(serial=librenms_serial),
+                    MODULE_SERIAL_NO_IDENTITY.format(serial=librenms_serial),
+                    NO_INCOMING_SERIAL_MESSAGE,
+                )
                 else "",
                 "replace_refusal": replace_refusal(
                     permission_refusal=permission_refusal(request.user, replace_permissions()),
