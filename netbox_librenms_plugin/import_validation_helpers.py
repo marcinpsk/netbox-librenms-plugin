@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 # reader agree on the slot names rather than each hard-coding the strings.
 MERGE_CANDIDATE_SLOTS = ("host_named", "oob_named")
 
+# The serial actions of a row that the role decision names as the OOB controller of the matched Device.
+OOB_CONTROLLER_ROLES = ("oob_candidate", "oob_already_linked")
+
 # The issue of a new Device row without a role; a role selection removes exactly this issue.
 ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
 

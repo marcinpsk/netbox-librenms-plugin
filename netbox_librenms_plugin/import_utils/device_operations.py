@@ -14,6 +14,7 @@ from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..import_validation_helpers import (
+    OOB_CONTROLLER_ROLES,
     ROLE_SELECTION_ISSUE,
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -1423,6 +1424,8 @@ def validate_device_for_import(  # noqa: C901
                     and not import_as_vm
                     and result.get("existing_device") is not None
                     and result.get("existing_match_type") in ("hostname", "serial")
+                    # A row that the role decision names as the OOB controller keeps that role.
+                    and result.get("serial_action") not in OOB_CONTROLLER_ROLES
                 ):
                     # The CURRENT side comes from result["existing_device"], which an earlier
                     # hostname/serial match set via .first() — so with duplicate NetBox names or

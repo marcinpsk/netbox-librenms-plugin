@@ -72,6 +72,7 @@ from netbox_librenms_plugin.import_utils.device_operations import (
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
 from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
+    OOB_CONTROLLER_ROLES,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
@@ -602,17 +603,19 @@ def _oob_ip_is_reassignable(candidate, interface) -> bool:
 
 # A target that validation found by its serial must still hold the serial alone; the text names no device.
 _SERIAL_MATCH_LOST = "The serial no longer identifies this device alone. Refresh the validation and retry."
-_OOB_CONTROLLER_LINK = "This LibreNMS device is the OOB controller of the NetBox device. Do not link it as the host."
+_OOB_CONTROLLER_ROW = (
+    "This LibreNMS device is the OOB controller of the NetBox device. Do not write its data to the host."
+)
 
 
-def _host_slot_refusal(validation, mapping, server_key, librenms_id) -> HttpResponse | None:
+def _controller_row_refusal(validation, mapping, server_key, librenms_id) -> HttpResponse | None:
     """Return an error response when *librenms_id* is the OOB controller of the Device and not its host."""
     if (
-        validation.get("serial_action") in ("oob_candidate", "oob_already_linked")
+        validation.get("serial_action") in OOB_CONTROLLER_ROLES
         or validation.get("existing_match_type") == "librenms_oob"
         or mapping.oob_id(server_key) == librenms_id
     ):
-        return _htmx_error_response(_OOB_CONTROLLER_LINK)
+        return _htmx_error_response(_OOB_CONTROLLER_ROW)
     return None
 
 
@@ -2462,7 +2465,7 @@ class DeviceConflictActionView(
                 if current_mapping.container is ContainerStatus.INVALID:
                     return _htmx_error_response("The existing LibreNMS mapping has an invalid format.")
                 # Each action writes the host slot, so none of them writes the ID of the OOB controller there.
-                if err := _host_slot_refusal(validation, current_mapping, server_key, librenms_id):
+                if err := _controller_row_refusal(validation, current_mapping, server_key, librenms_id):
                     return err
 
                 try:
@@ -2578,6 +2581,9 @@ class DeviceConflictActionView(
                     )
 
         elif action == "sync_name":
+            server_key = self.librenms_api.server_key
+            if err := _controller_row_refusal(validation, read_mapping(existing_device), server_key, librenms_id):
+                return err
             if existing_model is Device and existing_device.virtual_chassis_id:
                 hostname = validation.get("suggested_name")
                 if not validation.get("name_sync_available") or not hostname:
@@ -2614,6 +2620,9 @@ class DeviceConflictActionView(
                     )
                 except Device.DoesNotExist:
                     return _htmx_error_response("Device no longer exists; it may have been deleted concurrently.")
+                server_key = self.librenms_api.server_key
+                if err := _controller_row_refusal(validation, read_mapping(locked_device), server_key, librenms_id):
+                    return err
                 if not display(incoming_serial) or not is_identity(
                     incoming_serial, serial_rules.for_device(locked_device)
                 ):

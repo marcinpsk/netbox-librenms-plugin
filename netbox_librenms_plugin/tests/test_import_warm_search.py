@@ -414,7 +414,7 @@ class TestNameMatches:
 
 
 class TestHostSlotWrites:
-    """Each conflict action writes the host slot of the mapping, so each refuses the ID of the OOB controller."""
+    """Each conflict action writes the host identity, so each refuses the row of the OOB controller."""
 
     @staticmethod
     def _post(client, device_id, host, action, user):
@@ -427,17 +427,22 @@ class TestHostSlotWrites:
             HTTP_HX_REQUEST="true",
         )
 
-    @pytest.mark.parametrize("action", ["link", "update", "update_serial"])
-    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping"])
+    @pytest.mark.parametrize("action", ["link", "update", "update_serial", "sync_serial", "sync_name"])
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
     def test_an_action_never_writes_the_controller_id_as_the_host(self, librenms, client, controller, action):
         from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_LINK
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
 
         host = make_device("a3-server", serial="A3-CHASSIS")
         if controller == "oob-mapping":
             seed_mapping(host, oob=5545, oob_type="idrac")
             row = _row(5545, "a3-server-bmc", os="idrac", serial="A3-BMC", ip="")
             expected = (host, "librenms_oob", None)
+        elif controller == "oob-linked":
+            # The host maps another controller, so only the role decision names this row as a controller.
+            seed_mapping(host, oob=5549, oob_type="idrac")
+            row = _row(5545, "a3-server-idrac", os="idrac", serial="A3-CHASSIS", ip="")
+            expected = (host, "serial", "oob_already_linked")
         else:
             row = _row(5545, "a3-server-idrac", os="idrac", serial="A3-CHASSIS", ip="")
             expected = (host, "serial", "oob_candidate")
@@ -453,7 +458,34 @@ class TestHostSlotWrites:
 
         host.refresh_from_db()
         assert (stored_mapping_for_test(host), host.name, host.serial) == before
-        assert _OOB_CONTROLLER_LINK in response.content.decode()
+        assert _OOB_CONTROLLER_ROW in response.content.decode()
+
+    def test_a_same_name_merge_peer_keeps_the_controller_role(self, librenms, client):
+        """A Device of the same name at another site is no merge peer of the controller row."""
+        from dcim.models import Device, Site
+
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+
+        host = make_device("a5-server", serial="A5-CHASSIS")
+        peer = make_device("a5-server-peer", librenms_cf={"default": 9950})
+        other_site = Site.objects.create(name="a5-other-site", slug="a5-other-site")
+        Device.objects.filter(pk=peer.pk).update(name="a5-server", site=other_site)
+        _serve(librenms, _row(5548, "a5-server", os="idrac", serial="A5-CHASSIS", ip=""))
+
+        validation = _search(librenms, clear_cache=True)[5548]
+
+        assert (validation["existing_device"], validation["existing_match_type"], validation["serial_action"]) == (
+            host,
+            "serial",
+            "oob_candidate",
+        )
+        assert validation["merge_candidates"] is None
+        before = (stored_mapping_for_test(host), host.name, host.serial)
+        response = self._post(client, 5548, host, "link", "a5-controller-link")
+        host.refresh_from_db()
+        assert (stored_mapping_for_test(host), host.name, host.serial) == before
+        assert _OOB_CONTROLLER_ROW in response.content.decode()
 
     @pytest.mark.parametrize("action", ["link", "update", "update_serial"])
     def test_the_host_row_still_links_next_to_its_controller(self, librenms, client, action):
