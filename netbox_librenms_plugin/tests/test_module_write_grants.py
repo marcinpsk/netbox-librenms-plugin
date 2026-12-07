@@ -854,8 +854,9 @@ def test_the_move_offer_states_how_many_modules_it_deletes(client, c8300, viewer
     html = _preview_html(client, device)
 
     assert len(_move_forms(html)) == 1
-    assert re.findall(r'data-move-removes="(\d+)"', html) == ["2"]
-    assert (child.module_type.model in html) is (viewer != "roots-only")
+    summaries = re.findall(r'data-move-removes="(\d+)">(.*?)</span>', html, re.DOTALL)
+    assert [count for count, _text in summaries] == ["2"]
+    assert (child.module_type.model in summaries[0][1]) is (viewer != "roots-only")
 
 
 def test_move_refuses_a_source_module_whose_serial_changed_after_its_preview(ui, c8300):
@@ -2766,6 +2767,7 @@ def test_a_selected_install_offers_no_type_that_only_a_change_grant_shows(client
     action, fields = rendered_module_form(content, "install-selected")
 
     assert re.search(rf'name="select" value="{CARD}"[^>]* disabled', content)
+    assert re.search(rf'name="select" value="{CARRIER}"', content)
     assert not re.search(rf'name="select" value="{CARRIER}"[^>]* disabled', content)
     response = post(client, action, {**fields, "select": [str(CARRIER), str(CARD)]})
 
@@ -2790,6 +2792,7 @@ def test_a_selected_install_offers_no_bay_that_only_a_change_grant_shows(client,
     action, fields = rendered_module_form(content, "install-selected")
 
     assert re.search(rf'name="select" value="{CARD}"[^>]* disabled', content)
+    assert re.search(rf'name="select" value="{CARRIER}"', content)
     assert not re.search(rf'name="select" value="{CARRIER}"[^>]* disabled', content)
     response = post(client, action, {**fields, "select": [str(CARRIER), str(CARD)]})
 
@@ -2814,6 +2817,7 @@ def test_a_batch_install_writes_nothing_when_the_carrier_brings_a_child_bay_outs
     content = render(client, page)
 
     if action == "selected":
+        assert re.search(rf'name="select" value="{OPTIC_1}"', content)
         assert not re.search(rf'name="select" value="{OPTIC_1}"[^>]* disabled', content)
         url, fields = rendered_module_form(content, "install-selected")
         fields = {**fields, "select": [str(CARRIER), str(OPTIC_1)]}
