@@ -186,12 +186,12 @@ def device_name_sync(device, device_info, *, use_sysname, strip_domain, rules, p
     return resolved, refusal
 
 
-def device_type_refusal(*, permission_refusal, hardware, match, current_type, retype_held) -> str:
+def device_type_refusal(*, permission_refusal, hardware, match, current_type, retype_refusal) -> str:
     """
     Return why the device type sync writes nothing, else ""; the Sync page and ``UpdateDeviceTypeView`` call it.
 
-    *match* is the result of ``match_librenms_hardware_to_device_type`` for *hardware*; *retype_held* tells
-    whether the new type gives a serial a second holder.
+    *match* is the result of ``match_librenms_hardware_to_device_type`` for *hardware*; *retype_refusal* is
+    ``RETYPE_HELD`` when the new type gives a serial a second holder, the text of a broken serial rule, or "".
     """
     if permission_refusal:
         return permission_refusal
@@ -203,9 +203,7 @@ def device_type_refusal(*, permission_refusal, hardware, match, current_type, re
         return f"No matching DeviceType found for hardware '{hardware}'"
     if current_type is not None and current_type.pk == match["device_type"].pk:
         return DEVICE_TYPE_ALREADY_MATCHES
-    if retype_held:
-        return RETYPE_HELD
-    return ""
+    return retype_refusal
 
 
 def device_serial_refusal(*, permission_refusal, incoming, fit_refusal, assignment, conflict_text) -> str:
@@ -681,7 +679,7 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             hardware=hardware,
             match=match_result,
             current_type=device.device_type,
-            retype_held=False,
+            retype_refusal="",
         ):
             _report_refusal(request, refusal)
             return _device_sync_redirect(request, pk, server_key)
@@ -692,12 +690,13 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         scope = retype_scope(device)
 
         def no_new_holder(row):
+            held = retype_conflict(row, device_type, rules=serial_rules, scope=scope)
             if refusal := device_type_refusal(
                 permission_refusal="",
                 hardware=hardware,
                 match=match_result,
                 current_type=row.device_type,
-                retype_held=retype_conflict(row, device_type, rules=serial_rules, scope=scope),
+                retype_refusal=RETYPE_HELD if held else "",
             ):
                 raise _WriteRefused(refusal, _REFUSAL_LEVELS.get(refusal, messages.ERROR))
 

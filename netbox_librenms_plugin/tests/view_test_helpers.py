@@ -197,7 +197,7 @@ class _ModuleTabParser(HTMLParser):
 
     def handle_data(self, data):
         if self._text_option is not None:
-            self._text_option["fields"][self._text_option["name"]] += data.strip()
+            self._text_option["value"] += data.strip()
 
     def handle_endtag(self, tag):
         if tag == "form" and self._open_forms:
@@ -205,6 +205,8 @@ class _ModuleTabParser(HTMLParser):
         elif tag == "option":
             self._text_option = None
         elif tag == "select":
+            if self._select is not None:
+                self._submit_select(self._select)
             self._select = self._text_option = None
 
     def _input(self, attrs):
@@ -219,7 +221,7 @@ class _ModuleTabParser(HTMLParser):
         if attrs.get("data-module") is not None:
             self.selects.append(attrs)
         if self._open_forms and attrs.get("name"):
-            self._select = {"fields": self._open_forms[-1]["fields"], "name": attrs["name"], "state": None}
+            self._select = {"fields": self._open_forms[-1]["fields"], "name": attrs["name"], "options": []}
             # Each named select records whether it is enabled and which option values it enables.
             self._select["shown"] = self._open_forms[-1]["selects"][attrs["name"]] = {
                 "enabled": "disabled" not in attrs,
@@ -227,14 +229,20 @@ class _ModuleTabParser(HTMLParser):
             }
 
     def _option(self, attrs):
-        # A browser submits the first selected option, or the first option when none is selected.
         select = self._select
         select["shown"]["options"][attrs.get("value", "")] = "disabled" not in attrs
-        state = "selected" if "selected" in attrs else "first"
-        if select["state"] is None or (state == "selected" and select["state"] == "first"):
-            select["fields"][select["name"]] = attrs.get("value", "")
-            select["state"] = state
-            self._text_option = None if "value" in attrs else select
+        option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": "disabled" in attrs}
+        select["options"].append(option)
+        self._text_option = None if "value" in attrs else option
+
+    @staticmethod
+    def _submit_select(select):
+        # A browser selects the last selected option, else the first enabled one; it never submits a disabled option.
+        chosen = next((option for option in reversed(select["options"]) if option["selected"]), None)
+        if chosen is None:
+            chosen = next((option for option in select["options"] if not option["disabled"]), None)
+        if chosen is not None and not chosen["disabled"]:
+            select["fields"][select["name"]] = chosen["value"]
 
 
 def module_tab_forms(html):

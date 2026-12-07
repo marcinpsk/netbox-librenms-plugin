@@ -24,6 +24,7 @@ from netbox_librenms_plugin.platform_versions import (
 from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.serial_identity import (
     Comparison,
+    RETYPE_HELD,
     MemberSerials,
     SerialContext,
     SerialRules,
@@ -130,15 +131,15 @@ class BaseLibreNMSSyncView(
             pks = allowed if pks is None else pks & allowed
         return pks or set()
 
-    def _retype_held(self, obj, match) -> bool:
-        """Return whether the device type writer refuses the type of *match* on *obj* for a new serial holder."""
+    def _retype_refusal(self, obj, match) -> str:
+        """Return why the device type writer refuses the type of *match* on *obj* for its serials, else ""."""
         if not match or not match["matched"] or obj.device_type_id == match["device_type"].pk:
-            return False
+            return ""
         try:
-            return retype_held(obj, match["device_type"], rules=self.serial_rules)
-        except RuleConfigurationError:
-            # A broken rule decides no identity, so the page offers no type change.
-            return True
+            return RETYPE_HELD if retype_held(obj, match["device_type"], rules=self.serial_rules) else ""
+        except RuleConfigurationError as exc:
+            # The writer stops on the same rule; the text names the rule only to a viewer of the rule.
+            return exc.shown_to(self.request.user).public_message
 
     def get_object(self, pk):
         """Retrieve the object the user may view (same seam as the base table views)."""
@@ -667,7 +668,7 @@ class BaseLibreNMSSyncView(
                         hardware=raw_hardware,
                         match=hardware_match,
                         current_type=obj.device_type,
-                        retype_held=self._retype_held(obj, hardware_match),
+                        retype_refusal=self._retype_refusal(obj, hardware_match),
                     )
                     if is_device
                     else ""

@@ -187,6 +187,9 @@ class TestKeyAdmission:
             ("S/N unknown", False),
             ("S/N ABC", True),
             ("S/N AB", False),
+            # Only an ASCII run gives a trigram, so a run of other letters or digits is no identity.
+            ("ééé", False),
+            ("١٢٣", False),
         ],
     )
     def test_the_admission_rule(self, value, identity):
@@ -226,6 +229,28 @@ class TestKeyAdmission:
         for key in ["ABC", "ABC++", "S/N-ABC", "a%b_c\\ABC", "1-2-345"]:
             pattern = contains_pattern(key)
             assert re.search(r"[A-Za-z0-9]{3}", pattern), pattern
+
+
+def _member_with_broken_rule(tag, *, broken, with_module):
+    """Return a non-master chassis member and a clean new DeviceType; the rule of the *broken* side does not conform."""
+    from dcim.models import VirtualChassis
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay, make_virtual_chassis
+
+    master_maker, member_maker, new_maker = (_manufacturer(f"{tag}-{part}") for part in ("m", "s", "n"))
+    (rule,) = _rules_only((SEEDED, r"\1", master_maker if broken == "master" else member_maker))
+    # A QuerySet.update() skips clean(), as a rule stored before the replacement check did.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+    master = _device_of(master_maker, f"{tag}-master", "MASTER-RETYPE")
+    member = _device_of(member_maker, f"{tag}-member", "MEMBER-RETYPE")
+    chassis = make_virtual_chassis(tag, master, member)
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+    if with_module:
+        make_module_bay(member, "Slot 1", position="1")
+        install_module(member, "Slot 1", f"{tag}-card", serial="CARD-RETYPE")
+    member.refresh_from_db()
+    return member, _device_of(new_maker, f"{tag}-new", "OTHER-RETYPE").device_type
 
 
 @pytest.mark.django_db
@@ -666,6 +691,26 @@ class TestWriters:
         assert retype_conflict(master, new_type, rules=rules, scope=scope) is True
         assert retype_conflict(master, same_rules_type, rules=rules, scope=scope) is False
         assert retype_scope(member).devices == ()
+
+    @pytest.mark.parametrize("broken", ["master", "member"])
+    def test_a_member_type_change_without_modules_reads_no_serial_rule(self, broken):
+        """A member keeps the master's context and has no Module serials, so the change decides no serial."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_held, retype_scope
+
+        member, new_type = _member_with_broken_rule(f"member-retype-{broken}", broken=broken, with_module=False)
+        rules = SerialRules.load()
+
+        assert retype_held(member, new_type, rules=rules) is False
+        assert retype_conflict(member, new_type, rules=rules, scope=retype_scope(member)) is False
+
+    def test_a_member_type_change_reads_the_broken_rule_of_its_module_serials(self):
+        from netbox_librenms_plugin.models import RuleConfigurationError
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_held
+
+        member, new_type = _member_with_broken_rule("member-retype-module", broken="member", with_module=True)
+
+        with pytest.raises(RuleConfigurationError):
+            retype_held(member, new_type, rules=SerialRules.load())
 
     def test_a_member_is_skipped_when_another_device_holds_its_key_under_the_master_rules(self):
         from dcim.models import Device

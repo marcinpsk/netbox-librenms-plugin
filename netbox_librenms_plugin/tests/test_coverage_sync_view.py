@@ -267,21 +267,27 @@ class TestSyncPageRouting:
         assert response.context["librenms_id_is_legacy"] is True
         assert response.context["librenms_id_serial_confirmed"] is True
 
-    @pytest.mark.parametrize("librenms_serial", [["LEGACY-SERIAL"], {"serial": "LEGACY-SERIAL"}, True])
+    @pytest.mark.parametrize("malformed", [True, False], ids=["malformed", "text-control"])
+    @pytest.mark.parametrize(
+        "librenms_serial", [["LEGACY-SERIAL"], {"serial": "LEGACY-SERIAL"}, True], ids=["list", "object", "bool"]
+    )
     def test_a_malformed_librenms_serial_offers_no_legacy_conversion(
-        self, logged_in_client, settings, librenms_server, librenms_serial
+        self, logged_in_client, settings, librenms_server, librenms_serial, malformed
     ):
-        """A list or an object is no serial: the page renders, and it offers no conversion and no serial sync."""
+        """A list, an object or a bool is no serial; the same text as a JSON string is one, and confirms the device."""
         _configure_servers(settings, librenms_server, SERVER_KEY)
-        device = make_device("sync-legacy-malformed", serial="LEGACY-SERIAL", librenms_cf=6616)
-        _register_device(librenms_server, 6616, device.name, serial=librenms_serial)
+        # The device stores the text of the value, so a coercion of the value matches it.
+        device = make_device("sync-legacy-malformed", serial=str(librenms_serial), librenms_cf=6616)
+        _register_device(
+            librenms_server, 6616, device.name, serial=librenms_serial if malformed else str(librenms_serial)
+        )
 
         response = logged_in_client.get(_sync_url(device))
 
         assert response.status_code == 200
         assert response.context["librenms_id_is_legacy"] is True
-        assert response.context["librenms_id_serial_confirmed"] is False
-        assert response.context["serial_admitted"] is False
+        assert response.context["librenms_id_serial_confirmed"] is not malformed
+        assert response.context["serial_admitted"] is not malformed
 
     @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N ABC-SYNC", True), ("XYZ-SYNC", False)])
     def test_the_serial_row_keys_both_serials_with_the_serial_rules(
@@ -1251,6 +1257,8 @@ class TestVirtualChassisInventory:
 
     def test_a_holder_row_that_posts_no_change_selects_the_holder(self, logged_in_client, librenms_server):
         """A holder that stores the LibreNMS text already is preselected, and posting the form keeps it."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
         _vc, (holder, other) = make_virtual_chassis_members("inventory-noop-holder", count=2)
         holder.serial = "NOOP-A"
         holder.save()
@@ -1260,11 +1268,33 @@ class TestVirtualChassisInventory:
 
         response = logged_in_client.get(_sync_url(holder))
 
-        rendered = self._post_vc_serial_form(logged_in_client, response.content.decode(), holder, "NOOP-B", other)
+        html = response.content.decode()
+        # A browser submits the holder only from an enabled option.
+        (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
+        assert form["selects"]["member_id_1"]["options"][str(holder.pk)] is True
+        rendered = self._post_vc_serial_form(logged_in_client, html, holder, "NOOP-B", other)
         other.refresh_from_db()
         holder.refresh_from_db()
         assert (holder.serial, other.serial) == ("NOOP-A", "NOOP-B")
         assert rendered["member_id_1"] == str(holder.pk)
+
+    @pytest.mark.parametrize(
+        ("options", "submitted"),
+        [
+            ('<option value="a" selected disabled>A</option><option value="b">B</option>', None),
+            ('<option value="a" disabled>A</option><option value="b">B</option>', "b"),
+            ('<option value="a" selected>A</option><option value="b" selected>B</option>', "b"),
+            ('<option value="a" disabled>A</option>', None),
+        ],
+        ids=["selected-disabled", "first-enabled", "last-selected", "all-disabled"],
+    )
+    def test_the_form_parser_submits_a_select_the_way_a_browser_does(self, options, submitted):
+        """A browser never submits a disabled option; without a selected option it takes the first enabled one."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+        (form,) = module_tab_forms(f'<form action="/x/"><select name="member">{options}</select></form>').forms
+
+        assert form["fields"].get("member") == submitted
 
     def test_the_serials_form_submits_the_active_server_and_tab(self, logged_in_client, librenms_server):
         """AssignVCSerialView can only preserve the context the rendered form posts."""
@@ -1717,6 +1747,42 @@ def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_cl
     assert not _offered(content, "update_device_type", device)
     assert f"data-device-type-refusal>{RETYPE_HELD}<" in content
     assert [str(message) for message in get_messages(response.wsgi_request)] == [RETYPE_HELD]
+    assert Device.objects.get(pk=device.pk).device_type_id == old_type_id
+
+
+@pytest.mark.django_db
+def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_on(logged_in_client, librenms_server):
+    """The new type's rule does not conform, so the page and the writer give the rule's text, not RETYPE_HELD."""
+    from html import unescape
+
+    from dcim.models import Device, DeviceType, Manufacturer
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device = make_device("sync-retype-broken-rule", serial="RETYPE-BROKEN-SN", librenms_cf={SERVER_KEY: 6688})
+    new_type = DeviceType.objects.create(
+        manufacturer=Manufacturer.objects.create(name="Sync retype broken maker", slug="sync-retype-broken-maker"),
+        model="Sync retype broken model",
+        slug="sync-retype-broken-model",
+        part_number="SYNC-RETYPE-BROKEN-HW",
+    )
+    rule = _broken_serial_rule("sync-retype", manufacturer=new_type.manufacturer)
+    old_type_id = device.device_type_id
+    _register_device(librenms_server, 6688, device.name, serial="RETYPE-BROKEN-SN", hardware=new_type.part_number)
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    content = unescape(page.content.decode())
+    refusal = re.search(r"data-device-type-refusal>(.*?)<", content).group(1)
+    assert refusal != RETYPE_HELD
+    assert f"(ID {rule.pk})" in refusal
+    assert not _offered(content, "update_device_type", device)
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [refusal]
     assert Device.objects.get(pk=device.pk).device_type_id == old_type_id
 
 

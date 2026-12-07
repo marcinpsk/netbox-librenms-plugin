@@ -880,26 +880,32 @@ def retype_conflict(device, device_type, *, rules: SerialRules, scope: RetypeSco
     _share_locked_master_id(device.virtual_chassis_id, wait=False)
     if retype_scope(device) != scope:
         return True
-    return _retype_refused(device, rules.for_device_type(locked_device_type(device_type)), rules=rules, scope=scope)
+    return _retype_refused(device, locked_device_type(device_type), rules=rules, scope=scope)
 
 
 def retype_held(device, device_type, *, rules: SerialRules) -> bool:
     """Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks."""
-    return _retype_refused(device, rules.for_device_type(device_type), rules=rules, scope=retype_scope(device))
+    return _retype_refused(device, device_type, rules=rules, scope=retype_scope(device))
 
 
-def _retype_refused(device, new: SerialContext, *, rules: SerialRules, scope: RetypeScope) -> bool:
-    """Return whether the serial context *new* of a new DeviceType gives a serial of *scope* a new holder."""
+def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeScope) -> bool:
+    """Return whether the serial context of the new *device_type* gives a serial of *scope* a new holder."""
     from dcim.models import Device
 
+    # A member without Modules keeps the master's context, so the change decides no serial and reads no rule.
+    if not scope.devices and not scope.modules:
+        return False
+    new = rules.for_device_type(device_type)
     stored = Device.objects.select_related("device_type", "virtual_chassis__master__device_type").get(pk=device.pk)
-    old = rules.for_device(stored)
-    if old.unavailable:
-        return True
     rows = [(pk, device.serial if pk == device.pk else serial) for pk, serial in scope.devices]
-    module_old = rules.for_module_target(stored)
-    # The old identities are those of the stored serials: a serial that the same write sets is not one of them.
-    if _new_shared_key(rows, old, new, stored=dict(scope.devices)) or _new_shared_key(scope.modules, module_old, new):
+    if scope.devices:
+        old = rules.for_device(stored)
+        if old.unavailable:
+            return True
+        # The old identities are those of the stored serials: a serial that the same write sets is not one of them.
+        if _new_shared_key(rows, old, new, stored=dict(scope.devices)):
+            return True
+    if scope.modules and _new_shared_key(scope.modules, rules.for_module_target(stored), new):
         return True
     # Another holder refuses the change, also one that held a serial before: the read stops at two
     # rows, so it cannot tell a new holder from an old one.
