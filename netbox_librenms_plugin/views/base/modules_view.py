@@ -862,9 +862,9 @@ def _check_ignore_rules(
     **Name-based types** (ends_with / starts_with / contains / regex):
         Matches on ``entPhysicalName``.  When ``require_serial_match_parent``
         is True the item is only matched if its serial number is non-empty and
-        equals **any ancestor's** serial in the ENTITY-MIB hierarchy (walking
-        up from the direct parent). Equal serial text matches; so does a serial
-        that the module serial rules give the same identity.
+        names the same hardware as the first ancestor that reports a serial in the
+        ENTITY-MIB hierarchy (walking up from the direct parent): the module serial
+        rules must give both serials the same identity, and equal text alone does not match.
 
     **class_is**
         Matches on ``entPhysicalClass``, ignoring case, with the same serial
@@ -912,7 +912,7 @@ def _check_ignore_rules(
 
 
 def _serial_matches_an_ancestor(item: dict, parent_item: dict | None, index_map: dict | None, context) -> bool:
-    """Return True when the first ancestor that reports a serial reports the serial text or identity of *item*."""
+    """Return True when the first ancestor that reports a serial has the serial identity of *item* (``Comparison.SAME``)."""
     item_serial = item.get("entPhysicalSerialNum")
     # Without a parent or an own serial the guard can not be satisfied, so the rule does not apply.
     if parent_item is None or not display(item_serial):
