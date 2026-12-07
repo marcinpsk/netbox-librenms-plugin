@@ -459,7 +459,6 @@ class TestImportListRequest:
         """Validation stops before the site and type checks, so the cached row must not be reused once the lookup reads."""
         from dcim.models import Device, DeviceType, Manufacturer, Site
 
-        from netbox_librenms_plugin.import_utils.device_operations import SERIAL_UNAVAILABLE_ISSUE_MARKER
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
 
         manufacturer = Manufacturer.objects.create(name="Test Vendor", slug="test-vendor")
@@ -476,7 +475,7 @@ class TestImportListRequest:
             return response, row["_validation"]
 
         _first, blocked = validation()
-        assert any(SERIAL_UNAVAILABLE_ISSUE_MARKER in issue for issue in blocked["issues"])
+        assert blocked["serial_unavailable"] is True
         assert blocked["site"]["found"] is False
 
         # The stray member gets another serial, so the lookup reads and finds no holder.
@@ -484,7 +483,7 @@ class TestImportListRequest:
         second, revalidated = validation()
 
         assert second.context["from_cache"] is True
-        assert not any(SERIAL_UNAVAILABLE_ISSUE_MARKER in issue for issue in revalidated["issues"])
+        assert revalidated["serial_unavailable"] is False
         assert revalidated["site"]["site"].name == "Test Lab"
         assert revalidated["device_type"]["device_type"].model == "Test Router"
 
@@ -685,7 +684,6 @@ class TestImportListRequest:
         from core.models import Job
         from dcim.models import Device, DeviceType, Manufacturer, Site
 
-        from netbox_librenms_plugin.import_utils.device_operations import SERIAL_UNAVAILABLE_ISSUE_MARKER
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
 
         manufacturer = Manufacturer.objects.create(name="Test Vendor", slug="test-vendor")
@@ -697,7 +695,7 @@ class TestImportListRequest:
         user = _create_user(django_user_model, "results-unavailable-serial")
         client.force_login(user)
         (blocked,) = client.get(_import_url(), _search_params()).context["table"].data
-        assert any(SERIAL_UNAVAILABLE_ISSUE_MARKER in issue for issue in blocked["_validation"]["issues"])
+        assert blocked["_validation"]["serial_unavailable"] is True
         Device.objects.filter(pk=stray.pk).update(serial="RESULTS-UNAVAILABLE-OTHER")
         job = Job.objects.create(
             name="Completed import search",
@@ -711,7 +709,7 @@ class TestImportListRequest:
         results = client.get(_import_url(), {"job_id": job.pk})
 
         (row,) = results.context["table"].data
-        assert not any(SERIAL_UNAVAILABLE_ISSUE_MARKER in issue for issue in row["_validation"]["issues"])
+        assert row["_validation"]["serial_unavailable"] is False
         assert row["_validation"]["site"]["site"].name == "Test Lab"
         assert row["_validation"]["device_type"]["device_type"].model == "Test Router"
 

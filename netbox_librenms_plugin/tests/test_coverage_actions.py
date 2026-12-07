@@ -3059,6 +3059,7 @@ class TestApplyImportIntentToValidation:
 
     def test_vm_with_cluster_and_role(self):
         from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent, VMPlacementMethod
+        from netbox_librenms_plugin.import_validation_helpers import ROLE_SELECTION_ISSUE
         from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
 
         cluster = make_cluster("selection-cluster")
@@ -3067,7 +3068,7 @@ class TestApplyImportIntentToValidation:
             "cluster": {"found": False, "cluster": None},
             "vm_placement": {"method": "site", "found": False, "host_device": None},
             "device_role": {"found": False, "role": None},
-            "issues": ["VM placement requires a selected cluster", "Device role must be selected"],
+            "issues": ["VM placement requires a selected cluster", ROLE_SELECTION_ISSUE],
         }
         intent = ImportRowIntent(
             source_device_id=1,
@@ -3217,6 +3218,7 @@ class TestApplyImportIntentToValidation:
         from dcim.models import Rack
 
         from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent
+        from netbox_librenms_plugin.import_validation_helpers import ROLE_SELECTION_ISSUE
         from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
 
         source = make_device("selection-device-role-source")
@@ -3225,7 +3227,7 @@ class TestApplyImportIntentToValidation:
             "site": {"found": True},
             "device_type": {"found": True},
             "device_role": {"found": False, "role": None},
-            "issues": ["Device role must be selected"],
+            "issues": [ROLE_SELECTION_ISSUE],
         }
         intent = ImportRowIntent(
             source_device_id=1,

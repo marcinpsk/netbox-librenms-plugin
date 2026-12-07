@@ -14,6 +14,9 @@ logger = logging.getLogger(__name__)
 # reader agree on the slot names rather than each hard-coding the strings.
 MERGE_CANDIDATE_SLOTS = ("host_named", "oob_named")
 
+# The issue of a new Device row without a role; a role selection removes exactly this issue.
+ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
+
 
 def merge_candidate_pks(validation: dict) -> set:
     """
@@ -84,13 +87,13 @@ def apply_role_to_validation(validation: dict, role, is_vm: bool = False) -> Non
     Modifies validation dict in-place:
         - Sets device_role["found"] = True
         - Sets device_role["role"] = role
-        - Removes "role" related issues
+        - Removes the ROLE_SELECTION_ISSUE
         - Recalculates can_import and is_ready flags
 
     """
     validation["device_role"]["found"] = True
     validation["device_role"]["role"] = role
-    remove_validation_issue(validation, "role")
+    validation["issues"] = [issue for issue in validation["issues"] if issue != ROLE_SELECTION_ISSUE]
     recalculate_validation_status(validation, is_vm)
 
 

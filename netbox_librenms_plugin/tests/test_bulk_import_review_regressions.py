@@ -1122,6 +1122,28 @@ def test_collision_precheck_checks_a_vm_row_without_the_serial_rules(live_libren
 
 
 @pytest.mark.django_db
+def test_hardware_text_that_reads_like_an_unavailable_serial_stops_no_import(live_librenms):
+    """Only the serial lookup marks a row unavailable; a missing-type issue that quotes the hardware does not."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+
+    device_id = 96217
+    prerequisites, row = _importable_row(live_librenms, device_id, "hardware-text")
+    row["hardware"] = "Vendor cannot be matched: rev B"
+    row["serial"] = "HW-TEXT-96217"
+
+    collisions, unresolved = detect_collisions_for_device_ids(
+        [device_id], live_librenms.api, libre_devices_cache={device_id: row}
+    )
+    result = _bulk_write(device_id, row, make_superuser("hardware-text-user"), prerequisites)
+
+    assert (collisions, unresolved) == ([], {})
+    assert result["failed"] == []
+    assert Device.objects.get(name=row["hostname"]).serial == "HW-TEXT-96217"
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("serial", ["", "STAMP-UNMATCHED-SERIAL"], ids=["vc-cache-stamp", "serial-lookup"])
 def test_collision_precheck_continues_when_the_vc_cache_stamp_cannot_read_rules(live_librenms, serial):
     """A blank serial reads the rules first in the VC cache stamp; an unmatched serial reads them in its lookup."""

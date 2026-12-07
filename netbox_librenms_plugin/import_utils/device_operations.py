@@ -14,6 +14,7 @@ from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..import_validation_helpers import (
+    ROLE_SELECTION_ISSUE,
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
@@ -102,7 +103,6 @@ logger = logging.getLogger(__name__)
 # apart — a silent text change would otherwise defeat the fail-closed guarantee.
 VALIDATION_ERROR_ISSUE_PREFIX = "Validation error:"
 # The fragment of the blocker of a row whose serial no lookup can read.
-SERIAL_UNAVAILABLE_ISSUE_MARKER = "cannot be matched:"
 STACK_DETECTION_FAILED_MESSAGE = "Stack detection failed. Refresh LibreNMS data and try again."
 # The import writer could not read the LibreNMS row; format it with the device_id.
 LIBRENMS_DEVICE_UNREADABLE = "Failed to retrieve device {device_id} from LibreNMS"
@@ -494,7 +494,7 @@ def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> Non
 def serial_unavailable_issue(incoming_serial) -> str:
     """Return the blocker of a row whose serial lookup is Unavailable."""
     # The constant, not the lookup's reason: the issue text must carry nothing that an unscoped lookup returned.
-    return f"Serial '{display(incoming_serial)}' {SERIAL_UNAVAILABLE_ISSUE_MARKER} {UNAVAILABLE_MASTER_LINK}"
+    return f"Serial '{display(incoming_serial)}' cannot be matched: {UNAVAILABLE_MASTER_LINK}"
 
 
 def _serial_taken_message(device_id, incoming_serial, taken) -> str:
@@ -807,6 +807,7 @@ def validate_device_for_import(  # noqa: C901
                 'legacy_id_serial_unavailable': bool,  # The holder lookup of that serial cannot read every row
                 'legacy_id_serial_shared': bool,  # The holder lookup found another Device with that serial
                 'serial_duplicate': bool,  # Incoming serial already on a different device
+                'serial_unavailable': bool,  # Validation stopped at an Unavailable serial lookup
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid
                 'oob_candidate': dict or None,  # {device, type, version, ip} when detected (devices only)
                 # 'promote_to_host': dict — CONDITIONAL, present only when host promotion is available
@@ -916,6 +917,7 @@ def validate_device_for_import(  # noqa: C901
         "write_refusals": [],  # The issues that the import writer refuses; they are in "issues" too
         "creates_chassis": False,  # Whether the import creates a virtual chassis for the stack of the row
         "netbox_failed": False,  # True when validation stopped at a NetBox database error or a broken stored rule
+        "serial_unavailable": False,  # True when validation stopped at an Unavailable serial lookup
         "warnings": [],
         "virtual_chassis": empty_virtual_chassis_data(),
         "site": {
@@ -1278,6 +1280,7 @@ def validate_device_for_import(  # noqa: C901
                     serial_matches = list(discovery.matches)
                     if discovery.kind is ResolutionKind.UNAVAILABLE:
                         # The row stays unresolved: a weaker IP match must not bind it.
+                        result["serial_unavailable"] = True
                         result["issues"].append(serial_unavailable_issue(incoming_serial))
                         result["can_import"] = False
                         result["is_ready"] = False
@@ -1708,7 +1711,7 @@ def validate_device_for_import(  # noqa: C901
                 # 4. DeviceRole (required for new devices) - Must be manually selected
                 logger.debug(f"[{hostname}] Issues BEFORE adding role issue: {result['issues']}")
                 result["device_role"]["found"] = False
-                result["issues"].append("Device role must be manually selected before import")
+                result["issues"].append(ROLE_SELECTION_ISSUE)
                 logger.debug(f"[{hostname}] Issues AFTER adding role issue: {result['issues']}")
             # Provide list of available roles for user selection (cached)
             cache_key = "librenms_import_all_roles"
@@ -1945,11 +1948,6 @@ def import_platform_warnings(label, plan, text_viewer):
     return [f"Imported {label} with {assigned}: {detail}"]
 
 
-def stopped_at_unavailable_serial(validation: dict) -> bool:
-    """Return whether validation stopped at an Unavailable serial lookup, before the site and type checks."""
-    return any(SERIAL_UNAVAILABLE_ISSUE_MARKER in str(issue) for issue in validation.get("issues", []))
-
-
 # The refusals of a Device row without the objects that the import needs; validation lists them as issues too.
 SITE_REQUIRED = "Site is required but not provided"
 DEVICE_TYPE_REQUIRED = "Device type is required but not provided"
@@ -1999,7 +1997,7 @@ def import_refusal(
     # The writer's serial lookup under the lock refuses these rows too, with the same text.
     if validation.get("serial_duplicate"):
         return _serial_taken_message(device_id, incoming_serial, Resolution(ResolutionKind.AMBIGUOUS))
-    if stopped_at_unavailable_serial(validation):
+    if validation.get("serial_unavailable"):
         unavailable = Resolution(ResolutionKind.UNAVAILABLE, reason=UNAVAILABLE_MASTER_LINK)
         return _serial_taken_message(device_id, incoming_serial, unavailable)
     if refusal := import_permission_refusal(missing_permissions):

@@ -42,7 +42,6 @@ from .device_operations import (
     effective_import_device_type,
     import_permissions,
     import_single_device,
-    stopped_at_unavailable_serial,
     validate_device_for_import,
 )
 from .filters import _safe_disabled, get_librenms_devices_for_import
@@ -242,7 +241,7 @@ def detect_collisions_for_device_ids(
             # The DB-only pass reads no LibreNMS API, but a malformed LibreNMS row can still fail it.
             unresolved[device_id] = NETBOX_ROW_UNREADABLE if validation["netbox_failed"] else LIBRENMS_ROW_UNREADABLE
             continue
-        if stopped_at_unavailable_serial(validation):
+        if validation["serial_unavailable"]:
             unresolved[device_id] = NETBOX_SERIAL_UNVERIFIED
             continue
         vc_data = {} if device_id in vm_id_set else get_virtual_chassis_data(api, device_id, serial_rules=serial_rules)

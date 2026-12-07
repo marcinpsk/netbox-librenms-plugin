@@ -676,6 +676,7 @@ class TestValidateDeviceForImport:
             "legacy_id_serial_unavailable",
             "legacy_id_serial_shared",
             "serial_duplicate",
+            "serial_unavailable",
             "serial_conflict",
             "serial_role_choice_available",
             "librenms_id_needs_migration",
@@ -1080,6 +1081,21 @@ class TestValidateDeviceForImport:
 
         assert not [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
 
+    def test_a_selected_role_removes_only_the_role_issue(self):
+        """A hardware name that contains "role" keeps its missing-type issue after a role is selected."""
+        from dcim.models import DeviceRole
+
+        from netbox_librenms_plugin.import_validation_helpers import apply_role_to_validation
+
+        result = self._validate(_device_payload(5437, hardware="AeroLeaf 9000", serial="-", ip=""))
+        issues = list(result["issues"])
+
+        apply_role_to_validation(result, DeviceRole.objects.create(name="Role 5437", slug="role-5437"), is_vm=False)
+
+        assert len(result["issues"]) == len(issues) - 1
+        assert any("AeroLeaf 9000" in issue for issue in result["issues"])
+        assert result["can_import"] is False
+
     def test_an_unavailable_serial_binds_no_device_by_its_ip(self):
         """The chassis link hides the serial holder, so validation stops before the IP fallback binds an OOB holder."""
         from netbox_librenms_plugin.import_utils.device_operations import serial_unavailable_issue
@@ -1095,7 +1111,7 @@ class TestValidateDeviceForImport:
         result = self._validate(payload)
 
         assert (result["existing_device"], result["oob_candidate"], result["serial_action"]) == (None, None, None)
-        assert (result["can_import"], result["is_ready"]) == (False, False)
+        assert (result["can_import"], result["is_ready"], result["serial_unavailable"]) == (False, False, True)
         assert serial_unavailable_issue("STRAY-5436") in result["issues"]
 
     def test_a_real_serial_still_fails_closed_on_a_broken_rule(self):
