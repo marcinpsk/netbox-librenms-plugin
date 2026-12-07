@@ -30,7 +30,10 @@ def _make_device(name):
 class TestIdLookupLossyCoercionRealDB:
     def test_float_device_id_does_not_bind_by_truncated_id(self):
         """A float device_id (42.9) must not truncate to 42 and bind the device linked to id 42."""
-        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            VALIDATION_ERROR_ISSUE_PREFIX,
+            validate_device_for_import,
+        )
 
         self._make_device_id_42()
         # hostname/sysName intentionally unmatched so a bind can only come from the id lookup.
@@ -39,6 +42,8 @@ class TestIdLookupLossyCoercionRealDB:
         validation = validate_device_for_import(libre_device, server_key="default", include_vc_detection=False)
 
         assert validation["existing_device"] is None
+        # A lookup that raised would also leave no match; the validation must run to its end.
+        assert not [issue for issue in validation["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
 
     def test_int_device_id_binds(self):
         """Positive control: an exact int device_id (42) binds the device — the lookup really runs."""
@@ -55,7 +60,10 @@ class TestIdLookupLossyCoercionRealDB:
 
     def test_non_numeric_device_id_does_not_bind_by_id(self):
         """A non-numeric device_id ("abc") yields no real id match → existing_device stays None."""
-        from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+        from netbox_librenms_plugin.import_utils.device_operations import (
+            VALIDATION_ERROR_ISSUE_PREFIX,
+            validate_device_for_import,
+        )
 
         self._make_device_id_42()
         libre_device = {"device_id": "abc", "hostname": "no-such-host-116", "sysName": "no-such-sys-116"}
@@ -63,6 +71,8 @@ class TestIdLookupLossyCoercionRealDB:
         validation = validate_device_for_import(libre_device, server_key="default", include_vc_detection=False)
 
         assert validation["existing_device"] is None
+        # A lookup that raised would also leave no match; the validation must run to its end.
+        assert not [issue for issue in validation["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
 
     def _make_device_id_42(self):
         return _make_device("lossy-coercion-host-116")

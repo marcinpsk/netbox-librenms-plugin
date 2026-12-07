@@ -3745,6 +3745,45 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         assert response.headers.get("HX-Reswap") == "none"
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == 42
 
+    def test_refuses_under_the_lock_a_hidden_holder_created_after_validation(self):
+        """Validation confirms the one holder; the locked holder check refuses a twin that appears after it."""
+        from html import unescape
+
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.actions import MIGRATION_SERIAL_NOT_SOLE_HOLDER
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        view = self._make_view()
+        device = make_device("migrate-late-twin-target", serial="LATE-TWIN-MIGRATE", librenms_cf=42)
+        self._register_device(42, "migrate-late-twin-target", serial="LATE-TWIN-MIGRATE")
+        request = make_view_request(
+            "post",
+            {
+                "server_key": self.server_key,
+                "action": "migrate_librenms_id",
+                "existing_device_id": str(device.pk),
+            },
+            user=make_view_user(
+                "migrate-late-twin-user", [("view", Device), ("change", Device)], constraints={"name": device.name}
+            ),
+            HTTP_HX_REQUEST="true",
+        )
+
+        def add_the_hidden_twin_once():
+            if not Device.objects.filter(name="migrate-late-twin-hidden").exists():
+                make_device("migrate-late-twin-hidden", serial="S/N LATE-TWIN-MIGRATE")
+
+        response = self._post_after_validation(view, request, 42, add_the_hidden_twin_once)
+
+        assert response.status_code == 200
+        assert response.headers.get("HX-Reswap") == "none"
+        assert MIGRATION_SERIAL_NOT_SOLE_HOLDER in unescape(response.content.decode())
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == 42
+
     def test_fails_closed_when_the_row_is_deleted_between_validation_and_the_lock(self):
         """Fail closed when the validated Device is deleted before the locked re-read."""
         from dcim.models import Device

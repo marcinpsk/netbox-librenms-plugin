@@ -440,7 +440,11 @@ def test_a_blocked_serial_leaves_the_confirmed_replacement_unwritten(client, sec
 @pytest.mark.django_db
 def test_an_overlong_serial_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
     """The writer refuses a serial longer than the field, so neither the mapping nor the serial is written."""
+    from html import unescape
+
     from dcim.models import Device
+
+    from netbox_librenms_plugin.serial_identity import stored_form_refusal
 
     device = make_device("replace-dberror-device", serial="SN-ORIGINAL", librenms_cf={"secondary": 54101})
     client.force_login(make_superuser("identity-replacement-dberror"))
@@ -451,7 +455,8 @@ def test_an_overlong_serial_leaves_the_confirmed_replacement_unwritten(client, s
     response = _post_confirmation(client, 54201, token, server=server)
 
     assert response.status_code == 200
-    assert b"Validation error" in response.content
+    # The serial pre-check names the length; a save-time error of another field does not.
+    assert stored_form_refusal(overlong_serial, Device) in unescape(response.content.decode())
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 54101}
     assert device.serial == "SN-ORIGINAL"

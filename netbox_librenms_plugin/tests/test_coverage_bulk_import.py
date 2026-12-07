@@ -526,20 +526,22 @@ class TestProcessDeviceFilters:
 
         monkeypatch.setattr(Device, "from_db", classmethod(count_candidate_loads))
 
+        def candidate_queries(captured):
+            # A serial predicate in the WHERE clause is a candidate read: the batch LIKE ANY form and an exact lookup.
+            return [
+                query["sql"]
+                for query in captured.captured_queries
+                if query["sql"].startswith("SELECT")
+                and '"dcim_device"."serial"' in query["sql"].partition(" FROM ")[2].partition(" WHERE ")[2]
+            ]
+
         with CaptureQueriesContext(connection) as captured:
             validated = process_device_filters(
                 live_librenms.api, {}, vc_detection_enabled=False, clear_cache=True, show_disabled=True
             )
 
-        # A serial predicate in the WHERE clause is a candidate read: the batch LIKE ANY form and an exact lookup.
-        candidate_queries = [
-            query["sql"]
-            for query in captured.captured_queries
-            if query["sql"].startswith("SELECT")
-            and '"dcim_device"."serial"' in query["sql"].partition(" FROM ")[2].partition(" WHERE ")[2]
-        ]
         # The rewritten holder stores another form under another name, so its Update & Link offer runs the write lookup.
-        assert len(candidate_queries) == (2 if rewrite else 1)
+        assert len(candidate_queries(captured)) == (2 if rewrite else 1)
         assert all(row["_validation"]["existing_device"] is None for row in validated[:-1])
         assert validated[-1]["_validation"]["existing_device"].pk == holder.pk
         assert all(count <= 1 for count in visits.values()), dict(visits)
@@ -547,11 +549,14 @@ class TestProcessDeviceFilters:
             assert not visits
         visits.clear()
 
-        cached = process_device_filters(
-            live_librenms.api, {}, vc_detection_enabled=False, clear_cache=False, show_disabled=True
-        )
+        with CaptureQueriesContext(connection) as captured:
+            cached = process_device_filters(
+                live_librenms.api, {}, vc_detection_enabled=False, clear_cache=False, show_disabled=True
+            )
 
         assert len(cached) == len(validated)
+        # The warm search shares one batch lookup too, so a row without a holder sends no query of its own.
+        assert len(candidate_queries(captured)) == (2 if rewrite else 1)
         assert all(count <= 1 for count in visits.values()), dict(visits)
         if not rewrite:
             assert not visits

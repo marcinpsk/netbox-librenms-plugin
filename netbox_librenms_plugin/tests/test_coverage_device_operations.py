@@ -1019,11 +1019,13 @@ class TestValidateDeviceForImport:
         # The group takes no part in the match, so the rule ends the chain without an identity.
         NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER(X)?$", replacement=r"\1")
         make_device("validation-rule-placeholder", serial="VENDOR-PLACEHOLDER")
+        # Validation goes on past the absent serial to the IP match, so the serial lookup did not stop it.
+        ip_holder = make_device("validation-rule-placeholder-ip-holder")
+        ip_on(ip_holder, "198.18.20.29/24", "management")
 
-        result = self._validate(_device_payload(5429, serial="VENDOR-PLACEHOLDER"))
+        result = self._validate(_device_payload(5429, serial="VENDOR-PLACEHOLDER", ip="198.18.20.29"))
 
-        assert result["existing_device"] is None
-        assert result["existing_match_type"] is None
+        assert (result["existing_device"], result["existing_match_type"]) == (ip_holder, "primary_ip")
 
     def test_a_match_that_its_rules_reject_hides_no_duplicate(self):
         """The serial rules filter the exact matches before they are counted, so a rejected first match hides no twin."""
@@ -1070,16 +1072,19 @@ class TestValidateDeviceForImport:
         assert (result["existing_device"], result["existing_match_type"]) == (accepted, "serial")
         assert not result.get("serial_duplicate")
 
-    @pytest.mark.parametrize("serial", [None, "", "-"])
-    def test_a_missing_serial_validates_beside_a_broken_rule_of_another_manufacturer(self, serial):
-        """No serial identity is compared, so the broken rule does not block the row."""
+    @pytest.mark.parametrize(("serial", "octet"), [(None, 41), ("", 42), ("-", 43)])
+    def test_a_missing_serial_validates_beside_a_broken_rule_of_another_manufacturer(self, serial, octet):
+        """No serial identity is compared, so the broken rule does not block the row, and the IP match binds it."""
         from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
 
         _broken_serial_rule("validate")
+        ip_holder = make_device(f"validation-missing-serial-ip-holder-{octet}")
+        ip_on(ip_holder, f"198.18.20.{octet}/24", "management")
 
-        result = self._validate(_device_payload(5434, serial=serial))
+        result = self._validate(_device_payload(5434, serial=serial, ip=f"198.18.20.{octet}"))
 
         assert not [issue for issue in result["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]
+        assert (result["existing_device"], result["existing_match_type"]) == (ip_holder, "primary_ip")
 
     def test_a_selected_role_removes_only_the_role_issue(self):
         """A hardware name that contains "role" keeps its missing-type issue after a role is selected."""

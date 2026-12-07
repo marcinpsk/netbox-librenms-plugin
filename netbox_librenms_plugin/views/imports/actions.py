@@ -171,6 +171,12 @@ from netbox_librenms_plugin.views.mixins import (
 
 logger = logging.getLogger(__name__)
 
+# The locked refusal of a serial-verified ID migration; the pre-lock check has its own text.
+MIGRATION_SERIAL_NOT_SOLE_HOLDER = (
+    "Serial number not confirmed: the device does not hold the LibreNMS serial, or another "
+    "device holds it too. Check the force checkbox to migrate without serial verification."
+)
+
 
 def _import_page_url(server_key):
     """Return the cleared import page URL for one active server."""
@@ -2681,10 +2687,7 @@ class DeviceConflictActionView(
                 if serial_verified and not is_sole_holder(
                     locked_device, libre_device.get("serial"), rules=serial_rules
                 ):
-                    return _htmx_error_response(
-                        "Serial number not confirmed: the device does not hold the LibreNMS serial, or another "
-                        "device holds it too. Check the force checkbox to migrate without serial verification."
-                    )
+                    return _htmx_error_response(MIGRATION_SERIAL_NOT_SOLE_HOLDER)
                 # Re-check under lock — another request may have already migrated it
                 locked_legacy = read_mapping(locked_device).legacy
                 if not locked_legacy.is_legacy:
