@@ -5183,6 +5183,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             held |= {(target_id, holder_pk) for holder_pk in refused}
         relocates = netbox_relocates_module_subtree()
         for row, holder, owner in move_candidates:
+            # Another request can delete the holder after the serial lookup; a deleted holder has no Move.
+            if holder.pk not in trees:
+                continue
             # The table Move fills an empty bay, so it deletes no occupant.
             # The table flag gives the control only to a user who holds the Move permissions.
             refusal = move_refusal(

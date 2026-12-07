@@ -4194,6 +4194,40 @@ class TestDetectSerialConflicts:
         assert row.get("serial_conflict_module") == conflict
         assert row.get("can_move_from") is True
 
+    def test_a_holder_deleted_during_the_render_gets_no_move_offer(self):
+        """Another request deletes the holder after the serial lookup; the table offers no Move for it."""
+        from unittest.mock import patch
+
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+        from netbox_librenms_plugin.serial_identity import module_subtrees
+        from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request
+
+        view = self._view()
+        view.request = make_request("get", user=make_superuser())
+        conflict = self._make_module("deleted-holder", "DELETED_HOLDER_SERIAL")
+        target = make_device("serial-conflict-deleted-holder-target")
+        view._inventory_policy = load_inventory_policy(target.pk)
+        row = {
+            "can_install": True,
+            "serial": "DELETED_HOLDER_SERIAL",
+            "selected_device_id": target.pk,
+            "_serial_context": view._row_serial_context(),
+            "_holder_other": False,
+        }
+
+        def delete_first(pks):
+            Module.objects.filter(pk=conflict.pk).delete()
+            return module_subtrees(pks)
+
+        with patch("netbox_librenms_plugin.views.base.modules_view.module_subtrees", side_effect=delete_first):
+            view._detect_serial_conflicts([row])
+
+        assert row.get("serial_conflict_module") == conflict
+        assert not row.get("can_move_from")
+
     def test_move_offers_for_top_level_bays_cost_no_query_per_row(self):
         """A device-level bay has no owner module, so no holder can own it; the Move check walks no subtree per row."""
         from dcim.models import ModuleBay
