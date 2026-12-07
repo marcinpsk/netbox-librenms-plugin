@@ -2417,13 +2417,17 @@ class DeviceConflictActionView(
                 f"to {librenms_id} since the confirmation was issued. Re-run the action."
             )
 
+        server_key = self.librenms_api.server_key
+        # Every action writes the matched object, so none of them runs on the row of its OOB controller.
+        if err := _controller_row_refusal(validation, read_mapping(existing_device), server_key, librenms_id):
+            return err
+
         # Keep the LibreNMS-ID collision check and subsequent write in one transaction.
         # A transaction-scoped lock on the server/ID claim serializes writers across both
         # object tables. The target-row lock separately preserves concurrent changes to the
         # object receiving the mapping.
         if action in {"link", "update", "update_serial"}:
             with atomic_with_events():
-                server_key = self.librenms_api.server_key
                 writes_serial = action != "link" and existing_model is Device
                 serial_matched = existing_model is Device and validation.get("existing_match_type") == "serial"
                 serial_rules = SerialRules.load()
@@ -2464,7 +2468,7 @@ class DeviceConflictActionView(
                     )
                 if current_mapping.container is ContainerStatus.INVALID:
                     return _htmx_error_response("The existing LibreNMS mapping has an invalid format.")
-                # Each action writes the host slot, so none of them writes the ID of the OOB controller there.
+                # The gate again on the locked mapping: a concurrent request can add this ID as the OOB ID.
                 if err := _controller_row_refusal(validation, current_mapping, server_key, librenms_id):
                     return err
 
@@ -2581,9 +2585,6 @@ class DeviceConflictActionView(
                     )
 
         elif action == "sync_name":
-            server_key = self.librenms_api.server_key
-            if err := _controller_row_refusal(validation, read_mapping(existing_device), server_key, librenms_id):
-                return err
             if existing_model is Device and existing_device.virtual_chassis_id:
                 hostname = validation.get("suggested_name")
                 if not validation.get("name_sync_available") or not hostname:
@@ -2620,7 +2621,7 @@ class DeviceConflictActionView(
                     )
                 except Device.DoesNotExist:
                     return _htmx_error_response("Device no longer exists; it may have been deleted concurrently.")
-                server_key = self.librenms_api.server_key
+                # The gate again on the locked mapping, as in the link actions.
                 if err := _controller_row_refusal(validation, read_mapping(locked_device), server_key, librenms_id):
                     return err
                 if not display(incoming_serial) or not is_identity(
@@ -2693,7 +2694,6 @@ class DeviceConflictActionView(
                     "Serial number not confirmed. Check the force checkbox to migrate without serial verification."
                 )
             with atomic_with_events():
-                server_key = self.librenms_api.server_key
                 serial_verified = not force and existing_model is Device
                 serial_rules = SerialRules.load()
                 if serial_verified:
@@ -2980,6 +2980,8 @@ class CreatePlatformFromImportView(
         if validated_device is None:
             return _htmx_error_response("Device not found in LibreNMS.")
         target_model, target_pk = self._assignment_target(request, validation)
+        if err := self._controller_refusal(validation, target_model, device_id):
+            return err
         if error := self._require_create_permissions(request, target_model):
             return error
         platform_name = (request.POST.get("platform_name") or "").strip()
@@ -2990,16 +2992,9 @@ class CreatePlatformFromImportView(
             return error
 
         # LibreNMS facts are read live after the local checks, as in Create & Sync: the import row is a cache.
-        found, live_device = self.librenms_api.get_device_info(device_id, use_cache=False)
-        if not found:
-            if live_device is None:
-                forget_device_row(device_id, self.librenms_api.server_key)
-            return _htmx_error_response(
-                "Device not found in LibreNMS."
-                if live_device is None
-                else "Failed to retrieve device info from LibreNMS."
-            )
-        facts = PlatformFacts.from_librenms(live_device.get("os"), live_device.get("version"))
+        facts, error = self._live_facts(device_id)
+        if error:
+            return error
 
         tracking = platform_version_tracking_enabled()
         named = NewOSPlatform(
@@ -3047,6 +3042,23 @@ class CreatePlatformFromImportView(
             return type(existing_obj), existing_obj.pk
         # Validation found no object, or the hidden device_pk disagrees: never guess which record to change.
         return None, None
+
+    def _live_facts(self, device_id):
+        """Return ``(facts, None)`` from a live LibreNMS read, or ``(None, error)``."""
+        found, live_device = self.librenms_api.get_device_info(device_id, use_cache=False)
+        if found:
+            return PlatformFacts.from_librenms(live_device.get("os"), live_device.get("version")), None
+        if live_device is None:
+            forget_device_row(device_id, self.librenms_api.server_key)
+            return None, _htmx_error_response("Device not found in LibreNMS.")
+        return None, _htmx_error_response("Failed to retrieve device info from LibreNMS.")
+
+    def _controller_refusal(self, validation, target_model, device_id):
+        """Return the refusal when *device_id* is the OOB controller row of the target: its OS is no host platform."""
+        if target_model is None:
+            return None
+        mapping = read_mapping(validation["existing_device"])
+        return _controller_row_refusal(validation, mapping, self.librenms_api.server_key, device_id)
 
     def _require_create_permissions(self, request, target_model):
         """Return the error of a missing permission; the gate mirrors the sync page's Create & Sync."""

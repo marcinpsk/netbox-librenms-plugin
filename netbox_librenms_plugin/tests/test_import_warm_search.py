@@ -414,7 +414,7 @@ class TestNameMatches:
 
 
 class TestHostSlotWrites:
-    """Each conflict action writes the host identity, so each refuses the row of the OOB controller."""
+    """No conflict action writes the data of the OOB controller row to its host."""
 
     @staticmethod
     def _post(client, device_id, host, action, user):
@@ -423,28 +423,30 @@ class TestHostSlotWrites:
         client.force_login(make_superuser(user))
         return client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[device_id]),
-            {"server_key": "default", "action": action, "existing_device_id": str(host.pk)},
+            {"server_key": "default", "action": action, "existing_device_id": str(host.pk), "force": "on"},
             HTTP_HX_REQUEST="true",
         )
 
-    @pytest.mark.parametrize("action", ["link", "update", "update_serial", "sync_serial", "sync_name"])
-    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
-    def test_an_action_never_writes_the_controller_id_as_the_host(self, librenms, client, controller, action):
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+    @staticmethod
+    def _controller_row(librenms, controller):
+        """Return the host of iDRAC row 5545; the hardware and the OS of the row match NetBox objects."""
+        from dcim.models import DeviceType, Platform
 
         host = make_device("a3-server", serial="A3-CHASSIS")
+        DeviceType.objects.create(model="a3-idrac-hw", slug="a3-idrac-hw", manufacturer=host.device_type.manufacturer)
+        Platform.objects.create(name="idrac", slug="idrac")
+        hardware = {"os": "idrac", "hardware": "a3-idrac-hw", "ip": ""}
         if controller == "oob-mapping":
             seed_mapping(host, oob=5545, oob_type="idrac")
-            row = _row(5545, "a3-server-bmc", os="idrac", serial="A3-BMC", ip="")
+            row = _row(5545, "a3-server-bmc", serial="A3-BMC", **hardware)
             expected = (host, "librenms_oob", None)
         elif controller == "oob-linked":
             # The host maps another controller, so only the role decision names this row as a controller.
             seed_mapping(host, oob=5549, oob_type="idrac")
-            row = _row(5545, "a3-server-idrac", os="idrac", serial="A3-CHASSIS", ip="")
+            row = _row(5545, "a3-server-idrac", serial="A3-CHASSIS", **hardware)
             expected = (host, "serial", "oob_already_linked")
         else:
-            row = _row(5545, "a3-server-idrac", os="idrac", serial="A3-CHASSIS", ip="")
+            row = _row(5545, "a3-server-idrac", serial="A3-CHASSIS", **hardware)
             expected = (host, "serial", "oob_candidate")
         _serve(librenms, row)
         validation = _search(librenms, clear_cache=True)[5545]
@@ -452,13 +454,96 @@ class TestHostSlotWrites:
             expected
         )
         host.refresh_from_db()
-        before = (stored_mapping_for_test(host), host.name, host.serial)
+        return host
+
+    @staticmethod
+    def _host_state(host):
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+
+        host.refresh_from_db()
+        return (stored_mapping_for_test(host), host.name, host.serial, host.device_type_id, host.platform_id)
+
+    @pytest.mark.parametrize(
+        "action",
+        [
+            "link",
+            "update",
+            "update_serial",
+            "sync_serial",
+            "sync_name",
+            "update_type",
+            "sync_device_type",
+            "sync_platform",
+            "migrate_librenms_id",
+        ],
+    )
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
+    def test_an_action_never_writes_the_controller_id_as_the_host(self, librenms, client, controller, action):
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+
+        host = self._controller_row(librenms, controller)
+        before = self._host_state(host)
 
         response = self._post(client, 5545, host, action, f"a3-{controller}-{action}")
 
-        host.refresh_from_db()
-        assert (stored_mapping_for_test(host), host.name, host.serial) == before
+        assert self._host_state(host) == before
         assert _OOB_CONTROLLER_ROW in response.content.decode()
+
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
+    def test_create_platform_never_assigns_the_controller_os_to_the_host(self, librenms, client, controller):
+        from django.urls import reverse
+
+        from dcim.models import Platform
+
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW
+
+        host = self._controller_row(librenms, controller)
+        Platform.objects.filter(name="idrac").delete()
+        before = self._host_state(host)
+        client.force_login(make_superuser(f"a3-{controller}-create-platform"))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[5545]),
+            {
+                "server_key": "default",
+                "device_pk": str(host.pk),
+                "platform_name": "a3-idrac-os",
+                "librenms_os": "idrac",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert self._host_state(host) == before
+        assert not Platform.objects.filter(name="a3-idrac-os").exists()
+        assert _OOB_CONTROLLER_ROW in response.content.decode()
+
+    def test_every_write_of_the_matched_device_runs_below_the_controller_gate(self):
+        """The gate is a top-level statement of each post(), above the action dispatch and the platform write."""
+        import ast
+        import inspect
+        import textwrap
+
+        from netbox_librenms_plugin.views.imports import actions
+
+        def calls(node, name):
+            return any(
+                isinstance(sub, ast.Call) and getattr(sub.func, "id", getattr(sub.func, "attr", None)) == name
+                for sub in ast.walk(node)
+            )
+
+        def dispatches_action(node):
+            test = getattr(node, "test", None)
+            return isinstance(test, ast.Compare) and getattr(test.left, "id", None) == "action"
+
+        for view, gate_name, writes in (
+            (actions.DeviceConflictActionView, "_controller_row_refusal", dispatches_action),
+            (actions.CreatePlatformFromImportView, "_controller_refusal", lambda node: calls(node, "apply_platform")),
+        ):
+            post = ast.parse(textwrap.dedent(inspect.getsource(view.post))).body[0]
+            top = [node for node in post.body if isinstance(node, ast.If)]
+            gate = next((node.lineno for node in top if calls(node.test, gate_name)), None)
+            write = next(node.lineno for node in post.body if writes(node))
+            assert gate is not None and gate < write, view.__name__
 
     def test_a_same_name_merge_peer_keeps_the_controller_role(self, librenms, client):
         """A Device of the same name at another site is no merge peer of the controller row."""
