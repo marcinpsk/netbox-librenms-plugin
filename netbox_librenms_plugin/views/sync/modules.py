@@ -2761,9 +2761,13 @@ def _serial_holder_token(elsewhere):
 
 def _removal_note(view, trees, shown):
     """Return what the dialog states about the modules of *trees* that a write deletes; it names only viewable ones."""
+    from dcim.models import Module
+
     # The trees can overlap: the installed module can hold the serial holder.
     pks = {pk for tree in trees for pk, _serial in tree}
-    type_ids = list(viewable_modules(view).filter(pk__in=pks).order_by("pk").values_list("module_type_id", flat=True))
+    shown.prefetch(module_ids=pks)
+    shown_pks = [pk for pk in pks if shown.shows("module", pk)]
+    type_ids = list(Module.objects.filter(pk__in=shown_pks).order_by("pk").values_list("module_type_id", flat=True))
     shown.prefetch(type_ids=type_ids)
     names = [shown.name("type", type_id) for type_id in type_ids]
     return {"count": len(pks), "names": names, "hidden": len(pks) - len(names)}
@@ -3097,7 +3101,14 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 status=400,
             )
 
-        shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
+        device_type_id = target_device.device_type_id
+        shown = ModuleDisplay(
+            self,
+            bay_ids=[module.module_bay_id],
+            type_ids=[module.module_type_id],
+            device_type_ids=[device_type_id],
+        )
+        diagnostic["device_type_model"] = shown.name("device_type", device_type_id)
         diagnostic["module_type_model"] = shown.name("type", module.module_type_id)
         diagnostic["module_bay_name"] = shown.name("bay", module.module_bay_id)
         return render(

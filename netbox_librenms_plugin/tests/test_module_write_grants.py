@@ -818,22 +818,29 @@ def test_the_replace_offer_counts_a_holder_inside_the_installed_module_once(ui, 
     assert re.findall(r'data-replace-removes="(\d+)"', html) == ["2"]
 
 
-@pytest.mark.parametrize("viewer", ["all", "roots-only"])
+def _removal_viewer(name, viewer, roots):
+    """Create a writer; *roots-only* sees only the *roots*, *change-only* sees the others through a change grant."""
+    roots_scope = {"pk__in": [root.pk for root in roots]}
+    view_scope = None if viewer == "all" else roots_scope
+    change_scope = roots_scope if viewer == "roots-only" else None
+    return _module_writer(name, view_scope=view_scope, change_scope=change_scope)
+
+
+@pytest.mark.parametrize("viewer", ["all", "roots-only", "change-only"])
 def test_the_replace_offer_states_how_many_modules_it_deletes(client, c8300, viewer):
     """Replace deletes the installed tree and the holder's tree; the dialog counts both, naming only visible ones."""
     device, entities = c8300
     holder, installed, child = _remote_holder_with_child(device, entities, "holder")
-    view_scope = None if viewer == "all" else {"pk__in": [installed.pk, holder.pk]}
-    client.force_login(_module_writer(f"replace-removes-{viewer}", view_scope=view_scope))
+    client.force_login(_removal_viewer(f"replace-removes-{viewer}", viewer, [installed, holder]))
 
     html = _preview_html(client, device)
 
     assert len(_replace_forms(html)) == 1
     assert re.findall(r'data-replace-removes="(\d+)"', html) == ["3"]
-    assert (child.module_type.model in html) is (viewer == "all")
+    assert (child.module_type.model in html) is (viewer != "roots-only")
 
 
-@pytest.mark.parametrize("viewer", ["all", "occupant-only"])
+@pytest.mark.parametrize("viewer", ["all", "roots-only", "change-only"])
 def test_the_move_offer_states_how_many_modules_it_deletes(client, c8300, viewer):
     """Move deletes the occupant and its children; the dialog counts them and names only the visible ones."""
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
@@ -842,14 +849,13 @@ def test_the_move_offer_states_how_many_modules_it_deletes(client, c8300, viewer
         pytest.skip("NetBox moves a module from 4.7.")
     device, entities = c8300
     holder, installed, child = _remote_holder_with_child(device, entities, "installed")
-    view_scope = None if viewer == "all" else {"pk__in": [installed.pk, holder.pk]}
-    client.force_login(_module_writer(f"move-removes-{viewer}", view_scope=view_scope))
+    client.force_login(_removal_viewer(f"move-removes-{viewer}", viewer, [installed, holder]))
 
     html = _preview_html(client, device)
 
     assert len(_move_forms(html)) == 1
     assert re.findall(r'data-move-removes="(\d+)"', html) == ["2"]
-    assert (child.module_type.model in html) is (viewer == "all")
+    assert (child.module_type.model in html) is (viewer != "roots-only")
 
 
 def test_move_refuses_a_source_module_whose_serial_changed_after_its_preview(ui, c8300):

@@ -199,19 +199,28 @@ class TestVCNormalizationReport:
         assert response.status_code == 200
         assert _TEMPLATE_NAME in response.context["report_markdown"]
 
-    @pytest.mark.parametrize("hidden", ["none", "bay", "type", "bay-change"])
+    @pytest.mark.parametrize("hidden", ["none", "bay", "type", "bay-change", "device_type"])
     def test_the_report_names_the_bay_and_the_type_only_with_view_on_them(self, client, hidden):
         """A view or a change grant shows the bay or the type; *bay-change* hides the bay from view, not change."""
-        from dcim.models import Module, ModuleBay, ModuleType
+        from dcim.models import DeviceType, Module, ModuleBay, ModuleType
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant
-        from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+        from netbox_librenms_plugin.views.base.modules_view import (
+            RESTRICTED_BAY_LABEL,
+            RESTRICTED_DEVICE_TYPE_LABEL,
+            RESTRICTED_TYPE_LABEL,
+        )
 
         tag = f"tgt-report-scope-{hidden}"
         world = _world(tag)
         module = world["module"]
+        device_type = world["page"].device_type
         user = _user(world, tag, [("view", Module)])
-        for kind, model, obj in (("bay", ModuleBay, module.module_bay), ("type", ModuleType, module.module_type)):
+        for kind, model, obj in (
+            ("bay", ModuleBay, module.module_bay),
+            ("type", ModuleType, module.module_type),
+            ("device_type", DeviceType, device_type),
+        ):
             excluded = [obj.pk] if hidden.startswith(kind) else []
             visible = list(model.objects.exclude(pk__in=excluded).values_list("pk", flat=True))
             user = grant(user, "view", model, constraints={"pk__in": visible})
@@ -227,6 +236,8 @@ class TestVCNormalizationReport:
         assert (RESTRICTED_BAY_LABEL in report) is (hidden == "bay")
         assert (module.module_type.model in report) is (hidden != "type")
         assert (RESTRICTED_TYPE_LABEL in report) is (hidden == "type")
+        assert (f"`{device_type.model}`" in report) is (hidden != "device_type")
+        assert (RESTRICTED_DEVICE_TYPE_LABEL in report) is (hidden == "device_type")
 
     @pytest.mark.parametrize("kind", INVALID_TARGETS)
     def test_an_invalid_target_is_refused(self, client, kind):

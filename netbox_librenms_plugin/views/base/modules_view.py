@@ -450,57 +450,70 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     return keyed_token(["move-offer", version, *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
 
 
+# NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
+DISPLAY_ACTIONS = ("view", "change")
+
+
+def displayable(view, model):
+    """Return the objects of *model* that the user of *view* may see: one queryset of the view and change scopes."""
+    return reduce(operator.or_, (view.restricted_queryset(model, action) for action in DISPLAY_ACTIONS))
+
+
 def viewable_modules(view):
-    """Return the Modules whose location the user of *view* may see: the Module and its Device are both in scope."""
+    """Return the Modules whose location the user of *view* may see: the Module and its Device are both shown."""
     from dcim.models import Device, Module
 
-    return view.restricted_queryset(Module).filter(device__in=view.restricted_queryset(Device))
+    return displayable(view, Module).filter(device__in=displayable(view, Device))
 
 
-# A bay or a module type that the user cannot view shows this text in place of its name, and no link.
+# A bay, a module type or a device type that the user cannot see shows this text in place of its name, and no link.
 RESTRICTED_BAY_LABEL = "restricted module bay"
 RESTRICTED_TYPE_LABEL = "restricted module type"
+RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
 
 
 class ModuleDisplay:
     """
-    Name and link a ModuleBay or a ModuleType, and send the pk of a Module, only when the user of *view* may see it.
+    Name and link a bay, a module type or a device type, and send a Module pk, only when the user may see it.
 
     The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
-    _ACTIONS = ("view", "change")
     # kind -> (model name, name field, label); a Module has no name, so only ``shows`` reads it.
     _KINDS = {
         "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
         "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
+        "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
         "module": ("Module", "pk", None),
     }
 
-    def __init__(self, view, *, bay_ids=(), type_ids=(), module_ids=()):
+    def __init__(self, view, **pks):
         self._view = view
         self._asked = {kind: set() for kind in self._KINDS}
         self._names = {kind: {} for kind in self._KINDS}
-        self.prefetch(bay_ids=bay_ids, type_ids=type_ids, module_ids=module_ids)
+        self.prefetch(**pks)
 
-    def prefetch(self, *, bay_ids=(), type_ids=(), module_ids=()):
-        """Read the bays in *bay_ids*, the types in *type_ids* and the modules in *module_ids* that the user may see."""
+    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=()):
+        """Read the objects of each kind in the given pks that the user may see; one query for each kind."""
         from dcim import models
 
-        for kind, pks in (("bay", bay_ids), ("type", type_ids), ("module", module_ids)):
+        asked = (("bay", bay_ids), ("type", type_ids), ("device_type", device_type_ids), ("module", module_ids))
+        for kind, pks in asked:
             missing = {pk for pk in pks if pk is not None} - self._asked[kind]
             if missing:
                 self._asked[kind] |= missing
                 model_name, field_name, _label = self._KINDS[kind]
-                model = getattr(models, model_name)
-                scope = reduce(operator.or_, (self._view.restricted_queryset(model, a) for a in self._ACTIONS))
-                viewable = scope.filter(pk__in=missing)
-                self._names[kind].update(viewable.values_list("pk", field_name))
+                # A Module shows with its location, so its Device must show too.
+                scope = (
+                    viewable_modules(self._view)
+                    if kind == "module"
+                    else displayable(self._view, getattr(models, model_name))
+                )
+                self._names[kind].update(scope.filter(pk__in=missing).values_list("pk", field_name))
 
     def shows(self, kind, pk) -> bool:
-        """Return True when the user may see the object *pk* of *kind* (``"bay"``, ``"type"`` or ``"module"``)."""
+        """Return True when the user may see the object *pk* of *kind* (a key of ``_KINDS``)."""
         if pk is None:
             return False
         self.prefetch(**{f"{kind}_ids": [pk]})
