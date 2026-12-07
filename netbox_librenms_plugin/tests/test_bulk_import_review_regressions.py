@@ -1698,12 +1698,12 @@ def test_a_blank_member_serial_under_an_indexed_serial_pattern_refuses_in_the_fo
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("case", ["unnamed", "named", "twin"])
+@pytest.mark.parametrize("case", ["unnamed", "named", "twin", "held_twin", "cased"])
 def test_a_member_that_the_writer_cannot_create_refuses_the_stack_in_the_form_and_the_writer(
     client, live_librenms, case
 ):
     """A taken member name or a second member with one serial refuses the stack; no member is dropped."""
-    from dcim.models import Device, VirtualChassis
+    from dcim.models import Device, Site, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.virtual_chassis import (
         member_name_taken_refusal,
@@ -1713,16 +1713,33 @@ def test_a_member_that_the_writer_cannot_create_refuses_the_stack_in_the_form_an
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
-    device_id = 96445 + ["unnamed", "named", "twin"].index(case)
+    device_id = 96445 + ["unnamed", "named", "twin", "held_twin", "cased"].index(case)
     pattern = "{serial[0]}-{position}" if case == "unnamed" else "-M{position}"
     _name_pattern(pattern)
-    peers = {"unnamed": [""], "named": ["PEER-TAKEN-2"], "twin": ["PEER-TWIN-2", "PEER-TWIN-2"]}[case]
+    peers = {
+        "unnamed": [""],
+        "named": ["PEER-TAKEN-2"],
+        "twin": ["PEER-TWIN-2", "PEER-TWIN-2"],
+        "held_twin": ["PEER-HELD-2", "PEER-HELD-2"],
+        "cased": ["PEER-CASED-2"],
+    }[case]
     members = [_chassis(100, f"MASTER-CREATE-{case}", position=1)] + [
         _chassis(200 + index, serial, position=index + 2) for index, serial in enumerate(peers)
     ]
     prerequisites, row = _importable_row(live_librenms, device_id, f"member-create-{case}", members=members)
     # An unrelated device has the name of member 2; a blank serial falls back to the "-M2" suffix.
-    unrelated = [] if case == "twin" else [make_device(f"{row['hostname']}-M2").pk]
+    # "held_twin": one existing Device holds the serial that two positions report.
+    # "cased": the device at another site has the name of member 2 in another case.
+    if case == "twin":
+        unrelated = []
+    elif case == "held_twin":
+        unrelated = [make_device("member-create-held-twin-holder", serial="PEER-HELD-2").pk]
+    elif case == "cased":
+        unrelated = [make_device(f"{row['hostname']}-m2").pk]
+        elsewhere = Site.objects.create(name="member-create-cased-site", slug="member-create-cased-site")
+        Device.objects.filter(pk__in=unrelated).update(site=elsewhere)
+    else:
+        unrelated = [make_device(f"{row['hostname']}-M2").pk]
     cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
     user = make_superuser(f"member-create-{case}-user")
 
@@ -1733,6 +1750,8 @@ def test_a_member_that_the_writer_cannot_create_refuses_the_stack_in_the_form_an
         "unnamed": unnamed_member_refusal(2, "", pattern),
         "named": member_name_taken_refusal(2),
         "twin": member_serial_twin_refusal(3, "PEER-TWIN-2", 2),
+        "held_twin": member_serial_twin_refusal(3, "PEER-HELD-2", 2),
+        "cased": member_name_taken_refusal(2),
     }[case]
     assert offered is False
     assert f"Device ID {device_id} cannot be imported: {refusal}" in content

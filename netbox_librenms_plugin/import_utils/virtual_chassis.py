@@ -1022,7 +1022,9 @@ def create_virtual_chassis_with_members(
             master_device_new_name = _member_name(
                 original_master_name, master_pos, master_member.get("serial"), vc_pattern, context
             )
-            rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
+            rename_master = (
+                not Device.objects.filter(name__iexact=master_device_new_name).exclude(pk=master_device.pk).exists()
+            )
             # A renamed master vacates its name for a member; the planned names are checked against its new name.
             vacated = [master_device.pk] if rename_master else []
             created = list(members_to_create(others, taken, named))
@@ -1203,18 +1205,18 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
             *refusals,
             *serial_refusals,
             *fit_refusals,
-            *_serial_twins(planned, context),
+            *_serial_twins(others, context),
             *_taken_names(named_rows, exclude_pks),
             *_shared_names(members_info, master_member, named_rows, master_name, pattern),
         ]
     )
 
 
-def _serial_twins(planned, context) -> list:
-    """Return a refusal for each planned member whose serial names the hardware of an earlier planned member."""
+def _serial_twins(members, context) -> list:
+    """Return a refusal for each stack member whose serial names the hardware of an earlier member, also a held one."""
     seen = SerialGroups(context)
     refusals = []
-    for _member, position, serial, _name in planned:
+    for _member, position, serial in members:
         if earlier := seen.find(serial):
             refusals.append(member_serial_twin_refusal(position, serial, earlier[0]))
         seen.add(serial, position)
@@ -1222,10 +1224,13 @@ def _serial_twins(planned, context) -> list:
 
 
 def _taken_names(planned, exclude_pks) -> list:
-    """Return a refusal for each planned member whose name a NetBox device has."""
-    names = [name for *_rest, name in planned]
-    taken = set(Device.objects.filter(name__in=names).exclude(pk__in=exclude_pks).values_list("name", flat=True))
-    return [member_name_taken_refusal(position) for _member, position, _serial, name in planned if name in taken]
+    """Return a refusal for each planned member whose name a NetBox device has; NetBox compares names without case."""
+    others = Device.objects.exclude(pk__in=exclude_pks)
+    return [
+        member_name_taken_refusal(position)
+        for _member, position, _serial, name in planned
+        if others.filter(name__iexact=name).exists()
+    ]
 
 
 def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:

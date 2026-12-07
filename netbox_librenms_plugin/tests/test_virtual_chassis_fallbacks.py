@@ -807,6 +807,22 @@ class TestCreateVirtualChassisWithMembers:
         master.refresh_from_db()
         assert master.name == "vc-dup-name"
 
+    def test_the_master_keeps_its_name_when_a_device_has_the_new_name_in_another_case(self):
+        """NetBox compares device names without case, so the rename would duplicate the other device's name."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+
+        _name_pattern()
+        master = make_device("vc-cased-master", serial="MASTER-CM")
+        make_device("vc-cased-master-m1")
+        members = [{"serial": "MASTER-CM", "position": 1}]
+
+        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8010}, master_member=members[0])
+
+        assert vc.master == master
+        assert Device.objects.get(pk=master.pk).name == "vc-cased-master"
+
     def test_a_failed_creation_restores_the_master_and_reraises(self):
         from dcim.models import Device, VirtualChassis
         from django.core.exceptions import ValidationError
