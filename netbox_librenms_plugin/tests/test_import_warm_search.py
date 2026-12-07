@@ -61,7 +61,7 @@ def _librenms_now_reports(librenms, *rows):
     cache.delete(get_import_search_cache_key("default", {}, {}))
 
 
-def _search(librenms, *, clear_cache=False, exclude_existing=False, strip_domain=False):
+def _search(librenms, *, clear_cache=False, exclude_existing=False, strip_domain=False, use_sysname=True):
     """Run the import search; return ``{device_id: validation}`` of the rows it shows."""
     from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
 
@@ -73,6 +73,7 @@ def _search(librenms, *, clear_cache=False, exclude_existing=False, strip_domain
         show_disabled=True,
         exclude_existing=exclude_existing,
         strip_domain=strip_domain,
+        use_sysname=use_sysname,
     )
     return {row["device_id"]: row["_validation"] for row in rows}
 
@@ -334,7 +335,7 @@ class TestNameMatches:
 
     @pytest.mark.parametrize("holder", ["other", "named", "none", "shared"])
     def test_the_serial_wins_over_a_raw_name_that_names_another_device(self, librenms, holder):
-        """A raw name binds only when the serial names no other Device; two other holders fail closed."""
+        """A raw name binds only when the serial names no Device; a serial holder takes the serial match."""
         named = make_device("192.0.2.15", serial="LEAF123" if holder == "named" else "", librenms_cf={"default": 9915})
         count = {"other": 1, "shared": 2}.get(holder, 0)
         holders = [make_device(f"a2-serial-holder-{index}", serial="LEAF123") for index in range(count)]
@@ -346,12 +347,47 @@ class TestNameMatches:
             expected = (holders[0], "serial", False)
         elif holder == "shared":
             expected = (None, None, True)
+        elif holder == "named":
+            expected = (named, "serial", False)
         else:
             expected = (named, "hostname", False)
         assert (validation["existing_device"], validation["existing_match_type"], validation["serial_duplicate"]) == (
             expected
         )
         assert validation["merge_candidates"] is None
+
+    @pytest.mark.parametrize(
+        ("use_sysname", "os"), [(False, "linux"), (True, "idrac")], ids=["raw-sysname", "resolved-sysname"]
+    )
+    def test_a_controller_with_the_host_name_and_serial_is_never_linked_as_the_host(
+        self, librenms, client, use_sysname, os
+    ):
+        """A serial holder that a name finds goes through the host or OOB controller role decision."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.server_mappings import read_mapping
+
+        host = make_device("a1-server", serial="A1-CHASSIS")
+        row = _row(5544, "a1-server-idrac", sysName="a1-server", os=os, serial="A1-CHASSIS", ip="")
+        _serve(librenms, row)
+
+        validation = _search(librenms, clear_cache=True, use_sysname=use_sysname)[5544]
+
+        assert (validation["existing_device"], validation["existing_match_type"]) == (host, "serial")
+        assert (validation["serial_action"], validation["oob_candidate"]["device"]) == ("oob_candidate", host)
+        client.force_login(make_superuser("a1-controller-link"))
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5544]),
+            {
+                "server_key": "default",
+                "action": "link",
+                "existing_device_id": str(host.pk),
+                "use-sysname-toggle": "on" if use_sysname else "off",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        host.refresh_from_db()
+        assert (host.name, read_mapping(host).own_id("default")) == ("a1-server", None)
 
     @pytest.mark.parametrize("serial", [True, ["B2-HELD"], {"serial": "B2-HELD"}], ids=["bool", "list", "object"])
     def test_a_serial_that_is_no_serial_value_leaves_the_raw_name_match(self, client, librenms, serial):

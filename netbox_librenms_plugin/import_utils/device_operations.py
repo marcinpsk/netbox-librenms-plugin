@@ -185,13 +185,21 @@ def _discover_serial(incoming_serial, serial_discoveries, serial_rules):
     return resolve_device(incoming_serial, rules=serial_rules)
 
 
-def _serial_overrides_name(discovery, name) -> bool:
-    """Return whether the serial *discovery* names a Device other than the one that carries *name*, or cannot tell."""
+def _serial_decides(serial_discovery, name, hostname, libre_device) -> bool:
+    """Return whether the serial match, not the match of *name*, decides the row, so the host or OOB role is decided."""
+    raw_name = name != hostname
+    # The role decision pairs a row of the resolved name only when LibreNMS reports an OOB controller type.
+    if not raw_name and not normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", "")):
+        return False
+    discovery = serial_discovery()
     if discovery.kind in (ResolutionKind.ABSENT, ResolutionKind.NO_MATCH):
         return False
-    if discovery.kind is ResolutionKind.UNIQUE:
-        return not Device.objects.filter(pk=discovery.object.pk, name__iexact=name).exists()
-    return True
+    if raw_name:
+        return True
+    return (
+        discovery.kind is ResolutionKind.UNIQUE
+        and Device.objects.filter(pk=discovery.object.pk, name__iexact=name).exists()
+    )
 
 
 def _describe_existing_librenms_link(obj, server_key):
@@ -1165,16 +1173,13 @@ def validate_device_for_import(  # noqa: C901
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
-            # A raw name binds only when the serial names no other Device; else the serial lookup below decides.
-            if (
-                matched_name != hostname
-                and not import_as_vm
-                and _serial_overrides_name(serial_discovery(), matched_name)
-            ):
-                matched_name = hostname
-            # Check by hostname/name - Check both VMs and Devices for conflicts
-            existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
-            existing_device = Device.objects.filter(name__iexact=matched_name).first()
+            # A raw name binds only when the serial names no Device; else the serial match below decides.
+            if not import_as_vm and _serial_decides(serial_discovery, matched_name, hostname, libre_device):
+                existing_vm = existing_device = None
+            else:
+                # Check by hostname/name - Check both VMs and Devices for conflicts
+                existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
+                existing_device = Device.objects.filter(name__iexact=matched_name).first()
 
             # If BOTH exist with same hostname, it's ambiguous - don't match either
             if existing_vm and existing_device:

@@ -602,6 +602,7 @@ def _oob_ip_is_reassignable(candidate, interface) -> bool:
 
 # A target that validation found by its serial must still hold the serial alone; the text names no device.
 _SERIAL_MATCH_LOST = "The serial no longer identifies this device alone. Refresh the validation and retry."
+_OOB_CONTROLLER_LINK = "This LibreNMS device is the OOB controller of the NetBox device. Do not link it as the host."
 
 
 def _hold_device_row(device_pk) -> None:
@@ -2377,6 +2378,9 @@ class DeviceConflictActionView(
             return _htmx_error_response("Missing validated conflict target")
         if validated_existing.pk != existing_device.pk or type(validated_existing) is not type(existing_device):
             return _htmx_error_response("Device ID mismatch: existing_device_id does not match validated device")
+        # The role decision found the OOB controller of the Device, so the row never links as its host.
+        if action == "link" and validation.get("serial_action") in ("oob_candidate", "oob_already_linked"):
+            return _htmx_error_response(_OOB_CONTROLLER_LINK)
 
         # Require force flag when device type mismatches, but only for actions that use it
         force = replacement_intent.force if replacement_intent is not None else request.POST.get("force") == "on"
