@@ -35,6 +35,7 @@ from django.db.models.expressions import RawSQL
 from django.db.transaction import TransactionManagementError
 from netbox.context import events_queue
 from utilities.exceptions import AbortRequest
+from utilities.serialization import serialize_object
 
 logger = logging.getLogger(__name__)
 
@@ -221,9 +222,8 @@ class _EventQueue(dict):
 
     def freeze(self):
         for key in tuple(self._pending):
-            if (event := self.get(key)) is not None:
-                _freeze_payload(event)
-            self._pending.discard(key)
+            if (event := self.get(key)) is None or _freeze_payload(event):
+                self._pending.discard(key)
 
 
 def _refreshes_payload(event):
@@ -231,10 +231,27 @@ def _refreshes_payload(event):
     return hasattr(event, "refresh_serialization_source")
 
 
+def _holds_saved_state(event):
+    """Return True when the instance that NetBox serializes for *event* still matches the snapshot of its last save."""
+    # EventContext reads this source for the payload; the public "object" can be an older instance.
+    source = event._serialization_source or event["object"]
+    current = source.serialize_object() if hasattr(source, "serialize_object") else serialize_object(source)
+    return all(current.get(name) == value for name, value in event["snapshots"]["postchange"].items())
+
+
 def _freeze_payload(event):
-    """Serialize the pending payload of *event* now, so a later rollback cannot change it."""
-    if "data" not in event and _refreshes_payload(event):
-        _ = event["data"]
+    """
+    Serialize the pending payload of *event* now, so a later rollback cannot change it.
+
+    The payload stays lazy, as NetBox queues it, while the instance holds a change that was not saved.
+    Return False only in that case, so a later freeze checks the event again.
+    """
+    if "data" in event or not _refreshes_payload(event):
+        return True
+    if not _holds_saved_state(event):
+        return False
+    _ = event["data"]
+    return True
 
 
 def _freeze_enclosing_events(open_queues, enclosing):
@@ -313,7 +330,8 @@ def atomic_with_events():
     releases its savepoint. They are dropped on any exception, a failed commit included, and when a
     caught error left the block marked for rollback. A commit callback that fails after the commit
     does not drop them, as in ``run_transaction``. Pending payloads, also those of the enclosing queue,
-    are serialized before nested work and before they leave the open blocks (NetBox 4.5.7 and later).
+    are serialized before nested work and before they leave the open blocks (NetBox 4.5.7 and later),
+    while their instances hold the saved state.
     """
     connection = transaction.get_connection()
     outermost = not connection.in_atomic_block
