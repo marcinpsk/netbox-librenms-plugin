@@ -1025,7 +1025,7 @@ def create_virtual_chassis_with_members(
             rename_master = not Device.objects.filter(name=master_device_new_name).exclude(pk=master_device.pk).exists()
             # A renamed master vacates its name for a member; the planned names are checked against its new name.
             vacated = [master_device.pk] if rename_master else []
-            created = list(members_to_create(others, taken, context, named, exclude_pks=vacated))
+            created = list(members_to_create(others, taken, named))
             # The import validation reads the same decision, so the form shows this text before the import.
             if refusal := stack_refusal(
                 members_info,
@@ -1035,6 +1035,7 @@ def create_virtual_chassis_with_members(
                 taken=taken,
                 planned=created,
                 master_name=master_device_new_name,
+                exclude_pks=vacated,
             ):
                 raise StackRefused(refusal)
             master_device.device_type = member_type
@@ -1127,32 +1128,37 @@ def stack_members(members_info, master_member) -> list[tuple]:
     ]
 
 
-def members_to_create(members, taken, context, name_of, *, exclude_pks=()):
+def members_to_create(members, taken, name_of):
     """
     Yield ``(member, position, serial, name)`` for each stack member that the import creates, in order.
+
+    A member whose serial one existing Device holds is that Device, so the import skips it. The import creates every
+    other member or refuses the whole stack in :func:`stack_refusal`.
 
     Args:
         members: The :func:`stack_members` triples.
         taken: The ``resolve_devices_write`` result of their serials.
-        context: The serial context of the chassis master.
         name_of: Return the name of a member from its ``(member, position, serial)``.
-        exclude_pks: The Devices whose current names a member may take, because the write renames them.
 
     """
-    created_members = SerialGroups(context)
     for member, position, serial in members:
-        if created_members.find(serial) or taken[serial].kind is ResolutionKind.UNIQUE:
+        if taken[serial].kind is ResolutionKind.UNIQUE:
             logger.warning(f"Device with serial '{serial}' already exists, skipping VC member creation")
             continue
-        member_name = name_of(member, position, serial)
-        if Device.objects.filter(name=member_name).exclude(pk__in=exclude_pks).exists():
-            logger.warning(f"Device with name '{member_name}' already exists, skipping VC member creation")
-            continue
-        created_members.add(serial, member)
-        yield member, position, serial, member_name
+        yield member, position, serial, name_of(member, position, serial)
 
 
-def stack_refusal(members_info, master_member, *, pattern, context, taken, planned, master_name) -> str:
+def member_name_taken_refusal(position) -> str:
+    """Return the issue of a stack member whose name a NetBox device has; it names no device."""
+    return f"Stack member {position}: a NetBox device already has the name that the import gives this member."
+
+
+def member_serial_twin_refusal(position, serial, other) -> str:
+    """Return the issue of a stack member whose serial names the hardware of stack member *other* too."""
+    return f"Stack member {position}: its serial '{display(serial)}' names the same hardware as stack member {other}."
+
+
+def stack_refusal(members_info, master_member, *, pattern, context, taken, planned, master_name, exclude_pks=()) -> str:
     """
     Return why the import refuses the whole stack, else ""; the import validation and the stack writer call it.
 
@@ -1164,6 +1170,7 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
         taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
         planned: The ``(member, position, serial, name)`` rows that :func:`members_to_create` yields.
         master_name: The name that the import gives the chassis master.
+        exclude_pks: The Devices whose current names a member may take, because the write renames them.
 
     """
     created = {id(member) for member, *_rest in planned}
@@ -1196,9 +1203,29 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
             *refusals,
             *serial_refusals,
             *fit_refusals,
+            *_serial_twins(planned, context),
+            *_taken_names(named_rows, exclude_pks),
             *_shared_names(members_info, master_member, named_rows, master_name, pattern),
         ]
     )
+
+
+def _serial_twins(planned, context) -> list:
+    """Return a refusal for each planned member whose serial names the hardware of an earlier planned member."""
+    seen = SerialGroups(context)
+    refusals = []
+    for _member, position, serial, _name in planned:
+        if earlier := seen.find(serial):
+            refusals.append(member_serial_twin_refusal(position, serial, earlier[0]))
+        seen.add(serial, position)
+    return refusals
+
+
+def _taken_names(planned, exclude_pks) -> list:
+    """Return a refusal for each planned member whose name a NetBox device has."""
+    names = [name for *_rest, name in planned]
+    taken = set(Device.objects.filter(name__in=names).exclude(pk__in=exclude_pks).values_list("name", flat=True))
+    return [member_name_taken_refusal(position) for _member, position, _serial, name in planned if name in taken]
 
 
 def _shared_names(members_info, master_member, planned, master_name, pattern) -> list:

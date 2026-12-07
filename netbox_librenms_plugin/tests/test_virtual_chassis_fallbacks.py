@@ -714,8 +714,15 @@ class TestCreateVirtualChassisWithMembers:
         assert vc.members.count() == 1
         assert Device.objects.filter(serial="S/N ABC-ER").count() == 1
 
-    def test_one_batch_creates_one_member_for_two_forms_of_one_serial(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+    def test_two_forms_of_one_serial_in_one_batch_refuse_the_stack(self):
+        """The writer cannot create both members, so it creates neither; a skip would drop a physical member."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            StackRefused,
+            create_virtual_chassis_with_members,
+            member_serial_twin_refusal,
+        )
 
         _seeded_serial_rule()
         _name_pattern()
@@ -726,9 +733,12 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "ABC-BF", "position": 3},
         ]
 
-        vc = create_virtual_chassis_with_members(master, members, {"device_id": 8008}, master_member=members[0])
+        with pytest.raises(StackRefused) as refused:
+            create_virtual_chassis_with_members(master, members, {"device_id": 8008}, master_member=members[0])
 
-        assert sorted(vc.members.exclude(pk=master.pk).values_list("serial", flat=True)) == ["S/N ABC-BF"]
+        assert str(refused.value) == member_serial_twin_refusal(3, "ABC-BF", 2)
+        assert not VirtualChassis.objects.filter(domain="librenms-8008").exists()
+        assert not Device.objects.filter(serial__in=["S/N ABC-BF", "ABC-BF"]).exists()
 
     @pytest.mark.parametrize("earlier", ["batch", "legacy"])
     def test_a_rule_that_matches_its_own_output_keeps_two_serials_apart_and_the_report_lists_them(self, earlier):
@@ -769,11 +779,14 @@ class TestCreateVirtualChassisWithMembers:
         assert "X123" in reported
         assert ("XX123" in reported) is (earlier == "batch")
 
-    def test_a_member_name_already_in_netbox_is_skipped(self, caplog):
-        from dcim.models import Device
+    def test_a_member_name_already_in_netbox_refuses_the_stack(self):
+        from dcim.models import Device, VirtualChassis
 
-        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            StackRefused,
+            create_virtual_chassis_with_members,
+            member_name_taken_refusal,
+        )
 
         _name_pattern()
         master = make_device("vc-dup-name", serial="MASTER3")
@@ -783,14 +796,16 @@ class TestCreateVirtualChassisWithMembers:
             {"serial": "FREE3", "position": 2, "name": "Switch 2"},
         ]
 
-        with caplog.at_level(logging.WARNING, logger=vc_module.__name__):
-            vc = create_virtual_chassis_with_members(
+        with pytest.raises(StackRefused) as refused:
+            create_virtual_chassis_with_members(
                 master, members_info, {"device_id": 8003}, master_member=members_info[0]
             )
 
-        assert sorted(vc.members.values_list("name", flat=True)) == ["vc-dup-name-M1"]
+        assert str(refused.value) == member_name_taken_refusal(2)
+        assert not VirtualChassis.objects.filter(domain="librenms-8003").exists()
         assert not Device.objects.filter(serial="FREE3").exists()
-        assert "Device with name 'vc-dup-name-M2' already exists" in caplog.text
+        master.refresh_from_db()
+        assert master.name == "vc-dup-name"
 
     def test_a_failed_creation_restores_the_master_and_reraises(self):
         from dcim.models import Device, VirtualChassis

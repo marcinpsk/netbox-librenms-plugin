@@ -730,7 +730,7 @@ def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tup
     def named(_member, position, serial):
         return _member_name(base_name, position, serial, pattern, context)
 
-    planned = list(members_to_create(members, taken, context, named))
+    planned = list(members_to_create(members, taken, named))
     positions = _member_positions([member.get("position") for member in vc["members"]])
     master_position = next(pos for member, pos in zip(vc["members"], positions, strict=True) if member is master)
     return True, stack_refusal(

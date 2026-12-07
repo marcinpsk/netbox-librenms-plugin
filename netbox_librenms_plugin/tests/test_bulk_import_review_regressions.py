@@ -1582,7 +1582,11 @@ def test_a_member_takes_the_name_that_the_renamed_master_vacates(master_renamed)
     """Under {serial:.{position}} the master at 1 gets "<name>M" and the member at 0 the master's old name."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+    from netbox_librenms_plugin.import_utils.virtual_chassis import (
+        StackRefused,
+        create_virtual_chassis_with_members,
+        member_name_taken_refusal,
+    )
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
     _name_pattern("{serial:.{position}}")
@@ -1594,12 +1598,17 @@ def test_a_member_takes_the_name_that_the_renamed_master_vacates(master_renamed)
         {"serial": "PEERX2", "position": 0, "model": "WS-C3750X", "name": "Switch 0"},
     ]
 
+    if not master_renamed:
+        # A master that keeps its name keeps it from the member too, so the import refuses the stack.
+        with pytest.raises(StackRefused) as refused:
+            create_virtual_chassis_with_members(master, members, {"device_id": 96441}, master_member=members[0])
+        assert str(refused.value) == member_name_taken_refusal(0)
+        assert not Device.objects.filter(serial="PEERX2").exists()
+        return
+
     chassis = create_virtual_chassis_with_members(master, members, {"device_id": 96441}, master_member=members[0])
 
-    created = dict(chassis.members.values_list("vc_position", "name"))
-    # A master that keeps its name keeps it from the member too, so that member is skipped.
-    assert created == ({1: "vacated-edgeM", 0: "vacated-edge"} if master_renamed else {1: "vacated-edge"})
-    assert Device.objects.filter(serial="PEERX2").exists() is master_renamed
+    assert dict(chassis.members.values_list("vc_position", "name")) == {1: "vacated-edgeM", 0: "vacated-edge"}
 
 
 @pytest.mark.django_db
@@ -1686,3 +1695,47 @@ def test_a_blank_member_serial_under_an_indexed_serial_pattern_refuses_in_the_fo
     assert result["failed"] == [{"device_id": device_id, "error": refusal}]
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
     assert not Device.objects.filter(serial="MASTER-IDX1").exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("case", ["unnamed", "named", "twin"])
+def test_a_member_that_the_writer_cannot_create_refuses_the_stack_in_the_form_and_the_writer(
+    client, live_librenms, case
+):
+    """A taken member name or a second member with one serial refuses the stack; no member is dropped."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import (
+        member_name_taken_refusal,
+        member_serial_twin_refusal,
+        unnamed_member_refusal,
+    )
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
+
+    device_id = 96445 + ["unnamed", "named", "twin"].index(case)
+    pattern = "{serial[0]}-{position}" if case == "unnamed" else "-M{position}"
+    _name_pattern(pattern)
+    peers = {"unnamed": [""], "named": ["PEER-TAKEN-2"], "twin": ["PEER-TWIN-2", "PEER-TWIN-2"]}[case]
+    members = [_chassis(100, f"MASTER-CREATE-{case}", position=1)] + [
+        _chassis(200 + index, serial, position=index + 2) for index, serial in enumerate(peers)
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"member-create-{case}", members=members)
+    # An unrelated device has the name of member 2; a blank serial falls back to the "-M2" suffix.
+    unrelated = [] if case == "twin" else [make_device(f"{row['hostname']}-M2").pk]
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    user = make_superuser(f"member-create-{case}-user")
+
+    offered, content = _bulk_form(client, user, device_id, prerequisites["device_role_id"])
+    result = _bulk_write(device_id, row, user, prerequisites)
+
+    refusal = {
+        "unnamed": unnamed_member_refusal(2, "", pattern),
+        "named": member_name_taken_refusal(2),
+        "twin": member_serial_twin_refusal(3, "PEER-TWIN-2", 2),
+    }[case]
+    assert offered is False
+    assert f"Device ID {device_id} cannot be imported: {refusal}" in content
+    assert result["failed"] == [{"device_id": device_id, "error": refusal}]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert list(Device.objects.exclude(pk__in=unrelated).filter(name__startswith=row["hostname"])) == []
