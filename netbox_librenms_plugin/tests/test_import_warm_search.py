@@ -518,14 +518,35 @@ class TestLibreNMSChanges:
         assert cache.ttl(row_key) > 290
 
         cache.delete(row_key)
-        monkeypatch.setattr(cache_module, "fetch_time", lambda: read_at + 299)
+        monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 299)
         _search(librenms)
         assert 0 < cache.ttl(row_key) <= 1
 
         cache.delete(row_key)
-        monkeypatch.setattr(cache_module, "fetch_time", lambda: read_at + 300)
+        monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 300)
         _search(librenms)
         assert cache.get(row_key) is None
+
+    @pytest.mark.parametrize("store_delay", [0.000001, 1.0], ids=["inside-the-lifetime", "after-the-lifetime"])
+    def test_a_one_second_timeout_leaves_no_older_row_for_the_import(self, client, librenms, monkeypatch, store_delay):
+        """A read with a one-second timeout replaces the older row, or deletes it when its own lifetime has elapsed."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils import filters
+
+        row = _row(375, "warm-short-timeout", serial="SN-OLD-375", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        _librenms_now_reports(librenms, {**row, "serial": "SN-NEW-375"})
+        read_at = cache_module.fetch_time()
+        clock = iter([read_at])
+        with monkeypatch.context() as patch:
+            patch.setattr(librenms.api, "cache_timeout", 1)
+            # The list read gets the first time; each later clock read comes *store_delay* after it.
+            for module in (filters, cache_module):
+                patch.setattr(f"{module.__name__}.fetch_time", lambda: next(clock, read_at + store_delay))
+            _search(librenms)
+
+        assert _import(client, row).serial == "SN-NEW-375"
 
     def test_a_fetch_that_cannot_store_its_raw_rows_drops_the_older_row(self, client, librenms, monkeypatch):
         """The page shows the new serial; the import must not read the old raw row, so it reads the row live."""

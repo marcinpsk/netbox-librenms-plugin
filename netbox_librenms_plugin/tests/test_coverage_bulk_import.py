@@ -151,6 +151,7 @@ class TestBulkPrecheckDecision:
 class TestCollisionDetection:
     def test_two_live_librenms_rows_resolving_to_one_device_are_blocked(self, live_librenms):
         from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT
 
         target = make_device("collision-target")
         first = _libre_device(41, target.name)
@@ -169,6 +170,8 @@ class TestCollisionDetection:
         assert len(collisions) == 1
         assert collisions[0]["nb_device_pk"] == target.pk
         assert {row["device_id"] for row in collisions[0]["librenms_rows"]} == {41, 42}
+        # Each fetched row keeps its read time, so the shared row store does not drop it as elapsed.
+        assert {key: row.pop(DEVICE_ROW_FETCHED_AT) > 0 for key, row in shared_cache.items()} == {41: True, 42: True}
         assert shared_cache == {41: first, 42: second}
         # The inventory read per device fails a row closed when its stack cannot be read, and the
         # import reuses its cache.
@@ -435,6 +438,7 @@ class TestBulkImportIntegration:
         from dcim.models import Device
 
         from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT
 
         prerequisites = self._prerequisites()
         live_row = _libre_device(
@@ -456,6 +460,7 @@ class TestBulkImportIntegration:
 
         assert result["failed"] == []
         assert Device.objects.filter(name="bulk-refetched-device").exists()
+        assert shared_cache[91].pop(DEVICE_ROW_FETCHED_AT) > 0
         assert shared_cache[91] == live_row
         assert live_librenms.server.requests[0]["path"] == "/api/v0/devices/91"
 

@@ -1760,15 +1760,20 @@ def test_the_device_type_row_shows_the_retype_refusal_of_the_writer(logged_in_cl
 
 
 @pytest.mark.django_db
-def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_on(logged_in_client, librenms_server):
-    """The new type's rule does not conform, so the page and the writer give the rule's text, not RETYPE_HELD."""
+@pytest.mark.parametrize("may_view_rule", [True, False], ids=["rule-viewer", "device-editor"])
+def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_on(
+    client, librenms_server, may_view_rule
+):
+    """The new type's rule does not conform, so the page and the writer refuse; only a rule viewer sees the rule."""
     from html import unescape
 
     from dcim.models import Device, DeviceType, Manufacturer
     from django.contrib.messages import get_messages
 
+    from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE
     from netbox_librenms_plugin.serial_identity import RETYPE_HELD
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
     device = make_device("sync-retype-broken-rule", serial="RETYPE-BROKEN-SN", librenms_cf={SERVER_KEY: 6688})
     new_type = DeviceType.objects.create(
@@ -1780,16 +1785,29 @@ def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_
     rule = _broken_serial_rule("sync-retype", manufacturer=new_type.manufacturer)
     old_type_id = device.device_type_id
     _register_device(librenms_server, 6688, device.name, serial="RETYPE-BROKEN-SN", hardware=new_type.part_number)
+    if may_view_rule:
+        client.force_login(make_superuser("sync-retype-rule-viewer"))
+    else:
+        client.force_login(
+            make_user_with_perms(
+                "sync-retype-device-editor", [("view", Device), ("change", Device), ("view", DeviceType)]
+            )
+        )
 
-    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
-    response = logged_in_client.post(
+    page = client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    response = client.post(
         reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
     )
 
     content = unescape(page.content.decode())
     refusal = re.search(r"data-device-type-refusal>(.*?)<", content).group(1)
     assert refusal != RETYPE_HELD
-    assert f"(ID {rule.pk})" in refusal
+    if may_view_rule:
+        assert f"(ID {rule.pk})" in refusal
+    else:
+        assert refusal == HIDDEN_RULE_ERROR_MESSAGE
+        assert f"(ID {rule.pk})" not in content
+        assert str(rule) not in content
     assert not _offered(content, "update_device_type", device)
     assert [str(message) for message in get_messages(response.wsgi_request)] == [refusal]
     assert Device.objects.get(pk=device.pk).device_type_id == old_type_id

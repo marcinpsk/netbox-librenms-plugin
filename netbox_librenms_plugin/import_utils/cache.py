@@ -3,6 +3,7 @@
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Mapping
 from contextlib import nullcontext
 from datetime import datetime, timezone
@@ -296,13 +297,13 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
-    A row without a LibreNMS device ID gets no entry. When the cache fails, the rows of this read lose their entries
+    A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries. When the cache fails, the rows of this read lose their entries
     if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
     """
     # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
-    remaining = int(timeout - (fetch_time() - fetched_at))
+    remaining = timeout - (fetch_time() - fetched_at)
     keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
-    if not keyed or remaining < 1:
+    if not keyed:
         return
     try:
         stored = cache.get_many(list(keyed))
@@ -311,8 +312,12 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
             for key, row in keyed.items()
             if fetched_at >= row_fetched_at(stored.get(key))
         }
-        if newer:
-            cache.set_many(newer, timeout=remaining)
+        if remaining > 0:
+            if newer:
+                cache.set_many(newer, timeout=math.ceil(remaining))
+        # An elapsed read stores nothing, so an older row must not outlive it.
+        elif older := [key for key in newer if key in stored]:
+            cache.delete_many(older)
     except RedisError:
         logger.warning("Import device row store failed; dropping the stored rows of this read", exc_info=True)
         try:
