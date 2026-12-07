@@ -535,8 +535,8 @@ def stack_inventory(rows, members, *, on_member=None):
             assert free, "stack_inventory needs a member for each root chassis row"
             owners[id(row)] = free.pop(0)
         row.update(entPhysicalContainedIn=STACK_ROOT_INDEX, entPhysicalParentRelPos=owners[id(row)].vc_position)
-    # The page reads each index as an int, so "9000" and 9000 are the same index.
-    used = {int(row["entPhysicalIndex"]) for row in rows}
+    # The page reads each index as an int, so "9000" and 9000 are the same index; it skips a row without one.
+    used = {int(index) for row in rows if (index := row.get("entPhysicalIndex")) is not None}
     assert STACK_ROOT_INDEX not in used, "stack_inventory needs a free index for the stack root"
     extra = []
     for member in free:

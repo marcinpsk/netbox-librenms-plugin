@@ -5251,6 +5251,23 @@ def test_stack_inventory_refuses_a_row_index_that_it_generates(index):
         stack_inventory([row], members)
 
 
+@pytest.mark.parametrize("index", ["missing", None], ids=["missing", "none"])
+def test_stack_inventory_keeps_a_row_without_an_index(index):
+    """The table skips a row without an index, so the collision check skips it too."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    members = [SimpleNamespace(serial="AAA123", vc_position=1)]
+    row = {"entPhysicalContainedIn": 0, "entPhysicalClass": "module", "entPhysicalName": "no-index"}
+    if index is None:
+        row["entPhysicalIndex"] = None
+
+    stacked = stack_inventory([row], members)
+
+    assert [r for r in stacked if r.get("entPhysicalName") == "no-index"] == [row]
+
+
 def test_stack_inventory_gives_a_serial_less_chassis_row_to_a_serial_less_member():
     """The helper reads only the serial and the position of a member, so plain values stand in for the devices."""
     from types import SimpleNamespace
