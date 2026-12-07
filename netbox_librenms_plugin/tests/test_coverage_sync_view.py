@@ -286,8 +286,8 @@ class TestSyncPageRouting:
 
         assert response.status_code == 200
         assert response.context["librenms_id_is_legacy"] is True
-        assert response.context["librenms_id_serial_confirmed"] is not malformed
-        assert response.context["serial_admitted"] is not malformed
+        assert response.context["librenms_id_serial_confirmed"] is (not malformed)
+        assert response.context["serial_admitted"] is (not malformed)
 
     @pytest.mark.parametrize(("librenms_serial", "matches"), [("S/N ABC-SYNC", True), ("XYZ-SYNC", False)])
     def test_the_serial_row_keys_both_serials_with_the_serial_rules(
