@@ -26,11 +26,11 @@ class TestSerialReportCommand:
     """The legacy stored serials and the report of the rows that a rule changes."""
 
     def test_legacy_rule_output_keeps_matching_the_librenms_text_under_the_seeded_rule(self):
-        """An older release stored "MEMBER-SN1" for "S/N MEMBER-SN1" on chassis members."""
+        """An older release stored "MEMBER-SN1" for "S/N MEMBER-SN1" on chassis members; the migrated rule matches."""
         from netbox_librenms_plugin.serial_identity import resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        _rules_only(r"^S/N\s+(.+)$")
+        # The rule of a fresh install, as migration 0017 seeds it: the test adds no rule.
         member = make_device("legacy-keyed-member", serial="MEMBER-SN1")
 
         assert resolve_device("S/N MEMBER-SN1").object == member
