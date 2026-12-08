@@ -38,7 +38,7 @@ from netbox_librenms_plugin.data_shapes.ports import (
     name_matches_lag_pattern,
 )
 from netbox_librenms_plugin.data_shapes.recordings_store import recording_meta
-from netbox_librenms_plugin.import_utils.virtual_chassis import junos_fpc_slot_match
+from netbox_librenms_plugin.import_utils.virtual_chassis import junos_fpc_slot
 from netbox_librenms_plugin.serial_identity import SerialContext, anonymize_input, plain_context
 
 # Preserve structural fields. Model SKUs use shared tokens.
@@ -548,9 +548,8 @@ def _entity_token(text, rules):
 
 def _anon_junos_vc_descr(normalized, rules):
     """Keep the Junos Virtual Chassis markers of a description, or return None when it has none."""
-    member = junos_fpc_slot_match(normalized)
-    if member:
-        return f"{member.group(0)}{_entity_token(normalized[member.end() :], rules)}".strip()
+    if slot := junos_fpc_slot(normalized):
+        return f"{JUNOS_FPC_DESCR_PREFIX} {slot[0]} {_entity_token(slot[1], rules)}".strip()
     if normalized.startswith(JUNOS_FPC_DESCR_PREFIX):
         rest = normalized[len(JUNOS_FPC_DESCR_PREFIX) :]
         return f"{JUNOS_FPC_DESCR_PREFIX} {_entity_token(rest, rules)}".strip()

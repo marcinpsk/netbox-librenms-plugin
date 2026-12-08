@@ -209,10 +209,22 @@ def _is_junos_vc_root(row: dict) -> bool:
     )
 
 
-def junos_fpc_slot_match(text: str):
-    """Return the match of "FPC <n>" at the start of trimmed *text*, then a space or the end, or None."""
+# Tabs and repeated spaces in a description read as one space.
+_HORIZONTAL_BLANKS_RE = re.compile(r"[^\S\r\n]+")
+
+
+def junos_fpc_slot(text: str) -> tuple[str, str] | None:
+    """Return the slot number of an "FPC <n> ..." description and the trimmed text after it, or None."""
     # The appended space lets the shared pattern match "FPC <n>" at the end of the text.
-    return JUNOS_FPC_MEMBER_DESCR_RE.match(f"{text} ")
+    spaced = f"{_HORIZONTAL_BLANKS_RE.sub(' ', text.strip())} "
+    named = JUNOS_FPC_MEMBER_DESCR_RE.match(spaced)
+    return (named.group("member"), spaced[named.end() :].strip()) if named else None
+
+
+def junos_fpc_named_slot(descr) -> int | None:
+    """Return n when *descr* is "FPC <n>" and more text, which names FPC n; a bare "FPC <n>" is the FPC itself."""
+    slot = junos_fpc_slot(librenms_text(descr))
+    return int(slot[0]) if slot and slot[1] else None
 
 
 def _is_junos_fpc(row: dict) -> bool:
@@ -222,8 +234,7 @@ def _is_junos_fpc(row: dict) -> bool:
     return (
         row.get("entPhysicalClass") == "container"
         and descr.startswith(JUNOS_FPC_DESCR_PREFIX)
-        # "FPC <n>" alone is the FPC itself; more text after the slot names FPC n.
-        and not ((named := junos_fpc_slot_match(descr)) and descr[named.end() :].strip())
+        and junos_fpc_named_slot(descr) is None
     )
 
 
@@ -475,9 +486,8 @@ class _StackRows(NamedTuple):
         """Return the index of the FPC row that a Junos "FPC <n> ..." row directly under the root names."""
         if row.get("entPhysicalContainedIn") != self.root_index or row.get("entPhysicalIndex") in self.positions:
             return None
-        descr = row.get("entPhysicalDescr")
-        named = JUNOS_FPC_MEMBER_DESCR_RE.match(descr) if isinstance(descr, str) else None
-        return self.fpc_slots.get(int(named.group("member"))) if named else None
+        slot = junos_fpc_named_slot(row.get("entPhysicalDescr"))
+        return self.fpc_slots.get(slot) if slot is not None else None
 
 
 def _stack_rows(rows, serial_key) -> _StackRows:

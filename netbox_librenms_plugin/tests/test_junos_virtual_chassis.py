@@ -121,6 +121,61 @@ def test_two_fpcs_that_share_a_serial_are_not_a_stack(recording_server):
     assert _detect(recording_server, recording) is None
 
 
+# "FPC 1" and more text names FPC 1, whatever blanks separate the words; a bare "FPC 1" is an FPC.
+_FPC_ACCESSORIES = [
+    pytest.param("FPC 1\tPower Supply Bay", False, id="tab"),
+    pytest.param("FPC 1  Power Supply Bay", False, id="two-spaces"),
+    pytest.param("FPC\t1 Power Supply Bay", False, id="tab-before-the-slot"),
+    pytest.param("FPC 1 Power Supply Bay", False, id="one-space"),
+    pytest.param("FPC\t1", True, id="bare-fpc"),
+]
+
+
+@pytest.mark.parametrize(("descr", "is_fpc"), _FPC_ACCESSORIES)
+def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, descr, is_fpc):
+    """The root and one FPC report one serial; only a real FPC row can give the second member serial."""
+    recording = copy.deepcopy(load_recording(_RECORDING))
+    _edit_rows(recording, 121, None)
+    accessory = {
+        "entPhysicalIndex": 9001,
+        "entPhysicalClass": "container",
+        "entPhysicalDescr": descr,
+        "entPhysicalName": "Power Supply Bay",
+        "entPhysicalModelName": "",
+        "entPhysicalSerialNum": "PSU-ACCESSORY-9001",
+        "entPhysicalParentRelPos": 1,
+        "entPhysicalContainedIn": 1,
+    }
+    for key in (_CHILDREN_KEY, _ALL_KEY):
+        _rows(recording, key).append(dict(accessory))
+
+    result = _detect(recording_server, recording)
+
+    assert bool(result and result["is_stack"]) is is_fpc
+
+
+@pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
+def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc):
+    """The accessory has no serial: it is no FPC, so the stack holds and the accessory goes to member 1."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import attribute_inventory, chassis_serial_key
+    from netbox_librenms_plugin.tests.conftest import junos_vc_inventory, make_junos_vc_members
+
+    master, member = make_junos_vc_members(f"fpc-accessory-{uuid.uuid4().hex[:8]}")
+    accessory = {
+        "entPhysicalIndex": 9002,
+        "entPhysicalClass": "container",
+        "entPhysicalDescr": descr,
+        "entPhysicalName": "Power Supply Bay",
+        "entPhysicalSerialNum": "",
+        "entPhysicalParentRelPos": 3,
+        "entPhysicalContainedIn": 1,
+    }
+
+    owners = attribute_inventory([*junos_vc_inventory(), accessory], [master, member], chassis_serial_key(master))
+
+    assert owners[-1] == (member, "junos-member")
+
+
 @pytest.mark.parametrize("live_capture", [False, True], ids=["offline", "live-capture"])
 def test_anonymization_keeps_a_placeholder_fpc_serial_so_the_shape_stays_rejected(recording_server, live_capture):
     """A BUILTIN FPC serial is no member serial; anonymizing it must not turn the shape into a stack."""
