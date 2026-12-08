@@ -123,39 +123,56 @@ def get_librenms_devices_for_import(
     return (read.devices, read.from_cache) if return_cache_status else read.devices
 
 
-def read_librenms_devices_for_import(  # noqa: C901
-    api: LibreNMSAPI, filters: dict | None, *, force_refresh: bool
-) -> DeviceListRead:
+def split_device_filters(filters: dict | None) -> tuple[dict, dict]:  # noqa: C901
     """
-    Return the rows of *filters*, and when LibreNMS returned them.
+    Return ``(api_filters, client_filters)`` of the import search *filters*.
 
-    A cached list keeps the time of its LibreNMS read, so a countdown of its rows starts at that read.
+    LibreNMS applies the one API filter (see :func:`_apply_api_filter`), the plugin applies the client filters.
     """
-    try:
-        # Build LibreNMS API filters using the type/query format
-        # LibreNMS API v0 expects ?type=X&query=Y format, not direct parameters
-        # NOTE: API only supports ONE type/query pair, so we'll use the most
-        # specific filter for the API and apply others client-side
-        api_filters = {}
-        client_filters = {}  # Filters to apply after fetching from API
+    # Build LibreNMS API filters using the type/query format
+    # LibreNMS API v0 expects ?type=X&query=Y format, not direct parameters
+    # NOTE: API only supports ONE type/query pair, so we'll use the most
+    # specific filter for the API and apply others client-side
+    api_filters = {}
+    client_filters = {}  # Filters to apply after fetching from API
 
-        if filters:
-            # Check for status filter first - it has special handling
-            if filters.get("status") is not None:
-                # Normalize to int: form fields send strings ("1"/"0"), API may send ints
-                try:
-                    status_val = int(filters["status"])
-                except (ValueError, TypeError):
-                    status_val = None
-                # Status filter uses special types that don't need query param
-                if status_val == 1:
-                    api_filters["type"] = "up"
-                elif status_val == 0:
-                    api_filters["type"] = "down"
+    if filters:
+        # Check for status filter first - it has special handling
+        if filters.get("status") is not None:
+            # Normalize to int: form fields send strings ("1"/"0"), API may send ints
+            try:
+                status_val = int(filters["status"])
+            except (ValueError, TypeError):
+                status_val = None
+            # Status filter uses special types that don't need query param
+            if status_val == 1:
+                api_filters["type"] = "up"
+            elif status_val == 0:
+                api_filters["type"] = "down"
 
-                # Save ALL other filters for client-side filtering when status is used
-                if filters.get("location"):
-                    client_filters["location"] = filters["location"]
+            # Save ALL other filters for client-side filtering when status is used
+            if filters.get("location"):
+                client_filters["location"] = filters["location"]
+            if filters.get("type"):
+                client_filters["type"] = filters["type"]
+            if filters.get("os"):
+                client_filters["os"] = filters["os"]
+            if filters.get("hostname"):
+                client_filters["hostname"] = filters["hostname"]
+            if filters.get("sysname"):
+                client_filters["sysname"] = filters["sysname"]
+            if filters.get("hardware"):
+                client_filters["hardware"] = filters["hardware"]
+        else:
+            # Priority order for type/query filters: location > type > os > hostname > sysname
+            # Note: When sysname is combined with other filters, it's applied client-side for partial matching
+            # When sysname is alone, it uses API exact match (type=sysName)
+            # Note: hardware is always applied client-side for partial matching
+            # Use first available for API, save others for client-side filtering
+            if filters.get("location"):
+                api_filters["type"] = "location_id"
+                api_filters["query"] = filters["location"]
+                # Save remaining filters for client-side
                 if filters.get("type"):
                     client_filters["type"] = filters["type"]
                 if filters.get("os"):
@@ -166,70 +183,61 @@ def read_librenms_devices_for_import(  # noqa: C901
                     client_filters["sysname"] = filters["sysname"]
                 if filters.get("hardware"):
                     client_filters["hardware"] = filters["hardware"]
-            else:
-                # Priority order for type/query filters: location > type > os > hostname > sysname
-                # Note: When sysname is combined with other filters, it's applied client-side for partial matching
-                # When sysname is alone, it uses API exact match (type=sysName)
-                # Note: hardware is always applied client-side for partial matching
-                # Use first available for API, save others for client-side filtering
-                if filters.get("location"):
-                    api_filters["type"] = "location_id"
-                    api_filters["query"] = filters["location"]
-                    # Save remaining filters for client-side
-                    if filters.get("type"):
-                        client_filters["type"] = filters["type"]
-                    if filters.get("os"):
-                        client_filters["os"] = filters["os"]
-                    if filters.get("hostname"):
-                        client_filters["hostname"] = filters["hostname"]
-                    if filters.get("sysname"):
-                        client_filters["sysname"] = filters["sysname"]
-                    if filters.get("hardware"):
-                        client_filters["hardware"] = filters["hardware"]
-                elif filters.get("type"):
-                    api_filters["type"] = "type"
-                    api_filters["query"] = filters["type"]
-                    # Save remaining filters for client-side
-                    if filters.get("os"):
-                        client_filters["os"] = filters["os"]
-                    if filters.get("hostname"):
-                        client_filters["hostname"] = filters["hostname"]
-                    if filters.get("sysname"):
-                        client_filters["sysname"] = filters["sysname"]
-                    if filters.get("hardware"):
-                        client_filters["hardware"] = filters["hardware"]
-                elif filters.get("os"):
-                    api_filters["type"] = "os"
-                    api_filters["query"] = filters["os"]
-                    # Save remaining filters for client-side
-                    if filters.get("hostname"):
-                        client_filters["hostname"] = filters["hostname"]
-                    if filters.get("sysname"):
-                        client_filters["sysname"] = filters["sysname"]
-                    if filters.get("hardware"):
-                        client_filters["hardware"] = filters["hardware"]
-                elif filters.get("hostname"):
-                    api_filters["type"] = "hostname"
-                    api_filters["query"] = filters["hostname"]
-                    # Save sysname and hardware for client-side
-                    if filters.get("sysname"):
-                        client_filters["sysname"] = filters["sysname"]
-                    if filters.get("hardware"):
-                        client_filters["hardware"] = filters["hardware"]
-                elif filters.get("sysname"):
-                    # sysname-only filter: Use API exact match (type=sysName&query=<value>)
-                    # This is safe - returns empty if no exact match found
-                    api_filters["type"] = "sysName"
-                    api_filters["query"] = filters["sysname"]
-                    # Save hardware for client-side
-                    if filters.get("hardware"):
-                        client_filters["hardware"] = filters["hardware"]
-                elif filters.get("hardware"):
-                    # hardware-only filter: apply client-side for partial matching
+            elif filters.get("type"):
+                api_filters["type"] = "type"
+                api_filters["query"] = filters["type"]
+                # Save remaining filters for client-side
+                if filters.get("os"):
+                    client_filters["os"] = filters["os"]
+                if filters.get("hostname"):
+                    client_filters["hostname"] = filters["hostname"]
+                if filters.get("sysname"):
+                    client_filters["sysname"] = filters["sysname"]
+                if filters.get("hardware"):
                     client_filters["hardware"] = filters["hardware"]
+            elif filters.get("os"):
+                api_filters["type"] = "os"
+                api_filters["query"] = filters["os"]
+                # Save remaining filters for client-side
+                if filters.get("hostname"):
+                    client_filters["hostname"] = filters["hostname"]
+                if filters.get("sysname"):
+                    client_filters["sysname"] = filters["sysname"]
+                if filters.get("hardware"):
+                    client_filters["hardware"] = filters["hardware"]
+            elif filters.get("hostname"):
+                api_filters["type"] = "hostname"
+                api_filters["query"] = filters["hostname"]
+                # Save sysname and hardware for client-side
+                if filters.get("sysname"):
+                    client_filters["sysname"] = filters["sysname"]
+                if filters.get("hardware"):
+                    client_filters["hardware"] = filters["hardware"]
+            elif filters.get("sysname"):
+                # sysname-only filter: Use API exact match (type=sysName&query=<value>)
+                # This is safe - returns empty if no exact match found
+                api_filters["type"] = "sysName"
+                api_filters["query"] = filters["sysname"]
+                # Save hardware for client-side
+                if filters.get("hardware"):
+                    client_filters["hardware"] = filters["hardware"]
+            elif filters.get("hardware"):
+                # hardware-only filter: apply client-side for partial matching
+                client_filters["hardware"] = filters["hardware"]
 
-            # Note: disabled filter isn't directly supported by LibreNMS API
-            # We'll filter client-side if needed
+        # Note: disabled filter isn't directly supported by LibreNMS API
+        # We'll filter client-side if needed
+    return api_filters, client_filters
+
+
+def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, force_refresh: bool) -> DeviceListRead:
+    """
+    Return the rows of *filters*, and when LibreNMS returned them.
+
+    A cached list keeps the time of its LibreNMS read, so a countdown of its rows starts at that read.
+    """
+    try:
+        api_filters, client_filters = split_device_filters(filters)
 
         # Use caching to avoid repeated API calls
         # Include both API and client filters in cache key (deterministic, cross-process stable).
@@ -292,6 +300,36 @@ def read_librenms_devices_for_import(  # noqa: C901
     except Exception:
         logger.exception("Error retrieving LibreNMS devices for import")
         raise
+
+
+# The device field of each LibreNMS API filter type; LibreNMS matches hostname by substring, the others exactly.
+_API_FILTER_FIELDS = {
+    "location_id": "location_id",
+    "type": "type",
+    "os": "os",
+    "hostname": "hostname",
+    "sysName": "sysName",
+}
+
+
+def _apply_api_filter(devices: List[dict], api_filters: dict) -> List[dict]:
+    """Return the *devices* that LibreNMS returns for the one API filter *api_filters*, without a case difference."""
+    kind = api_filters.get("type")
+    if kind in ("up", "down"):
+        status = "1" if kind == "up" else "0"
+        return [d for d in devices if str(d.get("status")) == status]
+    if not isinstance(kind, str) or kind not in _API_FILTER_FIELDS:
+        return devices
+    query, field = str(api_filters["query"]).casefold(), _API_FILTER_FIELDS[kind]
+    if kind == "hostname":
+        return [d for d in devices if query in str(d.get(field) or "").casefold()]
+    return [d for d in devices if query == str(d.get(field) or "").casefold()]
+
+
+def apply_search_filters(devices: List[dict], filters: dict) -> List[dict]:
+    """Return the *devices* that an import search with *filters* returns, with the match rules of that search."""
+    api_filters, client_filters = split_device_filters(filters)
+    return _apply_client_filters(_apply_api_filter(devices, api_filters), client_filters)
 
 
 def _apply_client_filters(devices: List[dict], filters: dict) -> List[dict]:

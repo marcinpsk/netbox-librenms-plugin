@@ -327,23 +327,32 @@ class TestFilterDevicesJob:
         assert view._job_results_read is True
         assert view._job_rows_unread == 0
 
-    def test_job_results_leave_out_a_device_whose_newer_row_no_longer_matches_the_job_filters(self, librenms_server):
-        """A job for hardware TestDT keeps device 6313 out when a later search stores its row with other hardware."""
+    @pytest.mark.parametrize(
+        ("device_id", "filters", "field", "read", "newer", "kept"),
+        [
+            (6313, {"hardware": "TestDT"}, "hardware", "TestDT", "OtherHW", False),
+            # LibreNMS matches a sysName-only and an OS filter exactly, so a longer value no longer matches.
+            (6314, {"sysname": "edge"}, "sysName", "edge", "edge-backup", False),
+            (6315, {"os": "ios"}, "os", "ios", "iosxe", False),
+            (6316, {"sysname": "edge"}, "sysName", "edge", "EDGE", True),
+        ],
+        ids=["hardware", "sysname-longer", "os-longer", "sysname-case"],
+    )
+    def test_job_results_apply_the_job_filters_to_a_newer_row(
+        self, librenms_server, device_id, filters, field, read, newer, kept
+    ):
+        """A later search stores a newer row of a job device; the page keeps it only when the job filters match it."""
         from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
         from netbox_librenms_plugin.jobs import FilterDevicesJob
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
-        row = _device_payload(6313, hardware="TestDT")
+        row = _device_payload(device_id, **{field: read})
         librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
-        job = _job(make_superuser("background-hardware-later-owner"), "hardware-later")
+        job = _job(make_superuser(f"background-filter-later-{device_id}"), f"filter-later-{device_id}")
         FilterDevicesJob(job).run(
-            filters={"hardware": "TestDT"},
-            vc_detection_enabled=False,
-            clear_cache=True,
-            show_disabled=True,
-            server_key=SERVER_KEY,
+            filters=filters, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
         )
-        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [{**row, "hardware": "OtherHW"}]})
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [{**row, field: newer}]})
         process_device_filters(
             LibreNMSAPI(server_key=SERVER_KEY), {}, vc_detection_enabled=False, clear_cache=True, show_disabled=True
         )
@@ -351,8 +360,8 @@ class TestFilterDevicesJob:
         view, rows = self._completed_results(job)
 
         job.refresh_from_db()
-        assert job.data["device_ids"] == [6313]
-        assert rows == []
+        assert job.data["device_ids"] == [device_id]
+        assert [found["device_id"] for found in rows] == ([device_id] if kept else [])
         assert view._job_rows_unread == 0
 
     def test_meta_name_is_stable(self):
