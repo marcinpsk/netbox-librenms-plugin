@@ -486,10 +486,14 @@ def calls(function, names):
 def _permission_assignments(nodes):
     """Yield the values that *nodes* assign to ``required_object_permissions`` or ``self.required_object_permissions``."""
     for node in nodes:
-        if isinstance(node, ast.Assign) and any(
+        # An annotated assignment with a value sets the permissions too.
+        targets = [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else []
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        if any(
             (isinstance(t, ast.Name) and t.id == "required_object_permissions")
             or (isinstance(t, ast.Attribute) and t.attr == "required_object_permissions")
-            for t in node.targets
+            for t in targets
         ):
             yield node.value
 
@@ -1050,10 +1054,20 @@ def test_the_permission_scan_on_its_controls():
     in_method = ast.parse(
         'class View:\n    def post(self):\n        self.required_object_permissions = {"POST": [("add", Module)]}\n'
     )
+    annotated = ast.parse(
+        "class View:\n    def post(self):\n"
+        '        self.required_object_permissions: dict = {"POST": [("add", Module)]}\n'
+    )
+    annotated_call = ast.parse(
+        'class View:\n    required_object_permissions: dict = {"POST": device_field_permissions()}\n'
+        "    def post(self):\n        pass\n"
+    )
 
     assert literal_permissions(literal, "View.post") == ["[('change', Device)]"]
     assert literal_permissions(called, "View.post") == []
     assert literal_permissions(in_method, "View.post") == ["[('add', Module)]"]
+    assert literal_permissions(annotated, "View.post") == ["[('add', Module)]"]
+    assert literal_permissions(annotated_call, "View.post") == []
 
 
 def test_the_registry_reads_the_installed_sources():
