@@ -180,6 +180,12 @@ MIGRATION_SERIAL_NOT_SOLE_HOLDER = (
     "device holds it too. Check the force checkbox to migrate without serial verification."
 )
 
+# The refusal of a confirmation whose signed proposed host ID is not the ID that LibreNMS reports now.
+PROPOSED_HOST_ID_CHANGED = (
+    "The proposed LibreNMS host ID changed from {proposed} to {reported} since the confirmation was issued. "
+    "Re-run the action."
+)
+
 
 def _import_page_url(server_key):
     """Return the cleared import page URL for one active server."""
@@ -2413,8 +2419,7 @@ class DeviceConflictActionView(
         # would replace the mapping with something the user never saw.
         if replacement_intent is not None and librenms_id != replacement_intent.proposed_host_id:
             return _htmx_error_response(
-                f"The proposed LibreNMS host ID changed from {replacement_intent.proposed_host_id} "
-                f"to {librenms_id} since the confirmation was issued. Re-run the action."
+                PROPOSED_HOST_ID_CHANGED.format(proposed=replacement_intent.proposed_host_id, reported=librenms_id)
             )
 
         server_key = self.librenms_api.server_key

@@ -366,6 +366,9 @@ def test_an_expired_confirmation_is_refused(client, secondary_server, monkeypatc
 def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, secondary_server):
     """A valid read of the requested host ID that is not the signed proposed host ID blocks the replacement."""
     from dataclasses import replace
+    from html import unescape
+
+    from netbox_librenms_plugin.views.imports.actions import PROPOSED_HOST_ID_CHANGED
 
     device = make_device("replace-drifted-device", librenms_cf={"secondary": 53701})
     client.force_login(make_superuser("identity-replacement-drift"))
@@ -379,6 +382,7 @@ def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, sec
 
     assert response.status_code == 200
     assert response.headers.get("HX-Reswap") == "none"
+    assert PROPOSED_HOST_ID_CHANGED.format(proposed=53802, reported=53801) in unescape(response.content.decode())
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53701}
 
