@@ -25,6 +25,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import (
     assert_update_logged,
+    first_table_lock,
     make_user_with_perms,
     message_texts,
     messages_on,
@@ -1864,6 +1865,8 @@ class TestConvertLegacyLibreNMSIdView:
         statements = [query["sql"] for query in queries.captured_queries]
         identity_lock = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
         assert identity_lock < first_row_lock(statements, Device, device.pk)
+        # A lock by another predicate counts too.
+        assert identity_lock < first_table_lock(statements, Device)
 
     def test_the_first_row_lock_includes_an_unqualified_key(self):
         """The ordering check above must see a single-table lock that names ``id`` without the table."""

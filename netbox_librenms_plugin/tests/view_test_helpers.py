@@ -13,6 +13,7 @@ query path is broken. Reserve mocks for the LibreNMS HTTP boundary and for error
 cannot produce (a lock ``DatabaseError``, a ``save()`` that raises).
 """
 
+import re
 from contextlib import contextmanager
 from html.parser import HTMLParser
 from uuid import uuid4
@@ -394,6 +395,15 @@ def assert_locked_before_update(captured, table):
         f"{table} must have exactly one lock/update pair: locks={locks} updates={updates}"
     )
     assert locks[0] < updates[0], f"{table} was updated before it was locked: locks={locks} updates={updates}"
+
+
+def first_table_lock(statements, model):
+    """Return the index of the first captured statement that reads the *model* table and takes a row lock."""
+    table = re.escape(model._meta.db_table)
+    # Any predicate counts: a lock by name or by a join selects the row as well as a lock by id.
+    reads = re.compile(rf'(?:"{table}"|\b{table}\b)')
+    row_lock = re.compile(r"\bFOR (?:UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b")
+    return next(i for i, sql in enumerate(statements) if reads.search(sql) and row_lock.search(sql))
 
 
 # =============================================================================
