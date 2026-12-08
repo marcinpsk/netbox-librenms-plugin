@@ -2057,12 +2057,17 @@ def _form_data(content, action):
 
 @pytest.mark.django_db
 def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_client, librenms_server):
-    """The page previews the hostname under use_sysname=false; its form writes that name, and the next page agrees."""
+    """The page previews the short hostname under use_sysname=false and strip_domain=true; its form writes that name."""
     device = make_device("rename-preview-old", librenms_cf={SERVER_KEY: 6693})
-    _register_device(librenms_server, 6693, "unused", hostname="host-name-preview", sysName="sys-name-preview")
+    _register_device(
+        librenms_server, 6693, "unused", hostname="host-name-preview.example.net", sysName="sys-name-preview"
+    )
     action = reverse("plugins:netbox_librenms_plugin:update_device_name", args=[device.pk])
 
-    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY, "use_sysname": "false"})
+    # Both options differ from their defaults, so a form that drops either one writes another name.
+    page = logged_in_client.get(
+        _sync_url(device), {"server_key": SERVER_KEY, "use_sysname": "false", "strip_domain": "true"}
+    )
     response = logged_in_client.post(action, _form_data(page.content.decode(), action), follow=True)
 
     assert page.context["resolved_name"] == "host-name-preview"
