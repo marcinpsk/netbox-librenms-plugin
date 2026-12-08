@@ -2122,9 +2122,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
             if index is not None:
-                rows.setdefault(
-                    index, [index, row["selected_device_id"], row["selectable"], *Placement.of(row).columns]
-                )
+                # A row that the manifest does not authorize signs no placement: its bay can be one the user cannot see.
+                placement = Placement.of(row) if row["selectable"] else Placement()
+                rows.setdefault(index, [index, row["selected_device_id"], row["selectable"], *placement.columns])
         return sign_module_grant(
             page_device_id=table.device.pk,
             device_id=table.device.pk,

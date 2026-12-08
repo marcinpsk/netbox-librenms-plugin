@@ -1231,6 +1231,15 @@ def test_the_table_names_links_and_posts_the_matched_bay_and_type_only_with_view
     assert (obj.get_absolute_url() in html) is (scope == "covers")
     assert (str(obj.pk) in _posted_values(html, field)) is (scope == "covers")
     assert (label in html) is (scope == "misses")
+    if hidden == "bay":
+        from netbox_librenms_plugin.module_grants import ACTION_INSTALL_SELECTED, read_module_grant
+
+        _action, fields = rendered_module_form(html, "install-selected")
+        manifest = read_module_grant(
+            fields["inventory_binding"], action=ACTION_INSTALL_SELECTED, page_device_id=device.pk, server_key=SERVER_KEY
+        )
+        # The selection manifest is readable base64 JSON, so it signs only the bays that the user may see.
+        assert (obj.pk in {placement.bay_id for placement in manifest.placements.values()}) is (scope == "covers")
 
 
 @pytest.mark.parametrize("hidden", ["none", "bay", "type"])
