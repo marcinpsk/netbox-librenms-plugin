@@ -111,6 +111,9 @@ LIBRENMS_DEVICE_UNREADABLE = "Failed to retrieve device {device_id} from LibreNM
 # A selection of the import form names an object that the user may not view.
 RACK_UNAVAILABLE = "Selected rack is unavailable"
 ROLE_UNAVAILABLE = "Selected role is unavailable"
+RAW_NAMES_DISAGREE_ISSUE = (
+    "The LibreNMS hostname and sysName name different NetBox objects; rename one of them before importing or linking."
+)
 
 
 def _resolve_rack_for_import(site, rack_token):
@@ -167,15 +170,28 @@ def _detect_oob_type_from_name(name):
     return normalize_oob_type(name, "")
 
 
-def _name_match(names) -> str:
-    """Return the first of *names* that a NetBox Device or VM carries by the database ``iexact``; else the first name."""
-    names = [name for name in dict.fromkeys(names) if name]
-    held = (
-        name
-        for name in names
-        if any(model.objects.filter(name__iexact=name).exists() for model in (Device, VirtualMachine))
+def _name_holders(name) -> frozenset:
+    """Return the NetBox Devices and VMs that carry *name* by the database ``iexact``."""
+    return frozenset(
+        (model, pk)
+        for model in (Device, VirtualMachine)
+        for pk in model.objects.filter(name__iexact=name).values_list("pk", flat=True)
     )
-    return next(held, names[0] if names else "")
+
+
+def _name_match(hostname, raw_names) -> tuple[str, bool]:
+    """
+    Return the name that binds the row and whether two raw names name different NetBox objects.
+
+    The resolved *hostname* wins when an object carries it. Else the first held name of *raw_names* binds, in the
+    order of the naming preference.
+    """
+    if _name_holders(hostname):
+        return hostname, False
+    held = [(name, holders) for name in dict.fromkeys(filter(None, raw_names)) if (holders := _name_holders(name))]
+    if not held:
+        return hostname, False
+    return held[0][0], len({holders for _name, holders in held}) > 1
 
 
 def _ip_resolves_to_an_object(primary_ip) -> bool:
@@ -1187,13 +1203,20 @@ def validate_device_for_import(  # noqa: C901
         )
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
-            matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
+            raw_names = (_raw_sysname, _raw_hostname) if use_sysname else (_raw_hostname, _raw_sysname)
+            matched_name, raw_names_disagree = _name_match(hostname, raw_names)
             # A raw name binds only when the management IP names no object; else the IP stage below decides the role.
             if matched_name != hostname and _ip_resolves_to_an_object(libre_device.get("ip")):
-                matched_name = hostname
+                matched_name, raw_names_disagree = hostname, False
             # A raw name binds only when the serial names no Device; else the serial match below decides.
             if not import_as_vm and _serial_decides(serial_discovery, matched_name, hostname, libre_device):
                 existing_vm = existing_device = None
+            elif raw_names_disagree:
+                result["issues"].append(RAW_NAMES_DISAGREE_ISSUE)
+                result["existing_match_type"] = "ambiguous_hostname_or_serial"
+                result["can_import"] = False
+                result["is_ready"] = False
+                return result
             else:
                 # Check by hostname/name - Check both VMs and Devices for conflicts
                 existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()

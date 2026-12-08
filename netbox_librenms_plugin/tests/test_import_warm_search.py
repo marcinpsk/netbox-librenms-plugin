@@ -333,6 +333,41 @@ class TestNameMatches:
         assert (validation["existing_device"], validation["existing_match_type"]) == (host, "hostname")
         assert validation["can_import"] is False
 
+    def test_raw_names_of_two_devices_bind_neither(self, librenms, client):
+        """When the raw sysName and the raw hostname name different Devices, no name match binds and Link refuses."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.device_operations import RAW_NAMES_DISAGREE_ISSUE
+        from netbox_librenms_plugin.server_mappings import read_mapping
+
+        make_device("b9-edge.site")
+        other = make_device("b9-alternate-console")
+        _serve(librenms, _row(5546, "b9-alternate-console", sysName="b9-edge.site", serial="-", ip=""))
+
+        validation = _search(librenms, clear_cache=True, strip_domain=True)[5546]
+
+        assert validation["resolved_name"] == "b9-edge"
+        assert (validation["existing_device"], validation["existing_match_type"]) == (
+            None,
+            "ambiguous_hostname_or_serial",
+        )
+        assert RAW_NAMES_DISAGREE_ISSUE in validation["issues"]
+        assert validation["can_import"] is False
+        client.force_login(make_superuser("b9-raw-names-linker"))
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5546]),
+            {
+                "server_key": "default",
+                "action": "link",
+                "existing_device_id": str(other.pk),
+                "use-sysname-toggle": "on",
+                "strip-domain-toggle": "on",
+            },
+            HTTP_HX_REQUEST="true",
+        )
+        other.refresh_from_db()
+        assert (other.name, read_mapping(other).own_id("default")) == ("b9-alternate-console", None)
+
     @pytest.mark.parametrize("holder", ["other", "named", "none", "shared"])
     def test_the_serial_wins_over_a_raw_name_that_names_another_device(self, librenms, holder):
         """A raw name binds only when the serial names no Device; a serial holder takes the serial match."""
