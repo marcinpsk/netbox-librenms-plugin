@@ -1767,6 +1767,47 @@ class TestDeviceValidationDetailsView:
         reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
         assert (escape(reason) in content) is (not fits)
 
+    @pytest.mark.parametrize("retyped", [False, True])
+    def test_update_and_link_checks_the_serial_fit_under_the_type_that_it_saves(self, retyped):
+        """The current maker's rule keeps "AB" of a 51-character serial; the reported type keeps it whole."""
+        from html import unescape
+
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+        from netbox_librenms_plugin.tests.conftest import ip_on
+
+        existing = make_device(f"details-retype-fit-{retyped}", serial="OLD-SERIAL-1")
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^(AB)C+$", replacement=r"\1", manufacturer=existing.device_type.manufacturer
+        )
+        reported_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name=f"Retype fit {retyped}", slug=f"retype-fit-{retyped}"),
+            model=f"Retype fit {retyped}",
+            slug=f"retype-fit-type-{retyped}",
+            part_number=f"RETYPE-FIT-{retyped}".upper(),
+        )
+        ip = ip_on(existing, "198.18.21.29/24", "management")
+        Device.objects.filter(pk=existing.pk).update(primary_ip4=ip)
+        serial = "AB" + "C" * 49
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=f"reported-retype-fit-{retyped}",
+            hardware=reported_type.part_number if retyped else existing.device_type.model,
+            os="ios",
+            serial=serial,
+            ip=str(ip.address.ip),
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = unescape(response.content.decode())
+        # Update & Link needs force on a type mismatch, and force saves the reported type first.
+        assert ('name="action" value="update"' in content) is (not retyped)
+        assert (stored_form_refusal(serial, Device) in content) is retyped
+
     @pytest.mark.parametrize(("serial", "fits"), [("N" * 50, True), ("N" * 51, False)])
     def test_update_serial_and_link_is_offered_only_for_a_serial_that_fits(self, serial, fits):
         """A hostname match with another serial offers the update, but the field holds 50 characters."""

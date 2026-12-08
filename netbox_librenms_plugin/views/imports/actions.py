@@ -1,5 +1,6 @@
 """HTMX endpoints and POST handlers for importing LibreNMS devices."""
 
+import copy
 import json
 import logging
 import re
@@ -2144,7 +2145,13 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         # Add sync comparison data for existing devices
         existing = validation.get("existing_device")
         if existing:
-            context["sync_info"] = self._build_sync_info(libre_device, existing, request.user)
+            # Update & Link needs force on a type mismatch, and force saves the reported DeviceType first.
+            retype_to = (
+                (validation.get("device_type") or {}).get("device_type")
+                if validation.get("device_type_mismatch")
+                else None
+            )
+            context["sync_info"] = self._build_sync_info(libre_device, existing, request.user, retype_to=retype_to)
             context["existing_id_servers"] = self._build_id_server_info(existing)
             context["existing_device_model_name"] = existing._meta.model_name
             # OOB-attach needs an interface to hang the OOB IP on (NetBox requires
@@ -2165,8 +2172,8 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         )
 
     @staticmethod
-    def _build_sync_info(libre_device, existing_device, actor):
-        """Build sync comparison data between LibreNMS device and existing NetBox device."""
+    def _build_sync_info(libre_device, existing_device, actor, *, retype_to=None):
+        """Build sync comparison data between LibreNMS device and existing NetBox device; *retype_to* is the forced type."""
         librenms_serial = display(libre_device.get("serial")) or "-"
         librenms_os = libre_device.get("os") or "-"
         librenms_hardware = libre_device.get("hardware") or "-"
@@ -2176,6 +2183,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         serial_same = False
         serial_unavailable = ""
         serial_fit_refusal = ""
+        update_serial_fit_refusal = ""
         if existing_device._meta.model_name == "device":
             try:
                 serial_context = SerialRules.load().for_device(existing_device)
@@ -2200,6 +2208,19 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                 serial_fit_refusal = assignment_fit_refusal(
                     libre_device.get("serial"), type(existing_device), serial_context
                 )
+            update_serial_fit_refusal = serial_fit_refusal
+            if retype_to is not None:
+                # The update writers decide the serial under the forced type; a copy keeps the shown device as it is.
+                retyped = copy.copy(existing_device)
+                retyped.device_type = retype_to
+                try:
+                    retyped_context = SerialRules.load().for_device(retyped)
+                except RuleConfigurationError as exc:
+                    update_serial_fit_refusal = exc.shown_to(actor).public_message
+                else:
+                    update_serial_fit_refusal = assignment_fit_refusal(
+                        libre_device.get("serial"), type(existing_device), retyped_context
+                    )
 
         # Platform comparison
         platform_assessment = assess_platform(
@@ -2244,6 +2265,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "serial_same": serial_same,
             "serial_unavailable": serial_unavailable,
             "serial_fit_refusal": serial_fit_refusal,
+            "update_serial_fit_refusal": update_serial_fit_refusal,
             "platform_info": platform_info,
             "platform_synced": platform_synced,
             "librenms_hardware": librenms_hardware,
