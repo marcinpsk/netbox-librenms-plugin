@@ -481,12 +481,15 @@ def test_the_trigram_migration_uses_the_operator_class_of_the_installed_extensio
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT pg_has_role(extowner, 'MEMBER'), pg_get_userbyid(extowner), extnamespace::regnamespace::text"
-            " FROM pg_extension WHERE extname = 'pg_trgm'"
+            "SELECT pg_has_role(extowner, 'MEMBER'), pg_get_userbyid(extowner), extnamespace::regnamespace::text,"
+            " has_schema_privilege(extnamespace, 'CREATE') FROM pg_extension WHERE extname = 'pg_trgm'"
         )
-        can_move, owner, home = cursor.fetchone()
+        can_move, owner, home, can_restore = cursor.fetchone()
     if not can_move:
         pytest.fail(f"Only the owner of pg_trgm can move it: run the tests as {owner!r} or as a superuser")
+    # The move back needs CREATE on the original schema, so the test stops before it changes anything.
+    if not can_restore:
+        pytest.fail(f"The test role cannot move pg_trgm back: grant it CREATE on schema {home}")
     extension_schema = f"{_probe_schema_name()}_trgm{schema_suffix}"
     table_schema = f"{_probe_schema_name()}_tables{schema_suffix}"
     extension = sql.Identifier(extension_schema)
