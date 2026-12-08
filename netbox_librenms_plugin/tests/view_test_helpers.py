@@ -198,7 +198,7 @@ class _ModuleTabParser(HTMLParser):
 
     def handle_data(self, data):
         if self._text_option is not None:
-            self._text_option["value"] += data.strip()
+            self._text_option["text"] += data
 
     def handle_endtag(self, tag):
         if tag == "form" and self._open_forms:
@@ -209,6 +209,10 @@ class _ModuleTabParser(HTMLParser):
             if self._select is not None:
                 # Keyed by the submitted value: an option without a value attribute submits its text.
                 options = self._select["options"]
+                for option in options:
+                    if "text" in option:
+                        # A browser strips and collapses ASCII whitespace, not every Unicode space.
+                        option["value"] = re.sub(r"[\t\n\f\r ]+", " ", option.pop("text")).strip(" ")
                 self._select["shown"]["options"] = {option["value"]: not option["disabled"] for option in options}
                 self._submit_select(self._select)
             self._select = self._text_option = None
@@ -235,6 +239,8 @@ class _ModuleTabParser(HTMLParser):
     def _option(self, attrs):
         option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": "disabled" in attrs}
         self._select["options"].append(option)
+        if "value" not in attrs:
+            option["text"] = ""
         self._text_option = None if "value" in attrs else option
 
     @staticmethod

@@ -2197,6 +2197,22 @@ def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(log
     )
 
 
+def test_the_form_parser_collapses_ascii_whitespace_in_an_option_text_as_a_browser_does():
+    """A browser strips and collapses ASCII whitespace in the text of an option without a value attribute."""
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    html = (
+        '<form action="/assign/"><select name="member_id_1">'
+        "<option selected>\n  Member \t  A\n</option><option>Member&nbsp; C</option>"
+        '<option value=" Member   B ">B</option></select></form>'
+    )
+
+    (form,) = module_tab_forms(html).forms
+
+    assert form["selects"]["member_id_1"]["options"] == {"Member A": True, "Member\xa0 C": True, " Member   B ": True}
+    assert form["fields"] == {"member_id_1": "Member A"}
+
+
 @pytest.mark.parametrize("select_disabled", [False, True], ids=["enabled-select", "disabled-select"])
 def test_the_form_parser_keys_each_option_by_the_value_that_the_form_submits(select_disabled):
     """An option without a value attribute submits its text, so its enabled state is keyed by that text."""
