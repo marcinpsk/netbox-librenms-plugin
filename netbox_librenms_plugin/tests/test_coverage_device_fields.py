@@ -1,6 +1,6 @@
 """Request-level coverage for device and VM field-sync actions."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 
 import pytest
@@ -710,6 +710,24 @@ class TestCreateAndAssignPlatformView:
         assert any("lack permission to add mappings" in text for text in _messages(response, "warning"))
 
 
+@contextmanager
+def _device_saves():
+    """Yield the pks of the Devices that the block saves, in save order."""
+    from dcim.models import Device
+    from django.db.models.signals import post_save
+
+    saved = []
+
+    def record_save(sender, instance, **kwargs):
+        saved.append(instance.pk)
+
+    post_save.connect(record_save, sender=Device, dispatch_uid="test-device-fields-saves")
+    try:
+        yield saved
+    finally:
+        post_save.disconnect(sender=Device, dispatch_uid="test-device-fields-saves")
+
+
 @pytest.mark.django_db
 class TestAssignVCSerialView:
     def test_real_members_receive_normalized_serials(self, logged_in_client, librenms_server):
@@ -934,18 +952,20 @@ class TestAssignVCSerialView:
         unchanged = make_device("vc-serial-count-unchanged", serial="COUNT-KEPT")
         make_virtual_chassis("vc-serial-count", changed, unchanged)
 
-        response = _post(
-            logged_in_client,
-            "assign_vc_serial",
-            changed,
-            {
-                "librenms_serial_1": "COUNT-NEW",
-                "member_id_1": str(changed.pk),
-                "librenms_serial_2": "COUNT-KEPT",
-                "member_id_2": str(unchanged.pk),
-            },
-        )
+        with _device_saves() as saved:
+            response = _post(
+                logged_in_client,
+                "assign_vc_serial",
+                changed,
+                {
+                    "librenms_serial_1": "COUNT-NEW",
+                    "member_id_1": str(changed.pk),
+                    "librenms_serial_2": "COUNT-KEPT",
+                    "member_id_2": str(unchanged.pk),
+                },
+            )
 
+        assert saved == [changed.pk]
         changed.refresh_from_db()
         assert changed.serial == "COUNT-NEW"
         success = _messages(response, "success")
@@ -957,18 +977,20 @@ class TestAssignVCSerialView:
         second = make_device("vc-serial-all-kept-second", serial="ALL-KEPT-2")
         make_virtual_chassis("vc-serial-all-kept", first, second)
 
-        response = _post(
-            logged_in_client,
-            "assign_vc_serial",
-            first,
-            {
-                "librenms_serial_1": "ALL-KEPT-1",
-                "member_id_1": str(first.pk),
-                "librenms_serial_2": "ALL-KEPT-2",
-                "member_id_2": str(second.pk),
-            },
-        )
+        with _device_saves() as saved:
+            response = _post(
+                logged_in_client,
+                "assign_vc_serial",
+                first,
+                {
+                    "librenms_serial_1": "ALL-KEPT-1",
+                    "member_id_1": str(first.pk),
+                    "librenms_serial_2": "ALL-KEPT-2",
+                    "member_id_2": str(second.pk),
+                },
+            )
 
+        assert saved == []
         assert _messages(response, "success") == []
         assert _messages(response, "error") == []
         assert any("No serial assignments" in text for text in _messages(response, "info"))
