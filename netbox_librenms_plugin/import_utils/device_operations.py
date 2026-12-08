@@ -2413,11 +2413,11 @@ def fetch_device_with_cache(
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
+        fetched_at = fetch_time()
         live = get_librenms_device_by_id(api, device_id, use_cache=False)
         # A payload of another device is no read of this one: it stores nothing.
         if not row_identity_matches(live, device_id):
             return None
-        fetched_at = fetch_time()
         libre_device = {**live, DEVICE_ROW_FETCHED_AT: fetched_at}
         store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)
 

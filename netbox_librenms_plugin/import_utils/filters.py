@@ -257,6 +257,8 @@ def read_librenms_devices_for_import(  # noqa: C901
                 store_device_rows(devices, fetched_at, api.server_key, timeout, replace_only=True)
                 return DeviceListRead(devices, True, fetched_at, timeout)
 
+        # A read gets the time that it was sent, so it never counts as later than an invalidation that it overlaps.
+        fetched_at = fetch_time()
         success, devices = api.list_devices(api_filters if api_filters else None)
 
         if not success:
@@ -266,7 +268,6 @@ def read_librenms_devices_for_import(  # noqa: C901
         devices = _rows_with_device_id(devices)
 
         # Each row that LibreNMS returned is the newest read of its device, also a row that a client filter drops.
-        fetched_at = fetch_time()
         store_device_rows(devices, fetched_at, api.server_key, api.cache_timeout)
 
         # Apply client-side filters if any

@@ -831,8 +831,98 @@ class TestLibreNMSChanges:
 
         _search(librenms)
 
-        assert cache.get(get_import_device_cache_key(364, "default")) is None
+        assert not isinstance(cache.get(get_import_device_cache_key(364, "default")), dict)
         assert _import(client, row).serial == "SN-NEW-364"
+
+    def test_a_failed_store_keeps_an_older_search_from_storing_its_row(self, client, librenms, monkeypatch):
+        """Search A reads the old serial and pauses; search B reads the new one and its store fails; A then stores."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        row = _row(383, "warm-failed-store-older-search", serial="SN-OLD-383", ip="")
+        older_read_at = fetch_time()
+        _serve(librenms, {**row, "serial": "SN-NEW-383"})
+        failing = _FailFirstRowWrite(get_import_device_cache_key(383, "default"))
+        with monkeypatch.context() as patch:
+            patch.setattr(f"{cache_module.__name__}.cache", failing)
+            _search(librenms, clear_cache=True)
+        assert failing.failed
+
+        # A fresh search creates a missing entry, so only the invalidation of B keeps the row of A out.
+        store_device_rows([row], older_read_at, "default", 300)
+
+        assert fetch_device_with_cache(383, librenms.api)["serial"] == "SN-NEW-383"
+        assert _import(client, row).serial == "SN-NEW-383"
+
+    def test_a_store_that_cannot_get_the_lock_keeps_the_older_store_from_its_row(self, monkeypatch):
+        """Store A holds the lock after its read; store B gives up its wait; A writes; B's failure must win."""
+        import threading
+
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
+
+        older_read, release_older, newer_waits_or_ends = threading.Event(), threading.Event(), threading.Event()
+        threads = {}
+
+        class _Contention:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def get_many(self, keys):
+                stored = cache.get_many(keys)
+                if threading.current_thread() is threads.get("older"):
+                    older_read.set()
+                    assert release_older.wait(timeout=20)
+                return stored
+
+            def lock(self, *args, **kwargs):
+                if threading.current_thread() is threads.get("newer") and kwargs["blocking_timeout"] > 1:
+                    newer_waits_or_ends.set()
+                return cache.lock(*args, **kwargs)
+
+        def store_newer():
+            try:
+                store_device_rows([{"device_id": 384, "serial": "SN-NEW-384"}], read_at + 1, "default", 300)
+            finally:
+                newer_waits_or_ends.set()
+
+        read_at = fetch_time()
+        monkeypatch.setattr(f"{cache_module.__name__}.cache", _Contention())
+        monkeypatch.setattr(f"{cache_module.__name__}.DEVICE_ROW_LOCK_WAIT", 0.2)
+        threads["older"] = threading.Thread(
+            target=store_device_rows, args=([{"device_id": 384, "serial": "SN-OLD-384"}], read_at, "default", 300)
+        )
+        threads["older"].start()
+        assert older_read.wait(timeout=10)
+        threads["newer"] = threading.Thread(target=store_newer)
+        threads["newer"].start()
+        # The newer store has given up its first wait: it ended, or it waits for the lock to invalidate its row.
+        assert newer_waits_or_ends.wait(timeout=10)
+        release_older.set()
+        for thread in threads.values():
+            thread.join(timeout=40)
+            assert not thread.is_alive()
+
+        assert not isinstance(cache.get(get_import_device_cache_key(384, "default")), dict)
+
+    def test_a_live_read_sent_before_an_invalidation_stores_no_row(self, librenms):
+        """A row store fails while the dialog reads the device live; the live read must not store its row."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        row = _row(385, "warm-live-read-invalidated", ip="")
+        key = get_import_device_cache_key(385, "default")
+
+        def answer_after_an_invalidation(**_request):
+            cache_module._invalidate_device_rows([key], "default", 300)
+            return 200, {"status": "ok", "devices": [row]}
+
+        librenms.server.register("/api/v0/devices/385", answer_after_an_invalidation)
+
+        assert fetch_device_with_cache(385, librenms.api)["device_id"] == 385
+        assert not isinstance(cache.get(key), dict)
 
     def test_an_older_store_that_resumes_after_a_newer_store_keeps_the_newer_row(self, monkeypatch):
         """Store A reads the entry, store B writes a later read, then A writes: A must not replace the row of B."""

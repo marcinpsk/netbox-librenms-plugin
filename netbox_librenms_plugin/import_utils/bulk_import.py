@@ -161,6 +161,7 @@ def detect_collisions_for_device_ids(
             try:
                 # The verified row is written into the shared import cache below, so bypass the
                 # short-lived API snapshot just like the downstream import's own live read.
+                fetched_at = fetch_time()
                 success, libre_device = api.get_device_info(device_id, use_cache=False)
             except Exception as exc:
                 # get_device_info can raise rather than return (False, None), for example on an
@@ -195,7 +196,7 @@ def detect_collisions_for_device_ids(
             # mis-keyed payload from poisoning the shared cache for any other consumer that reads it
             # (e.g. a same-batch retry that hits the cache instead of re-fetching), even though this
             # id is (correctly) recorded unresolved above.
-            devices_cache[device_id] = libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetch_time()}
+            devices_cache[device_id] = libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetched_at}
         # A VM row matches no serial and detects no stack, so it does not read the serial rules.
         if (
             device_id not in vm_id_set
@@ -454,6 +455,7 @@ def bulk_import_devices_shared(  # noqa: C901
                 # Import decisions (DeviceType match, serial-conflict, hostname) must run against
                 # live LibreNMS data: bypass the short device-info read cache so a value the user
                 # just corrected in LibreNMS isn't read back stale within the cache window.
+                fetched_at = fetch_time()
                 success, libre_device = api.get_device_info(device_id, use_cache=False)
                 # Same fail-closed identity rule as the collision pre-check (row_identity_matches):
                 # a payload that isn't a dict carrying the requested device_id must be neither
@@ -462,7 +464,7 @@ def bulk_import_devices_shared(  # noqa: C901
                     success, libre_device = False, None
                 # The row keeps its read time, so the re-render below stores it as this read.
                 if success and libre_device is not None:
-                    libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetch_time()}
+                    libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetched_at}
                 # Backfill the shared cache so the synchronous import's post-import row re-render
                 # (which reads the same dict via fetch_device_with_cache) doesn't issue a second
                 # LibreNMS round-trip per device on a cold cache. The background path passes a

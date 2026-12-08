@@ -300,8 +300,9 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
-    A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries. When the cache fails, the rows of this read lose their entries
-    if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
+    A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries.
+    When the store fails, its entries become invalidation entries, so the import reads those rows live and no read
+    sent before the failure stores its row again; the caller keeps its rows.
     One Redis lock per server makes the compare and the write of each store one step for all workers.
     With *replace_only*, a row replaces only an older entry: a deleted entry stays deleted, so the import reads it live.
     """
@@ -309,11 +310,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
     if not keyed:
         return
     try:
-        with cache.lock(
-            f"import_device_rows_lock_{server_key}",
-            timeout=DEVICE_ROW_LOCK_TIMEOUT,
-            blocking_timeout=DEVICE_ROW_LOCK_WAIT,
-        ):
+        with _device_rows_lock(server_key, DEVICE_ROW_LOCK_WAIT):
             # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
             remaining = timeout - (fetch_time() - fetched_at)
             stored = cache.get_many(list(keyed))
@@ -328,17 +325,43 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
             # An elapsed read stores nothing, so an older row must not outlive it.
             elif older := [key for key in newer if key in stored]:
                 cache.delete_many(older)
-    # A lock that is not acquired or not released raises LockError, a RedisError: a deleted row is read live.
+    # A lock that is not acquired or not released raises LockError, a RedisError.
     except RedisError:
-        logger.warning("Import device row store failed; dropping the stored rows of this read", exc_info=True)
+        logger.warning("Import device row store failed; invalidating the rows of this read", exc_info=True)
+        _invalidate_device_rows(list(keyed), server_key, timeout)
+
+
+def _device_rows_lock(server_key: str, wait: float):
+    """Return the lock that each change of the shared raw rows of *server_key* holds."""
+    return cache.lock(f"import_device_rows_lock_{server_key}", timeout=DEVICE_ROW_LOCK_TIMEOUT, blocking_timeout=wait)
+
+
+def _invalidate_device_rows(keys, server_key: str, timeout) -> None:
+    """
+    Replace each entry of *keys* with the time of this call: it holds no row, and a read sent before it cannot store.
+
+    The entry lives *timeout* seconds, longer than each read that it blocks. A delete would lose that time.
+    """
+    try:
+        # A holder keeps the lock for DEVICE_ROW_LOCK_TIMEOUT seconds at most, so this wait gets the lock.
+        with _device_rows_lock(server_key, DEVICE_ROW_LOCK_TIMEOUT):
+            cache.set_many(dict.fromkeys(keys, fetch_time()), timeout=math.ceil(timeout))
+    except RedisError:
+        logger.warning("Import device row invalidation failed; deleting the rows", exc_info=True)
         try:
-            cache.delete_many(list(keyed))
+            cache.delete_many(keys)
         except RedisError:
             logger.warning("Import device row drop failed; the cache is unavailable", exc_info=True)
 
 
 def row_fetched_at(row) -> float:
-    """Return when the plugin read the stored *row*; an unstamped row is older than every stamped row."""
+    """
+    Return when the plugin read the stored *row*; an unstamped row is older than every stamped row.
+
+    An invalidation entry (a float) gives its own time.
+    """
+    if isinstance(row, float):
+        return row
     if not isinstance(row, dict):
         return float("-inf")
     return row.get(DEVICE_ROW_FETCHED_AT, 0.0)

@@ -1709,7 +1709,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         libre_devices_cache = {
             key_to_device_id[key]: cached_device
             for key, cached_device in cache.get_many(list(key_to_device_id)).items()
-            if cached_device
+            # An invalidation entry holds no row, so the import reads that device live.
+            if isinstance(cached_device, dict)
         }
 
         # Check if we should use background job for import
