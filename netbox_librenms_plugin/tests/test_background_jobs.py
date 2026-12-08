@@ -218,6 +218,7 @@ class TestFilterDevicesJob:
         assert job.data["use_sysname"] is False
         assert job.data["strip_domain"] is True
         assert job.data["cache_timeout"] == 300
+        assert job.data["show_disabled"] is False
         assert job.data["completed"] is True
 
     def test_empty_live_result_persists_a_completed_empty_job(self, librenms_server):
@@ -290,6 +291,35 @@ class TestFilterDevicesJob:
 
         assert [found["device_id"] for found in rows] == [6311]
         assert datetime.fromisoformat(view._cache_timestamp).timestamp() == pytest.approx(read_at, abs=1)
+
+    def test_job_results_leave_out_a_device_that_librenms_disabled_after_the_job(self, librenms_server):
+        """A job without disabled devices keeps them out when a later search stores the newer, disabled row."""
+        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        row = _device_payload(6312)
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        job = _job(make_superuser("background-disabled-later-owner"), "disabled-later")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=False, server_key=SERVER_KEY
+        )
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [{**row, "disabled": 1}]})
+        process_device_filters(
+            LibreNMSAPI(server_key=SERVER_KEY),
+            {"hardware": row["hardware"]},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=True,
+        )
+
+        view, rows = self._completed_results(job)
+
+        job.refresh_from_db()
+        assert job.data["device_ids"] == [6312]
+        assert rows == []
+        assert view._job_results_read is True
+        assert view._job_rows_unread == 0
 
     def test_meta_name_is_stable(self):
         from netbox_librenms_plugin.jobs import FilterDevicesJob

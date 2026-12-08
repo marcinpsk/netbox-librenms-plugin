@@ -133,6 +133,7 @@ class FilterDevicesJob(JobRunner):
             "filters": filters,
             "server_key": api.server_key,
             "vc_detection_enabled": vc_detection_enabled,
+            "show_disabled": show_disabled,
             "exclude_existing": exclude_existing,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
