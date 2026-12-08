@@ -20,6 +20,12 @@ from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def netbox_moves_modules(monkeypatch):
+    """Report a NetBox that moves a module subtree, so a Move offer test runs on every supported NetBox."""
+    monkeypatch.setattr("netbox_librenms_plugin.views.base.modules_view.netbox_relocates_module_subtree", lambda: True)
+
+
 def configure_servers(settings, servers):
     """Replace the configured servers and preserve the remaining plugin settings."""
     plugin_config = deepcopy(settings.PLUGINS_CONFIG)
@@ -4212,6 +4218,7 @@ class TestDetectSerialConflicts:
         assert "serial_conflict_module" not in rows[0]
         assert rows[1].get("serial_conflict_module") == conflict
 
+    @pytest.mark.usefixtures("netbox_moves_modules")
     def test_conflict_detected_for_can_install_row(self):
         """Serial conflicts are also detected for empty-bay (can_install) rows."""
         from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
@@ -4242,6 +4249,31 @@ class TestDetectSerialConflicts:
         assert row.get("serial_conflict_module") == conflict
         assert row.get("can_move_from") is True
 
+    def test_the_move_offer_follows_the_running_netbox_version(self):
+        """Below NetBox 4.7 a Move leaves the subtree behind, so the table offers it only where NetBox moves it."""
+        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+        from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request
+        from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+        view = self._view()
+        view.request = make_request("get", user=make_superuser())
+        self._make_module("version-gate", "VERSION_GATE_SERIAL")
+        target = make_device("serial-conflict-version-gate-target")
+        view._inventory_policy = load_inventory_policy(target.pk)
+        row = {
+            "can_install": True,
+            "serial": "VERSION_GATE_SERIAL",
+            "selected_device_id": target.pk,
+            "_serial_context": view._row_serial_context(),
+            "_holder_other": False,
+        }
+
+        view._detect_serial_conflicts([row])
+
+        assert bool(row.get("can_move_from")) is netbox_relocates_module_subtree()
+
+    @pytest.mark.usefixtures("netbox_moves_modules")
     def test_a_holder_deleted_during_the_render_gets_no_move_offer(self):
         """Another request deletes the holder after the serial lookup; the table offers no Move for it."""
         from unittest.mock import patch
@@ -4276,6 +4308,7 @@ class TestDetectSerialConflicts:
         assert row.get("serial_conflict_module") == conflict
         assert not row.get("can_move_from")
 
+    @pytest.mark.usefixtures("netbox_moves_modules")
     def test_move_offers_for_top_level_bays_cost_no_query_per_row(self):
         """A device-level bay has no owner module, so no holder can own it; the Move check walks no subtree per row."""
         from dcim.models import ModuleBay
@@ -4314,6 +4347,7 @@ class TestDetectSerialConflicts:
 
         assert count([1, 2, 3]) == count([1])
 
+    @pytest.mark.usefixtures("netbox_moves_modules")
     def test_a_move_refused_on_one_member_keeps_the_same_holders_move_to_another(self):
         """The destination check refuses per target Device, so a refusal on one member must not hide another."""
         from dcim.models import ModuleBay
@@ -8476,6 +8510,7 @@ def test_a_chassis_page_without_member_serials_offers_no_module_action(client, s
 
 
 @pytest.mark.django_db
+@pytest.mark.usefixtures("netbox_moves_modules")
 @pytest.mark.parametrize("with_holders", [False, True], ids=["missing", "unique"])
 def test_the_modules_tab_checks_complete_serials_once_across_members(client, settings, librenms_server, with_holders):
     from django.core.cache import cache
