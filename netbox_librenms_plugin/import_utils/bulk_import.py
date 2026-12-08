@@ -812,7 +812,8 @@ def process_device_filters(  # noqa: C901
 
     # Always get cache status internally, even if not returning it
     # We need it to determine if metadata should be updated
-    libre_devices, from_cache, fetched_at = read_librenms_devices_for_import(api, filters, force_refresh=clear_cache)
+    listing = read_librenms_devices_for_import(api, filters, force_refresh=clear_cache)
+    libre_devices, from_cache = listing.devices, listing.from_cache
 
     # Filter out disabled devices if requested. LibreNMS's "disabled" field (1=disabled,
     # 0=enabled) reflects manual device disablement; "status" reflects SNMP reachability.
@@ -887,14 +888,14 @@ def process_device_filters(  # noqa: C901
     # The metadata stamps the serial rule version; a version that NetBox cannot read is not published.
     rules_version = serial_rules_version(serial_rules, reader="the search metadata") if validated_devices else None
     # Each search writes the metadata of its list again, so the countdown always starts at the read of that list.
-    remaining = api.cache_timeout - (fetch_time() - fetched_at)
+    remaining = listing.timeout - (fetch_time() - listing.fetched_at)
     if rules_version is not None and remaining > 0:
         from datetime import datetime, timezone
 
         cache_metadata = {
             "server_key": api.server_key,
-            "cached_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
-            "cache_timeout": api.cache_timeout,
+            "cached_at": datetime.fromtimestamp(listing.fetched_at, timezone.utc).isoformat(),
+            "cache_timeout": listing.timeout,
             "filters": filters,
             "vc_enabled": vc_detection_enabled,
             "use_sysname": use_sysname,

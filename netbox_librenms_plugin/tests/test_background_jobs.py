@@ -282,7 +282,9 @@ class TestFilterDevicesJob:
         # The read of the list stored its raw rows.
         store_device_rows([row], read_at, SERVER_KEY, 300)
         cache.set(
-            get_import_search_cache_key(SERVER_KEY, {}, {}), {"devices": [row], "fetched_at": read_at}, timeout=10
+            get_import_search_cache_key(SERVER_KEY, {}, {}),
+            {"devices": [row], "fetched_at": read_at, "timeout": 300},
+            timeout=10,
         )
         job = _job(make_superuser("background-countdown-owner"), "countdown")
 

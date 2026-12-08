@@ -942,6 +942,23 @@ class TestLibreNMSChanges:
         assert list(shown) == [363]
         assert _import(client, row).serial == "SN-NEW-363"
 
+    def test_a_cached_list_row_without_a_librenms_id_leaves_the_search(self, librenms):
+        """A cached list that holds a row without a valid ID gives the search only its valid rows."""
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key
+
+        row = _row(376, "warm-cached-valid-row", ip="")
+        missing = {key: value for key, value in row.items() if key != "device_id"}
+        _serve(librenms, row)
+        # LibreNMS now lists nothing, so a search that reads LibreNMS again shows no row.
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": []})
+        cache.set(
+            get_import_search_cache_key("default", {}, {}),
+            {"devices": [missing, row, {**row, "device_id": "abc"}], "fetched_at": fetch_time(), "timeout": 300},
+            timeout=300,
+        )
+
+        assert list(_search(librenms)) == [376]
+
     def test_a_full_cache_outage_still_returns_the_fetched_rows(self, librenms, monkeypatch):
         """Redis is down for the device list and for the raw row store; the search still shows what LibreNMS holds."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
@@ -1185,3 +1202,30 @@ class TestSearchMetadata:
 
         assert failing.failed
         assert list(shown) == [5553]
+
+    def test_a_longer_cache_timeout_does_not_extend_a_list_of_the_shorter_timeout(self, librenms, monkeypatch):
+        """A list read 30 seconds ago under a 60-second timeout has 30 seconds left after the timeout becomes 300."""
+        from netbox_librenms_plugin.import_utils.cache import (
+            DEVICE_ROW_FETCHED_AT,
+            get_cache_metadata_key,
+            get_import_device_cache_key,
+            get_import_search_cache_key,
+        )
+
+        row = _row(5554, "search-timeout-raised", ip="")
+        _serve(librenms, row)
+        monkeypatch.setattr(librenms.api, "cache_timeout", 60)
+        _search(librenms)
+        list_key, row_key = get_import_search_cache_key("default", {}, {}), get_import_device_cache_key(5554, "default")
+        cached_list = cache.get(list_key)
+        read_at = cached_list["fetched_at"] - 30
+        cache.set(list_key, {**cached_list, "fetched_at": read_at}, timeout=30)
+        cache.set(row_key, {**cache.get(row_key), DEVICE_ROW_FETCHED_AT: read_at}, timeout=30)
+        monkeypatch.setattr(librenms.api, "cache_timeout", 300)
+
+        _search(librenms)
+
+        metadata_key = get_cache_metadata_key("default", {}, True)
+        assert 0 < cache.ttl(row_key) <= 30
+        assert 0 < cache.ttl(metadata_key) <= 30
+        assert cache.get(metadata_key)["cache_timeout"] == 60

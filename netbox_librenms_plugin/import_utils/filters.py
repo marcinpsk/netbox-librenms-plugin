@@ -1,7 +1,7 @@
 """Device filtering and retrieval from LibreNMS."""
 
 import logging
-from typing import List
+from typing import List, NamedTuple
 
 from django.core.cache import cache
 
@@ -10,6 +10,21 @@ from ..librenms_ids import coerce_librenms_id
 from .cache import fetch_time, get_import_search_cache_key, store_device_rows
 
 logger = logging.getLogger(__name__)
+
+
+class DeviceListRead(NamedTuple):
+    """The rows of one device search, and the LibreNMS read that the rows come from."""
+
+    devices: List[dict]
+    from_cache: bool
+    fetched_at: float
+    # The cache timeout of the read; the rows and the search metadata expire at fetched_at + timeout.
+    timeout: int
+
+
+def _rows_with_device_id(devices) -> List[dict]:
+    """Return the rows that name a LibreNMS device; the dialog and the import read no other row."""
+    return [row for row in devices if isinstance(row, dict) and coerce_librenms_id(row.get("device_id")) is not None]
 
 
 def _safe_disabled(device: dict) -> int:
@@ -99,15 +114,15 @@ def get_librenms_devices_for_import(
     """
     if api is None:
         api = LibreNMSAPI(server_key=server_key)
-    devices, from_cache, _ = read_librenms_devices_for_import(api, filters, force_refresh=force_refresh)
-    return (devices, from_cache) if return_cache_status else devices
+    read = read_librenms_devices_for_import(api, filters, force_refresh=force_refresh)
+    return (read.devices, read.from_cache) if return_cache_status else read.devices
 
 
 def read_librenms_devices_for_import(  # noqa: C901
     api: LibreNMSAPI, filters: dict | None, *, force_refresh: bool
-) -> tuple[List[dict], bool, float]:
+) -> DeviceListRead:
     """
-    Return ``(devices, from_cache, fetched_at)``: the rows of *filters*, and when LibreNMS returned them.
+    Return the rows of *filters*, and when LibreNMS returned them.
 
     A cached list keeps the time of its LibreNMS read, so a countdown of its rows starts at that read.
     """
@@ -229,15 +244,13 @@ def read_librenms_devices_for_import(  # noqa: C901
             except Exception:
                 logger.warning("Import device cache read failed; fetching fresh", exc_info=True)
                 cached_result = None
-            # A cached value of another shape has no read time, so it is a miss.
-            if isinstance(cached_result, dict):
-                # No need to deepcopy - cached data isn't mutated
-                devices = cached_result["devices"]
+            # A cached value of another shape has no read time or timeout, so it is a miss.
+            if isinstance(cached_result, dict) and {"devices", "fetched_at", "timeout"} <= cached_result.keys():
+                devices = _rows_with_device_id(cached_result["devices"])
+                fetched_at, timeout = cached_result["fetched_at"], cached_result["timeout"]
                 # The dialog and the import never read a row older than a list that a search shows.
-                store_device_rows(
-                    devices, cached_result["fetched_at"], api.server_key, api.cache_timeout, replace_only=True
-                )
-                return devices, True, cached_result["fetched_at"]
+                store_device_rows(devices, fetched_at, api.server_key, timeout, replace_only=True)
+                return DeviceListRead(devices, True, fetched_at, timeout)
 
         success, devices = api.list_devices(api_filters if api_filters else None)
 
@@ -245,10 +258,7 @@ def read_librenms_devices_for_import(  # noqa: C901
             # LibreNMS answers a search that matches nothing with 200 and an empty list, so a
             # failure here is never "no devices matched". Caching it as [] hid a live outage.
             raise LibreNMSUnreachable(str(devices) or "LibreNMS did not answer")
-        # A row without a LibreNMS device ID names no device that the dialog or the import can read.
-        devices = [
-            row for row in devices if isinstance(row, dict) and coerce_librenms_id(row.get("device_id")) is not None
-        ]
+        devices = _rows_with_device_id(devices)
 
         # Each row that LibreNMS returned is the newest read of its device, also a row that a client filter drops.
         fetched_at = fetch_time()
@@ -261,11 +271,15 @@ def read_librenms_devices_for_import(  # noqa: C901
         # Cache using configured timeout (default 300s)
         # No need to deepcopy - Django's cache backend handles serialization
         try:
-            cache.set(cache_key, {"devices": devices, "fetched_at": fetched_at}, timeout=api.cache_timeout)
+            cache.set(
+                cache_key,
+                {"devices": devices, "fetched_at": fetched_at, "timeout": api.cache_timeout},
+                timeout=api.cache_timeout,
+            )
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
 
-        return devices, False, fetched_at
+        return DeviceListRead(devices, False, fetched_at, api.cache_timeout)
 
     except LibreNMSUnreachable:
         raise
