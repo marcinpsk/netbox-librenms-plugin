@@ -351,20 +351,19 @@ def _forwards_caught(value, binding_handlers, scope, handlers, seen):
 def _reports_caught(expr, scope, handlers, seen=frozenset()):
     """Return whether *expr* names a caught exception, also through a local name that every reaching binding forwards."""
     if isinstance(expr, ast.IfExp):
-        # Each arm can run, so an arm with its own text is no re-report.
+        # Each arm can run, also inside a formatted report, so an arm with its own text is no re-report.
         return all(_reports_caught(arm, scope, handlers, seen) for arm in (expr.body, expr.orelse))
-    for node in ast.walk(expr):
-        if not isinstance(node, ast.Name) or node.id in seen:
-            continue
-        if any(node.id == handler.name for handler in handlers):
-            return True
-        bindings = scope.reaching(node.id, node)
-        if bindings and all(
-            _forwards_caught(value, binding_handlers, scope, handlers, seen | {node.id})
-            for value, binding_handlers in bindings
-        ):
-            return True
-    return False
+    if not isinstance(expr, ast.Name):
+        return any(_reports_caught(child, scope, handlers, seen) for child in ast.iter_child_nodes(expr))
+    if expr.id in seen:
+        return False
+    if any(expr.id == handler.name for handler in handlers):
+        return True
+    bindings = scope.reaching(expr.id, expr)
+    return bool(bindings) and all(
+        _forwards_caught(value, binding_handlers, scope, handlers, seen | {expr.id})
+        for value, binding_handlers in bindings
+    )
 
 
 def _own_text(expr, scope, handlers, seen=frozenset()):
@@ -856,6 +855,28 @@ OWN_TEXT_CASES = {
                 messages.error(request, str(exc) if detailed else "Device is gone")
         """,
         True,
+    ),
+    "a literal refusal in one arm of a conditional inside a formatted report": (
+        """
+        def post(self, request, detailed):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                messages.error(request, f"{detail if detailed else 'Device is gone'}")
+        """,
+        True,
+    ),
+    "a conditional re-report in both arms inside a formatted report": (
+        """
+        def post(self, request, detailed):
+            try:
+                write()
+            except ValidationError as exc:
+                detail = str(exc)
+                messages.error(request, f"Failed: {detail if detailed else exception_text_for(exc)}")
+        """,
+        False,
     ),
     "a conditional re-report in both arms": (
         """
