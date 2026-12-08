@@ -2073,3 +2073,22 @@ def test_a_field_writer_refuses_a_chassis_member_that_is_not_the_sync_member(log
     assert (
         Device.objects.filter(pk=sibling.pk).values("name", "serial", "device_type_id", "platform_id").get() == before
     )
+
+
+@pytest.mark.parametrize("select_disabled", [False, True], ids=["enabled-select", "disabled-select"])
+def test_the_form_parser_keys_each_option_by_the_value_that_the_form_submits(select_disabled):
+    """An option without a value attribute submits its text, so its enabled state is keyed by that text."""
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    html = (
+        f'<form action="/assign/"><select name="member_id_1"{" disabled" if select_disabled else ""}>'
+        '<option>Member A</option><option value="7" disabled>Member B</option></select></form>'
+    )
+
+    (form,) = module_tab_forms(html).forms
+
+    assert form["selects"]["member_id_1"] == {
+        "enabled": not select_disabled,
+        "options": {"Member A": True, "7": False},
+    }
+    assert form["fields"] == ({} if select_disabled else {"member_id_1": "Member A"})

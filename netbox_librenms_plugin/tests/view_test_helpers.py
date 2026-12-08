@@ -206,6 +206,9 @@ class _ModuleTabParser(HTMLParser):
             self._text_option = None
         elif tag == "select":
             if self._select is not None:
+                # Keyed by the submitted value: an option without a value attribute submits its text.
+                options = self._select["options"]
+                self._select["shown"]["options"] = {option["value"]: not option["disabled"] for option in options}
                 self._submit_select(self._select)
             self._select = self._text_option = None
 
@@ -229,10 +232,8 @@ class _ModuleTabParser(HTMLParser):
             }
 
     def _option(self, attrs):
-        select = self._select
-        select["shown"]["options"][attrs.get("value", "")] = "disabled" not in attrs
         option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": "disabled" in attrs}
-        select["options"].append(option)
+        self._select["options"].append(option)
         self._text_option = None if "value" in attrs else option
 
     @staticmethod
