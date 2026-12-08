@@ -730,6 +730,47 @@ def test_a_broken_serial_rule_refuses_the_interface_types_but_not_a_bay_template
         assert ModuleBay.objects.filter(module=module, name="Additional Bay").exists()
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("cached", ["oob-controller", "row-without-index"])
+def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(client, cached):
+    """The helper adds the moving row to a cached snapshot; the Move accepts the grant and moves the module."""
+    from dcim.models import Module
+    from django.core.cache import cache
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_module_bay, make_superuser
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device = make_device_with_module_bays(f"move-helper-{cached}", ["Slot 1"])
+    module = install_module(device, "Slot 1", f"MOVE-HELPER-{cached}".upper(), serial="MOVEHELPER123")
+    target_bay = make_module_bay(device, "Target Bay")
+    oob = 77 if cached == "oob-controller" else None
+    if oob is not None:
+        seed_mapping(device, "default", own=1, oob=oob)
+    # A row without an index cannot be the offered row, so the helper adds an indexed one.
+    inventory = [{"entPhysicalSerialNum": module.serial}] if cached == "row-without-index" else []
+    payload = trusted_module_inventory_payload(device, inventory, oob_librenms_id=oob)
+    cache.set(CacheMixin().get_cache_key(device, "inventory", server_key="default"), payload, timeout=300)
+    client.force_login(make_superuser(f"move-helper-{cached}-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": device.pk}),
+        {
+            "conflict_module_id": str(module.pk),
+            "target_bay_id": str(target_bay.pk),
+            **move_offer_fields(None, module, target_bay.pk),
+        },
+    )
+
+    assert response.status_code == 302
+    assert Module.objects.get(pk=module.pk).module_bay_id == target_bay.pk
+
+
 @transactional_db_with_all_apps()
 def test_a_module_move_whose_commit_meets_a_lock_conflict_sends_no_event(client, flushed_events, caplog):
     """The moved row's savepoint releases, then the commit meets a 55P03: the move rolls back with its events."""

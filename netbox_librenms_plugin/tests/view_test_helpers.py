@@ -356,7 +356,14 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     get_cache_key = CacheMixin().get_cache_key
     snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
     inventory = cached_module_inventory(snapshot) if snapshot is not None else []
-    index = next((item["entPhysicalIndex"] for item in inventory if item.get("entPhysicalSerialNum") == serial), None)
+    index = next(
+        (
+            item["entPhysicalIndex"]
+            for item in inventory
+            if item.get("entPhysicalSerialNum") == serial and item.get("entPhysicalIndex") is not None
+        ),
+        None,
+    )
     if index is None:
         index = max((item.get("entPhysicalIndex") or 0 for item in inventory), default=0) + 1
         row = {
@@ -369,8 +376,13 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
         }
         librenms_id = read_mapping(sync_device).own_id(server_key) or 1
         inventory = [*inventory, row]
+        # The Move check compares the OOB controller of the snapshot, so the extended snapshot keeps it.
         payload = trusted_module_inventory_payload(
-            sync_device, inventory, server_key=server_key, librenms_id=librenms_id
+            sync_device,
+            inventory,
+            server_key=server_key,
+            librenms_id=librenms_id,
+            oob_librenms_id=snapshot.get("oob_librenms_id") if snapshot is not None else None,
         )
         cache.set(get_cache_key(sync_device, "inventory", server_key=server_key), payload, timeout=300)
     fingerprint = load_inventory_policy(page.pk).fingerprint
@@ -478,8 +490,8 @@ def missing_pk(model, offset=1000):
     return (highest_pk or 0) + offset
 
 
-def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1):
-    """Build a module inventory payload bound to the device's verified current LibreNMS mapping."""
+def trusted_module_inventory_payload(device, inventory, *, server_key="default", librenms_id=1, oob_librenms_id=None):
+    """Build a module inventory payload bound to the device's verified current LibreNMS mapping and OOB controller."""
     from netbox_librenms_plugin.inventory_policy import load_inventory_policy
     from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload, module_snapshot_serial_context
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -489,7 +501,7 @@ def trusted_module_inventory_payload(device, inventory, *, server_key="default",
     device.__dict__.pop("cf", None)
     # Read the chassis from the database, as the production writer does, not from cached relations.
     serial_context = module_snapshot_serial_context(load_inventory_policy(device.pk), device)
-    return module_inventory_cache_payload(inventory, librenms_id, None, serial_context=serial_context)
+    return module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, serial_context=serial_context)
 
 
 # The root of a stack inventory: module sync gives a row a member only below a member row of a stack.
