@@ -921,14 +921,14 @@ class TestLibreNMSChanges:
         from netbox_librenms_plugin.import_utils.filters import get_librenms_devices_for_import
 
         row = _row(371, "warm-valid-row", hardware="Valid hardware", ip="")
-        missing = {key: value for key, value in _row(372, "warm-no-id", ip="").items() if key != "device_id"}
-        invalid = {**_row(372, "warm-bad-id", ip=""), "device_id": "abc"}
+        missing = {key: value for key, value in row.items() if key != "device_id"}
+        invalid = {**row, "device_id": "abc"}
         _serve(librenms, row)
         librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [missing, row, invalid]})
 
         rows = get_librenms_devices_for_import(librenms.api, filters={"hardware": "Valid hardware"}, force_refresh=True)
 
-        assert [found["device_id"] for found in rows] == [371]
+        assert [found.get("device_id") for found in rows] == [371]
         assert cache.get(get_import_device_cache_key(371, "default"))["hostname"] == row["hostname"]
 
     def test_a_cached_row_of_another_device_is_read_live(self, librenms):

@@ -6,6 +6,7 @@ from typing import List
 from django.core.cache import cache
 
 from ..librenms_api import LibreNMSAPI, LibreNMSUnreachable
+from ..librenms_ids import coerce_librenms_id
 from .cache import fetch_time, get_import_search_cache_key, store_device_rows
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,10 @@ def get_librenms_devices_for_import(  # noqa: C901
             # LibreNMS answers a search that matches nothing with 200 and an empty list, so a
             # failure here is never "no devices matched". Caching it as [] hid a live outage.
             raise LibreNMSUnreachable(str(devices) or "LibreNMS did not answer")
+        # A row without a LibreNMS device ID names no device that the dialog or the import can read.
+        devices = [
+            row for row in devices if isinstance(row, dict) and coerce_librenms_id(row.get("device_id")) is not None
+        ]
 
         # Each row that LibreNMS returned is the newest read of its device, also a row that a client filter drops.
         fetched_at = fetch_time()
