@@ -1499,3 +1499,38 @@ def test_the_serial_update_reads_its_device_again_when_the_lookup_stops_early(li
         if "update-module-serial" in form["action"] and form["fields"].get("ent_index") == "10"
     ]
     assert len(update_forms) == (0 if held_here else 1)
+
+
+@pytest.mark.parametrize("daughter_known", [False, True], ids=["unknown-daughter", "known-daughter"])
+def test_the_branch_places_an_optic_below_an_unmatched_row_into_the_carriers_bay(live_librenms, daughter_known):
+    """A row with no module type brings no bays, so the optic below it takes the cage of the new carrier."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    tag = f"branch-through-{'known' if daughter_known else 'unknown'}"
+    device = make_device_with_module_bays(tag, ["Slot 1"])
+    seed_mapping(device, "default", own=94)
+    manufacturer = device.device_type.manufacturer
+    carrier = make_module_type_with_bays(
+        f"{tag}-CARRIER", manufacturer=manufacturer, bay_names=["Daughter 1", "Cage 1"]
+    )
+    daughter_model = f"{tag}-DAUGHTER"
+    if daughter_known:
+        make_module_type_with_bays(daughter_model, manufacturer=manufacturer, bay_names=["Cage 1"])
+    optic = make_module_type_with_bays(f"{tag}-OPTIC", manufacturer=manufacturer)
+    rows = [
+        _item(10, carrier.model, "Slot 1", entPhysicalSerialNum=f"{tag.upper()}-CARRIER-SN"),
+        _item(11, daughter_model, "Daughter 1", parent=10, entPhysicalSerialNum=f"{tag.upper()}-DAUGHTER-SN"),
+        _item(12, optic.model, "Cage 1", parent=11, entPhysicalSerialNum=f"{tag.upper()}-OPTIC-SN"),
+    ]
+
+    _post_branch(device, rows, 10, 94, live_librenms)
+
+    new_carrier = Module.objects.get(device=device, module_type=carrier)
+    optic_bay = Module.objects.get(device=device, module_type=optic).module_bay
+    if daughter_known:
+        daughter = Module.objects.get(device=device, module_bay__module=new_carrier, module_bay__name="Daughter 1")
+        assert optic_bay.module_id == daughter.pk
+    else:
+        assert optic_bay.module_id == new_carrier.pk
