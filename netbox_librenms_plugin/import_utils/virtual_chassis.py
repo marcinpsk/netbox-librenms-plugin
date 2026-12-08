@@ -494,9 +494,9 @@ class _Attribution:
         }
         self.results = {}
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
-        # A member row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
+        # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
-        unindexed = any((index := _as_int(raw)) is None or index < 1 for raw in [*self.stack.positions, *self.by_index])
+        unindexed = any((index := _as_int(row.get("entPhysicalIndex"))) is None or index < 1 for row in rows)
         if vc_members and rows and (not self.stack.positions or unindexed):
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
 
@@ -615,7 +615,8 @@ def attribute_inventory(rows: list, vc_members: list, context, member_context=No
         list[tuple]: ``(member Device | None, source)`` per row, where None means the page device.
 
     Raises:
-        VCNumberingError: The members have rows, and the inventory describes no stack.
+        VCNumberingError: The members have rows, and the inventory describes no stack or has a row without an
+            index of 1 or more.
 
     """
     attribution = _Attribution(rows, vc_members, context, member_context)

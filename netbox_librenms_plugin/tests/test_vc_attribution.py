@@ -877,6 +877,31 @@ def test_a_member_row_without_an_index_refuses_the_inventory(missing, index):
         ]
 
 
+@pytest.mark.parametrize("stacked", [True, False], ids=["stack", "standalone"])
+@pytest.mark.parametrize("index", [340, None], ids=["indexed", "no-index"])
+def test_a_row_below_a_member_without_an_index_refuses_the_inventory(index, stacked):
+    """A row without an index can hold no row below it, so every row of a stack inventory needs one."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    members = _vc_members(["100095", "100096"])
+    inventory = [
+        _row(300, "stack", 0),
+        _row(301, "chassis", 300, position=1),
+        _row(302, "chassis", 300, position=2),
+        _row(index, "fan", 302),
+    ]
+    vc_members = members if stacked else []
+    context = SerialRules.load().for_device(members[0])
+
+    if stacked and index is None:
+        with pytest.raises(VCNumberingError, match=VC_NUMBERING_UNRECOGNIZED):
+            attribute_inventory(inventory, vc_members, context)
+    else:
+        owner, _source = attribute_inventory(inventory, vc_members, context)[-1]
+        assert owner == (members[1] if stacked else None)
+
+
 @pytest.mark.parametrize("shape", ["positive", "container-at-0", "junos-root-at-0"])
 def test_a_stack_row_at_index_0_refuses_the_inventory(shape):
     """Index 0 is the parent of the root rows, so a stack row at index 0 makes every root row's parent unknown."""
