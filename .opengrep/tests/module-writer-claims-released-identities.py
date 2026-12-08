@@ -10,6 +10,8 @@ class UpdateModuleSerialView(View):
         lock_module_write(
             observe_module_write(device_ids=[device_id], module_ids=[module_id]), incoming=[incoming], rules=rules
         )
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], module_ids=[]), incoming=[incoming], rules=rules)
 
 
 class ReplaceModuleView(View):

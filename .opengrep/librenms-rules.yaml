@@ -2030,8 +2030,12 @@ rules:
               - pattern-inside: |
                   class MoveModuleView(...):
                       ...
-          - pattern: lock_module_write(observe_module_write(...), ...)
-          - pattern-not: lock_module_write(observe_module_write(..., module_ids=$MODULES, ...), ...)
+          - pattern-either:
+              - patterns:
+                  - pattern: lock_module_write(observe_module_write(...), ...)
+                  - pattern-not: lock_module_write(observe_module_write(..., module_ids=$MODULES, ...), ...)
+              # An empty module list releases no serial.
+              - pattern: lock_module_write(observe_module_write(..., module_ids=[], ...), ...)
           - pattern-not: lock_module_write(observe_module_write(..., subtree_roots=$ROOTS, ...), ...)
 
   - id: module-writer-keeps-observed-serials
