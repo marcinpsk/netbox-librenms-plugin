@@ -1267,6 +1267,46 @@ class TestLibreNMSChanges:
         for part in (modal, table_row):
             assert (row["hardware"] in part, newer["hardware"] in part) == (True, False)
 
+    @pytest.mark.parametrize(
+        ("action", "reads_before_the_write"), [("add_platform_mapping", 0), ("create_platform_from_import", 1)]
+    )
+    def test_a_missed_read_after_a_platform_write_feeds_the_modal_and_the_row(
+        self, client, librenms, action, reads_before_the_write
+    ):
+        """LibreNMS misses the read after the write, then answers again; the modal and the row use that one read."""
+        from dcim.models import Platform
+        from django.urls import reverse
+
+        device_id = 389 if action == "add_platform_mapping" else 390
+        row = _row(device_id, f"warm-refresh-miss-{device_id}", os=f"refresh-os-{device_id}", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        path = f"/api/v0/devices/{device_id}"
+        reads = []
+
+        def miss_after_the_write(**_request):
+            reads.append(1)
+            if len(reads) - reads_before_the_write in (1, 2):
+                return 404, {"status": "error", "message": "Device does not exist"}
+            return 200, {"status": "ok", "devices": [row]}
+
+        librenms.server.register(path, miss_after_the_write)
+        if action == "add_platform_mapping":
+            platform = Platform.objects.create(name=f"refresh-miss-{device_id}", slug=f"refresh-miss-{device_id}")
+            data = {"platform_id": str(platform.pk)}
+        else:
+            data = {"platform_name": f"refresh-miss-{device_id}", "librenms_os": row["os"]}
+        client.force_login(make_superuser(f"warm-refresh-miss-user-{device_id}"))
+
+        response = client.post(
+            reverse(f"plugins:netbox_librenms_plugin:{action}", args=[device_id]),
+            {**data, "server_key": "default"},
+            headers={"HX-Request": "true"},
+        )
+
+        assert response.status_code == 200
+        assert len(reads) == reads_before_the_write + 1
+
     def test_two_forms_of_one_device_id_share_one_row(self, client, librenms):
         """LibreNMS can report the ID 366 as the text "0366"; both forms are one device, so the newer row wins."""
         from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows

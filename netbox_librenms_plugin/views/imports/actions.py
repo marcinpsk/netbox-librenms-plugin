@@ -176,6 +176,9 @@ from netbox_librenms_plugin.views.mixins import (
 
 logger = logging.getLogger(__name__)
 
+# A renderer that gets no row reads LibreNMS itself; a None row is a read that found no device.
+_NOT_READ = object()
+
 # The locked refusal of a serial-verified ID migration; the pre-lock check has its own text.
 MIGRATION_SERIAL_NOT_SOLE_HOLDER = (
     "Serial number not confirmed: the device does not hold the LibreNMS serial, or another "
@@ -943,7 +946,7 @@ class DeviceImportHelperMixin:
     """Mixin providing common validation and rendering helpers for device import views."""
 
     def get_validated_device_with_selections(
-        self, device_id: int, request, *, libre_device: dict | None = None
+        self, device_id: int, request, *, libre_device=_NOT_READ
     ) -> tuple[dict | None, dict | None, ImportRowIntent]:
         """
         Get LibreNMS device, validate it, and apply user selections.
@@ -953,8 +956,8 @@ class DeviceImportHelperMixin:
         Args:
             device_id: LibreNMS device ID.
             request: Django request object.
-            libre_device: Optional pre-fetched LibreNMS device data. The LibreNMS side is
-                invariant within a single request, so the post-commit re-validation after a
+            libre_device: Optional pre-fetched LibreNMS device data; None is a read that found no device.
+                The LibreNMS side is invariant within a single request, so the post-commit re-validation after a
                 promote/merge can pass the device fetched earlier to skip a redundant
                 ``fetch_device_with_cache`` call. The NetBox-side ``validate_device_for_import``
                 is still re-run so the refreshed row reflects the just-committed state.
@@ -966,7 +969,7 @@ class DeviceImportHelperMixin:
         """
         # Reuse a caller-supplied device, else use cached device data from the table load
         # (both eliminate redundant API calls).
-        if libre_device is None:
+        if libre_device is _NOT_READ:
             libre_device = fetch_device_with_cache(device_id, self.librenms_api)
 
         if not libre_device:
@@ -2113,7 +2116,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             )
         return self._render_for_bound_server(request, device_id)
 
-    def _render_for_bound_server(self, request, device_id, libre_device=None):
+    def _render_for_bound_server(self, request, device_id, libre_device=_NOT_READ):
         """Render validation details after a caller binds an exact server; *libre_device* is the row the caller read."""
         if error := _invalid_import_intent_response(request, device_id):
             return error
