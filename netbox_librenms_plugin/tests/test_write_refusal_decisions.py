@@ -509,10 +509,16 @@ OWN_TEXT_CASES = {
         """,
         False,
     ),
-    "a literal passed by keyword": (
+    "a literal passed by keyword to the refusal reporter": (
         """
         def post(request, device):
             _report_refusal(request, refusal="Serial sync is unavailable.")
+        """,
+        True,
+    ),
+    "a literal passed by keyword to a message": (
+        """
+        def post(request, device):
             messages.error(request, message="Serial sync is unavailable.")
         """,
         True,
