@@ -931,42 +931,47 @@ class TestLibreNMSChanges:
         from netbox_librenms_plugin.import_utils import cache as cache_module
         from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
 
-        older_read, newer_done = threading.Event(), threading.Event()
-        older_thread = []
+        older_read, release_older = threading.Event(), threading.Event()
+        newer_asks_for_the_lock, newer_read = threading.Event(), threading.Event()
+        threads = {}
 
         class _OlderStorePausesAfterItsRead:
             def __getattr__(self, name):
                 return getattr(cache, name)
 
+            def lock(self, *args, **kwargs):
+                if threading.current_thread() is threads.get("newer"):
+                    newer_asks_for_the_lock.set()
+                return cache.lock(*args, **kwargs)
+
             def get_many(self, keys):
                 stored = cache.get_many(keys)
-                if older_thread == [threading.current_thread()]:
+                if threading.current_thread() is threads.get("older"):
                     older_read.set()
-                    # The lock makes the newer store wait for this one, so the wait ends at its timeout.
-                    newer_done.wait(timeout=1)
+                    assert release_older.wait(timeout=20)
+                else:
+                    newer_read.set()
                 return stored
 
         def store(serial, fetched_at):
             store_device_rows([{"device_id": 382, "serial": serial}], fetched_at, "default", 300)
 
-        def store_older():
-            older_thread.append(threading.current_thread())
-            store("SN-OLD-382", read_at)
-
-        def store_newer():
-            store("SN-NEW-382", read_at + 1)
-            newer_done.set()
-
         read_at = fetch_time()
         monkeypatch.setattr(f"{cache_module.__name__}.cache", _OlderStorePausesAfterItsRead())
-        older = threading.Thread(target=store_older)
-        older.start()
+        threads["older"] = threading.Thread(target=store, args=("SN-OLD-382", read_at))
+        threads["newer"] = threading.Thread(target=store, args=("SN-NEW-382", read_at + 1))
+        threads["older"].start()
         assert older_read.wait(timeout=10)
-        newer = threading.Thread(target=store_newer)
-        newer.start()
-        older.join(timeout=20)
-        newer.join(timeout=20)
+        threads["newer"].start()
+        assert newer_asks_for_the_lock.wait(timeout=10)
+        # The older store holds the lock, so the newer store must not read the entry before the older store ends.
+        assert not newer_read.wait(timeout=0.5)
+        release_older.set()
+        for thread in threads.values():
+            thread.join(timeout=20)
+            assert not thread.is_alive()
 
+        assert newer_read.is_set()
         assert cache.get(get_import_device_cache_key(382, "default"))["serial"] == "SN-NEW-382"
 
     def test_reopening_a_cached_search_keeps_the_expiry_time_of_its_read(self, librenms, monkeypatch):
