@@ -483,7 +483,8 @@ class _Attribution:
         self.vc_members = vc_members
         # Without members every row stays on the page, and context can be None.
         self.by_serial = MemberSerials(vc_members, member_context or (lambda _member: context))
-        self.by_index = {index: row for row in rows if (index := row.get("entPhysicalIndex")) is not None}
+        # ENTITY-MIB indexes start at 1; index 0 is the parent of the root rows, so no row takes it.
+        self.by_index = {index: row for row in rows if (_as_int(index := row.get("entPhysicalIndex")) or 0) >= 1}
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = _stack_rows(rows, self.by_serial.contexts()) if vc_members else _StackRows(None, {}, False, {})
         # The members that a member row owns by its serial; a position gives none of them to another member row.

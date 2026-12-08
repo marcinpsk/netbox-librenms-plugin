@@ -875,3 +875,21 @@ def test_a_member_row_without_an_index_refuses_the_inventory(missing, index):
             second,
             None,
         ]
+
+
+def test_a_row_at_index_0_gives_its_member_to_no_root_row():
+    """Index 0 is the parent of the root rows, so a container at index 0 below member 2 is no parent of the card."""
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    first, second = _vc_members(["100093", "100094"])
+    inventory = [
+        _row(300, "stack", 0),
+        _row(301, "chassis", 300, position=1),
+        _row(302, "chassis", 300, position=2),
+        _row(0, "container", 302),
+        _row(320, "module", 0, entPhysicalModelName="ROOT-CARD"),
+    ]
+
+    owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first))
+
+    assert [owner for owner, _source in owners[-2:]] == [second, None]
