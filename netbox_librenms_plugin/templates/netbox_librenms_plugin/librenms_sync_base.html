@@ -348,9 +348,12 @@
                                     </button>
                                     {% else %}
                                     <button type="button" class="btn btn-sm btn-outline-secondary py-0 px-1 ms-1" disabled
-                                            title="Conversion requires matching NetBox and LibreNMS serial numbers">
+                                            title="{% if librenms_id_serial_unavailable %}{{ librenms_id_serial_unavailable }}{% else %}Conversion requires matching NetBox and LibreNMS serial numbers{% endif %}">
                                         <i class="mdi mdi-database-sync"></i> Convert ID
                                     </button>
+                                    {% if librenms_id_serial_unavailable %}
+                                    <span class="text-muted small" data-legacy-id-unavailable>{{ librenms_id_serial_unavailable }}</span>
+                                    {% endif %}
                                     {% endif %}
                                 </form>
                                 {% endif %}

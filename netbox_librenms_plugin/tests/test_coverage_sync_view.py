@@ -423,6 +423,8 @@ class TestSyncPageRouting:
         assert response.context["serial_matches"] is True
         assert response.context["librenms_id_is_legacy"] is True
         assert response.context["librenms_id_serial_confirmed"] is (not shared)
+        # A lookup that reads every row gives a shared serial no reason: the rules decided it.
+        assert response.context["librenms_id_serial_unavailable"] == ""
         action = reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": device.pk})
         (form,) = re.findall(
             rf'<form[^>]*action="{re.escape(action)}"[^>]*>(.*?)</form>', response.content.decode(), re.S
@@ -431,6 +433,49 @@ class TestSyncPageRouting:
         enabled_submits = [b for b in buttons if b.get("type", "submit") == "submit" and "disabled" not in b]
         # Only the sole holder gets an enabled Convert ID button.
         assert len(enabled_submits) == (0 if shared else 1)
+
+    @pytest.mark.parametrize("may_view_rule", [True, False], ids=["rule-viewer", "other-rule-viewer"])
+    def test_a_broken_rule_of_another_manufacturer_gives_the_legacy_id_check_its_reason(
+        self, client, settings, librenms_server, may_view_rule
+    ):
+        """The sole-holder lookup reads every maker's rules; the disabled conversion names the rule to its viewer."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE, NormalizationRule
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device(f"sync-legacy-broken-{may_view_rule}", serial="LEGACY-BROKEN-SN", librenms_cf=6742)
+        _register_device(librenms_server, 6742, device.name, serial="LEGACY-BROKEN-SN")
+        rule = _broken_serial_rule(f"legacy-{may_view_rule}")
+        other_maker = Manufacturer.objects.create(
+            name=f"Legacy other {may_view_rule}", slug=f"legacy-o-{may_view_rule}"
+        )
+        other_rule = NormalizationRule.objects.create(
+            scope="serial", manufacturer=other_maker, match_pattern=r"^(.+)-OTHER$", replacement=r"\1"
+        )
+        user = make_user_with_perms(
+            f"sync-legacy-{'rule' if may_view_rule else 'other-rule'}-viewer",
+            [("view", Device), ("change", Device), ("view", DeviceType)],
+        )
+        client.force_login(
+            grant(user, "view", NormalizationRule, constraints={"pk": (rule if may_view_rule else other_rule).pk})
+        )
+
+        response = client.get(_sync_url(device))
+
+        assert response.context["serial_matches"] is True
+        assert response.context["librenms_id_is_legacy"] is True
+        assert response.context["librenms_id_serial_confirmed"] is False
+        reason = response.context["librenms_id_serial_unavailable"]
+        content = response.content.decode()
+        if may_view_rule:
+            assert f"(ID {rule.pk})" in reason
+        else:
+            assert reason == HIDDEN_RULE_ERROR_MESSAGE
+            assert f"(ID {rule.pk})" not in content
+        assert "data-legacy-id-unavailable" in content
 
     @pytest.mark.parametrize(("reported", "offered"), [("12", False), ("NEW-SERIAL-12", True)])
     def test_a_librenms_serial_without_an_identity_offers_no_serial_sync(

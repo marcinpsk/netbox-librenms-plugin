@@ -113,15 +113,18 @@ class BaseLibreNMSSyncView(
             return False
         return compare(obj.serial, incoming, self._serial_context(obj)) is Comparison.SAME
 
-    def _legacy_id_serial_confirmed(self, device, incoming) -> bool:
-        """Return whether the legacy ID conversion may run: *device* is the one Device that holds the serial."""
+    def _legacy_id_serial_check(self, device, incoming) -> tuple[bool, str]:
+        """Return whether the legacy ID conversion may run (*device* holds the serial alone), and why it cannot tell."""
         # A list or an object is no serial, and the resolver can not look it up.
-        if not is_serial_value(incoming) or self._serial_context(device).unavailable:
-            return False
+        if not is_serial_value(incoming):
+            return False, ""
+        if unavailable := self._serial_context(device).unavailable:
+            return False, unavailable
         try:
-            return is_sole_holder(device, incoming, rules=self.serial_rules)
-        except RuleConfigurationError:
-            return False
+            return is_sole_holder(device, incoming, rules=self.serial_rules), ""
+        except RuleConfigurationError as exc:
+            # The text names the rule only to a viewer of the rule.
+            return False, exc.shown_to(self.request.user).public_message
 
     def _permitted_pks(self, permissions, **lookup) -> set:
         """Return the pks that *lookup* selects among the objects that each of a writer's *permissions* allows."""
@@ -424,8 +427,10 @@ class BaseLibreNMSSyncView(
         # VMs have no serial field in NetBox; skip the gate so the Convert ID button is enabled.
         _lookup_is_vm = _lookup_device._meta.model_name == "virtualmachine" if _lookup_device else False
         # The conversion requires the sole holder of the serial, as the POST does; the badge compares the pair.
-        librenms_id_serial_confirmed = librenms_id_is_legacy and (
-            _lookup_is_vm or self._legacy_id_serial_confirmed(_lookup_device, librenms_info["librenms_serial"])
+        librenms_id_serial_confirmed, librenms_id_serial_unavailable = (
+            self._legacy_id_serial_check(_lookup_device, librenms_info["librenms_serial"])
+            if librenms_id_is_legacy and not _lookup_is_vm
+            else (librenms_id_is_legacy, "")
         )
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
         show_add_device = not librenms_info["found_in_librenms"] and not device_info_unavailable
@@ -482,6 +487,7 @@ class BaseLibreNMSSyncView(
                 "can_manage_server_preference": self._can_manage_server_preference(selection),
                 "librenms_id_is_legacy": librenms_id_is_legacy,
                 "librenms_id_serial_confirmed": librenms_id_serial_confirmed,
+                "librenms_id_serial_unavailable": librenms_id_serial_unavailable,
                 # Lookup device may differ from object (e.g. VC master vs member).
                 # Used by the Remove server mapping form to post to the correct device.
                 "lookup_device_pk": _lookup_device.pk if _lookup_device else obj.pk,
