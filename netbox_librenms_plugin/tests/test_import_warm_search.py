@@ -1079,3 +1079,26 @@ class TestSearchMetadata:
         assert failed
         assert [(row["device_id"], row["_validation"]["existing_device"]) for row in rows] == [(5550, vm)]
         assert cache.get(get_cache_metadata_key("default", {}, False)) is None
+
+    def test_a_rule_edit_keeps_the_countdown_of_the_cached_list(self, librenms):
+        """A list read 240 seconds ago and a rule edit: the rebuilt metadata counts down from that read, not now."""
+        from datetime import datetime
+
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key, get_import_search_cache_key
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _serve(librenms, _row(5551, "search-countdown-rule-edit", ip=""))
+        _search(librenms)
+        list_key = get_import_search_cache_key("default", {}, {})
+        cached_list = cache.get(list_key)
+        read_at = cached_list["fetched_at"] - 240
+        cache.set(list_key, {**cached_list, "fetched_at": read_at}, timeout=60)
+        metadata_key = get_cache_metadata_key("default", {}, True)
+        version = cache.get(metadata_key)["serial_rules"]
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^COUNTDOWN-(.+)$", replacement=r"\1")
+
+        _search(librenms)
+
+        metadata = cache.get(metadata_key)
+        assert metadata["serial_rules"] != version
+        assert datetime.fromisoformat(metadata["cached_at"]).timestamp() == pytest.approx(read_at, abs=1)

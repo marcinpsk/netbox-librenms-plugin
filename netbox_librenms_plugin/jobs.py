@@ -125,13 +125,8 @@ class FilterDevicesJob(JobRunner):
         # process_device_filters cached the raw row of each device; the results page validates them again.
         device_ids = [device["device_id"] for device in validated_devices]
 
-        # Track cache timestamp for frontend expiration warnings
-        from datetime import datetime, timezone
-
-        cached_at = datetime.now(timezone.utc).isoformat()
-
         # Store only metadata in job data (not the full device list)
-        # _load_job_results reads the raw rows from the cache and validates them again
+        # _load_job_results reads the raw rows from the cache, validates them again and counts down from their reads
         self.job.data = {
             "device_ids": device_ids,
             "total_processed": len(validated_devices),
@@ -142,7 +137,6 @@ class FilterDevicesJob(JobRunner):
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "cache_timeout": api.cache_timeout,
-            "cached_at": cached_at,
             "completed": True,
         }
 

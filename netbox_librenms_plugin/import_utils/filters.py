@@ -67,7 +67,7 @@ def get_device_count_for_filters(
     return len(devices)
 
 
-def get_librenms_devices_for_import(  # noqa: C901
+def get_librenms_devices_for_import(
     api: LibreNMSAPI = None,
     filters: dict = None,
     server_key: str = None,
@@ -97,11 +97,21 @@ def get_librenms_devices_for_import(  # noqa: C901
         if return_cache_status is True. from_cache=True means data was loaded from
         existing cache; from_cache=False means data was just fetched from LibreNMS.
     """
-    try:
-        # Use provided API instance or create a new one
-        if api is None:
-            api = LibreNMSAPI(server_key=server_key)
+    if api is None:
+        api = LibreNMSAPI(server_key=server_key)
+    devices, from_cache, _ = read_librenms_devices_for_import(api, filters, force_refresh=force_refresh)
+    return (devices, from_cache) if return_cache_status else devices
 
+
+def read_librenms_devices_for_import(  # noqa: C901
+    api: LibreNMSAPI, filters: dict | None, *, force_refresh: bool
+) -> tuple[List[dict], bool, float]:
+    """
+    Return ``(devices, from_cache, fetched_at)``: the rows of *filters*, and when LibreNMS returned them.
+
+    A cached list keeps the time of its LibreNMS read, so a countdown of its rows starts at that read.
+    """
+    try:
         # Build LibreNMS API filters using the type/query format
         # LibreNMS API v0 expects ?type=X&query=Y format, not direct parameters
         # NOTE: API only supports ONE type/query pair, so we'll use the most
@@ -205,7 +215,6 @@ def get_librenms_devices_for_import(  # noqa: C901
         # Include both API and client filters in cache key (deterministic, cross-process stable).
         # Use api.server_key (always resolved) rather than the raw server_key arg (may differ).
         cache_key = get_import_search_cache_key(api.server_key, api_filters, client_filters)
-        from_cache = False
 
         # The cache is an optimization here. A backend outage must degrade to a miss, never
         # to an empty device list that reads as "no devices match your filter".
@@ -226,10 +235,7 @@ def get_librenms_devices_for_import(  # noqa: C901
                 devices = cached_result["devices"]
                 # The dialog and the import never read a row older than a list that a search shows.
                 store_device_rows(devices, cached_result["fetched_at"], api.server_key, api.cache_timeout)
-                from_cache = True
-                if return_cache_status:
-                    return devices, from_cache
-                return devices
+                return devices, True, cached_result["fetched_at"]
 
         success, devices = api.list_devices(api_filters if api_filters else None)
 
@@ -257,9 +263,7 @@ def get_librenms_devices_for_import(  # noqa: C901
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
 
-        if return_cache_status:
-            return devices, from_cache
-        return devices
+        return devices, False, fetched_at
 
     except LibreNMSUnreachable:
         raise

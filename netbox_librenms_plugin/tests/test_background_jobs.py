@@ -218,7 +218,6 @@ class TestFilterDevicesJob:
         assert job.data["use_sysname"] is False
         assert job.data["strip_domain"] is True
         assert job.data["cache_timeout"] == 300
-        assert job.data["cached_at"].endswith("+00:00")
         assert job.data["completed"] is True
 
     def test_empty_live_result_persists_a_completed_empty_job(self, librenms_server):
@@ -256,6 +255,41 @@ class TestFilterDevicesJob:
                 show_disabled=False,
                 server_key=SERVER_KEY,
             )
+
+    @staticmethod
+    def _completed_results(job):
+        """Open the results page of *job* after the job runner marks it completed."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
+
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        view = LibreNMSImportView()
+        return view, view._load_job_results(job.pk, job.user)
+
+    def test_job_results_count_down_from_the_read_of_their_rows(self, librenms_server):
+        """A job that reuses a list read 290 seconds ago gives its results the 10 seconds that its rows have left."""
+        from datetime import datetime
+
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+        row = _device_payload(6311)
+        read_at = fetch_time() - 290
+        cache.set(
+            get_import_search_cache_key(SERVER_KEY, {}, {}), {"devices": [row], "fetched_at": read_at}, timeout=10
+        )
+        job = _job(make_superuser("background-countdown-owner"), "countdown")
+
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=False, show_disabled=True, server_key=SERVER_KEY
+        )
+        view, rows = self._completed_results(job)
+
+        assert [found["device_id"] for found in rows] == [6311]
+        assert datetime.fromisoformat(view._cache_timestamp).timestamp() == pytest.approx(read_at, abs=1)
 
     def test_meta_name_is_stable(self):
         from netbox_librenms_plugin.jobs import FilterDevicesJob

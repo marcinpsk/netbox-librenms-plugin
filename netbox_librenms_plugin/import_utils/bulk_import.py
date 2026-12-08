@@ -44,7 +44,7 @@ from .device_operations import (
     import_single_device,
     validate_device_for_import,
 )
-from .filters import _safe_disabled, get_librenms_devices_for_import
+from .filters import _safe_disabled, read_librenms_devices_for_import
 from .permissions import DEVICE_IMPORT_PERMISSIONS, check_user_permissions, require_permissions
 from .virtual_chassis import (
     VC_MASTER_UNKNOWN_WARNING,
@@ -812,12 +812,7 @@ def process_device_filters(  # noqa: C901
 
     # Always get cache status internally, even if not returning it
     # We need it to determine if metadata should be updated
-    libre_devices, from_cache = get_librenms_devices_for_import(
-        api,
-        filters=filters,
-        force_refresh=clear_cache,
-        return_cache_status=True,
-    )
+    libre_devices, from_cache, fetched_at = read_librenms_devices_for_import(api, filters, force_refresh=clear_cache)
 
     # Filter out disabled devices if requested. LibreNMS's "disabled" field (1=disabled,
     # 0=enabled) reflects manual device disablement; "status" reflects SNMP reachability.
@@ -906,10 +901,10 @@ def process_device_filters(  # noqa: C901
             # Metadata exists and cache wasn't cleared, keep using it (preserves original cache time)
             pass
         else:
-            # No metadata exists, OR cache was cleared, OR fresh data - create/update it now
+            # The countdown starts at the LibreNMS read of the list, also when a rule edit rebuilds the metadata.
             cache_metadata = {
                 "server_key": api.server_key,
-                "cached_at": datetime.now(timezone.utc).isoformat(),
+                "cached_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
                 "cache_timeout": api.cache_timeout,
                 "filters": filters,
                 "vc_enabled": vc_detection_enabled,

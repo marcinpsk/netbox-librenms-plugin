@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 
 from dcim.models import Device
 from django.contrib import messages
@@ -135,6 +136,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
         from netbox_librenms_plugin.import_utils import get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
+        from netbox_librenms_plugin.import_utils.cache import row_fetched_at
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         job_data = job.data or {}
@@ -159,8 +161,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         strip_domain = job_data.get("strip_domain", False)
         exclude_existing = job_data.get("exclude_existing", False)
 
-        # Extract cache metadata for frontend warnings
-        self._cache_timestamp = job_data.get("cached_at")
         self._cache_timeout = job_data.get("cache_timeout", 300)
         # Preserve VC detection intent for follow-up actions (confirm/import)
         self._vc_detection_enabled = vc_enabled
@@ -184,6 +184,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
         self._job_results_read = bool(devices)
         self._job_rows_unread = len(device_ids) - len(devices)
+        if devices:
+            # The first raw row to expire ends the countdown; a later search can have stored a newer read.
+            first_read = min(row_fetched_at(device) for device in devices)
+            self._cache_timestamp = datetime.fromtimestamp(first_read, timezone.utc).isoformat()
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
