@@ -295,12 +295,18 @@ def fetch_time() -> float:
     return datetime.now(timezone.utc).timestamp()
 
 
+def device_row(payload: dict, fetched_at: float) -> dict:
+    """Return a LibreNMS device *payload* that names its device as a raw row: an int device ID and its read time."""
+    return {**payload, "device_id": coerce_librenms_id(payload["device_id"]), DEVICE_ROW_FETCHED_AT: fetched_at}
+
+
 def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, replace_only: bool = False) -> None:
     """
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
-    A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries.
+    A row without a LibreNMS device ID gets no entry; a stored row carries the int device ID.
+    A read whose lifetime has elapsed deletes the older entries.
     When the store fails, its entries become invalidation entries, so the import reads those rows live and no read
     sent before the failure stores its row again; the caller keeps its rows.
     One Redis lock per server makes the compare and the write of each store one step for all workers.
@@ -315,7 +321,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
             remaining = timeout - (fetch_time() - fetched_at)
             stored = cache.get_many(list(keyed))
             newer = {
-                key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
+                key: device_row(row, fetched_at)
                 for key, row in keyed.items()
                 if fetched_at >= row_fetched_at(stored.get(key)) and (key in stored or not replace_only)
             }

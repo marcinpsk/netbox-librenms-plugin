@@ -67,7 +67,7 @@ from ..utils import (
     resolve_location_mapping,
     row_identity_matches,
 )
-from .cache import DEVICE_ROW_FETCHED_AT, fetch_time, get_import_device_cache_key, store_device_rows
+from .cache import device_row, fetch_time, get_import_device_cache_key, store_device_rows
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
@@ -2418,7 +2418,7 @@ def fetch_device_with_cache(
         # A payload of another device is no read of this one: it stores nothing.
         if not row_identity_matches(live, device_id):
             return None
-        libre_device = {**live, DEVICE_ROW_FETCHED_AT: fetched_at}
+        libre_device = device_row(live, fetched_at)
         store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)
 
     return libre_device

@@ -28,7 +28,7 @@ from ..utils import (
     row_identity_matches,
 )
 from .cache import (
-    DEVICE_ROW_FETCHED_AT,
+    device_row,
     fetch_time,
     get_cache_index_key,
     get_cache_metadata_key,
@@ -196,7 +196,7 @@ def detect_collisions_for_device_ids(
             # mis-keyed payload from poisoning the shared cache for any other consumer that reads it
             # (e.g. a same-batch retry that hits the cache instead of re-fetching), even though this
             # id is (correctly) recorded unresolved above.
-            devices_cache[device_id] = libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetched_at}
+            devices_cache[device_id] = libre_device = device_row(libre_device, fetched_at)
         # A VM row matches no serial and detects no stack, so it does not read the serial rules.
         if (
             device_id not in vm_id_set
@@ -464,7 +464,7 @@ def bulk_import_devices_shared(  # noqa: C901
                     success, libre_device = False, None
                 # The row keeps its read time, so the re-render below stores it as this read.
                 if success and libre_device is not None:
-                    libre_device = {**libre_device, DEVICE_ROW_FETCHED_AT: fetched_at}
+                    libre_device = device_row(libre_device, fetched_at)
                 # Backfill the shared cache so the synchronous import's post-import row re-render
                 # (which reads the same dict via fetch_device_with_cache) doesn't issue a second
                 # LibreNMS round-trip per device on a cold cache. The background path passes a

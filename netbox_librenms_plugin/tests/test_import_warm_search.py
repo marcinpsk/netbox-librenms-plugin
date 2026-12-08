@@ -1198,6 +1198,32 @@ class TestLibreNMSChanges:
 
         assert _import(client, row).serial == "SN-NEW-366"
 
+    def test_a_padded_id_of_a_live_read_reaches_the_dialog_and_the_cache_as_an_int(self, librenms):
+        """LibreNMS answers the read of device 386 with the ID " 386 "; the row must name role_386, as the import."""
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        row = _row(386, "warm-padded-detail-id", ip="")
+        librenms.server.register("/api/v0/devices/386", {"status": "ok", "devices": [{**row, "device_id": " 386 "}]})
+
+        assert fetch_device_with_cache(386, librenms.api)["device_id"] == 386
+        assert cache.get(get_import_device_cache_key(386, "default"))["device_id"] == 386
+
+    def test_a_padded_id_reaches_the_import_seed_and_the_store_as_an_int(self, librenms):
+        """The import pre-check reads "0387" for device 387, and a store gets "+388"; both rows carry the int ID."""
+        from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
+
+        row = _row(387, "warm-padded-precheck-id", ip="")
+        librenms.server.register("/api/v0/devices/387", {"status": "ok", "devices": [{**row, "device_id": "0387"}]})
+        seeded = {}
+
+        detect_collisions_for_device_ids([387], librenms.api, libre_devices_cache=seeded)
+        store_device_rows([{**row, "device_id": "+388"}], fetch_time(), "default", 300)
+
+        assert seeded[387]["device_id"] == 387
+        assert cache.get(get_import_device_cache_key(388, "default"))["device_id"] == 388
+
     def test_a_detail_read_that_names_another_device_stores_no_row(self, client, librenms):
         """LibreNMS answers the read of device 367 with the row of device 368; the row of 368 stays as it was."""
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
