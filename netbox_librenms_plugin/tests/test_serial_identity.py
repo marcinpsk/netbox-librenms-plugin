@@ -983,6 +983,24 @@ class TestHolderOnDevice:
         assert held is not None
         assert [row.pk for row in (*held.matches, *held.uncertain)] == [legacy.pk]
 
+    @pytest.mark.parametrize("requested", ["ab", "ba", "ac", "abc", "cba", "bd"])
+    def test_one_read_of_nested_roots_gives_each_root_its_whole_tree(self, requested):
+        """A requested root below another requested root keeps every module below it."""
+        from netbox_librenms_plugin.serial_identity import module_subtree_serials, module_subtrees
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        (device,) = self._devices("nested", count=1)
+        a = install_module(device, "Slot 1", "NESTED-A", serial="NESTED-A", child_bays=["Bay B"])
+        b = install_module(device, "Bay B", "NESTED-B", serial="NESTED-B", child_bays=["Bay C"], parent_module=a)
+        c = install_module(device, "Bay C", "NESTED-C", serial="NESTED-C", child_bays=["Bay D"], parent_module=b)
+        d = install_module(device, "Bay D", "NESTED-D", serial="NESTED-D", parent_module=c)
+        roots = [{"a": a, "b": b, "c": c, "d": d}[key].pk for key in requested]
+
+        trees = module_subtrees(roots)
+
+        assert trees == {pk: module_subtree_serials(pk) for pk in roots}
+        assert [len(trees[pk]) for pk in roots] == [{a.pk: 4, b.pk: 3, c.pk: 2, d.pk: 1}[pk] for pk in roots]
+
 
 @pytest.fixture
 def serial_librenms(settings, monkeypatch):
