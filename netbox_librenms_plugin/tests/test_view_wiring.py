@@ -3623,6 +3623,8 @@ class TestModuleWriterOwnership:
                     failures.append(f"{name}: type lock precedes Devices or is conditional or incremental")
                 if any(call in cls.DOWNSTREAM and order[id(node)] < order[id(claim)] for call, node, _parents in calls):
                     failures.append(f"{name}: downstream lock or write precedes type lock")
+                if cls._write_after_failed_lock(claim, parents, calls, order):
+                    failures.append(f"{name}: a write can run after a failed type lock")
         return failures
 
     def test_known_writers_take_one_complete_scope_before_downstream_locks(self):
@@ -3732,6 +3734,10 @@ class TestModuleWriterOwnership:
             "lock_module_write(observe_module_write(device_ids=targets))\ntypes or scope.lock_module_types(types)\nModule().save()",
             "lock_module_write(observe_module_write(device_ids=targets))\n"
             'match action:\n    case "install":\n        scope.lock_module_types(types)\nModule().save()',
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    scope.lock_module_types(types)\nexcept ValidationError:\n    log()\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    scope.lock_module_types(types)\nexcept ValidationError:\n    Module().save()",
         ],
         ids=[
             "missing-type",
@@ -3741,6 +3747,8 @@ class TestModuleWriterOwnership:
             "types-in-conditional-expression",
             "types-in-short-circuit",
             "types-in-match-case",
+            "write-after-a-type-handler-that-falls-through",
+            "write-in-the-handler-of-a-failed-type-lock",
         ],
     )
     def test_guard_rejects_known_type_claim_omissions(self, body):
@@ -3760,6 +3768,22 @@ class TestModuleWriterOwnership:
             "        scope.lock_module_types(types)\n"
             "        for target in targets:\n"
             "            Module().save()\n"
+        )
+        assert not self._violations(tree, {"InstallSelectedView.post"})
+
+    @pytest.mark.parametrize("leave", ["return refusal", "raise"])
+    def test_guard_accepts_a_type_handler_that_leaves_before_the_write(self, leave):
+        import ast
+
+        tree = ast.parse(
+            "class InstallSelectedView:\n"
+            "    def post(self):\n"
+            "        lock_module_write(observe_module_write(device_ids=targets))\n"
+            "        try:\n"
+            "            scope.lock_module_types(types)\n"
+            "        except ValidationError:\n"
+            f"            {leave}\n"
+            "        Module().save()\n"
         )
         assert not self._violations(tree, {"InstallSelectedView.post"})
 
