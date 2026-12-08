@@ -1593,6 +1593,54 @@ def test_move_refuses_an_occupant_tree_changed_after_its_preview(ui, c8300):
     assert dict(Module.objects.filter(pk__in=kept).values_list("pk", "module_bay_id")) == kept
 
 
+def test_move_refuses_an_occupant_whose_child_changed_type_after_its_preview(ui, c8300):
+    """The dialog named the types that Move deletes; a child that keeps its pk and serial but changes type refuses."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+    from netbox_librenms_plugin.views.sync.modules import MOVE_STALE
+
+    if not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    holder, installed, child = _remote_holder_with_child(device, entities, "installed")
+    form = _previewed_move_form(ui, device)
+    assert (form[1]["conflict_module_id"], form[1]["module_id"]) == (str(holder.pk), str(installed.pk))
+    Module.objects.filter(pk=child.pk).update(module_type=make_module_type_with_bays("TREE-CHILD-OTHER"))
+    before = written_state(device)
+
+    response = post(ui, *form)
+
+    assert MOVE_STALE in messages_of(response)
+    assert written_state(device) == before
+    kept = {holder.pk: holder.module_bay_id, installed.pk: installed.module_bay_id, child.pk: child.module_bay_id}
+    assert dict(Module.objects.filter(pk__in=kept).values_list("pk", "module_bay_id")) == kept
+
+
+@pytest.mark.parametrize("parent", ["holder", "installed"])
+def test_replace_refuses_a_removal_tree_whose_child_changed_type_after_its_preview(ui, c8300, parent):
+    """The dialog named the types that Replace deletes; a child that keeps its pk and serial but changes type refuses."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    device, entities = c8300
+    holder, installed, child = _remote_holder_with_child(device, entities, parent)
+    form = _previewed_replace_form(ui, device)
+    assert form[1]["conflict_module_id"] == str(holder.pk)
+    Module.objects.filter(pk=child.pk).update(module_type=make_module_type_with_bays("TREE-CHILD-OTHER"))
+    before = written_state(device)
+
+    response = post(ui, *form)
+
+    assert GrantRefusal.STALE.message in messages_of(response)
+    assert written_state(device) == before
+    kept = {holder.pk, installed.pk, child.pk}
+    assert set(Module.objects.filter(pk__in=kept).values_list("pk", flat=True)) == kept
+
+
 @pytest.mark.parametrize("parent", ["holder", "installed"])
 def test_replace_refuses_a_removal_tree_with_a_module_outside_the_delete_scope(client, c8300, parent):
     """A scope that covers both trees offers Replace; one that misses a child offers none and refuses the POST."""

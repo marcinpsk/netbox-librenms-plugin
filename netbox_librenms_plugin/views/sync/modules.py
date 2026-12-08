@@ -2773,22 +2773,21 @@ def _serial_holder_token(elsewhere):
 
 def _removal_note(view, trees, shown):
     """Return what the dialog states about the modules of *trees* that a write deletes; it names only viewable ones."""
-    from dcim.models import Module
-
     # The trees can overlap: the installed module can hold the serial holder.
-    pks = {pk for tree in trees for pk, _serial in tree}
+    nodes = {node.pk: node for tree in trees for node in tree}
+    pks = set(nodes)
     shown.prefetch(module_ids=pks)
-    shown_pks = [pk for pk in pks if shown.shows("module", pk)]
-    type_ids = list(Module.objects.filter(pk__in=shown_pks).order_by("pk").values_list("module_type_id", flat=True))
+    # The types come from the trees that the grant signs, so the dialog names the types that the write checks.
+    type_ids = [nodes[pk].module_type_id for pk in sorted(pks) if shown.shows("module", pk)]
     shown.prefetch(type_ids=type_ids)
     names = [shown.name("type", type_id) for type_id in type_ids]
     return {"count": len(pks), "names": names, "hidden": len(pks) - len(names)}
 
 
 def _removal_trees_token(module, elsewhere, trees):
-    """Return a positive int for the module pks that a replace deletes: the *trees* of *module* and of the holder."""
+    """Return a positive int for the modules and types that a replace deletes: the *trees* of *module* and the holder."""
     roots = [module.pk] if elsewhere.object is None else [module.pk, elsewhere.object.pk]
-    return keyed_token([[pk for pk, _serial in trees[root]] for root in roots])
+    return keyed_token([[[node.pk, node.module_type_id] for node in trees[root]] for root in roots])
 
 
 def _replace_target(module, replacement_type, serial_context, elsewhere, trees, holder_index):
@@ -2940,7 +2939,7 @@ class ModuleMismatchPreviewView(
         move_removal = _removal_note(self, [installed_tree], shown)
         replace_removal = _removal_note(self, [installed_tree, *holder_trees], shown)
         # The serial update and Replace refuse beside a legacy row on the device; each excludes what it removes.
-        replace_removes = tuple(pk for tree in [installed_tree, *holder_trees] for pk, _serial in tree)
+        replace_removes = tuple(node.pk for tree in [installed_tree, *holder_trees] for node in tree)
         held_for_update, held_for_replace = held_on_devices(
             [
                 HolderQuery(incoming, target_device.pk, serial_context, (installed_module.pk,)),
@@ -3023,7 +3022,7 @@ class ModuleMismatchPreviewView(
                             serial_context,
                             target_device.pk,
                             rules=serial_rules,
-                            exclude_pks=[pk for pk, _serial in installed_tree],
+                            exclude_pks=[node.pk for node in installed_tree],
                         )
                     ),
                 ),
@@ -3307,7 +3306,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                     )
 
                 _require_unchanged_module_subtrees(removals)
-                removed = tuple(pk for subtree in removals.values() for pk, _serial in subtree)
+                removed = tuple(node.pk for subtree in removals.values() for node in subtree)
                 (held_here,) = held_on_devices(
                     [HolderQuery(incoming, target_device.pk, serial_context, removed)], rules=serial_rules
                 )
@@ -3539,7 +3538,7 @@ class MoveModuleView(
                     moving,
                     rules=serial_rules,
                     scope=scope,
-                    exclude_pks=[pk for pk, _serial in removing] if occupant is not None else (),
+                    exclude_pks=[node.pk for node in removing] if occupant is not None else (),
                 ),
             ):
                 raise _ModuleActionRefused(refusal)

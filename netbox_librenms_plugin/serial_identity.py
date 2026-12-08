@@ -32,6 +32,7 @@ import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
+from typing import NamedTuple
 
 from django.core.exceptions import ValidationError
 from django.db.models import BooleanField, CharField, F, Func
@@ -1174,8 +1175,16 @@ RELOCATION_HELD = (
 )
 
 
+class TreeModule(NamedTuple):
+    """One Module of a module tree: what a write that deletes or moves the tree compares with its preview."""
+
+    pk: int
+    serial: str
+    module_type_id: int
+
+
 def module_subtree_serials(module_pk) -> tuple:
-    """Return the sorted ``(pk, serial)`` pairs of the Module *module_pk* and of every Module below it."""
+    """Return the sorted ``TreeModule`` rows of the Module *module_pk* and of every Module below it."""
     return module_subtrees([module_pk]).get(module_pk, ())
 
 
@@ -1184,17 +1193,18 @@ def module_subtrees(module_pks) -> dict:
     from dcim.models import Module
 
     roots = [pk for pk in module_pks if pk is not None]
-    found = {pk: [(pk, serial)] for pk, serial in Module.objects.filter(pk__in=roots).values_list("pk", "serial")}
+    fields = ("pk", "serial", "module_type_id")
+    found = {row[0]: [TreeModule(*row)] for row in Module.objects.filter(pk__in=roots).values_list(*fields)}
     # Each module below a root carries that root, so one read serves every tree of a depth.
     frontier = {pk: pk for pk in found}
     while frontier:
         children = Module.objects.filter(module_bay__module_id__in=frontier).values_list(
-            "pk", "serial", "module_bay__module_id"
+            *fields, "module_bay__module_id"
         )
         next_frontier = {}
-        for pk, serial, parent in children:
-            found[frontier[parent]].append((pk, serial))
-            next_frontier[pk] = frontier[parent]
+        for *row, parent in children:
+            found[frontier[parent]].append(TreeModule(*row))
+            next_frontier[row[0]] = frontier[parent]
         frontier = next_frontier
     return {pk: tuple(sorted(tree)) for pk, tree in found.items()}
 
@@ -1211,7 +1221,7 @@ def relocation_conflict(module, target_device, moving, *, rules: SerialRules, sc
     scope.require_devices([module.device_id, target_device.pk])
     list(
         Module.objects.select_for_update()
-        .filter(pk__in=[pk for pk, _serial in moving])
+        .filter(pk__in=[node.pk for node in moving])
         .order_by("pk")
         .values_list("pk", flat=True)
     )
@@ -1222,20 +1232,20 @@ def relocation_conflict(module, target_device, moving, *, rules: SerialRules, sc
 
 
 def relocations_held(trees, target: SerialContext, target_device_id, *, rules: SerialRules, exclude_pks=()) -> set:
-    """Return the keys of the ``(pk, serial)`` *trees* that a move onto the target Device refuses; one read.
+    """Return the keys of the ``TreeModule`` *trees* that a move onto the target Device refuses; one read.
 
     The Move offers and ``relocation_conflict`` share this check. *exclude_pks* are rows that the move deletes first.
     """
     serials_of, held = {}, set()
     for key, tree in trees.items():
-        serials_of[key] = [serial for _pk, serial in tree if target._key(serial)]
+        serials_of[key] = [node.serial for node in tree if target._key(node.serial)]
         # The destination may not hold one identity twice, also when the moved modules shared it before.
         if len({target._key(serial) for serial in serials_of[key]}) < len(serials_of[key]):
             held.add(key)
     wanted = [serial for key, serials in serials_of.items() if key not in held for serial in serials]
     if not wanted:
         return held
-    excluded = {pk for tree in trees.values() for pk, _serial in tree} | set(exclude_pks)
+    excluded = {node.pk for tree in trees.values() for node in tree} | set(exclude_pks)
     found = resolve_modules(wanted, rules=rules, device_ids=[target_device_id], exclude_pks=excluded, writer=target)
     for key, serials in serials_of.items():
         # A held tree sent no serial to the read. A legacy row that stores the key of a moved serial refuses too.

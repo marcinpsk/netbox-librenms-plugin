@@ -81,7 +81,7 @@ def observe_module_write(*, device_ids=(), module_ids=(), subtree_roots=(), obse
     for root in subtree_roots:
         if root is not None:
             released.add(root)
-            released.update(pk for pk, _serial in module_subtree_serials(root))
+            released.update(node.pk for node in module_subtree_serials(root))
     selected = released | set(observed_ids)
     rows = tuple(Module.objects.filter(pk__in=selected).order_by("pk").values_list(*_MODULE_FIELDS))
     if {row[0] for row in rows} != selected:

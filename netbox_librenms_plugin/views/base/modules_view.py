@@ -437,15 +437,15 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     """
     Return the token of one Move offer.
 
-    It signs the grant version, the *source* module's row, place and serial, the bay, the pks and serials of the
-    occupant tree, the *incoming* LibreNMS serial that the offer compared with the source's serial, and the
+    It signs the grant version, the *source* module's row, place and serial, the bay, the pks, serials and module
+    types of the occupant tree, the *incoming* LibreNMS serial that the offer compared with the source's serial, and the
     fingerprint of the inventory policy it compared under.
     """
     from netbox_librenms_plugin import module_grants
 
     place = [source.pk, source.device_id, source.module_bay_id, source.serial]
-    # The serials are signed too: a serial edit after the preview is not the occupant that the offer showed.
-    occupants = [[pk, serial] for pk, serial in occupant_tree]
+    # A serial or type edit after the preview is not the occupant that the offer showed.
+    occupants = [list(node) for node in occupant_tree]
     # The grant version changes with the bay decision, so a Move offered by another release refuses as stale.
     version = module_grants.GRANT_VERSION
     return keyed_token(["move-offer", version, *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
@@ -571,24 +571,24 @@ class ModuleDisplay:
 
 
 def tree_holds(tree, module_pk) -> bool:
-    """Return True when the ``(pk, serial)`` module *tree* holds the Module *module_pk*."""
-    return module_pk is not None and any(pk == module_pk for pk, _serial in tree)
+    """Return True when the ``TreeModule`` *tree* holds the Module *module_pk*."""
+    return module_pk is not None and any(node.pk == module_pk for node in tree)
 
 
 def subtree_owns_bay(tree, bay_module_id) -> bool:
-    """Return True when the ``(pk, serial)`` module *tree* holds *bay_module_id*, the module that owns a bay."""
+    """Return True when the ``TreeModule`` *tree* holds *bay_module_id*, the module that owns a bay."""
     return tree_holds(tree, bay_module_id)
 
 
 def trees_in_scope(scope, trees) -> set:
-    """Return the keys of *trees* whose ``(pk, serial)`` modules are all in the queryset *scope*; one read."""
-    pks = {pk for tree in trees.values() for pk, _serial in tree}
+    """Return the keys of *trees* whose ``TreeModule`` modules are all in the queryset *scope*; one read."""
+    pks = {node.pk for tree in trees.values() for node in tree}
     held = set(scope.filter(pk__in=pks).values_list("pk", flat=True)) if pks else set()
-    return {key for key, tree in trees.items() if all(pk in held for pk, _serial in tree)}
+    return {key for key, tree in trees.items() if all(node.pk in held for node in tree)}
 
 
 def all_trees_in_scope(scope, trees) -> bool:
-    """Return True when the queryset *scope* holds every module of the ``(pk, serial)`` *trees*."""
+    """Return True when the queryset *scope* holds every module of the ``TreeModule`` *trees*."""
     return len(trees_in_scope(scope, dict(enumerate(trees)))) == len(trees)
 
 
