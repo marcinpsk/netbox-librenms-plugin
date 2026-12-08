@@ -1205,24 +1205,39 @@ def test_the_guard_scan_finds_each_bypass_form():
 # The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
 _MODULE_TAB_FILES = {"inventory_policy.py", "views/base/modules_view.py", "views/sync/modules.py"}
 _MODULE_TAB_KEYS = {
-    "_Attribution",
-    "chassis_serial_key",
-    "normalize_inventory_serial",
-    "normalize_stack_serial",
-    "vc_serial_key",
+    ("import_utils/virtual_chassis.py", "_Attribution"),
+    ("import_utils/virtual_chassis.py", "chassis_serial_key"),
+    ("import_utils/virtual_chassis.py", "vc_serial_key"),
+    ("utils.py", "normalize_inventory_serial"),
+    ("utils.py", "normalize_stack_serial"),
 }
 
 
-def _module_tab_key_lines(source):
-    """Return the line numbers of the Modules tab serial key definitions in *source*."""
+def _module_tab_key_lines(name, source):
+    """Return the line numbers of the Modules tab serial key definitions in the package file *name*."""
     import ast
 
+    keys = {key for path, key in _MODULE_TAB_KEYS if path == name}
     return {
         line
         for node in ast.walk(ast.parse(source))
-        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in _MODULE_TAB_KEYS
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in keys
         for line in range(node.lineno, node.end_lineno + 1)
     }
+
+
+def _owner_bypasses(name, source):
+    """Return the serial bypasses of the package file *name* outside the Modules tab key definitions of that file."""
+    exempt = _module_tab_key_lines(name, source)
+    return [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]
+
+
+def test_the_guard_exempts_a_modules_tab_key_only_in_its_own_file():
+    """The control: a key definition with the same name in an import module is no exemption."""
+    source = "def vc_serial_key(value):\n    return Device.objects.filter(serial=value)\n"
+
+    assert _owner_bypasses("import_utils/virtual_chassis.py", source) == []
+    assert _owner_bypasses("import_utils/device_operations.py", source) == [(2, "serial")]
 
 
 def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column():
@@ -1231,13 +1246,11 @@ def test_no_module_outside_the_owner_uses_a_replaced_helper_or_the_serial_column
     package = Path(__file__).resolve().parents[1]
     offenders = {}
     for path in package.rglob("*.py"):
-        name = str(path.relative_to(package))
+        name = path.relative_to(package).as_posix()
         skipped = {"tests", "migrations"} & set(path.relative_to(package).parts) or name in _MODULE_TAB_FILES
         if skipped or path.name == "serial_identity.py":
             continue
-        source = path.read_text()
-        exempt = _module_tab_key_lines(source)
-        if found := [hit for hit in _serial_bypasses(source) if hit[0] not in exempt]:
+        if found := _owner_bypasses(name, path.read_text()):
             offenders[name] = found
 
     assert offenders == {}
