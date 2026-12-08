@@ -596,21 +596,29 @@ class TestAmbiguity:
 
         assert resolve_device("EXCL-SN1", exclude_pks=[first.pk]).object == second
 
-    def test_a_read_that_stops_at_two_refuses_an_exclusion_it_cannot_count(self):
+    @pytest.mark.parametrize("lock", [False, True], ids=["read", "locked"])
+    def test_a_read_that_stops_at_two_refuses_an_exclusion_it_cannot_count(self, lock):
+        """A locked read checks each match again after its lock; that check counts the spare read too."""
         from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_modules
         from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
 
         holders = [
             install_module(
-                make_device_with_module_bays(f"spare-{tag}", ["Slot 1"]), "Slot 1", "SPARE-CARD", serial="SPARE-SN1"
+                make_device_with_module_bays(f"spare-{tag}-{lock}", ["Slot 1"]),
+                "Slot 1",
+                "SPARE-CARD",
+                serial="SPARE-SN1",
             )
             for tag in "abc"
         ]
 
         with pytest.raises(RuntimeError):
-            resolve_modules(["SPARE-SN1"])["SPARE-SN1"].excluding([holders[0].pk])
-        found = resolve_modules(["SPARE-SN1"], spare=1)["SPARE-SN1"].excluding([holders[0].pk])
-        assert found.kind is ResolutionKind.AMBIGUOUS
+            resolve_modules(["SPARE-SN1"], lock=lock)["SPARE-SN1"].excluding([holders[0].pk])
+        found = resolve_modules(["SPARE-SN1"], spare=1, lock=lock)["SPARE-SN1"].excluding([holders[0].pk])
+        assert (found.kind, [row.pk for row in found.matches]) == (
+            ResolutionKind.AMBIGUOUS,
+            [holder.pk for holder in holders[1:]],
+        )
 
     def test_a_spare_read_of_two_holders_is_complete(self):
         """The read did not stop at two matches, so it can leave one out and name the other."""
