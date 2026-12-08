@@ -230,13 +230,11 @@ def _refreshes_payload(event):
     return hasattr(event, "refresh_serialization_source")
 
 
-def _holds_saved_state(event):
-    """Return True when the instance that NetBox serializes for *event* still matches the snapshot of its last save."""
+def _holds_saved_state(event, source):
+    """Return True when *source* matches the postchange snapshot of the last save of *event*'s object."""
     # A module-level import loads ContentType, so importing this module before the app registry is ready fails.
     from utilities.serialization import serialize_object
 
-    # EventContext reads this source for the payload; the public "object" can be an older instance.
-    source = event._serialization_source or event["object"]
     current = source.serialize_object() if hasattr(source, "serialize_object") else serialize_object(source)
     return all(current.get(name) == value for name, value in event["snapshots"]["postchange"].items())
 
@@ -245,13 +243,19 @@ def _freeze_payload(event):
     """
     Serialize the pending payload of *event* now, so a later rollback cannot change it.
 
-    The payload stays lazy, as NetBox queues it, while the instance holds a change that was not saved.
+    When the instance holds a change that was not saved, the payload comes from a new read of the row.
+    The payload stays lazy, as NetBox queues it, when that row does not match the last save either.
     Return False only in that case, so a later freeze checks the event again.
     """
     if "data" in event or not _refreshes_payload(event):
         return True
-    if not _holds_saved_state(event):
-        return False
+    # EventContext reads this source for the payload; the public "object" can be an older instance.
+    source = event._serialization_source or event["object"]
+    if not _holds_saved_state(event, source):
+        saved = type(source)._default_manager.filter(pk=source.pk).first()
+        if saved is None or not _holds_saved_state(event, saved):
+            return False
+        event.refresh_serialization_source(saved)
     _ = event["data"]
     return True
 

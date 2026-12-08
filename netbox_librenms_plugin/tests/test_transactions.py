@@ -665,6 +665,43 @@ def test_an_unsaved_change_before_a_dropped_block_stays_out_of_the_event_of_an_e
 
 @needs_payload_refresh
 @transactional_db_with_all_apps()
+@pytest.mark.parametrize("entry", ["event-block", "runner", "inside-a-block"])
+@pytest.mark.parametrize("outcome", ["dropped", "committed"])
+def test_an_unsaved_change_keeps_the_saved_payload_when_the_same_instance_is_written_in_a_later_block(entry, outcome):
+    """The caller changes a saved instance without a save, then a later block writes that instance."""
+    from contextlib import nullcontext
+
+    from dcim.models import Site
+
+    from netbox_librenms_plugin.transactions import atomic_with_events
+
+    class _Refused(Exception):
+        pass
+
+    def write():
+        _write_site(site, "later")
+        if outcome == "dropped":
+            raise _Refused()
+
+    site = _site("save-then-dirty-write")
+    with _netbox_request_context():
+        with atomic_with_events() if entry == "inside-a-block" else nullcontext():
+            _write_site(site, "kept")
+            site.description = "unsaved"
+            with pytest.raises(_Refused) if outcome == "dropped" else nullcontext():
+                if entry == "runner":
+                    run_transaction(write)
+                else:
+                    with atomic_with_events():
+                        write()
+
+        payload = _the_one_event(site)["data"]
+    expected = "kept" if outcome == "dropped" else "later"
+    assert (Site.objects.get(pk=site.pk).description, payload["description"]) == (expected, expected)
+
+
+@needs_payload_refresh
+@transactional_db_with_all_apps()
 @pytest.mark.parametrize("instance", ["same", "separate"])
 def test_a_dropped_block_keeps_another_sessions_later_values_out_of_a_committed_event(instance):
     """The first block commits; another session changes the row; a later block writes it and rolls back."""
