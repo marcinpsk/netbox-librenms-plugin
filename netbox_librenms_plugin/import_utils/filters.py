@@ -1,6 +1,7 @@
 """Device filtering and retrieval from LibreNMS."""
 
 import logging
+import re
 from typing import List, NamedTuple
 
 from django.core.cache import cache
@@ -302,7 +303,7 @@ def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, 
         raise
 
 
-# The device field of each LibreNMS API filter type; LibreNMS matches hostname by substring, the others exactly.
+# The device field of each LibreNMS API filter type; LibreNMS matches hostname with LIKE, the others exactly.
 _API_FILTER_FIELDS = {
     "location_id": "location_id",
     "type": "type",
@@ -310,6 +311,18 @@ _API_FILTER_FIELDS = {
     "hostname": "hostname",
     "sysName": "sysName",
 }
+
+
+def _like_pattern(query: str) -> re.Pattern:
+    """Return the regex of the SQL pattern ``%query%``: "%" is any text, "_" one character, a backslash escapes."""
+    parts = []
+    chars = iter(query)
+    for char in chars:
+        if char == "\\":
+            parts.append(re.escape(next(chars, "\\")))
+        else:
+            parts.append({"%": ".*", "_": "."}.get(char) or re.escape(char))
+    return re.compile("".join(parts), re.IGNORECASE | re.DOTALL)
 
 
 def _apply_api_filter(devices: List[dict], api_filters: dict) -> List[dict]:
@@ -322,7 +335,9 @@ def _apply_api_filter(devices: List[dict], api_filters: dict) -> List[dict]:
         return devices
     query, field = str(api_filters["query"]).casefold(), _API_FILTER_FIELDS[kind]
     if kind == "hostname":
-        return [d for d in devices if query in str(d.get(field) or "").casefold()]
+        # LibreNMS sends the query unescaped in LIKE '%query%'.
+        pattern = _like_pattern(str(api_filters["query"]))
+        return [d for d in devices if pattern.search(str(d.get(field) or ""))]
     return [d for d in devices if query == str(d.get(field) or "").casefold()]
 
 

@@ -335,8 +335,12 @@ class TestFilterDevicesJob:
             (6314, {"sysname": "edge"}, "sysName", "edge", "edge-backup", False),
             (6315, {"os": "ios"}, "os", "ios", "iosxe", False),
             (6316, {"sysname": "edge"}, "sysName", "edge", "EDGE", True),
+            # LibreNMS reads a hostname query as a LIKE pattern: "_" is one character, "%" is any text.
+            (6317, {"hostname": "edge_a"}, "hostname", "edge-a", "edge-a", True),
+            (6318, {"hostname": "ed%a"}, "hostname", "edge-a", "edge-a", True),
+            (6319, {"hostname": "edge_a"}, "hostname", "edge-a", "edge--a", False),
         ],
-        ids=["hardware", "sysname-longer", "os-longer", "sysname-case"],
+        ids=["hardware", "sysname-longer", "os-longer", "sysname-case", "hostname-one", "hostname-any", "hostname-two"],
     )
     def test_job_results_apply_the_job_filters_to_a_newer_row(
         self, librenms_server, device_id, filters, field, read, newer, kept
