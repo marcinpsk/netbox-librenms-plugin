@@ -230,8 +230,9 @@ def test_the_import_confirmation_lists_each_refusal_on_its_own_row(page, width):
     page.set_viewport_size({"width": width, "height": 800})
     page.set_content(f"<style>{NETBOX_PAGE_CSS}</style><div class='page-body'>{html}</div>")
 
-    rows = page.locator("[data-bulk-confirm-errors] li").all_inner_texts()
+    items = page.locator("[data-bulk-confirm-errors] li")
 
-    assert rows == errors
+    assert [items.nth(index).is_visible() for index in range(items.count())] == [True] * len(errors)
+    assert items.all_inner_texts() == errors
     assert page.evaluate("document.documentElement.scrollWidth") == width
     assert page.evaluate(WORD_BREAKS, "[data-bulk-confirm-errors]") == []
