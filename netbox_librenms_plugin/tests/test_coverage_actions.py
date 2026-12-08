@@ -974,7 +974,7 @@ class TestBulkImportConfirmViewIntegration:
     def test_vm_row_shows_selected_cluster_and_role(self, settings, librenms_server):
         """A VM confirmation row shows its selected cluster and role in their own fields."""
         from dcim.models import DeviceRole
-        from virtualization.models import Cluster
+        from virtualization.models import Cluster, VirtualMachine
 
         placement_issue = "VM placement requires a matching site, selected cluster, or selected host device"
         server_key = "confirm-integration-vm-selections"
@@ -993,7 +993,7 @@ class TestBulkImportConfirmViewIntegration:
             ip="198.18.0.31",
         )
         view = self._make_view(settings, librenms_server, server_key)
-        user = make_view_user("confirm-integration-vm-selections-user", [("view", Cluster)])
+        user = make_view_user("confirm-integration-vm-selections-user", [("view", Cluster), ("add", VirtualMachine)])
         user = grant_view_permission(user, "view", DeviceRole, constraints={"pk": role.pk})
         request = make_view_request(
             "post",

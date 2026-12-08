@@ -1358,6 +1358,45 @@ def test_the_bulk_form_offers_a_stack_only_to_a_user_whom_the_writer_lets_add_th
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("vm_grant", [False, True])
+def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, live_librenms, vm_grant):
+    """Without the VM add permission the VM row is left out with the missing grant; the Device row is still offered."""
+    import re
+    from html import unescape
+
+    from dcim.models import Device, DeviceRole
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.import_utils.device_operations import import_permission_refusal
+
+    device_id, vm_id = 96421 + 2 * int(vm_grant), 96422 + 2 * int(vm_grant)
+    prerequisites, device_row = _importable_row(live_librenms, device_id, f"decision-vm-device-{vm_grant}")
+    _vm_prerequisites, vm_row = _importable_row(live_librenms, vm_id, f"decision-vm-row-{vm_grant}")
+    for row in (device_row, vm_row):
+        cache.set(get_import_device_cache_key(row["device_id"], "default"), row, timeout=300)
+    grants = [("add", Device), ("change", Device), ("view", DeviceRole)] + [("add", VirtualMachine)] * vm_grant
+    client.force_login(make_user_with_perms(f"decision-vm-user-{vm_grant}", grants))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
+        {
+            "server_key": "default",
+            "select": [str(device_id), str(vm_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+            f"object_type_{vm_id}": "virtualmachine",
+            f"vm_placement_{vm_id}": "site",
+        },
+        HTTP_HX_REQUEST="true",
+    )
+
+    content = unescape(response.content.decode())
+    submitted = set(re.findall(r'<input type="hidden" name="select" value="(\d+)">', content))
+    refusal = import_permission_refusal(["virtualization.add_virtualmachine"])
+    assert submitted == ({str(device_id), str(vm_id)} if vm_grant else {str(device_id)})
+    assert (f"Device ID {vm_id} cannot be imported: {refusal}" in content) is (not vm_grant)
+
+
+@pytest.mark.django_db
 def test_the_bulk_form_refuses_a_row_without_a_role_as_the_writer_does(client, live_librenms):
     """A post without a role selection gets the writer's refusal in the form, not an Import button."""
     from netbox_librenms_plugin.import_utils.device_operations import DEVICE_ROLE_REQUIRED

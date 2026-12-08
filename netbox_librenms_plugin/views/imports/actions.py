@@ -71,6 +71,7 @@ from netbox_librenms_plugin.import_utils.device_operations import (
     resolve_device_by_host_ip,
 )
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
+from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSIONS
 from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     OOB_CONTROLLER_ROLES,
@@ -1383,8 +1384,10 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
 
             # The import writer refuses this row, so the form does not submit it. The text names no NetBox object.
             # The form submits the operator's selection, so that mode decides the writer; validation can switch modes.
-            if not is_vm and (
-                refusal := import_refusal(
+            if is_vm:
+                refusal = import_permission_refusal([p for p in VM_IMPORT_PERMISSIONS if not request.user.has_perm(p)])
+            else:
+                refusal = import_refusal(
                     validation,
                     device_id,
                     libre_device.get("serial"),
@@ -1398,7 +1401,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     role=role or validation["device_role"].get("role"),
                     serial_rules=serial_rules,
                 )
-            ):
+            if refusal:
                 refused.append({"device_id": device_id, "device_name": device_name, "validation": validation})
                 errors.append(f"Device ID {device_id} cannot be imported: {refusal}")
                 continue

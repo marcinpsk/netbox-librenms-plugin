@@ -83,8 +83,10 @@ def test_confirmation_preserves_site_placed_vm_intent(client, monkeypatch, setti
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7302
+    from virtualization.models import VirtualMachine
+
     placement_source = make_device("vm-confirm-placement-source")
-    user = make_user_with_perms("vm-confirm-placement-user", [])
+    user = make_user_with_perms("vm-confirm-placement-user", [("add", VirtualMachine)])
 
     with librenms_mock_server() as server:
         configure_servers(
@@ -350,12 +352,13 @@ def test_sync_import_post_creates_host_placed_vm(
 def test_confirmation_preserves_host_placement(client, monkeypatch, settings):
     """The confirmation step must show and resubmit the selected host Device."""
     from dcim.models import Device
+    from virtualization.models import VirtualMachine
 
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7310
     host = make_device("vm-confirm-host")
-    user = make_user_with_perms("vm-confirm-host-user", [("view", Device)])
+    user = make_user_with_perms("vm-confirm-host-user", [("view", Device), ("add", VirtualMachine)])
 
     with librenms_mock_server() as server:
         configure_servers(
