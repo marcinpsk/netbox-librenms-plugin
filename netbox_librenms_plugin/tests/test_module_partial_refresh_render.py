@@ -628,21 +628,23 @@ class TestARefusalAfterACompleteRefresh:
         ],
         ids=["ports", "transceivers"],
     )
+    @pytest.mark.parametrize("serial_edit", [False, True], ids=["same-serial-rules", "serial-rule-added"])
     def test_a_partial_refresh_with_a_broken_rule_keeps_the_earlier_snapshot_and_state(
-        self, client, librenms_server, failure, expected
+        self, client, librenms_server, failure, expected, serial_edit
     ):
         """A retry does not fix the rule: the tab names it beside the retry message, and the cache stays as it was."""
         from django.core.cache import cache
         from django.urls import reverse
 
-        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
         from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, sync_snapshot_key
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_superuser
 
-        device = make_device(f"partial-rule-{'-'.join(failure)}", librenms_cf={SERVER_KEY: 42})
+        tag = f"partial-rule-{'-'.join(failure)}-{serial_edit}"
+        device = make_device(tag, librenms_cf={SERVER_KEY: 42})
         make_module_bay(device, "Bay 1")
         snapshot_key = sync_snapshot_key(device, "inventory", SERVER_KEY)
-        client.force_login(make_superuser(f"partial-rule-{'-'.join(failure)}-user"))
+        client.force_login(make_superuser(f"{tag}-user"))
         status_url = reverse(
             "plugins:netbox_librenms_plugin:sync_cache_status", kwargs={"object_type": "device", "pk": device.pk}
         )
@@ -650,6 +652,14 @@ class TestARefusalAfterACompleteRefresh:
             _refresh(device, librenms_server)
             earlier_snapshot = cache.get(snapshot_key)
             earlier = client.get(status_url, {"server_key": SERVER_KEY}).json()["tabs"]["modules"]
+            if serial_edit:
+                # The kept snapshot is then stamped under the earlier serial context.
+                NormalizationRule.objects.create(
+                    scope="serial",
+                    manufacturer=device.device_type.manufacturer,
+                    match_pattern=r"^S/N\s+(.+)$",
+                    replacement=r"\1",
+                )
             # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
             (mapping,) = ModuleBayMapping.objects.bulk_create(
                 [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]

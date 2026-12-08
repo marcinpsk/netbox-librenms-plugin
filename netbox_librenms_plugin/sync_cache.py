@@ -813,11 +813,15 @@ class SyncCacheConsistency:
             ):
                 return False
             try:
-                context = module_snapshot_serial_context(read_inventory_policy(self.subject.pk), owner)
+                policy = read_inventory_policy(self.subject.pk)
+                # The snapshot holds LibreNMS facts: the tab names a broken rule over it, whatever its serial stamp,
+                # and shows no row, so the status must keep that tab.
+                if policy.rule_error is not None:
+                    return True
+                context = module_snapshot_serial_context(policy, owner)
             except Device.DoesNotExist:
                 return False
             except RuleConfigurationError:
-                # The snapshot holds LibreNMS facts: the tab names the rule over it, and the status must keep that tab.
                 return True
             # The table refuses every row under an Unavailable context, so the status offers no snapshot.
             return not context.unavailable and payload.get("serial_context") == context.fingerprint

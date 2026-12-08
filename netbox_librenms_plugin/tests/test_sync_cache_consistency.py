@@ -417,8 +417,8 @@ def test_module_cache_status_keeps_the_module_snapshot_when_an_applicable_serial
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("stamp", ["current", "stale"])
-def test_module_cache_status_compares_the_serial_stamp_while_another_rule_is_broken(client, settings, stamp):
-    """A broken bay mapping keeps the snapshot, but a snapshot stamped under another serial context stays stale."""
+def test_module_cache_status_compares_the_serial_stamp_once_the_broken_rule_works(client, settings, stamp):
+    """A broken bay mapping keeps the snapshot whatever its stamp; once the mapping works, a stale stamp is stale."""
     from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -437,7 +437,7 @@ def test_module_cache_status_compares_the_serial_stamp_while_another_rule_is_bro
         timeout=300,
     )
     # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
-    ModuleBayMapping.objects.bulk_create(
+    (mapping,) = ModuleBayMapping.objects.bulk_create(
         [ModuleBayMapping(librenms_name="(", librenms_class="", netbox_bay_name="Bay 1", is_regex=True)]
     )
     client.force_login(make_superuser(f"cache-status-module-stamp-{stamp}-user"))
@@ -446,10 +446,13 @@ def test_module_cache_status_compares_the_serial_stamp_while_another_rule_is_bro
         kwargs={"object_type": "device", "pk": device.pk},
     )
 
-    response = client.get(url, {"server_key": "primary"})
+    broken = client.get(url, {"server_key": "primary"})
+    mapping.delete()
+    fixed = client.get(url, {"server_key": "primary"})
 
-    assert response.status_code == 200
-    assert response.json()["tabs"]["modules"]["snapshot_available"] is (stamp == "current")
+    assert broken.status_code == fixed.status_code == 200
+    assert broken.json()["tabs"]["modules"]["snapshot_available"] is True
+    assert fixed.json()["tabs"]["modules"]["snapshot_available"] is (stamp == "current")
 
 
 @pytest.mark.django_db
