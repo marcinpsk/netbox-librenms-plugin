@@ -19,7 +19,7 @@ from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
 # Change this when the payload, the attribution or the bay decision behind it changes: another version refuses.
-GRANT_VERSION = 5
+GRANT_VERSION = 6
 
 RENDER_ATTRIBUTED = "attributed"
 RENDER_PINNED = "pinned"
