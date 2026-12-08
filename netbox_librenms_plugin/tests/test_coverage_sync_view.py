@@ -2102,6 +2102,36 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
 
 
 @pytest.mark.django_db
+def test_the_chassis_member_refusal_and_its_link_read_the_sync_member_once(
+    logged_in_client, librenms_server, monkeypatch
+):
+    """A mapping change that commits after the page reads the sync member does not split the refusal from its link."""
+    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    from netbox_librenms_plugin.views.base import librenms_sync_view
+
+    _chassis, (master, member) = make_virtual_chassis_members("refusal-once")
+    seed_mapping(member, SERVER_KEY, own=6753)
+    _register_device(librenms_server, 6753, member.name)
+    _register_device(librenms_server, 6754, master.name)
+    moved = []
+
+    def read_then_move_the_mapping(device, server_key=None):
+        found = get_librenms_sync_device(device, server_key=server_key)
+        if not moved:
+            # The first member in chassis order with a scoped ID is the sync member from now on.
+            moved.append(seed_mapping(master, SERVER_KEY, own=6754))
+        return found
+
+    monkeypatch.setattr(librenms_sync_view, "get_librenms_sync_device", read_then_move_the_mapping)
+
+    page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
+
+    assert moved
+    assert page.context["librenms_sync_device"] == member
+    assert page.context["chassis_member_refusal"] == ""
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("may_view_sync_member", [True, False], ids=["viewable", "hidden"])
 def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
     client, librenms_server, may_view_sync_member

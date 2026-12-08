@@ -386,9 +386,9 @@ class BaseLibreNMSSyncView(
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
                     "librenms_sync_device": librenms_sync_device,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
-                    # The field writers refuse the same members: one reader of the sync member for both.
+                    # field_sync_device() of the writers, from the read above: the refusal and its link agree.
                     "chassis_member_refusal": chassis_member_refusal(
-                        is_sync_device=field_sync_device(obj, server_key=self.librenms_api.server_key).pk == obj.pk
+                        is_sync_device=(librenms_sync_device or obj).pk == obj.pk
                     ),
                     # The reason names and links the sync member only for a viewer who may view it.
                     "viewable_sync_device": (
