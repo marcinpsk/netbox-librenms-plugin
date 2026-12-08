@@ -131,9 +131,8 @@ _FPC_ACCESSORIES = [
 ]
 
 
-@pytest.mark.parametrize(("descr", "is_fpc"), _FPC_ACCESSORIES)
-def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, descr, is_fpc):
-    """The root and one FPC report one serial; only a real FPC row can give the second member serial."""
+def _with_fpc_accessory(descr):
+    """Return the recording with FPC 121 replaced by a container under the root that *descr* describes."""
     recording = copy.deepcopy(load_recording(_RECORDING))
     _edit_rows(recording, 121, None)
     accessory = {
@@ -148,10 +147,27 @@ def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, des
     }
     for key in (_CHILDREN_KEY, _ALL_KEY):
         _rows(recording, key).append(dict(accessory))
+    return recording
+
+
+@pytest.mark.parametrize("anonymized", [False, True], ids=["live", "anonymized-replay"])
+@pytest.mark.parametrize(("descr", "is_fpc"), _FPC_ACCESSORIES)
+def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, descr, is_fpc, anonymized):
+    """The root and one FPC report one serial; only a real FPC row can give the second member serial."""
+    from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording
+
+    recording = _with_fpc_accessory(descr)
+    if anonymized:
+        # The anonymizer keeps the slot of an "FPC <n>" description with the same parser.
+        recording = anonymize_recording(recording)
 
     result = _detect(recording_server, recording)
 
-    assert bool(result and result["is_stack"]) is is_fpc
+    if is_fpc:
+        assert result["is_stack"] is True
+    else:
+        # A completed detection that finds no stack, not a failed read: the device imports as one device.
+        assert result is None
 
 
 @pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
