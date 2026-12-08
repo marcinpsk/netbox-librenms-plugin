@@ -644,6 +644,54 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         assert BaseModuleTableView._fpc_slot_matches("QSFP @ 0/0/1", bay) is False
 
+    @pytest.mark.parametrize(
+        ("name", "positions", "decided"),
+        [
+            ("QSFP @ 0/0/1", ("0", "1"), "0"),
+            ("QSFP @ 1/0/1", ("0", "1"), "1"),
+            ("QSFP @ 0/0/1", ("0/0", "0/1"), None),
+            ("QSFP 1", ("0", "1"), None),
+        ],
+        ids=["locator-fpc-0", "locator-fpc-1", "two-pics-of-fpc-0", "no-locator"],
+    )
+    @pytest.mark.parametrize("path", ["mapping", "name"])
+    def test_the_locator_picks_one_of_two_bays_of_one_name(self, name, positions, decided, path):
+        """The bays of another FPC do not count, so the row is ambiguous only when two bays still match."""
+        from collections import ChainMap
+
+        from dcim.models import Module, ModuleBay
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        bay_name = "Transceiver 1" if path == "mapping" else name
+        device = make_device_with_module_bays(f"fpc-locator-{path}-{name}-{positions[1]}".replace("/", "-"), [])
+        bays = {}
+        mpc = make_module_type("FPC-LOCATOR-MPC")
+        for number, position in enumerate(positions):
+            parent_bay = ModuleBay.objects.create(device=device, name=f"FPC {number}", position=position)
+            module = Module.objects.create(device=device, module_bay=parent_bay, module_type=mpc, status="active")
+            bays[position] = ModuleBay.objects.create(device=device, module=module, name=bay_name, position="1")
+        mappings = []
+        if path == "mapping":
+            mappings = [ModuleBayMapping.objects.create(librenms_name=name, netbox_bay_name=bay_name)]
+        item = {"entPhysicalIndex": 7, "entPhysicalName": name, "entPhysicalClass": "port"}
+
+        decision = BaseModuleTableView.decide_bay(
+            item,
+            {7: item},
+            ChainMap(*({bay.name: bay} for bay in bays.values())),
+            exact_mappings=mappings,
+            regex_mappings=[],
+            manufacturer_id=None,
+            norm_rules_bay={},
+            foreign_indices=frozenset(),
+        )
+
+        assert decision.bay == (bays[decided] if decided else None)
+        assert decision.ambiguous is (decided is None)
+
 
 @pytest.mark.django_db
 class TestMergeTransceiverDataPortIdentity:
