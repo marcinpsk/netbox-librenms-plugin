@@ -241,9 +241,82 @@ def test_a_type_change_reads_the_new_type_again_under_its_lock(librenms_server, 
 
 
 @transactional_db_with_all_apps()
+@pytest.mark.parametrize("surface", ["import", "sync"])
+def test_a_type_change_holds_the_new_type_row_until_the_device_saves(librenms_server, surface):
+    """A maker change after the deciding read must wait, or the device saves a type that the check did not read."""
+    from dcim.models import Device, DeviceType, Manufacturer
+    from django.db import OperationalError
+    from django.test import Client
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection
+    from netbox_librenms_plugin.tests.view_test_helpers import make_request
+    from netbox_librenms_plugin.tests.view_test_helpers import post as post_view
+    from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+    target = make_device(f"type-hold-{surface}-target", serial="XABC", librenms_cf={SERVER_KEY: 9817})
+    plain_maker = Manufacturer.objects.create(name=f"Type hold plain {surface}", slug=f"type-hold-plain-{surface}")
+    strip_maker = Manufacturer.objects.create(name=f"Type hold strip {surface}", slug=f"type-hold-strip-{surface}")
+    NormalizationRule.objects.create(
+        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=strip_maker
+    )
+    new_type = DeviceType.objects.create(
+        manufacturer=plain_maker, model=f"Type hold {surface}", slug=f"type-hold-{surface}", part_number="TYPE-HOLD-HW"
+    )
+    librenms_server.device_info_response(
+        device_id=9817, hostname=target.name, serial="XABC", hardware=new_type.part_number
+    )
+    librenms_server.vc_inventory_callable(9817, [], {})
+    user = make_superuser(f"type-hold-{surface}-user")
+    attempts = []
+
+    def change_before_the_device_save(execute, sql, params, many, context):
+        if not attempts and sql.startswith('UPDATE "dcim_device" SET') and connection.in_atomic_block:
+            with second_connection() as other, other.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '200ms'")
+                try:
+                    cursor.execute(
+                        'UPDATE "dcim_devicetype" SET "manufacturer_id" = %s WHERE id = %s',
+                        [strip_maker.pk, new_type.pk],
+                    )
+                except OperationalError as exc:
+                    if getattr(exc.__cause__, "sqlstate", None) != "55P03":
+                        raise
+                    attempts.append("waited")
+                else:
+                    other.commit()
+                    attempts.append("committed")
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(change_before_the_device_save):
+        if surface == "import":
+            view = DeviceConflictActionView()
+            view._librenms_api = LibreNMSAPI(server_key=SERVER_KEY)
+            data = {"server_key": SERVER_KEY, "action": "update_type", "existing_device_id": str(target.pk)}
+            post_view(
+                view, make_request("post", {**data, "force": "on"}, user=user, HTTP_HX_REQUEST="true"), device_id=9817
+            )
+        else:
+            client = Client()
+            client.force_login(user)
+            client.post(
+                reverse("plugins:netbox_librenms_plugin:update_device_type", kwargs={"pk": target.pk}),
+                {"server_key": SERVER_KEY},
+            )
+
+    assert attempts == ["waited"]
+    assert Device.objects.get(pk=target.pk).device_type_id == new_type.pk
+    assert DeviceType.objects.get(pk=new_type.pk).manufacturer_id == plain_maker.pk
+
+
+@transactional_db_with_all_apps()
 @pytest.mark.parametrize("concurrent", [True, False])
 def test_a_type_and_serial_update_checks_the_serial_under_the_locked_new_type(librenms_server, concurrent):
     """
+    A new type that moves to the stripping maker after the match makes the master's serial name the member.
+
     The old master rule strips "PREFIX-", so the member "PREFIX-ABC123" keys to "ABC123". The new type
     moves to a maker with the same rule after the match: the master's new "ABC123" then names the
     member's hardware, although the stale plain type kept the two apart.
