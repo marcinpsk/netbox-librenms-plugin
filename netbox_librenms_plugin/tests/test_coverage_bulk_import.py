@@ -76,6 +76,20 @@ def _register_device(live_librenms, row):
     live_librenms.server.inventory_response(device_id, [])
 
 
+def _answer_and_record_its_time(live_librenms, path, body):
+    """Serve *body* at *path*; return the times at which LibreNMS answered, to compare with the read time of a row."""
+    from netbox_librenms_plugin.import_utils.cache import fetch_time
+
+    answered = []
+
+    def answer(**_request):
+        answered.append(fetch_time())
+        return 200, body
+
+    live_librenms.server.register(path, answer)
+    return answered
+
+
 class TestBulkPrecheckDecision:
     def test_clean_batch_keeps_every_device_and_vm(self):
         from netbox_librenms_plugin.import_utils.bulk_import import classify_bulk_precheck
@@ -156,8 +170,13 @@ class TestCollisionDetection:
         target = make_device("collision-target")
         first = _libre_device(41, target.name)
         second = _libre_device(42, target.name)
-        _register_device(live_librenms, first)
-        _register_device(live_librenms, second)
+        answered = {}
+        for row in (first, second):
+            path = f"/api/v0/devices/{row['device_id']}"
+            answered[row["device_id"]] = _answer_and_record_its_time(
+                live_librenms, path, {"status": "ok", "devices": [row]}
+            )
+            live_librenms.server.inventory_response(row["device_id"], [])
         shared_cache = {}
 
         collisions, unresolved = detect_collisions_for_device_ids(
@@ -170,8 +189,11 @@ class TestCollisionDetection:
         assert len(collisions) == 1
         assert collisions[0]["nb_device_pk"] == target.pk
         assert {row["device_id"] for row in collisions[0]["librenms_rows"]} == {41, 42}
-        # Each fetched row keeps its read time, so the shared row store does not drop it as elapsed.
-        assert {key: row.pop(DEVICE_ROW_FETCHED_AT) > 0 for key, row in shared_cache.items()} == {41: True, 42: True}
+        # Each fetched row keeps the time before its request, so a read that overlaps an invalidation counts as older.
+        read_before_the_answer = {
+            key: row.pop(DEVICE_ROW_FETCHED_AT) < answered[key][0] for key, row in shared_cache.items()
+        }
+        assert read_before_the_answer == {41: True, 42: True}
         assert shared_cache == {41: first, 42: second}
         # The inventory read per device fails a row closed when its stack cannot be read, and the
         # import reuses its cache.
@@ -447,7 +469,10 @@ class TestBulkImportIntegration:
             hardware=prerequisites["hardware"],
             location=prerequisites["location"],
         )
-        _register_device(live_librenms, live_row)
+        answered = _answer_and_record_its_time(
+            live_librenms, "/api/v0/devices/91", {"status": "ok", "devices": [live_row]}
+        )
+        live_librenms.server.inventory_response(91, [])
         shared_cache = {91: _libre_device(92, "wrong-cached-device")}
 
         result = bulk_import_devices(
@@ -460,7 +485,7 @@ class TestBulkImportIntegration:
 
         assert result["failed"] == []
         assert Device.objects.filter(name="bulk-refetched-device").exists()
-        assert shared_cache[91].pop(DEVICE_ROW_FETCHED_AT) > 0
+        assert shared_cache[91].pop(DEVICE_ROW_FETCHED_AT) < answered[0]
         assert shared_cache[91] == live_row
         assert live_librenms.server.requests[0]["path"] == "/api/v0/devices/91"
 
@@ -642,7 +667,7 @@ class TestProcessDeviceFilters:
             serial="KEY-CACHED",
             location=existing.site.name,
         )
-        live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        answered = _answer_and_record_its_time(live_librenms, "/api/v0/devices", {"status": "ok", "devices": [row]})
         filters = {"hostname": existing.name}
 
         first, first_from_cache = process_device_filters(
@@ -654,7 +679,7 @@ class TestProcessDeviceFilters:
             return_cache_status=True,
         )
         stored = cache.get(get_import_device_cache_key(row["device_id"], live_librenms.api.server_key))
-        assert stored.pop(DEVICE_ROW_FETCHED_AT) > 0
+        assert stored.pop(DEVICE_ROW_FETCHED_AT) < answered[0]
         assert stored == row
         request_count = len(live_librenms.server.requests)
         existing.name = "filter-existing-renamed"
