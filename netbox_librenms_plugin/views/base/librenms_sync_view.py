@@ -26,14 +26,15 @@ from netbox_librenms_plugin.serial_identity import (
     Comparison,
     RETYPE_HELD,
     MemberSerials,
+    ResolutionKind,
     SerialContext,
     SerialRules,
     compare,
     display,
     is_identity,
     is_serial_value,
-    is_sole_holder,
     keeps_stored_serial,
+    resolve_device,
     retype_held,
     stored_form_differs,
     stored_form_refusal,
@@ -121,10 +122,16 @@ class BaseLibreNMSSyncView(
         if unavailable := self._serial_context(device).unavailable:
             return False, unavailable
         try:
-            return is_sole_holder(device, incoming, rules=self.serial_rules), ""
+            holders = resolve_device(incoming, rules=self.serial_rules)
         except RuleConfigurationError as exc:
             # The text names the rule only to a viewer of the rule.
             return False, exc.shown_to(self.request.user).public_message
+        if holders.kind is ResolutionKind.UNAVAILABLE:
+            # The reason names no candidate: the lookup is unrestricted.
+            return False, holders.reason
+        # The same decision as is_sole_holder, which the conversion POST reads.
+        holder = holders.object
+        return holder is not None and holder.pk == device.pk, ""
 
     def _permitted_pks(self, permissions, **lookup) -> set:
         """Return the pks that *lookup* selects among the objects that each of a writer's *permissions* allows."""

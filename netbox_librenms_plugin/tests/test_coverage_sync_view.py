@@ -442,6 +442,7 @@ class TestSyncPageRouting:
     ):
         """The sole-holder lookup reads every maker's rules; the disabled conversion names the rule to its viewer."""
         from dcim.models import Device, DeviceType, Manufacturer
+        from django.utils.html import escape
 
         from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE, NormalizationRule
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
@@ -477,7 +478,34 @@ class TestSyncPageRouting:
         else:
             assert reason == HIDDEN_RULE_ERROR_MESSAGE
             assert f"(ID {rule.pk})" not in content
-        assert "data-legacy-id-unavailable" in content
+        assert f"data-legacy-id-unavailable>{escape(reason)}</span>" in content
+
+    def test_an_unavailable_candidate_gives_the_legacy_id_check_its_reason(
+        self, logged_in_client, settings, librenms_server
+    ):
+        """Another holder of the serial sits in a chassis whose master link names another chassis."""
+        from dcim.models import Device, VirtualChassis
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
+
+        _configure_servers(settings, librenms_server, SERVER_KEY)
+        device = make_device("sync-legacy-unavailable", serial="LEGACY-UNAV-SN", librenms_cf=6743)
+        _register_device(librenms_server, 6743, device.name, serial="LEGACY-UNAV-SN")
+        chassis, (candidate,) = make_virtual_chassis_members("sync-legacy-unav-chassis", count=1)
+        Device.objects.filter(pk=candidate.pk).update(serial="LEGACY-UNAV-SN")
+        master = make_device("sync-legacy-unav-master")
+        other = VirtualChassis.objects.create(name="sync-legacy-unav-other")
+        Device.objects.filter(pk=master.pk).update(virtual_chassis=other, vc_position=1)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=master)
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["serial_matches"] is True
+        assert response.context["librenms_id_serial_confirmed"] is False
+        assert response.context["librenms_id_serial_unavailable"] == UNAVAILABLE_MASTER_LINK
+        content = response.content.decode()
+        assert f"data-legacy-id-unavailable>{escape(UNAVAILABLE_MASTER_LINK)}</span>" in content
 
     @pytest.mark.parametrize(("reported", "offered"), [("12", False), ("NEW-SERIAL-12", True)])
     def test_a_librenms_serial_without_an_identity_offers_no_serial_sync(
