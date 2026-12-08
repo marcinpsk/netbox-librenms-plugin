@@ -357,8 +357,8 @@ class TestNameMatches:
         assert validation["merge_candidates"] is None
 
     @pytest.mark.parametrize("ip_holder", ["other", "named", "none", "ambiguous"])
-    def test_a_management_ip_of_another_device_wins_over_a_raw_name(self, librenms, ip_holder):
-        """A raw name binds only when the management IP names no other object; the IP stage then decides."""
+    def test_a_management_ip_of_a_device_wins_over_a_raw_name(self, librenms, ip_holder):
+        """A raw name binds only when the management IP names no object; else the IP stage decides the role."""
         named = make_device("a3-old-console")
         host = make_device("a3-edge-host")
         owners = {"other": [host], "named": [named], "none": [], "ambiguous": [host, make_device("a3-edge-twin")]}
@@ -371,6 +371,7 @@ class TestNameMatches:
 
         expected = {
             "other": (host, "primary_ip", "oob_candidate"),
+            "named": (named, "primary_ip", "oob_candidate"),
             "ambiguous": (None, "ambiguous_hostname_or_serial", None),
         }.get(ip_holder, (named, "hostname", None))
         assert (validation["existing_device"], validation["existing_match_type"], validation["serial_action"]) == (
