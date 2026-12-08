@@ -1000,6 +1000,21 @@ class TestLibreNMSChanges:
         from netbox_librenms_plugin.import_utils import filters
         from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
 
+        key = get_import_device_cache_key(375, "default")
+        writes, deletes = [], []
+
+        class _RecordsRowChanges:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def set_many(self, data, timeout=None, **kwargs):
+                writes.extend((written, value["serial"], timeout) for written, value in data.items())
+                return cache.set_many(data, timeout=timeout, **kwargs)
+
+            def delete_many(self, keys, **kwargs):
+                deletes.extend(keys)
+                return cache.delete_many(keys, **kwargs)
+
         row = _row(375, "warm-short-timeout", serial="SN-OLD-375", ip="")
         _serve(librenms, row)
         _search(librenms)
@@ -1008,13 +1023,16 @@ class TestLibreNMSChanges:
         clock = iter([read_at])
         with monkeypatch.context() as patch:
             patch.setattr(librenms.api, "cache_timeout", 1)
+            patch.setattr(f"{cache_module.__name__}.cache", _RecordsRowChanges())
             # The list read gets the first time; each later clock read comes *store_delay* after it.
             for module in (filters, cache_module):
                 patch.setattr(f"{module.__name__}.fetch_time", lambda: next(clock, read_at + store_delay))
             _search(librenms)
-        stored = cache.get(get_import_device_cache_key(375, "default"))
 
-        assert (stored and stored["serial"]) == ("SN-NEW-375" if store_delay < 1 else None)
+        # The one-second entry can expire before a later read, so the test checks the store where it writes.
+        row_writes = [(serial, timeout) for written, serial, timeout in writes if written == key]
+        expected = ([("SN-NEW-375", 1)], False) if store_delay < 1 else ([], True)
+        assert (row_writes, key in deletes) == expected
         assert _import(client, row).serial == "SN-NEW-375"
 
     def test_a_fetch_that_cannot_store_its_raw_rows_drops_the_older_row(self, client, librenms, monkeypatch):
