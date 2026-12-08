@@ -1020,9 +1020,22 @@ class TestLibreNMSChanges:
         read_at = cache.get(get_import_search_cache_key("default", {}, {}))["fetched_at"]
         assert cache.ttl(row_key) > 290
 
+        timeouts = []
+
+        class _RecordsRowTimeouts:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def set_many(self, data, timeout=None, **kwargs):
+                timeouts.extend(timeout for written in data if written == row_key)
+                return cache.set_many(data, timeout=timeout, **kwargs)
+
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 299)
-        _search(librenms)
-        assert 0 < cache.ttl(row_key) <= 1
+        with monkeypatch.context() as patch:
+            patch.setattr(f"{cache_module.__name__}.cache", _RecordsRowTimeouts())
+            _search(librenms)
+        # The one-second entry can expire before a later read, so the test checks the timeout where the store writes.
+        assert timeouts == [1]
 
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 300)
         _search(librenms)
