@@ -826,8 +826,8 @@ class TestVirtualChassisInventory:
         assert response.context["serial_stored_form_differs"] is True
         assert bool(response.context["vc_inventory_serials"]) is vc_serials
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": owner.pk})
-        assert (sync_serial_url in content) is not vc_serials
-        assert ("data-stored-form-sync" in content) is not vc_serials
+        assert (sync_serial_url in content) is (not vc_serials)
+        assert ("data-stored-form-sync" in content) is (not vc_serials)
 
     def test_a_masterless_dialog_offers_only_the_members_whose_rules_admit_the_serial(self, librenms_server):
         """The page maker strips "TAG-" to a short value, so only the member that keeps "TAG-AB" is offered for it."""

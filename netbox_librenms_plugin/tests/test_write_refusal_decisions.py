@@ -105,9 +105,11 @@ SCANNED_HELPERS = (
 STALE_REFUSALS = frozenset(
     {
         "DEVICE_GONE",
+        "DEVICE_TYPE_GONE",
         "STACK_MASTER_CHANGED",
         "VC_MEMBER_LEFT",
         "VC_SERIALS_DIALOG_STALE",
+        "VC_MEMBER_SERIAL_CHANGED",
         "IDENTITY_BUSY_MESSAGE",
         "_serial_taken_message",
         "librenms_id_owned_message",
