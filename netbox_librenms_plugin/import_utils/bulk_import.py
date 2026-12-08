@@ -2,6 +2,7 @@
 
 import functools
 import logging
+import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import List
@@ -30,7 +31,6 @@ from .cache import (
     fetch_time,
     get_cache_index_key,
     get_cache_metadata_key,
-    search_metadata_is_current,
     serial_rules_version,
 )
 from .collisions import detect_bulk_collisions, scope_bulk_collisions
@@ -884,46 +884,36 @@ def process_device_filters(  # noqa: C901
 
     # Store cache metadata (timestamp) for all filter operations
     # This enables countdown display regardless of background job vs synchronous execution
-    # Always store metadata when we have validated devices, even if from_cache
-    # This ensures metadata is available for countdown display
     # The metadata stamps the serial rule version; a version that NetBox cannot read is not published.
     rules_version = serial_rules_version(serial_rules, reader="the search metadata") if validated_devices else None
-    if rules_version is not None:
+    # Each search writes the metadata of its list again, so the countdown always starts at the read of that list.
+    remaining = api.cache_timeout - (fetch_time() - fetched_at)
+    if rules_version is not None and remaining > 0:
         from datetime import datetime, timezone
 
-        # Check if metadata already exists to preserve original timestamp
-        # BUT: if clear_cache was requested or data came fresh from LibreNMS, update it
-        existing_metadata = cache.get(cache_metadata_key)
-        # Metadata of other serial rules describes stack detections that these rules no longer read.
-        should_update = clear_cache or not from_cache or not search_metadata_is_current(existing_metadata, serial_rules)
+        cache_metadata = {
+            "server_key": api.server_key,
+            "cached_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
+            "cache_timeout": api.cache_timeout,
+            "filters": filters,
+            "vc_enabled": vc_detection_enabled,
+            "use_sysname": use_sysname,
+            "strip_domain": strip_domain,
+            "device_count": len(validated_devices),
+            "serial_rules": rules_version,
+        }
+        # The metadata expires with its list.
+        cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
 
-        if existing_metadata and not should_update:
-            # Metadata exists and cache wasn't cleared, keep using it (preserves original cache time)
-            pass
-        else:
-            # The countdown starts at the LibreNMS read of the list, also when a rule edit rebuilds the metadata.
-            cache_metadata = {
-                "server_key": api.server_key,
-                "cached_at": datetime.fromtimestamp(fetched_at, timezone.utc).isoformat(),
-                "cache_timeout": api.cache_timeout,
-                "filters": filters,
-                "vc_enabled": vc_detection_enabled,
-                "use_sysname": use_sysname,
-                "strip_domain": strip_domain,
-                "device_count": len(validated_devices),
-                "serial_rules": rules_version,
-            }
-            cache.set(cache_metadata_key, cache_metadata, timeout=api.cache_timeout)
-
-            # Maintain cache index for this server to enable listing active searches
-            cache_index = cache.get(cache_index_key, [])
-            # Add this cache key if not already in index
-            if cache_metadata_key not in cache_index:
-                cache_index.append(cache_metadata_key)
-            # Always re-write the index so its TTL matches the freshly-written metadata.
-            # Without this the index can expire before the metadata and the active
-            # search entry disappears from the UI.
-            cache.set(cache_index_key, cache_index, timeout=api.cache_timeout)
+        # Maintain cache index for this server to enable listing active searches
+        cache_index = cache.get(cache_index_key, [])
+        # Add this cache key if not already in index
+        if cache_metadata_key not in cache_index:
+            cache_index.append(cache_metadata_key)
+        # Always re-write the index so it outlives the freshly-written metadata.
+        # Without this the index can expire before the metadata and the active
+        # search entry disappears from the UI.
+        cache.set(cache_index_key, cache_index, timeout=api.cache_timeout)
 
     if job:
         if exclude_existing:

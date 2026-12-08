@@ -1142,3 +1142,30 @@ class TestSearchMetadata:
         metadata = cache.get(metadata_key)
         assert metadata["serial_rules"] != version
         assert datetime.fromisoformat(metadata["cached_at"]).timestamp() == pytest.approx(read_at, abs=1)
+
+    def test_a_fresh_list_after_a_rule_edit_counts_down_from_the_fresh_read(self, librenms):
+        """The rebuilt metadata of an old list expires with that list; the next fresh list gets its own countdown."""
+        from datetime import datetime
+
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key, get_import_search_cache_key
+        from netbox_librenms_plugin.import_utils.filters import get_librenms_devices_for_import
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _serve(librenms, _row(5552, "search-countdown-fresh-list", ip=""))
+        _search(librenms)
+        list_key = get_import_search_cache_key("default", {}, {})
+        cached_list = cache.get(list_key)
+        cache.set(list_key, {**cached_list, "fetched_at": cached_list["fetched_at"] - 240}, timeout=60)
+        NormalizationRule.objects.create(scope="serial", match_pattern=r"^FRESH-(.+)$", replacement=r"\1")
+        _search(librenms)
+        metadata_key = get_cache_metadata_key("default", {}, True)
+        rebuilt_ttl = cache.ttl(metadata_key)
+
+        # The list expires; a count read fetches it again, and the search reads that list from the cache.
+        cache.delete(list_key)
+        get_librenms_devices_for_import(librenms.api, filters={})
+        _search(librenms)
+
+        cached_at = datetime.fromisoformat(cache.get(metadata_key)["cached_at"]).timestamp()
+        assert cached_at == pytest.approx(cache.get(list_key)["fetched_at"], abs=1)
+        assert 0 < rebuilt_ttl <= 60
