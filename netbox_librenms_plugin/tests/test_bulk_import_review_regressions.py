@@ -1103,22 +1103,27 @@ def test_collision_precheck_gives_a_netbox_reason_when_stack_detection_meets_a_b
 
 @pytest.mark.django_db
 def test_collision_precheck_checks_a_vm_row_without_the_serial_rules(live_librenms):
-    """A VM row needs no serial rule, so a failing rule read does not drop it from the batch."""
+    """A VM row needs no serial rule: two VM rows with serials collide on one VM, and no rule read runs."""
     from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
     from netbox_librenms_plugin.tests.lock_conflict_helpers import aborting_statement
 
-    vm_id = 96215
-    _, row = _importable_row(live_librenms, vm_id, "vm-no-rules")
-    row["serial"] = "VM-ROW-SERIAL"
+    target = make_vm("vm-no-rules-target")
+    rows = {}
+    for vm_id in (96215, 96222):
+        _, rows[vm_id] = _importable_row(live_librenms, vm_id, "vm-no-rules")
+        rows[vm_id].update(hostname=target.name, sysName=target.name, serial=f"VM-ROW-SERIAL-{vm_id}")
 
     with aborting_statement(
         lambda sql, params: sql.startswith("SELECT") and '"netbox_librenms_plugin_normalizationrule"' in sql
     ) as failed:
         collisions, unresolved = detect_collisions_for_device_ids(
-            [vm_id], live_librenms.api, libre_devices_cache={vm_id: row}, vm_device_ids=[vm_id]
+            list(rows), live_librenms.api, libre_devices_cache=rows, vm_device_ids=list(rows)
         )
 
-    assert (failed, collisions, unresolved) == ([], [], {})
+    assert (failed, unresolved) == ([], {})
+    assert [(group["nb_device_pk"], {row["device_id"] for row in group["librenms_rows"]}) for group in collisions] == [
+        (target.pk, set(rows))
+    ]
 
 
 @pytest.mark.django_db
