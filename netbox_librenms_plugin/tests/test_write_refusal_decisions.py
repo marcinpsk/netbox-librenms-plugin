@@ -357,9 +357,11 @@ def _reports_caught(expr, scope, handlers, seen=frozenset()):
         return any(_reports_caught(child, scope, handlers, seen) for child in ast.iter_child_nodes(expr))
     if expr.id in seen:
         return False
-    if any(expr.id == handler.name for handler in handlers):
-        return True
     bindings = scope.reaching(expr.id, expr)
+    caught = [handler for handler in handlers if expr.id == handler.name]
+    # The handler binds its name, so only an assignment inside that handler rebinds it before this use.
+    if caught and not any(any(own is handler for own in found for handler in caught) for _v, found in bindings):
+        return True
     return bool(bindings) and all(
         _forwards_caught(value, binding_handlers, scope, handlers, seen | {expr.id})
         for value, binding_handlers in bindings
@@ -808,6 +810,18 @@ OWN_TEXT_CASES = {
                 messages.error(request, f"Failed: {detail}")
         """,
         False,
+    ),
+    "a reassigned exception name that a formatted report forwards": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                exc = "Module is gone"
+                detail = str(exc)
+                messages.error(request, f"Failed: {detail}")
+        """,
+        True,
     ),
     "a sibling handler with the same exception name": (
         """
