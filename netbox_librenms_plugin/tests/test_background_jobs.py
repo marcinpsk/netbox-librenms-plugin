@@ -274,11 +274,13 @@ class TestFilterDevicesJob:
 
         from django.core.cache import cache
 
-        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key, store_device_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         row = _device_payload(6311)
         read_at = fetch_time() - 290
+        # The read of the list stored its raw rows.
+        store_device_rows([row], read_at, SERVER_KEY, 300)
         cache.set(
             get_import_search_cache_key(SERVER_KEY, {}, {}), {"devices": [row], "fetched_at": read_at}, timeout=10
         )

@@ -805,13 +805,33 @@ class TestLibreNMSChanges:
 
         assert librenms.server.requests == []
         assert fetch_device_with_cache(362, librenms.api)["serial"] == "SN-NEW-362"
-        # The shared row expires: reopening A stores its old row, and reopening B stores the newer one again.
+        # A deleted shared row stays deleted when a cached search opens again, so the import reads the row live.
         cache.delete(get_import_device_cache_key(362, "default"))
         _search(librenms)
-        assert cache.get(get_import_device_cache_key(362, "default"))["serial"] == "SN-OLD-362"
         _search_hardware(librenms, row["hardware"])
         assert librenms.server.requests == []
+        assert cache.get(get_import_device_cache_key(362, "default")) is None
         assert _import(client, row).serial == "SN-NEW-362"
+
+    def test_a_cached_search_does_not_restore_a_row_that_a_failed_write_deleted(self, client, librenms, monkeypatch):
+        """Search B reads the new serial but cannot store it, so it deletes the row; reopening A must not restore it."""
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        row = _row(364, "warm-failed-write-reopen", serial="SN-OLD-364", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        _serve(librenms, {**row, "serial": "SN-NEW-364"})
+        failing = _FailFirstRowWrite(get_import_device_cache_key(364, "default"))
+        with monkeypatch.context() as patch:
+            patch.setattr(f"{cache_module.__name__}.cache", failing)
+            _search_hardware(librenms, row["hardware"])
+        assert failing.failed
+
+        _search(librenms)
+
+        assert cache.get(get_import_device_cache_key(364, "default")) is None
+        assert _import(client, row).serial == "SN-NEW-364"
 
     def test_an_older_store_that_resumes_after_a_newer_store_keeps_the_newer_row(self, monkeypatch):
         """Store A reads the entry, store B writes a later read, then A writes: A must not replace the row of B."""
@@ -869,12 +889,10 @@ class TestLibreNMSChanges:
         read_at = cache.get(get_import_search_cache_key("default", {}, {}))["fetched_at"]
         assert cache.ttl(row_key) > 290
 
-        cache.delete(row_key)
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 299)
         _search(librenms)
         assert 0 < cache.ttl(row_key) <= 1
 
-        cache.delete(row_key)
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 300)
         _search(librenms)
         assert cache.get(row_key) is None

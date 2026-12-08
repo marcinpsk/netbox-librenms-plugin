@@ -234,7 +234,9 @@ def read_librenms_devices_for_import(  # noqa: C901
                 # No need to deepcopy - cached data isn't mutated
                 devices = cached_result["devices"]
                 # The dialog and the import never read a row older than a list that a search shows.
-                store_device_rows(devices, cached_result["fetched_at"], api.server_key, api.cache_timeout)
+                store_device_rows(
+                    devices, cached_result["fetched_at"], api.server_key, api.cache_timeout, replace_only=True
+                )
                 return devices, True, cached_result["fetched_at"]
 
         success, devices = api.list_devices(api_filters if api_filters else None)

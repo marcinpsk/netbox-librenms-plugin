@@ -295,7 +295,7 @@ def fetch_time() -> float:
     return datetime.now(timezone.utc).timestamp()
 
 
-def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None:
+def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, replace_only: bool = False) -> None:
     """
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.
 
@@ -303,6 +303,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries. When the cache fails, the rows of this read lose their entries
     if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
     One Redis lock per server makes the compare and the write of each store one step for all workers.
+    With *replace_only*, a row replaces only an older entry: a deleted entry stays deleted, so the import reads it live.
     """
     keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
     if not keyed:
@@ -319,7 +320,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
             newer = {
                 key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
                 for key, row in keyed.items()
-                if fetched_at >= row_fetched_at(stored.get(key))
+                if fetched_at >= row_fetched_at(stored.get(key)) and (key in stored or not replace_only)
             }
             if remaining > 0:
                 if newer:
