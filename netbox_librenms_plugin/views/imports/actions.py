@@ -8,7 +8,6 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import netaddr
 from django.contrib import messages
-from django.core.cache import cache
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
 from django.db import DatabaseError, DataError, IntegrityError, transaction
 from django.http import HttpResponse, JsonResponse
@@ -50,7 +49,6 @@ from netbox_librenms_plugin.import_utils import (
     detect_collisions_for_device_ids,
     fetch_device_with_cache,
     forget_device_row,
-    get_import_device_cache_key,
     get_librenms_device_by_id,
     get_virtual_chassis_data,
     required_import_permissions,
@@ -61,7 +59,7 @@ from netbox_librenms_plugin.import_utils import (
     validate_device_for_import,
     visible_object_label,
 )
-from netbox_librenms_plugin.import_utils.cache import row_fetched_at, store_device_rows
+from netbox_librenms_plugin.import_utils.cache import cached_device_rows, row_fetched_at, store_device_rows
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
     import_permission_refusal,
@@ -1713,15 +1711,9 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # runs: the background job (async, off the request) or the synchronous import (inline).
         # One batched round-trip instead of one cache.get() per selected device: on Redis a bulk
         # import of N devices otherwise issues N sequential GETs before the fast background path
-        # even starts. Map each cache key back to its device_id, then keep only the hits.
+        # even starts. Only rows that name their device are kept: an invalidation entry is read live.
         server_key = self.librenms_api.server_key
-        key_to_device_id = {get_import_device_cache_key(device_id, server_key): device_id for device_id in parsed_ids}
-        libre_devices_cache = {
-            key_to_device_id[key]: cached_device
-            for key, cached_device in cache.get_many(list(key_to_device_id)).items()
-            # An invalidation entry holds no row, so the import reads that device live.
-            if isinstance(cached_device, dict)
-        }
+        libre_devices_cache = cached_device_rows(parsed_ids, server_key)
 
         # Check if we should use background job for import
         total_import_count = len(parsed_ids)

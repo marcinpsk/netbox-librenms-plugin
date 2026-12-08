@@ -21,7 +21,7 @@ from netbox_librenms_plugin.server_selection import (
     parse_configured_server_key,
 )
 from netbox_librenms_plugin.tables.device_status import DeviceImportTable
-from netbox_librenms_plugin.utils import get_user_pref, resolve_import_context_columns, row_identity_matches
+from netbox_librenms_plugin.utils import get_user_pref, resolve_import_context_columns
 from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin, LibreNMSGenericPermissionMixin
 
 logger = logging.getLogger(__name__)
@@ -133,7 +133,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             logger.warning(f"Job {job_id} status is {job.status}, not completed")
             return []
 
-        from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import cached_device_rows
         from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
         from netbox_librenms_plugin.import_utils.filters import _safe_disabled, apply_search_filters
         from netbox_librenms_plugin.serial_identity import SerialRules
@@ -172,14 +172,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             return []
 
         # The job cached the raw LibreNMS rows; each row is validated again as a search validates it.
-        devices = []
-        for device_id in device_ids:
-            key = get_import_device_cache_key(device_id, server_key)
-            device = cache.get(key) if key else None
-            if not row_identity_matches(device, device_id):
-                logger.warning(f"Device {device_id} from job {job_id} not in cache (may have expired)")
-                continue
-            devices.append(device)
+        cached = cached_device_rows(device_ids, server_key)
+        devices = [cached[device_id] for device_id in device_ids if device_id in cached]
+        if missing := [device_id for device_id in device_ids if device_id not in cached]:
+            logger.warning(f"Devices {missing} from job {job_id} not in cache (may have expired)")
 
         self._job_results_read = bool(devices)
         self._job_rows_unread = len(device_ids) - len(devices)

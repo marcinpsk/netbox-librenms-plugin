@@ -67,7 +67,7 @@ from ..utils import (
     resolve_location_mapping,
     row_identity_matches,
 )
-from .cache import device_row, fetch_time, get_import_device_cache_key, store_device_rows
+from .cache import cached_device_rows, device_row, fetch_time, get_import_device_cache_key, store_device_rows
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
@@ -2434,10 +2434,9 @@ def fetch_device_with_cache(
     cache_key = get_import_device_cache_key(device_id, server_key or api.server_key)
     if cache_key is None:
         return None
-    libre_device = cache.get(cache_key)
-
     # A cached row of another device is a miss, as a live read of another device is.
-    if not row_identity_matches(libre_device, device_id):
+    libre_device = cached_device_rows([device_id], server_key or api.server_key).get(device_id)
+    if libre_device is None:
         # Fallback to API fetch. Read LIVE: both this function's caches (the pre-fetched dict and the
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
