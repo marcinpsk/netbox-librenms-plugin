@@ -29,7 +29,8 @@ def second_connection():
 def locks_row(sql, model, pk):
     """Return whether the SQL statement *sql* locks the *model* row *pk*, at any lock strength.
 
-    Limit: it reads only positive id predicates; a locking statement whose WHERE clause holds NOT raises AssertionError.
+    It reads the id predicates of the WHERE clause and of the JOIN ... ON clauses.
+    Limit: it reads only positive id predicates; a locking statement with NOT after FROM raises AssertionError.
     """
     table = re.escape(model._meta.db_table)
     keyword = r"(?:WHERE|ON|USING|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|ORDER|LIMIT|FOR)\b"
@@ -38,7 +39,8 @@ def locks_row(sql, model, pk):
     row_lock = re.compile(r'\bFOR (?:UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b(?: OF ("?\w+"?(?:, "?\w+"?)*))?')
     # A clause without OF locks every table; OF locks only the tables it names.
     clauses = row_lock.findall(sql)
-    where = sql.partition(" WHERE ")[2]
+    # An inner join can select the row in its ON clause, so the predicates start after FROM.
+    where = sql.partition(" FROM ")[2]
     # A NOT can select a row without naming it, as NOT (id = 3) selects row 7.
     if row_lock.search(sql) and re.search(r"\bNOT\b", where):
         raise AssertionError(f"locks_row reads no locking statement with NOT: {sql}")
