@@ -179,19 +179,26 @@ def _name_holders(name) -> frozenset:
     )
 
 
-def _name_match(hostname, raw_names) -> tuple[str, bool]:
+def _held_raw_names(hostname, raw_names) -> list:
+    """Return the names of *raw_names* that a NetBox object carries, in order; none when *hostname* is held."""
+    if _name_holders(hostname):
+        return []
+    return [name for name in dict.fromkeys(filter(None, raw_names)) if _name_holders(name)]
+
+
+def _name_match(hostname, raw_names) -> str:
     """
-    Return the name that binds the row and whether two raw names name different NetBox objects.
+    Return the name that binds the row.
 
     The resolved *hostname* wins when an object carries it. Else the first held name of *raw_names* binds, in the
     order of the naming preference.
     """
-    if _name_holders(hostname):
-        return hostname, False
-    held = [(name, holders) for name in dict.fromkeys(filter(None, raw_names)) if (holders := _name_holders(name))]
-    if not held:
-        return hostname, False
-    return held[0][0], len({holders for _name, holders in held}) > 1
+    return next(iter(_held_raw_names(hostname, raw_names)), hostname)
+
+
+def _raw_names_disagree(hostname, raw_names) -> bool:
+    """Return whether two held raw names name different NetBox objects while no object carries *hostname*."""
+    return len({_name_holders(name) for name in _held_raw_names(hostname, raw_names)}) > 1
 
 
 def _ip_resolves_to_an_object(primary_ip) -> bool:
@@ -1202,7 +1209,8 @@ def validate_device_for_import(  # noqa: C901
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             raw_names = (_raw_sysname, _raw_hostname) if use_sysname else (_raw_hostname, _raw_sysname)
-            matched_name, raw_names_disagree = _name_match(hostname, raw_names)
+            matched_name = _name_match(hostname, raw_names)
+            raw_names_disagree = _raw_names_disagree(hostname, raw_names)
             # A raw name binds only when the management IP names no object; else the IP stage below decides the role.
             if matched_name != hostname and _ip_resolves_to_an_object(libre_device.get("ip")):
                 matched_name, raw_names_disagree = hostname, False
