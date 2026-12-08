@@ -22,6 +22,12 @@ class ReplaceModuleView(View):
         assignment_lock([incoming, *removed], model=Module, rules=rules)
         # ok: module-writer-claims-released-identities
         lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=removals), incoming=[incoming])
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=()), incoming=[incoming])
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=[]), incoming=[incoming])
+        # ok: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=[module_id]), incoming=[incoming])
 
 
 class MoveModuleView(View):
