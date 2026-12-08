@@ -523,6 +523,13 @@ OWN_TEXT_CASES = {
         """,
         True,
     ),
+    "a literal passed by keyword to an htmx error": (
+        """
+        def post(request, device):
+            return _htmx_error_response(message="Serial sync is unavailable.")
+        """,
+        True,
+    ),
     "a decision text passed by keyword": (
         """
         def post(request, device):
