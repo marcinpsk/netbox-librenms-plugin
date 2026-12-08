@@ -3813,12 +3813,16 @@ class TestWritersDoNotReadTheDisplayRule:
     """A writer authorizes with its own scopes; the view-or-change display rule decides only what a page shows."""
 
     DISPLAY_RULE = {"displayable", "displayable_modules"}
+    # A ``post`` method, and the writer that InstallBranchView.post delegates to.
+    WRITER_METHODS = {"post", "_install_branch"}
 
     def _calls(self, tree):
-        """Return the line of each direct display-rule call in a ``post`` method, and the count of ``post`` methods."""
+        """Return the line of each direct display-rule call in a writer method, and the count of writer methods."""
         import ast
 
-        posts = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "post"]
+        posts = [
+            node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in self.WRITER_METHODS
+        ]
         lines = [
             call.lineno
             for post in posts
@@ -3832,6 +3836,18 @@ class TestWritersDoNotReadTheDisplayRule:
 
         tree = ast.parse("class W:\n    def post(self):\n        displayable_modules(self).filter(pk=1).delete()\n")
         assert self._calls(tree) == ([3], 1)
+
+    def test_the_guard_finds_a_display_rule_call_in_the_delegated_branch_writer(self):
+        import ast
+
+        tree = ast.parse(
+            "class InstallBranchView:\n"
+            "    def post(self):\n"
+            "        return self._install_branch()\n"
+            "    def _install_branch(self):\n"
+            "        return displayable(self, ModuleType).filter(pk=1)\n"
+        )
+        assert self._calls(tree) == ([5], 2)
 
     def test_no_writer_reads_the_display_rule(self):
         import ast
