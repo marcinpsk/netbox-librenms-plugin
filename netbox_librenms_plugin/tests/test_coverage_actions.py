@@ -4110,6 +4110,8 @@ class TestDeviceConflictActionBranches:
     def test_rejects_an_invalid_device_id_from_the_live_payload(self):
         from dcim.models import Device
 
+        from netbox_librenms_plugin.views.imports.actions import LIBRENMS_DEVICE_NOT_FOUND
+
         view = self._make_view()
         target = make_device("branches-invalid-payload-id-target")
         invalid_payload_id = "invalid-device-id"
@@ -4143,7 +4145,7 @@ class TestDeviceConflictActionBranches:
         response = post_view(view, request, device_id=42)
 
         # fetch_device_with_cache refuses a live payload that does not name device 42, so nothing is written.
-        assert response.headers.get("HX-Reswap") == "none"
+        self._assert_htmx_error(response, LIBRENMS_DEVICE_NOT_FOUND)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-invalid-payload-id-target"
         assert stored_mapping_for_test(reloaded) is None
@@ -4914,7 +4916,9 @@ class TestDeviceConflictActionBranches:
         """The old master rule strips "PREFIX-", the new one does not: only a member that still keys to ABC123 refuses."""
         from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
 
+        from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
         from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
         view = self._make_view()
@@ -4945,7 +4949,9 @@ class TestDeviceConflictActionBranches:
             self._assert_success(response)
             assert (reloaded.device_type_id, reloaded.serial) == (reported_type.pk, "ABC123")
         else:
-            assert response.headers.get("HX-Reswap") == "none"
+            # device_assignment refuses the member's serial before the retype check reads it.
+            conflict = Resolution(ResolutionKind.UNIQUE, matches=(member,))
+            self._assert_htmx_error(response, serial_conflict_text(conflict, "ABC123", request.user))
             assert (reloaded.device_type_id, reloaded.serial) == (target.device_type_id, "BEFORE123")
 
     def test_update_serial_reports_a_real_serial_conflict(self):

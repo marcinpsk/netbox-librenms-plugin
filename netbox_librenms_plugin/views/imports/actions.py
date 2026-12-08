@@ -180,6 +180,9 @@ MIGRATION_SERIAL_NOT_SOLE_HOLDER = (
     "device holds it too. Check the force checkbox to migrate without serial verification."
 )
 
+# The refusal of an action whose LibreNMS row the fetch cannot read or does not accept.
+LIBRENMS_DEVICE_NOT_FOUND = "LibreNMS device not found"
+
 # The refusal of a confirmation whose signed proposed host ID is not the ID that LibreNMS reports now.
 PROPOSED_HOST_ID_CHANGED = (
     "The proposed LibreNMS host ID changed from {proposed} to {reported} since the confirmation was issued. "
@@ -2389,7 +2392,7 @@ class DeviceConflictActionView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(LIBRENMS_DEVICE_NOT_FOUND)
 
         # Verify the POSTed existing_device_id matches the validated conflict target.
         # Require a confirmed conflict target: if validation has no existing_device, the
@@ -3168,7 +3171,7 @@ class AddAsOOBView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(LIBRENMS_DEVICE_NOT_FOUND)
 
         oob_candidate = validation.get("oob_candidate") if validation else None
         if not oob_candidate:
@@ -3844,7 +3847,7 @@ class PromoteToHostView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(LIBRENMS_DEVICE_NOT_FOUND)
 
         promote = validation.get("promote_to_host") if validation else None
         if not promote:
@@ -4039,7 +4042,7 @@ class MergeNetBoxDevicesView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(LIBRENMS_DEVICE_NOT_FOUND)
 
         candidate_pks = merge_candidate_pks(validation)
         # Derive the donor from the selected winner. The merge is always between this fixed pair
