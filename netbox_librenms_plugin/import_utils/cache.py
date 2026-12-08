@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 
 # The time that the plugin read a LibreNMS device row; the shared raw row of a device only moves to a later read.
 DEVICE_ROW_FETCHED_AT = "_fetched_at"
+# Seconds that a store of shared raw rows holds its lock, and waits for it.
+DEVICE_ROW_LOCK_TIMEOUT = 30
+DEVICE_ROW_LOCK_WAIT = 10
 
 
 def _build_filter_hash(filters: dict) -> str:
@@ -299,25 +302,32 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout) -> None
     The import dialog and the import writer read this entry, so a reopened older search cannot give them an old row.
     A row without a LibreNMS device ID gets no entry. A read whose lifetime has elapsed deletes the older entries. When the cache fails, the rows of this read lose their entries
     if the cache lets the plugin delete them, so the import reads them live; the caller keeps its rows.
+    One Redis lock per server makes the compare and the write of each store one step for all workers.
     """
-    # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
-    remaining = timeout - (fetch_time() - fetched_at)
     keyed = {key: row for row in rows if (key := get_import_device_cache_key(row.get("device_id"), server_key))}
     if not keyed:
         return
     try:
-        stored = cache.get_many(list(keyed))
-        newer = {
-            key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
-            for key, row in keyed.items()
-            if fetched_at >= row_fetched_at(stored.get(key))
-        }
-        if remaining > 0:
-            if newer:
-                cache.set_many(newer, timeout=math.ceil(remaining))
-        # An elapsed read stores nothing, so an older row must not outlive it.
-        elif older := [key for key in newer if key in stored]:
-            cache.delete_many(older)
+        with cache.lock(
+            f"import_device_rows_lock_{server_key}",
+            timeout=DEVICE_ROW_LOCK_TIMEOUT,
+            blocking_timeout=DEVICE_ROW_LOCK_WAIT,
+        ):
+            # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
+            remaining = timeout - (fetch_time() - fetched_at)
+            stored = cache.get_many(list(keyed))
+            newer = {
+                key: {**row, DEVICE_ROW_FETCHED_AT: fetched_at}
+                for key, row in keyed.items()
+                if fetched_at >= row_fetched_at(stored.get(key))
+            }
+            if remaining > 0:
+                if newer:
+                    cache.set_many(newer, timeout=math.ceil(remaining))
+            # An elapsed read stores nothing, so an older row must not outlive it.
+            elif older := [key for key in newer if key in stored]:
+                cache.delete_many(older)
+    # A lock that is not acquired or not released raises LockError, a RedisError: a deleted row is read live.
     except RedisError:
         logger.warning("Import device row store failed; dropping the stored rows of this read", exc_info=True)
         try:

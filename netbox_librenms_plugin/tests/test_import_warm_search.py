@@ -791,6 +791,51 @@ class TestLibreNMSChanges:
         assert librenms.server.requests == []
         assert _import(client, row).serial == "SN-NEW-362"
 
+    def test_an_older_store_that_resumes_after_a_newer_store_keeps_the_newer_row(self, monkeypatch):
+        """Store A reads the entry, store B writes a later read, then A writes: A must not replace the row of B."""
+        import threading
+
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
+
+        older_read, newer_done = threading.Event(), threading.Event()
+        older_thread = []
+
+        class _OlderStorePausesAfterItsRead:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def get_many(self, keys):
+                stored = cache.get_many(keys)
+                if older_thread == [threading.current_thread()]:
+                    older_read.set()
+                    # The lock makes the newer store wait for this one, so the wait ends at its timeout.
+                    newer_done.wait(timeout=1)
+                return stored
+
+        def store(serial, fetched_at):
+            store_device_rows([{"device_id": 382, "serial": serial}], fetched_at, "default", 300)
+
+        def store_older():
+            older_thread.append(threading.current_thread())
+            store("SN-OLD-382", read_at)
+
+        def store_newer():
+            store("SN-NEW-382", read_at + 1)
+            newer_done.set()
+
+        read_at = fetch_time()
+        monkeypatch.setattr(f"{cache_module.__name__}.cache", _OlderStorePausesAfterItsRead())
+        older = threading.Thread(target=store_older)
+        older.start()
+        assert older_read.wait(timeout=10)
+        newer = threading.Thread(target=store_newer)
+        newer.start()
+        older.join(timeout=20)
+        newer.join(timeout=20)
+
+        assert cache.get(get_import_device_cache_key(382, "default"))["serial"] == "SN-NEW-382"
+
     def test_reopening_a_cached_search_keeps_the_expiry_time_of_its_read(self, librenms, monkeypatch):
         """A search read at T stays cached until T + 300; a reopen at T + 299 must not give its row a new 300 seconds."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
