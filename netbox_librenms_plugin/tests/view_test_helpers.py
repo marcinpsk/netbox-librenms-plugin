@@ -344,6 +344,7 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     from netbox_librenms_plugin.serial_identity import module_subtree_serials
     from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.utils import coerce_positive_int
     from netbox_librenms_plugin.views.base.modules_view import move_offer_token
     from netbox_librenms_plugin.views.mixins import CacheMixin
     from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot, _get_sync_device_for_inventory
@@ -356,16 +357,18 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     get_cache_key = CacheMixin().get_cache_key
     snapshot = _get_cached_module_snapshot(sync_device, server_key, get_cache_key)
     inventory = cached_module_inventory(snapshot) if snapshot is not None else []
+    # A grant signs only a positive index, as the table does.
     index = next(
         (
-            item["entPhysicalIndex"]
+            row_index
             for item in inventory
-            if item.get("entPhysicalSerialNum") == serial and item.get("entPhysicalIndex") is not None
+            if item.get("entPhysicalSerialNum") == serial
+            and (row_index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
         ),
         None,
     )
     if index is None:
-        index = max((item.get("entPhysicalIndex") or 0 for item in inventory), default=0) + 1
+        index = max((coerce_positive_int(item.get("entPhysicalIndex")) or 0 for item in inventory), default=0) + 1
         row = {
             "entPhysicalIndex": index,
             "entPhysicalContainedIn": 0,

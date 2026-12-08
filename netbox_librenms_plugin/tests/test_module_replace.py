@@ -859,3 +859,34 @@ class TestMoveModuleView:
         assert response.status_code == 302
         assert response.url == "/"
         assert any("Missing permissions" in text for text in message_texts(request))
+
+
+@pytest.mark.parametrize("index", [0, 7], ids=["root-sentinel", "positive"])
+def test_the_move_helper_signs_only_a_positive_row_index(index):
+    """A cached row at index 0 is no row that a grant can sign, so the helper adds a row with a positive index."""
+    from netbox_librenms_plugin.module_grants import ACTION_MOVE_MODULE, read_module_grant
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+
+    source, target = make_device(f"move-helper-source-{index}"), make_device(f"move-helper-target-{index}")
+    module_type = make_module_type(f"MOVE-HELPER-TYPE-{index}")
+    moving = _module(source, make_module_bay(source, "Source Bay"), module_type, f"MOVE-HELPER-{index}")
+    target_bay = make_module_bay(target, "Target Bay")
+    row = {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Cached module",
+        "entPhysicalSerialNum": moving.serial,
+    }
+    key = CacheMixin().get_cache_key(target, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(target, [row], librenms_id=77), timeout=300)
+
+    fields = move_offer_fields(None, moving, target_bay.pk)
+
+    grant = read_module_grant(
+        fields["inventory_binding"], action=ACTION_MOVE_MODULE, page_device_id=target.pk, server_key="default"
+    )
+    # The cached row keeps its place, so the helper read the seeded snapshot.
+    assert cached_module_inventory(cache.get(key))[0] == row
+    assert grant.ent_index == (index or 1)
