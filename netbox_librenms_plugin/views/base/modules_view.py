@@ -3784,19 +3784,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return None
 
     @staticmethod
-    def _build_bay_candidate_names(item, index_map, foreign_indices, include_normalized=False, norm_rules_bay=None):
+    def _build_bay_candidate_names(item, index_map, foreign_indices):
         """
         Build deduplicated candidate names for bay matching.
 
         Candidate order is stable: nearest parent container name first, then
-        interface/item label variants. Optionally appends normalized variants.
+        interface/item label variants.
 
         Args:
             item (dict): The inventory item to describe.
             index_map (dict): Inventory items keyed by physical index.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
-            include_normalized (bool): Whether to append normalized name variants.
-            norm_rules_bay (list | None): Preloaded module bay normalization rules.
 
         Returns:
             list[str]: Candidate names in matching order.
@@ -3807,18 +3805,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for candidate in BaseModuleTableView._interface_name_candidates(item):
             if candidate not in candidate_names:
                 candidate_names.append(candidate)
+        return candidate_names
 
-        if not include_normalized:
-            return candidate_names
-
+    @staticmethod
+    def _normalized_bay_aliases(names, norm_rules_bay):
+        """Return the module bay normalization of each of *names* that is new, in order: lookup aliases only."""
         from netbox_librenms_plugin.utils import apply_normalization_rules
 
-        normalized_extras = []
-        for name in candidate_names:
+        aliases = []
+        for name in names:
             normalized = apply_normalization_rules(name, "module_bay", preloaded_rules=norm_rules_bay)
-            if normalized != name and normalized not in candidate_names and normalized not in normalized_extras:
-                normalized_extras.append(normalized)
-        return candidate_names + normalized_extras
+            if normalized != name and normalized not in names and normalized not in aliases:
+                aliases.append(normalized)
+        return aliases
 
     @staticmethod
     def decide_bay(
@@ -3838,8 +3837,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Each method runs over the whole candidate list before the next method starts: exact mappings, then regex
         mappings, then a bay named like a candidate, then the position. A name that more than one bay of *scope*
-        carries makes the row ambiguous, whatever bay types and FPCs the bays have. A locator of the row
-        (``@ <fpc>/``) only refuses a decided bay of another FPC, also a bay that the position decides. A mapping
+        carries makes the row ambiguous, whatever bay types and FPCs the bays have. A locator that the row reports
+        (``@ <fpc>/``; a normalized alias is no locator) only refuses a decided bay of another FPC, also a bay that
+        the position decides. A mapping
         whose target names a bay of the scope decides: when that bay refuses the module, a later mapping may still
         place the row, but no name or position does. A bay that refuses the module is never chosen.
 
@@ -3859,18 +3859,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         """
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass"))
-        candidates = BaseModuleTableView._build_bay_candidate_names(
-            item,
-            index_map,
-            foreign_indices,
-            include_normalized=True,
-            norm_rules_bay=norm_rules_bay,
-        )
+        reported = BaseModuleTableView._build_bay_candidate_names(item, index_map, foreign_indices)
+        candidates = reported + BaseModuleTableView._normalized_bay_aliases(reported, norm_rules_bay)
         mapped = False
 
         def on_row_fpc(bay):
-            # A locator only refuses a decided bay; it reads the FPC part only, so it never picks one of two bays.
-            return all(BaseModuleTableView._fpc_slot_matches(candidate, bay) for candidate in candidates)
+            # A reported locator only refuses a decided bay; it reads the FPC part only, so it never picks one of two.
+            return all(BaseModuleTableView._fpc_slot_matches(name, bay) for name in reported)
 
         targets = [
             *BaseModuleTableView._exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id),

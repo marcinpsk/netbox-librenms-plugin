@@ -787,6 +787,47 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         assert (decision.bay, decision.ambiguous) == (bay if placed else None, False)
 
+    @pytest.mark.parametrize("rule", [False, True], ids=["no-rule", "fpc-rewrite-rule"])
+    @pytest.mark.parametrize("path", ["mapping", "name"])
+    def test_the_locator_comes_from_the_reported_name_not_a_lookup_alias(self, path, rule):
+        """A bay rule that rewrites "@ 1/" to "@ 0/" for the lookup does not move the row to FPC 0."""
+        from dcim.models import Module, ModuleBay
+
+        from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        name = "QSFP @ 1/0/1"
+        device = make_device_with_module_bays(f"fpc-locator-alias-{path}-{rule}", [])
+        parent_bay = ModuleBay.objects.create(device=device, name="FPC 1", position="1")
+        module = Module.objects.create(
+            device=device, module_bay=parent_bay, module_type=make_module_type("FPC-LOCATOR-ALIAS-MPC"), status="active"
+        )
+        bay = ModuleBay.objects.create(
+            device=device, module=module, name="Cage 1" if path == "mapping" else name, position="1"
+        )
+        if rule:
+            NormalizationRule.objects.create(
+                scope="module_bay", match_pattern=r"^QSFP @ \d+/(\d+/\d+)$", replacement=r"QSFP @ 0/\1"
+            )
+        mappings = (
+            [ModuleBayMapping.objects.create(librenms_name=name, netbox_bay_name="Cage 1")] if path == "mapping" else []
+        )
+        item = {"entPhysicalIndex": 7, "entPhysicalName": name, "entPhysicalClass": "port"}
+
+        decision = BaseModuleTableView.decide_bay(
+            item,
+            {7: item},
+            {bay.name: bay},
+            exact_mappings=mappings,
+            regex_mappings=[],
+            manufacturer_id=None,
+            norm_rules_bay=None,
+            foreign_indices=frozenset(),
+        )
+
+        assert (decision.bay, decision.ambiguous) == (bay, False)
+
 
 @pytest.mark.django_db
 class TestMergeTransceiverDataPortIdentity:
