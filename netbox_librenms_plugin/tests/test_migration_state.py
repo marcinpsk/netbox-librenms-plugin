@@ -434,14 +434,26 @@ def test_the_trigram_migration_finds_its_indexes_in_the_schema_of_their_table():
     """A search path whose first schema exists makes current_schema() differ from the schema of the tables."""
     from django.db import connection
 
+    from psycopg import sql
+
     with connection.cursor() as cursor:
         cursor.execute("SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_trgm'")
         (extension_schema,) = cursor.fetchone()
+        # The tables can live outside public; the search path keeps their schema after the probe schema.
+        cursor.execute(
+            "SELECT relname, relnamespace::regnamespace::text FROM pg_class"
+            " WHERE oid IN ('dcim_device'::regclass, 'dcim_module'::regclass)"
+        )
+        table_schemas = dict(cursor.fetchall())
+    assert len(set(table_schemas.values())) == 1, table_schemas
     schema = _probe_schema_name()
     try:
         with connection.cursor() as cursor:
             cursor.execute(f"CREATE SCHEMA {schema}")
-            cursor.execute(f"SET search_path = {schema}, public")
+            search_path = sql.SQL("SET search_path = {}, {}").format(
+                sql.Identifier(schema), sql.Identifier(table_schemas["dcim_device"])
+            )
+            cursor.execute(search_path.as_string(connection.connection))
         _run_index_step("ensure_serial_trigram_indexes")
     finally:
         with connection.cursor() as cursor:
@@ -449,8 +461,8 @@ def test_the_trigram_migration_finds_its_indexes_in_the_schema_of_their_table():
             cursor.execute(f"DROP SCHEMA IF EXISTS {schema}")
 
     assert _trigram_index_schemas() == [
-        ("nblp_dcim_device_serial_trgm_idx", "public", extension_schema, True),
-        ("nblp_dcim_module_serial_trgm_idx", "public", extension_schema, True),
+        ("nblp_dcim_device_serial_trgm_idx", table_schemas["dcim_device"], extension_schema, True),
+        ("nblp_dcim_module_serial_trgm_idx", table_schemas["dcim_module"], extension_schema, True),
     ]
 
 
