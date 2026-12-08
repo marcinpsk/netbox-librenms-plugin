@@ -4342,8 +4342,9 @@ class TestDetectSerialConflicts:
         """Below NetBox 4.7 a Move leaves the subtree behind, so the table offers it only where NetBox moves it."""
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy
         from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+        from django.conf import settings
+
         from netbox_librenms_plugin.tests.view_test_helpers import make_request
-        from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
 
         view = self._view()
         view.request = make_request("get", user=make_superuser())
@@ -4360,7 +4361,9 @@ class TestDetectSerialConflicts:
 
         view._detect_serial_conflicts([row])
 
-        assert bool(row.get("can_move_from")) is netbox_relocates_module_subtree()
+        # NetBox moves the subtree of a module from 4.7.
+        major, minor = (int(part) for part in settings.RELEASE.version.split(".")[:2])
+        assert bool(row.get("can_move_from")) is ((major, minor) >= (4, 7))
 
     @pytest.mark.usefixtures("netbox_moves_modules")
     def test_a_holder_deleted_during_the_render_gets_no_move_offer(self):
