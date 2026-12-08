@@ -23,8 +23,13 @@ class DeviceListRead(NamedTuple):
 
 
 def _rows_with_device_id(devices) -> List[dict]:
-    """Return the rows that name a LibreNMS device; the dialog and the import read no other row."""
-    return [row for row in devices if isinstance(row, dict) and coerce_librenms_id(row.get("device_id")) is not None]
+    """Return the rows that name a LibreNMS device, each with an int ID; the dialog and the import read no other row."""
+    rows = []
+    for row in devices:
+        if isinstance(row, dict) and (device_id := coerce_librenms_id(row.get("device_id"))) is not None:
+            # A text ID such as " 42 " or "+42" names device 42; the table URLs and the readers take an int.
+            rows.append(row if row["device_id"] == device_id else {**row, "device_id": device_id})
+    return rows
 
 
 def _safe_disabled(device: dict) -> int:

@@ -981,12 +981,18 @@ class TestLibreNMSChanges:
         row = _row(371, "warm-valid-row", hardware="Valid hardware", ip="")
         missing = {key: value for key, value in row.items() if key != "device_id"}
         invalid = {**row, "device_id": "abc"}
+        # A text ID that names a device reaches every later reader, and the table URLs, as an int.
+        spaced = {**_row(377, "warm-spaced-id", hardware="Valid hardware", ip=""), "device_id": " 377 "}
+        signed = {**_row(378, "warm-signed-id", hardware="Valid hardware", ip=""), "device_id": "+378"}
         _serve(librenms, row)
-        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [missing, row, invalid]})
+        librenms.server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [missing, row, invalid, spaced, signed]}
+        )
 
         rows = get_librenms_devices_for_import(librenms.api, filters={"hardware": "Valid hardware"}, force_refresh=True)
 
-        assert [found.get("device_id") for found in rows] == [371]
+        assert [found.get("device_id") for found in rows] == [371, 377, 378]
+        assert all(type(found["device_id"]) is int for found in rows)
         assert cache.get(get_import_device_cache_key(371, "default"))["hostname"] == row["hostname"]
 
     def test_a_cached_row_of_another_device_is_read_live(self, librenms):
