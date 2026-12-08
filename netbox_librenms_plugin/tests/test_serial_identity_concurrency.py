@@ -121,9 +121,13 @@ def test_two_sessions_that_assign_rule_equivalent_serials_store_one_of_them(libr
 
 
 @transactional_db_with_all_apps()
-@pytest.mark.parametrize("concurrent", [True, False])
+@pytest.mark.parametrize("concurrent", ["XABC", "XNOHOLDER", None])
 def test_an_import_type_change_reads_the_device_serial_again_under_its_locks(librenms_server, concurrent):
-    """Another session stores "XABC" after the type change read "DEF456"; under the new rule it is the holder's "ABC"."""
+    """
+    Another session stores a serial after the type change read "DEF456".
+
+    Under the new rule "XABC" is the holder's "ABC". No Device holds "NOHOLDER", so only the stale scope refuses it.
+    """
     from dcim.models import Device, DeviceType, Manufacturer
 
     from netbox_librenms_plugin.librenms_api import LibreNMSAPI
@@ -162,16 +166,21 @@ def test_an_import_type_change_reads_the_device_serial_again_under_its_locks(lib
             changed.append(True)
             if concurrent:
                 with second_connection() as other:
-                    commit_row_change(other, Device, target.pk, {"serial": "XABC"})
+                    commit_row_change(other, Device, target.pk, {"serial": concurrent})
         return execute(sql, params, many, context)
 
+    original_type_id = target.device_type_id
     with connection.execute_wrapper(change_before_the_first_lock):
         response = post_view(view, request, device_id=9811)
 
     assert changed
+    stored = Device.objects.get(pk=target.pk)
     # Without the concurrent edit the same request commits, so the refusal comes from the edit.
-    assert (RETYPE_HELD in response.content.decode()) is concurrent
-    assert (Device.objects.get(pk=target.pk).device_type_id == new_type.pk) is (not concurrent)
+    assert (RETYPE_HELD in response.content.decode()) is bool(concurrent)
+    if concurrent:
+        assert (stored.device_type_id, stored.serial) == (original_type_id, concurrent)
+    else:
+        assert (stored.device_type_id, stored.serial) == (new_type.pk, "DEF456")
 
 
 @transactional_db_with_all_apps()
@@ -385,8 +394,9 @@ def test_a_type_and_serial_update_checks_the_serial_under_the_locked_new_type(li
 
 
 @transactional_db_with_all_apps()
+@pytest.mark.parametrize("concurrent", [True, False])
 @pytest.mark.parametrize("action", ["update", "update_serial"])
-def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(librenms_server, action):
+def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(librenms_server, action, concurrent):
     """The matched type's maker gives "SN-ABC123" no identity; the maker that the type moves to does."""
     from dcim.models import Device, DeviceType, Manufacturer
 
@@ -397,7 +407,7 @@ def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(li
     from netbox_librenms_plugin.tests.view_test_helpers import post as post_view
     from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
-    tag = f"stale-admission-{action}".replace("_", "-")
+    tag = f"stale-admission-{action}-{concurrent}".replace("_", "-").lower()
     target = make_device(tag, serial="OLD12345", librenms_cf={SERVER_KEY: 9817})
     empty_maker = Manufacturer.objects.create(name=f"{tag} empty", slug=f"{tag}-empty")
     NormalizationRule.objects.create(
@@ -424,16 +434,23 @@ def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(li
     def change_before_the_first_lock(execute, sql, params, many, context):
         if "pg_advisory_xact_lock" in sql and not changed:
             changed.append(True)
-            with second_connection() as other:
-                commit_row_change(other, DeviceType, new_type.pk, {"manufacturer_id": plain_maker.pk})
+            if concurrent:
+                with second_connection() as other:
+                    commit_row_change(other, DeviceType, new_type.pk, {"manufacturer_id": plain_maker.pk})
         return execute(sql, params, many, context)
 
+    original_type_id = target.device_type_id
     with connection.execute_wrapper(change_before_the_first_lock):
-        post_view(view, request, device_id=9817)
+        response = post_view(view, request, device_id=9817)
 
     assert changed
-    # The saved type admits the LibreNMS serial, so the write stores it with the type.
-    assert Device.objects.values_list("device_type_id", "serial").get(pk=target.pk) == (new_type.pk, "SN-ABC123")
+    stored = Device.objects.values_list("device_type_id", "serial").get(pk=target.pk)
+    if concurrent:
+        # The saved type admits the LibreNMS serial, so the write stores it with the type.
+        assert stored == (new_type.pk, "SN-ABC123")
+    else:
+        # The rules of the old type admit the serial, so only the new type's rules refuse it.
+        assert stored == (original_type_id, "OLD12345"), response.content.decode()
 
 
 @transactional_db_with_all_apps()
@@ -884,15 +901,26 @@ def test_a_writer_under_its_device_row_lock_never_waits_for_a_chassis_it_did_not
             cursor.execute(
                 f'UPDATE "{VirtualChassis._meta.db_table}" SET name = %s WHERE id = %s', ["late-renamed", chassis.pk]
             )
-        started = time.monotonic()
+        failed = []
+
+        def record_failure(execute, sql, params, many, context):
+            try:
+                return execute(sql, params, many, context)
+            except OperationalError:
+                failed.append(sql)
+                raise
+
+        # The timeout bounds a regression that waits; its lock_timeout error also has SQLSTATE 55P03.
         with pytest.raises(OperationalError) as raised, lock_timeout(10000), transaction.atomic():
-            # The row lock without lock_chassis_of() first: the state of a device that joined the chassis late.
-            locked = Device.objects.select_for_update().get(pk=device.pk)
-            if write == "serial":
-                device_assignment(locked, "NEW-L1", rules=rules)
-            else:
-                retype_conflict(locked, locked.device_type, rules=rules, scope=retype_scope(locked))
-        elapsed = time.monotonic() - started
+            with connection.execute_wrapper(record_failure):
+                # The row lock without lock_chassis_of() first: the state of a device that joined the chassis late.
+                locked = Device.objects.select_for_update().get(pk=device.pk)
+                if write == "serial":
+                    device_assignment(locked, "NEW-L1", rules=rules)
+                else:
+                    retype_conflict(locked, locked.device_type, rules=rules, scope=retype_scope(locked))
 
     assert raised.value.__cause__.sqlstate == "55P03"
-    assert elapsed < 5, f"the writer waited {elapsed:.1f}s for the chassis under its device row lock"
+    (statement,) = failed
+    assert f'FROM "{VirtualChassis._meta.db_table}"' in statement
+    assert statement.endswith("FOR SHARE NOWAIT"), statement
