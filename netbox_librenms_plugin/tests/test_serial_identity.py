@@ -1172,12 +1172,49 @@ class TestCompletedSearchJobResults:
             assert (row["_validation"]["can_import"], row["_validation"]["is_ready"]) == (False, False)
 
 
+def _literal_keys(value):
+    """Return the literal string keys of a ``{...}`` or ``dict(...)`` expression, else []."""
+    import ast
+
+    if isinstance(value, ast.Dict):
+        return [key.value for key in value.keys if isinstance(key, ast.Constant) and isinstance(key.value, str)]
+    if isinstance(value, ast.Call) and getattr(value.func, "id", "") == "dict":
+        return [keyword.arg for keyword in value.keywords if keyword.arg]
+    return []
+
+
+def _local_dict_keys(tree):
+    """Return ``{name: keys}`` for each ``name = {...}`` or ``name = dict(...)``; later changes are not followed."""
+    import ast
+
+    keys = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    keys.setdefault(target.id, []).extend(_literal_keys(node.value))
+    return keys
+
+
+def _lookup_names(keyword, local_keys):
+    """Return the lookup names of one call keyword; a ``**`` keyword has no arg, so its dictionary keys name them."""
+    import ast
+
+    if keyword.arg:
+        return [keyword.arg]
+    if isinstance(keyword.value, ast.Name):
+        return local_keys.get(keyword.value.id, [])
+    return _literal_keys(keyword.value)
+
+
 def _serial_bypasses(source):
     """Return ``(line, form)`` for each replaced-helper reference and each lookup on the serial column."""
     import ast
 
+    tree = ast.parse(source)
+    local_keys = _local_dict_keys(tree)
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
             found += [(node.lineno, alias.name) for alias in node.names if alias.name in _REPLACED_HELPERS]
         elif isinstance(node, (ast.Name, ast.Attribute)):
@@ -1188,16 +1225,7 @@ def _serial_bypasses(source):
             callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
             if callee in {"filter", "exclude", "get", "Q"}:
                 for keyword in node.keywords:
-                    # A ``**{...}`` keyword has no arg; its literal string keys name the lookups.
-                    names = (
-                        [keyword.arg]
-                        if keyword.arg
-                        else [
-                            key.value
-                            for key in getattr(keyword.value, "keys", ())
-                            if isinstance(key, ast.Constant) and isinstance(key.value, str)
-                        ]
-                    )
+                    names = _lookup_names(keyword, local_keys)
                     found += [(node.lineno, name) for name in names if "serial" in name.split("__")]
     return found
 
@@ -1215,9 +1243,14 @@ def test_the_guard_scan_finds_each_bypass_form():
         "Q(module__serial__iexact=value)\n"
         "Device.objects.filter(**{'serial': value})\n"
         "Device.objects.filter(serial_number=value, **{'name': value})\n"
+        "lookup = {'serial__iexact': value}\n"
+        "Device.objects.filter(**lookup)\n"
+        "other = dict(name=value)\n"
+        "Device.objects.filter(**other)\n"
+        "Q(**dict(device__serial=value))\n"
     )
 
-    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9]
+    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15]
 
 
 # The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.
