@@ -407,7 +407,7 @@
                                     <i class="mdi mdi-check-circle"></i>
                                 </span>
                                 {% if serial_stored_form_differs %}
-                                <span class="badge text-bg-info ms-1" title="NetBox stores '{{ object.serial }}', which names the same hardware. Sync to store the LibreNMS text.">stored form differs</span>
+                                <span class="badge text-bg-info ms-1" title="NetBox stores '{{ object.serial }}', which names the same hardware.{% if not serial_refusal %} Sync to store the LibreNMS text.{% endif %}"{% if not serial_refusal %} data-stored-form-sync{% endif %}>stored form differs</span>
                                 {% endif %}
                                 {% endif %}
                             </td>

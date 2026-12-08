@@ -337,6 +337,8 @@ class TestSyncPageRouting:
         content = response.content.decode()
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": device.pk})
         assert (sync_serial_url in content) is fits
+        # The stored-form badge tells the operator to sync only when the sync is offered.
+        assert ("data-stored-form-sync" in content) is fits
         assert f"S/N {stored}" in content
         reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
         assert (escape(reason) in content) is (not fits)
