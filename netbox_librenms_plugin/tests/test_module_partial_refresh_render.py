@@ -715,6 +715,36 @@ class TestARefusalAfterACompleteRefresh:
         assert (context["inventory_rule_error"].rule_model, context["inventory_rule_error"].rule_pk) == named
         assert (read["inventory_rule_error"].rule_model, read["inventory_rule_error"].rule_pk) == named
 
+    @pytest.mark.parametrize("edited", [False, True], ids=["unchanged", "rule-edited"])
+    def test_a_serial_rule_edit_during_the_refresh_publishes_no_ready_state(self, librenms_server, monkeypatch, edited):
+        """The merge used the serial context of the refresh start; a rule edit before the publication makes it stale."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState, sync_snapshot_key
+        from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
+        from netbox_librenms_plugin.views.base import modules_view
+
+        device = make_device(f"rule-edit-during-refresh-{edited}", librenms_cf={SERVER_KEY: 42})
+        make_module_bay(device, "Bay 1")
+        publish = modules_view.module_inventory_cache_payload
+
+        def edit_a_rule_first(*args, **kwargs):
+            if edited:
+                NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N (\S+)$", replacement=r"\1")
+            return publish(*args, **kwargs)
+
+        monkeypatch.setattr(modules_view, "module_inventory_cache_payload", edit_a_rule_first)
+        try:
+            _refresh(device, librenms_server)
+            status = SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]
+        finally:
+            cache.delete(sync_snapshot_key(device, "inventory", SERVER_KEY))
+            cache.delete(SyncCacheConsistency(device).state_key(SyncTab.MODULES, SERVER_KEY))
+
+        expected = SyncTabState.REFRESH_FAILED if edited else SyncTabState.READY
+        assert (status["state"], status["snapshot_available"]) == (expected.value, not edited)
+
     def test_a_rule_that_does_not_work_keeps_the_refreshed_snapshot_and_names_the_rule(self, librenms_server):
         """The snapshot holds LibreNMS facts: the tab names the rule, and the fixed rule shows the table on a reload."""
         from django.core.cache import cache

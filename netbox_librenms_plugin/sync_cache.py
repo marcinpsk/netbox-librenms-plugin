@@ -540,8 +540,9 @@ class SyncCacheConsistency:
         )
 
     def mark_refresh_outcome(self, tab, server_key, *, actor_id=None):
-        """Publish READY when the tab's snapshot exists, else record a failed refresh; return whether it exists."""
-        if cache.has_key(self.snapshot_key(tab, server_key)):
+        """Publish READY when the tab's snapshot is readable, else record a failed refresh; return whether it is."""
+        # A rule edit during a Modules refresh leaves a snapshot under the old serial context, which no reader accepts.
+        if self._snapshot_readable(tab, server_key):
             self.mark_refresh_success(tab, server_key, actor_id=actor_id)
             return True
         self.mark_refresh_failure(tab, server_key, actor_id=actor_id)
