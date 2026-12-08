@@ -137,7 +137,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         from netbox_librenms_plugin.import_utils import get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
         from netbox_librenms_plugin.import_utils.cache import row_fetched_at
-        from netbox_librenms_plugin.import_utils.filters import _safe_disabled
+        from netbox_librenms_plugin.import_utils.filters import _apply_client_filters, _safe_disabled
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         job_data = job.data or {}
@@ -193,6 +193,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         # A newer raw row of another search can show a device that LibreNMS disabled after the job.
         if not show_disabled:
             devices = [device for device in devices if _safe_disabled(device) != 1]
+        # That row can also describe a device that no longer matches the filters of the job.
+        devices = _apply_client_filters(devices, job_data.get("filters") or {})
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)

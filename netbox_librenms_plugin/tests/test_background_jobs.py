@@ -325,6 +325,34 @@ class TestFilterDevicesJob:
         assert view._job_results_read is True
         assert view._job_rows_unread == 0
 
+    def test_job_results_leave_out_a_device_whose_newer_row_no_longer_matches_the_job_filters(self, librenms_server):
+        """A job for hardware TestDT keeps device 6313 out when a later search stores its row with other hardware."""
+        from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        row = _device_payload(6313, hardware="TestDT")
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        job = _job(make_superuser("background-hardware-later-owner"), "hardware-later")
+        FilterDevicesJob(job).run(
+            filters={"hardware": "TestDT"},
+            vc_detection_enabled=False,
+            clear_cache=True,
+            show_disabled=True,
+            server_key=SERVER_KEY,
+        )
+        librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [{**row, "hardware": "OtherHW"}]})
+        process_device_filters(
+            LibreNMSAPI(server_key=SERVER_KEY), {}, vc_detection_enabled=False, clear_cache=True, show_disabled=True
+        )
+
+        view, rows = self._completed_results(job)
+
+        job.refresh_from_db()
+        assert job.data["device_ids"] == [6313]
+        assert rows == []
+        assert view._job_rows_unread == 0
+
     def test_meta_name_is_stable(self):
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
