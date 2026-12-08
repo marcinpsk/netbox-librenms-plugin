@@ -356,6 +356,24 @@ class TestNameMatches:
         )
         assert validation["merge_candidates"] is None
 
+    @pytest.mark.parametrize("ip_holder", ["other", "named", "none"])
+    def test_a_management_ip_of_another_device_wins_over_a_raw_name(self, librenms, ip_holder):
+        """A raw name binds only when the management IP names no other object; the IP match then decides."""
+        named = make_device("a3-old-console")
+        host = make_device("a3-edge-host")
+        if ip_holder != "none":
+            owner = host if ip_holder == "other" else named
+            owner.oob_ip = make_ip("198.18.45.10/32", assigned_object=make_interface(owner, "mgmt"))
+            owner.save()
+        _serve(librenms, _row(5545, "a3-old-console", sysName="a3-edge-new", serial="-", ip="198.18.45.10"))
+
+        validation = _search(librenms, clear_cache=True)[5545]
+
+        expected = (host, "primary_ip", "oob_candidate") if ip_holder == "other" else (named, "hostname", None)
+        assert (validation["existing_device"], validation["existing_match_type"], validation["serial_action"]) == (
+            expected
+        )
+
     @pytest.mark.parametrize(
         ("use_sysname", "os"), [(False, "linux"), (True, "idrac")], ids=["raw-sysname", "resolved-sysname"]
     )
