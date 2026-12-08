@@ -877,19 +877,33 @@ def test_a_member_row_without_an_index_refuses_the_inventory(missing, index):
         ]
 
 
-def test_a_row_at_index_0_gives_its_member_to_no_root_row():
-    """Index 0 is the parent of the root rows, so a container at index 0 below member 2 is no parent of the card."""
+@pytest.mark.parametrize("shape", ["positive", "container-at-0", "junos-root-at-0"])
+def test_a_stack_row_at_index_0_refuses_the_inventory(shape):
+    """Index 0 is the parent of the root rows, so a stack row at index 0 makes every root row's parent unknown."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
     from netbox_librenms_plugin.serial_identity import SerialRules
 
-    first, second = _vc_members(["100093", "100094"])
-    inventory = [
-        _row(300, "stack", 0),
-        _row(301, "chassis", 300, position=1),
-        _row(302, "chassis", 300, position=2),
-        _row(0, "container", 302),
-        _row(320, "module", 0, entPhysicalModelName="ROOT-CARD"),
-    ]
+    if shape == "junos-root-at-0":
+        members = list(make_junos_vc_members("junos-root-at-0"))
+        moved = {"entPhysicalIndex": 0, "entPhysicalContainedIn": 0}
+        inventory = [
+            {key: moved.get(key, value) if value == 1 and key in moved else value for key, value in row.items()}
+            for row in junos_vc_inventory()
+        ]
+    else:
+        members = _vc_members(["100093", "100094"])
+        inventory = [
+            _row(300, "stack", 0),
+            _row(301, "chassis", 300, position=1),
+            _row(302, "chassis", 300, position=2),
+            _row(0 if shape == "container-at-0" else 330, "container", 302),
+            _row(320, "module", 0, entPhysicalModelName="ROOT-CARD"),
+        ]
+    context = SerialRules.load().for_device(members[0])
 
-    owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first))
-
-    assert [owner for owner, _source in owners[-2:]] == [second, None]
+    if shape == "positive":
+        owners = attribute_inventory(inventory, members, context)
+        assert [owner for owner, _source in owners[-2:]] == [members[1], None]
+    else:
+        with pytest.raises(VCNumberingError, match=VC_NUMBERING_UNRECOGNIZED):
+            attribute_inventory(inventory, members, context)

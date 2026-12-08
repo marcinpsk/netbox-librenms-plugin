@@ -483,8 +483,7 @@ class _Attribution:
         self.vc_members = vc_members
         # Without members every row stays on the page, and context can be None.
         self.by_serial = MemberSerials(vc_members, member_context or (lambda _member: context))
-        # ENTITY-MIB indexes start at 1; index 0 is the parent of the root rows, so no row takes it.
-        self.by_index = {index: row for row in rows if (_as_int(index := row.get("entPhysicalIndex")) or 0) >= 1}
+        self.by_index = {index: row for row in rows if (index := row.get("entPhysicalIndex")) is not None}
         # The stack holds when the rules of any member explain it, as by_serial admits each row.
         self.stack = _stack_rows(rows, self.by_serial.contexts()) if vc_members else _StackRows(None, {}, False, {})
         # The members that a member row owns by its serial; a position gives none of them to another member row.
@@ -495,8 +494,9 @@ class _Attribution:
         }
         self.results = {}
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
-        # A member row without an index holds no row below it, and index 0 is the parent of the root rows.
-        unindexed = any((index := _as_int(raw)) is None or index < 1 for raw in self.stack.positions)
+        # A member row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
+        # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
+        unindexed = any((index := _as_int(raw)) is None or index < 1 for raw in [*self.stack.positions, *self.by_index])
         if vc_members and rows and (not self.stack.positions or unindexed):
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
 
