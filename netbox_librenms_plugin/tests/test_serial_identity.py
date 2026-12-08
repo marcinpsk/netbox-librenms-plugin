@@ -530,6 +530,24 @@ class TestAmbiguity:
             assert found.object is None
             assert {device.pk for device in found.matches} == {decorated.pk, bare.pk}
 
+    def test_a_batch_records_at_most_two_holders_of_each_value(self):
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_devices
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        holders = {make_device(f"ambiguous-cap-{number}", serial="CAP-SN1").pk for number in range(4)}
+
+        # The unmatched value keeps the batch read open after CAP-SN1 has two holders.
+        found = resolve_devices(["CAP-SN1", "S/N CAP-SN1", "CAP-OPEN-SN2"])
+
+        for value in ("CAP-SN1", "S/N CAP-SN1"):
+            assert found[value].kind is ResolutionKind.AMBIGUOUS
+            assert len(found[value].matches) == 2
+            assert {row.pk for row in found[value].matches} <= holders
+            assert found[value].complete is False
+            assert found[value].uncertain == ()
+        assert found["CAP-OPEN-SN2"].kind is ResolutionKind.NO_MATCH
+
     def test_excluding_one_of_two_rows_leaves_a_unique_match(self):
         from netbox_librenms_plugin.serial_identity import resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device

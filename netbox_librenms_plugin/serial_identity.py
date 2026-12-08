@@ -489,6 +489,12 @@ def _row_candidates(stored, context, by_key, by_own_key, writer) -> tuple:
     return tuple(dict.fromkeys(candidates))
 
 
+def _open_candidates(stored, context, by_key, by_own_key, writer, matches) -> tuple:
+    """Return the row candidates that have fewer than two matches; two holders settle a value as Ambiguous."""
+    candidates = _row_candidates(stored, context, by_key, by_own_key, writer)
+    return tuple(value for value in candidates if len(matches[value]) < _AMBIGUOUS_AT)
+
+
 def _mark_unavailable(unavailable, values, probes, stored, reason):
     for value in values:
         if stored == value or any(key in stored for key in probes[value]):
@@ -533,7 +539,7 @@ def _resolve(
     for row in queryset:
         context = row_context(row)
         stored = _text(row.serial)
-        candidates = _row_candidates(stored, context, by_key, by_own_key, writer) if complete else ()
+        candidates = _open_candidates(stored, context, by_key, by_own_key, writer, matches) if complete else ()
         if lock and any(_matches_serial(stored, value, context, writer) for value in candidates):
             # A substring candidate can name unrelated hardware. Lock only confirmed matches,
             # then read their identity again after the lock to exclude a concurrent change.
@@ -542,7 +548,7 @@ def _resolve(
                 continue
             context = row_context(row)
             stored = _text(row.serial)
-            candidates = _row_candidates(stored, context, by_key, by_own_key, writer)
+            candidates = _open_candidates(stored, context, by_key, by_own_key, writer, matches)
         if context.unavailable:
             _mark_unavailable(unavailable, open_values, probes, stored, context.unavailable)
         elif complete:
@@ -552,7 +558,7 @@ def _resolve(
                     matched_pks[value].add(row.pk)
                     saturated += len(matches[value]) == _AMBIGUOUS_AT
             for value in by_own_key.get(stored, ()):
-                if row.pk not in matched_pks[value]:
+                if len(matches[value]) < _AMBIGUOUS_AT and row.pk not in matched_pks[value]:
                     uncertain[value].append(row)
             # The read goes on after the count is settled: a later row can have an Unavailable context.
             complete = saturated < len(open_values)
@@ -560,7 +566,8 @@ def _resolve(
         if value in unavailable:
             results[value] = Resolution(ResolutionKind.UNAVAILABLE, reason=unavailable[value])
         else:
-            results[value] = _counted(tuple(matches[value]), complete=complete, uncertain=tuple(uncertain[value]))
+            capped = len(matches[value]) == _AMBIGUOUS_AT
+            results[value] = _counted(tuple(matches[value]), complete=not capped, uncertain=tuple(uncertain[value]))
     return results
 
 

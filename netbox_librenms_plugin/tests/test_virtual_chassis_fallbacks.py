@@ -1019,7 +1019,7 @@ def test_a_serial_lookup_keeps_two_matches_and_adds_no_queries_past_them():
 
 @pytest.mark.django_db
 def test_a_batch_write_lookup_compares_no_rows_beside_many_duplicate_holders(monkeypatch):
-    """Thirty holders of one serial and a serial without a holder: the read goes on, and each row costs one check."""
+    """Thirty holders of one serial and a serial without a holder: the read goes on, and records two holders only."""
     from django.db.models import Model
 
     from netbox_librenms_plugin.serial_identity import ResolutionKind, SerialRules, resolve_devices_write
@@ -1038,7 +1038,9 @@ def test_a_batch_write_lookup_compares_no_rows_beside_many_duplicate_holders(mon
         patch.setattr(Model, "__eq__", counted)
         found = resolve_devices_write(["DUP-HOLDER-SN", "NO-HOLDER-SN"], rules.context(None), rules=rules)
 
-    assert len(found["DUP-HOLDER-SN"].matches) == 30
+    # Two holders make the serial Ambiguous, so the lookup records no third one.
+    assert found["DUP-HOLDER-SN"].kind is ResolutionKind.AMBIGUOUS
+    assert (len(found["DUP-HOLDER-SN"].matches), found["DUP-HOLDER-SN"].complete) == (2, False)
     assert found["NO-HOLDER-SN"].kind is ResolutionKind.NO_MATCH
     # A list scan per row compares each new holder with every earlier one: 435 comparisons for 30 rows.
     assert len(comparisons) < 30
