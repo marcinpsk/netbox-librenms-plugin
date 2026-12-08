@@ -2109,12 +2109,14 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             )
         return self._render_for_bound_server(request, device_id)
 
-    def _render_for_bound_server(self, request, device_id):
-        """Render validation details after a caller binds an exact server."""
+    def _render_for_bound_server(self, request, device_id, libre_device=None):
+        """Render validation details after a caller binds an exact server; *libre_device* is the row the caller read."""
         if error := _invalid_import_intent_response(request, device_id):
             return error
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
+        libre_device, validation, selections = self.get_validated_device_with_selections(
+            device_id, request, libre_device=libre_device
+        )
 
         if not libre_device:
             # 200, not 404 — HTMX fragment swapped into the validation-details modal; a 4xx makes
@@ -2863,10 +2865,10 @@ class AddDeviceTypeMappingView(
         # decoded content is already safe HTML; wrap with format_html + mark_safe
         # to compose the OOB envelope without introducing new escape boundaries
         # (CodeQL trust-assertion pattern, see plugin docs).
-        # fetch_device_with_cache above read or stored the shared row, so the detail view makes no LibreNMS call.
+        # The modal and the row both render the row that this request mapped, not a newer shared row.
         detail_view = DeviceValidationDetailsView()
         detail_view._librenms_api = self._librenms_api
-        modal_html = detail_view._render_for_bound_server(request, device_id).content.decode("utf-8")
+        modal_html = detail_view._render_for_bound_server(request, device_id, libre_device).content.decode("utf-8")
         oob_modal = format_html(
             '<div id="htmx-modal-content" hx-swap-oob="innerHTML">{}</div>',
             mark_safe(modal_html),
@@ -3107,9 +3109,11 @@ class CreatePlatformFromImportView(
         # The inner views render via Django templates (auto-escaped), so the
         # decoded content is already safe HTML; wrap with format_html + mark_safe
         # to compose the OOB envelope without introducing new escape boundaries.
+        # One read of the LibreNMS row: the modal and the row show the same hardware and OS.
+        libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         detail_view = DeviceValidationDetailsView()
         detail_view._librenms_api = self._librenms_api
-        modal_html = detail_view._render_for_bound_server(request, device_id).content.decode("utf-8")
+        modal_html = detail_view._render_for_bound_server(request, device_id, libre_device).content.decode("utf-8")
         oob_modal = format_html(
             '<div id="htmx-modal-content" hx-swap-oob="innerHTML">{}</div>',
             mark_safe(modal_html),
@@ -3117,7 +3121,9 @@ class CreatePlatformFromImportView(
 
         # Re-validate and include the background table row as a second OOB swap so the
         # row reflects the new platform/mapping immediately without a secondary request.
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
+        libre_device, validation, selections = self.get_validated_device_with_selections(
+            device_id, request, libre_device=libre_device
+        )
         if libre_device is not None and validation is not None:
             row_response = self.render_device_row(request, libre_device, validation, selections)
             row_html = row_response.content.decode("utf-8")
@@ -4461,15 +4467,19 @@ class AddPlatformMappingView(
 
         forget_device_row(device_id, self.librenms_api.server_key)
 
+        # One read of the LibreNMS row: the modal and the row show the same hardware and OS.
+        libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         detail_view = DeviceValidationDetailsView()
         detail_view._librenms_api = self._librenms_api
-        modal_html = detail_view._render_for_bound_server(request, device_id).content.decode("utf-8")
+        modal_html = detail_view._render_for_bound_server(request, device_id, libre_device).content.decode("utf-8")
         oob_modal = format_html(
             '<div id="htmx-modal-content" hx-swap-oob="innerHTML">{}</div>',
             mark_safe(modal_html),
         )
 
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
+        libre_device, validation, selections = self.get_validated_device_with_selections(
+            device_id, request, libre_device=libre_device
+        )
         if libre_device is not None and validation is not None:
             row_response = self.render_device_row(request, libre_device, validation, selections)
             row_html = row_response.content.decode("utf-8")

@@ -1220,6 +1220,53 @@ class TestLibreNMSChanges:
 
         assert _import(client, row).serial == "SN-NEW-369"
 
+    @pytest.mark.parametrize("mapping", ["device_type", "platform"])
+    def test_a_mapping_action_renders_the_modal_and_the_row_from_one_row(self, client, librenms, mapping):
+        """Another search stores newer hardware during the mapping action; the modal and the row show one row."""
+        from dcim.models import Platform
+        from django.db import connection
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
+
+        device_id = 372 if mapping == "device_type" else 373
+        row = _row(device_id, f"warm-mapping-swap-{device_id}", hardware=f"Warm mapped hw {device_id}", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        newer = {**row, "hardware": f"Warm newer hw {device_id}"}
+
+        def store_newer_row(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            # Another search stores a newer LibreNMS row just after this request writes the mapping.
+            if sql.startswith('INSERT INTO "netbox_librenms_plugin_devicetypemapping"'):
+                store_device_rows([newer], fetch_time(), "default", 300)
+            return result
+
+        def live_read_then_newer_row(**_request):
+            # Another search stores a newer row just after the live read that follows the platform mapping write.
+            store_device_rows([newer], fetch_time() + 60, "default", 300)
+            return 200, {"status": "ok", "devices": [row]}
+
+        if mapping == "device_type":
+            url, data = "add_device_type_mapping", {"device_type_id": str(_shared_infra()[2].pk)}
+        else:
+            url, data = (
+                "add_platform_mapping",
+                {"platform_id": str(Platform.objects.create(name="wm-373", slug="wm-373").pk)},
+            )
+            librenms.server.register(f"/api/v0/devices/{device_id}", live_read_then_newer_row)
+        client.force_login(make_superuser(f"warm-mapping-swap-user-{device_id}"))
+        with connection.execute_wrapper(store_newer_row):
+            response = client.post(
+                reverse(f"plugins:netbox_librenms_plugin:{url}", kwargs={"device_id": device_id}),
+                {**data, "server_key": "default"},
+                headers={"HX-Request": "true"},
+            )
+
+        modal, table_row = response.content.decode().split("<table><tbody>", 1)
+        for part in (modal, table_row):
+            assert (row["hardware"] in part, newer["hardware"] in part) == (True, False)
+
     def test_two_forms_of_one_device_id_share_one_row(self, client, librenms):
         """LibreNMS can report the ID 366 as the text "0366"; both forms are one device, so the newer row wins."""
         from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
