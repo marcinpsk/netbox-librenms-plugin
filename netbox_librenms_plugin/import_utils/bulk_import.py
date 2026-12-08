@@ -9,6 +9,7 @@ from typing import List
 
 from dcim.models import Device, VirtualChassis
 from django.core.cache import cache
+from redis.exceptions import RedisError
 
 from ..import_validation_helpers import apply_role_to_validation
 from ..librenms_api import LibreNMSAPI
@@ -78,7 +79,6 @@ def _is_job_cancelled(job) -> bool:
 
     """
     from django_rq import get_queue
-    from redis.exceptions import RedisError
     from rq.exceptions import NoSuchJobError
     from rq.job import Job as RQJob
 
@@ -902,18 +902,22 @@ def process_device_filters(  # noqa: C901
             "device_count": len(validated_devices),
             "serial_rules": rules_version,
         }
-        # The metadata expires with its list.
-        cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
+        try:
+            # The metadata expires with its list.
+            cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
 
-        # Maintain cache index for this server to enable listing active searches
-        cache_index = cache.get(cache_index_key, [])
-        # Add this cache key if not already in index
-        if cache_metadata_key not in cache_index:
-            cache_index.append(cache_metadata_key)
-        # Always re-write the index so it outlives the freshly-written metadata.
-        # Without this the index can expire before the metadata and the active
-        # search entry disappears from the UI.
-        cache.set(cache_index_key, cache_index, timeout=api.cache_timeout)
+            # Maintain cache index for this server to enable listing active searches
+            cache_index = cache.get(cache_index_key, [])
+            # Add this cache key if not already in index
+            if cache_metadata_key not in cache_index:
+                cache_index.append(cache_metadata_key)
+            # Always re-write the index so it outlives the freshly-written metadata.
+            # Without this the index can expire before the metadata and the active
+            # search entry disappears from the UI.
+            cache.set(cache_index_key, cache_index, timeout=api.cache_timeout)
+        except RedisError:
+            # The metadata only feeds the countdown and the cached-search links; the search keeps its rows.
+            logger.warning("Search metadata write failed; the search shows its rows without a countdown", exc_info=True)
 
     if job:
         if exclude_existing:

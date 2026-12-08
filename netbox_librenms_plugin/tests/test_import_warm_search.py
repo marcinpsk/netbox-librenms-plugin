@@ -1170,3 +1170,18 @@ class TestSearchMetadata:
         cached_at = datetime.fromisoformat(cache.get(metadata_key)["cached_at"]).timestamp()
         assert cached_at == pytest.approx(cache.get(list_key)["fetched_at"], abs=1)
         assert 0 < rebuilt_ttl <= 60
+
+    def test_a_metadata_write_failure_keeps_the_rows_of_a_warm_search(self, librenms, monkeypatch):
+        """Redis refuses the metadata write; the warm search still returns its rows."""
+        from netbox_librenms_plugin.import_utils import bulk_import
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key
+
+        _serve(librenms, _row(5553, "search-metadata-write-fails", ip=""))
+        _search(librenms)
+        failing = _FailFirstRowWrite(get_cache_metadata_key("default", {}, True))
+        with monkeypatch.context() as patch:
+            patch.setattr(f"{bulk_import.__name__}.cache", failing)
+            shown = _search(librenms)
+
+        assert failing.failed
+        assert list(shown) == [5553]
