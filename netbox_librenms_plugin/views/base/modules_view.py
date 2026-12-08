@@ -708,9 +708,9 @@ def holds_permissions(user, permissions) -> bool:
 MODULE_ACTION_NOT_PERMITTED = "You do not have every object permission that this action needs."
 
 
-def permission_refusal(user, permissions) -> str:
-    """Return :data:`MODULE_ACTION_NOT_PERMITTED` when *user* lacks one of *permissions*, else ""."""
-    return "" if holds_permissions(user, permissions) else MODULE_ACTION_NOT_PERMITTED
+def permission_refusal(user, permissions, *, in_scope=True) -> str:
+    """Return :data:`MODULE_ACTION_NOT_PERMITTED` when *user* lacks one of *permissions* or the object, else ""."""
+    return "" if in_scope and holds_permissions(user, permissions) else MODULE_ACTION_NOT_PERMITTED
 
 
 def move_permissions():
@@ -5417,13 +5417,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             )
             for row in writes
         ]
+        # The serial update writes the installed module, so the writer's change scope decides its offer; one read.
+        updated = [row["installed_module_id"] for row in writes if row.get("_serial_update")]
+        changeable = (
+            set(authorized_modules(self, "change").filter(pk__in=updated).values_list("pk", flat=True))
+            if updated
+            else set()
+        )
         for row, held in zip(writes, held_on_devices(queries, rules=serial_rules), strict=True):
             if row.get("_install") and not row.get("installed_module_id"):
                 row["install_held"] = held is not None
                 # The bays below an empty bay come with its module, so a branch below a held install has none.
                 row["install_withheld"] = held is not None and bool(row.get("can_install"))
             if row.get("_serial_update"):
-                row["can_update_serial"] = not module_serial_refusal(**row["_serial_update"], held=held is not None)
+                row["can_update_serial"] = row["installed_module_id"] in changeable and not module_serial_refusal(
+                    **row["_serial_update"], held=held is not None
+                )
 
     def _find_serial_conflicts(self, rows, serial_rules):
         """Name the one other Module that holds the serial of each row in *rows*, and offer the Moves it allows."""

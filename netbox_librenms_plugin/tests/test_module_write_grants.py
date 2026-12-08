@@ -1679,6 +1679,54 @@ def test_replace_refuses_a_removal_tree_with_a_module_outside_the_delete_scope(c
     assert set(Module.objects.filter(pk__in=kept).values_list("pk", flat=True)) == kept
 
 
+@pytest.mark.parametrize("surface", ["table", "dialog"])
+def test_no_serial_update_is_offered_for_a_module_outside_the_change_scope(client, c8300, surface):
+    """The writer reads the installed module in its change scope, so a module outside it gets no Update Serial."""
+    from dcim.models import Device, Module, ModuleBay, ModuleType
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    device, entities = c8300
+    install_module(device, _bay_name(entities, REAL_NIM), *_nim(entities, "OLD"))
+    perms = [("view", Device), ("view", ModuleBay), ("view", ModuleType), ("view", Module)]
+    user = make_user_with_perms("serial-change-scope", perms)
+    client.force_login(grant(user, "change", Module, constraints={"serial": "OLD"}, name="scoped-change"))
+
+    def serial_forms():
+        html = render(client, device) if surface == "table" else _preview_html(client, device)
+        return [form for form in module_tab_forms(html).forms if "update-module-serial" in form["action"]]
+
+    assert len(serial_forms()) == 1
+    ObjectPermission.objects.filter(name="scoped-change").update(constraints={"serial": "OTHER"})
+    assert serial_forms() == []
+
+
+def test_the_dialog_offers_no_replace_for_a_module_outside_the_change_scope(client, c8300):
+    """The Replace POST reads the installed module in its change scope, so the dialog offers it only in that scope."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import MODULE_ACTION_NOT_PERMITTED
+
+    device, entities = c8300
+    holder, _installed, child = _remote_holder_with_child(device, entities, "holder")
+    perms = [("view", Device), ("view", ModuleBay), ("view", ModuleType), ("view", Module)]
+    perms += [("add", Module), ("delete", Module)]
+    perms += [("add", Interface), ("change", Interface), ("delete", Interface)]
+    user = make_user_with_perms("replace-change-scope", perms)
+    others = [holder.serial, child.serial]
+    client.force_login(grant(user, "change", Module, constraints={"serial__in": ["OLD", *others]}, name="scoped"))
+    assert len(_replace_forms(_preview_html(client, device))) == 1
+    ObjectPermission.objects.filter(name="scoped").update(constraints={"serial__in": others})
+
+    html = _preview_html(client, device)
+
+    assert _replace_forms(html) == []
+    assert MODULE_ACTION_NOT_PERMITTED in html
+
+
 def test_the_replace_grant_tokens_are_keyed_by_the_server_secret(client, settings, c8300):
     """The client can read a signed grant, so a token of module pks must not be computable from pks alone."""
     from django.core import signing

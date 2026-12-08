@@ -2947,8 +2947,10 @@ class ModuleMismatchPreviewView(
             ],
             rules=serial_rules,
         )
+        # The serial update and Replace change the installed module, so the writers' change scope decides both offers.
+        changeable = self.restricted_queryset(Module, "change").filter(pk=installed_module.pk).exists()
         serial_refusal = module_serial_refusal(
-            permission_refusal=permission_refusal(request.user, module_serial_permissions()),
+            permission_refusal=permission_refusal(request.user, module_serial_permissions(), in_scope=changeable),
             serial=librenms_serial,
             type_matches=type_matched,
             holder_other=holder_other,
@@ -2986,7 +2988,7 @@ class ModuleMismatchPreviewView(
                 )
                 else "",
                 "replace_refusal": replace_refusal(
-                    permission_refusal=permission_refusal(request.user, replace_permissions()),
+                    permission_refusal=permission_refusal(request.user, replace_permissions(), in_scope=changeable),
                     holder_other=holder_other,
                     serial=librenms_serial,
                     holder=elsewhere.kind,

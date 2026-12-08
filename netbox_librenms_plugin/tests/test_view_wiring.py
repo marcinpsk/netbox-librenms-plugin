@@ -2472,7 +2472,9 @@ class TestGatedViewsRefuseOutOfScopeObjects:
     def test_module_serial_update_refuses_a_module_outside_the_grant(self):
         """UpdateModuleSerialView writes the serial of a module whose pk comes from the POST, filtered only by device."""
         from dcim.models import Device, Module
+        from django.contrib.auth import get_user_model
         from django.core.cache import cache
+        from users.models import ObjectPermission
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type
         from netbox_librenms_plugin.tests.view_test_helpers import (
@@ -2481,7 +2483,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             rendered_module_form,
             trusted_module_inventory_payload,
         )
-        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
+        from netbox_librenms_plugin.views.sync.modules import MODULE_GONE, UpdateModuleSerialView
 
         page_device = make_device("scope-modserial-page")
         mtype = make_module_type("MT-scope-modserial")
@@ -2497,7 +2499,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             [
                 (Device, "view", {"pk": page_device.pk}),
                 (Module, "view", None),
-                (Module, "change", {"pk": decoy.pk}),
+                (Module, "change", {"pk__in": [decoy.pk, module.pk]}),
             ],
         )
         view = UpdateModuleSerialView()
@@ -2529,11 +2531,13 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             ),
             timeout=300,
         )
-        # A model-level change grant renders the update for every row; the writer then checks the object.
+        # The table offers the update in the change scope; the scope then loses the module before the POST.
         _action, fields = rendered_module_form(
             render_module_tab(page_device, user=user, server_key=server_key), "update-module-serial", 4001
         )
         assert fields["module_id"] == str(module.pk)
+        ObjectPermission.objects.filter(name="scope-modserial-change-2").update(constraints={"pk": decoy.pk})
+        user = get_user_model().objects.get(pk=user.pk)
         request = self._request(user, fields)
         view.setup(request)
         try:
@@ -2544,7 +2548,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         module.refresh_from_db()
         assert module.serial == "ORIGINAL"
         # Names the reason, so a row the view never resolved cannot pass this test.
-        assert "Module no longer exists." in message_texts(request, "error")
+        assert MODULE_GONE in message_texts(request, "error")
 
     @staticmethod
     def _locks_device(queries, pk):
