@@ -653,16 +653,18 @@ class TestFpcSlotMatchesOnSlashedPositions:
     @pytest.mark.parametrize(
         ("name", "positions", "decided"),
         [
-            ("QSFP @ 0/0/1", ("0", "1"), "0"),
-            ("QSFP @ 1/0/1", ("0", "1"), "1"),
-            ("QSFP @ 0/0/1", ("0/0", "0/1"), None),
-            ("QSFP 1", ("0", "1"), None),
+            ("QSFP @ 0/0/1", ("0", "1"), "shared"),
+            ("QSFP @ 1/0/1", ("0", "1"), "shared"),
+            ("QSFP @ 0/0/1", ("0/0", "0/1"), "shared"),
+            ("QSFP 1", ("0", "1"), "shared"),
+            ("QSFP @ 0/0/1", ("1",), None),
+            ("QSFP @ 1/0/1", ("1",), "1"),
         ],
-        ids=["locator-fpc-0", "locator-fpc-1", "two-pics-of-fpc-0", "no-locator"],
+        ids=["locator-fpc-0", "locator-fpc-1", "two-pics-of-fpc-0", "no-locator", "other-fpc", "own-fpc"],
     )
     @pytest.mark.parametrize("path", ["mapping", "name"])
-    def test_the_locator_picks_one_of_two_bays_of_one_name(self, name, positions, decided, path):
-        """The bays of another FPC do not count, so the row is ambiguous only when two bays still match."""
+    def test_a_locator_only_refuses_a_bay_of_another_fpc(self, name, positions, decided, path):
+        """The locator reads the FPC only, so it picks none of two bays of one name; it refuses a bay of another FPC."""
         from collections import ChainMap
 
         from dcim.models import Module, ModuleBay
@@ -672,7 +674,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         bay_name = "Transceiver 1" if path == "mapping" else name
-        device = make_device_with_module_bays(f"fpc-locator-{path}-{name}-{positions[1]}".replace("/", "-"), [])
+        device = make_device_with_module_bays(f"fpc-locator-{path}-{name}-{'-'.join(positions)}".replace("/", "-"), [])
         bays = {}
         mpc = make_module_type("FPC-LOCATOR-MPC")
         for number, position in enumerate(positions):
@@ -695,12 +697,12 @@ class TestFpcSlotMatchesOnSlashedPositions:
             foreign_indices=frozenset(),
         )
 
-        assert decision.bay == (bays[decided] if decided else None)
-        assert decision.ambiguous is (decided is None)
+        assert decision.bay == bays.get(decided)
+        assert decision.ambiguous is (decided == "shared")
 
     @pytest.mark.parametrize("path", ["mapping", "name"])
     def test_a_later_candidate_without_a_locator_keeps_the_rows_fpc(self, path):
-        """The row names FPC 2, so its description takes no bay of FPC 0, also after a mapping of the name refuses."""
+        """The row names FPC 2, so its description takes no bay of FPC 0, also after the bay of a mapping refuses."""
         from collections import ChainMap
 
         from dcim.models import Module, ModuleBay
@@ -711,13 +713,12 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         device = make_device_with_module_bays(f"fpc-locator-later-{path}", [])
         mpc = make_module_type("FPC-LOCATOR-LATER-MPC")
-        bays = []
-        for position in ("0", "1"):
-            parent_bay = ModuleBay.objects.create(device=device, name=f"FPC {position}", position=position)
-            module = Module.objects.create(device=device, module_bay=parent_bay, module_type=mpc, status="active")
-            bays.append(ModuleBay.objects.create(device=device, module=module, name="Cage 1", position="1"))
-            if position == "0":
-                bays.append(ModuleBay.objects.create(device=device, module=module, name="Port 1", position="2"))
+        parent_bay = ModuleBay.objects.create(device=device, name="FPC 0", position="0")
+        module = Module.objects.create(device=device, module_bay=parent_bay, module_type=mpc, status="active")
+        bays = [
+            ModuleBay.objects.create(device=device, module=module, name="Cage 1", position="1"),
+            ModuleBay.objects.create(device=device, module=module, name="Port 1", position="2"),
+        ]
         mappings = []
         if path == "mapping":
             mappings = [
@@ -738,6 +739,53 @@ class TestFpcSlotMatchesOnSlashedPositions:
         )
 
         assert (decision.bay, decision.ambiguous) == (None, False)
+
+    @pytest.mark.parametrize(("name", "placed"), [("QSFP @ 2/0/1", False), ("QSFP @ 0/0/1", True)])
+    def test_the_locator_refuses_a_bay_that_the_position_decides(self, name, placed):
+        """The first container below the card gives "Port 1" of FPC 0, which a row of FPC 2 does not take."""
+        from dcim.models import Module, ModuleBay
+
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        device = make_device_with_module_bays(f"fpc-locator-position-{placed}", [])
+        parent_bay = ModuleBay.objects.create(device=device, name="FPC 0", position="0")
+        module = Module.objects.create(
+            device=device,
+            module_bay=parent_bay,
+            module_type=make_module_type("FPC-LOCATOR-POSITION-MPC"),
+            status="active",
+        )
+        bay = ModuleBay.objects.create(device=device, module=module, name="Port 1", position="1")
+        rows = [
+            {
+                "entPhysicalIndex": 1,
+                "entPhysicalName": "Linecard",
+                "entPhysicalClass": "module",
+                "entPhysicalModelName": "MPC-X",
+            },
+            {
+                "entPhysicalIndex": 2,
+                "entPhysicalName": "",
+                "entPhysicalClass": "container",
+                "entPhysicalContainedIn": 1,
+                "entPhysicalParentRelPos": 1,
+            },
+            {"entPhysicalIndex": 3, "entPhysicalName": name, "entPhysicalClass": "port", "entPhysicalContainedIn": 2},
+        ]
+
+        decision = BaseModuleTableView.decide_bay(
+            rows[2],
+            {row["entPhysicalIndex"]: row for row in rows},
+            {bay.name: bay},
+            exact_mappings=[],
+            regex_mappings=[],
+            manufacturer_id=None,
+            norm_rules_bay={},
+            foreign_indices=frozenset(),
+        )
+
+        assert (decision.bay, decision.ambiguous) == (bay if placed else None, False)
 
 
 @pytest.mark.django_db

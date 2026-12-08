@@ -3841,10 +3841,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Each method runs over the whole candidate list before the next method starts: exact mappings, then regex
         mappings, then a bay named like a candidate, then the position. A name that more than one bay of *scope*
-        carries makes the row ambiguous, whatever bay types the bays accept; a bay of another FPC than a locator
-        of the row does not count. A mapping whose target names a bay of the scope decides: when that bay refuses the
-        module, a later mapping may still place the row, but no name or position does. A bay that refuses the
-        module is never chosen.
+        carries makes the row ambiguous, whatever bay types and FPCs the bays have. A locator of the row
+        (``@ <fpc>/``) only refuses a decided bay of another FPC, also a bay that the position decides. A mapping
+        whose target names a bay of the scope decides: when that bay refuses the module, a later mapping may still
+        place the row, but no name or position does. A bay that refuses the module is never chosen.
 
         Args:
             item (dict): The inventory item to place.
@@ -3872,7 +3872,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         mapped = False
 
         def on_row_fpc(bay):
-            # Every locator of the row counts, also for a candidate without one.
+            # A locator only refuses a decided bay; it reads the FPC part only, so it never picks one of two bays.
             return all(BaseModuleTableView._fpc_slot_matches(candidate, bay) for candidate in candidates)
 
         targets = [
@@ -3880,22 +3880,25 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             *BaseModuleTableView._regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id),
         ]
         for _name, target in targets:
-            named = _bays_named(scope, target)
-            bays = [bay for bay in named if on_row_fpc(bay)]
+            bays = _bays_named(scope, target)
             if len(bays) > 1:
                 return _SHARED_NAME
-            if bays and module_bay_fits(bays[0], accepted_bay_types):
-                return BayDecision(bays[0])
-            mapped = mapped or bool(named)
+            if bays:
+                if on_row_fpc(bays[0]) and module_bay_fits(bays[0], accepted_bay_types):
+                    return BayDecision(bays[0])
+                mapped = True
         if mapped:
             return _NO_BAY
         for name in candidates:
-            bays = [bay for bay in _bays_named(scope, name) if on_row_fpc(bay)]
+            bays = _bays_named(scope, name)
             if len(bays) > 1:
                 return _SHARED_NAME
-            if bays and module_bay_fits(bays[0], accepted_bay_types):
+            if bays and on_row_fpc(bays[0]) and module_bay_fits(bays[0], accepted_bay_types):
                 return BayDecision(bays[0])
-        return BaseModuleTableView._decide_bay_by_position(item, index_map, scope, foreign_indices, accepted_bay_types)
+        decision = BaseModuleTableView._decide_bay_by_position(
+            item, index_map, scope, foreign_indices, accepted_bay_types
+        )
+        return _NO_BAY if decision.bay is not None and not on_row_fpc(decision.bay) else decision
 
     def _match_module_bay(self, item, index_map, module_bays, accepted_bay_types=frozenset()):
         """
