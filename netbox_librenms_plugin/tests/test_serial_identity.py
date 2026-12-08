@@ -612,6 +612,24 @@ class TestAmbiguity:
         found = resolve_modules(["SPARE-SN1"], spare=1)["SPARE-SN1"].excluding([holders[0].pk])
         assert found.kind is ResolutionKind.AMBIGUOUS
 
+    def test_a_spare_read_of_two_holders_is_complete(self):
+        """The read did not stop at two matches, so it can leave one out and name the other."""
+        from netbox_librenms_plugin.serial_identity import ResolutionKind, resolve_modules
+        from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+
+        holders = [
+            install_module(
+                make_device_with_module_bays(f"spare-two-{tag}", ["Slot 1"]), "Slot 1", "SPARE-CARD", serial="SPARE-SN2"
+            )
+            for tag in "ab"
+        ]
+
+        read = resolve_modules(["SPARE-SN2"], spare=1)["SPARE-SN2"]
+        found = read.excluding([holders[0].pk])
+
+        assert (read.kind, read.complete) == (ResolutionKind.AMBIGUOUS, True)
+        assert (found.kind, found.object) == (ResolutionKind.UNIQUE, holders[1])
+
     def test_import_validation_blocks_a_duplicate_that_the_user_cannot_see(self):
         from dcim.models import Device
 
@@ -982,6 +1000,34 @@ class TestHolderOnDevice:
 
         assert held is not None
         assert [row.pk for row in (*held.matches, *held.uncertain)] == [legacy.pk]
+
+    def test_a_legacy_row_after_two_holders_of_a_batch_with_a_spare_read_holds_the_serial(self):
+        """The batch reads one match past the Ambiguous count, so a legacy row after two holders stays uncertain."""
+        from dcim.models import Module
+
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only((r"^0(.+)$", r"\1", None))
+        first, second = self._devices("spare-legacy")
+        holders = [install_module(first, slot, "HOLDER-CARD") for slot in ("Slot 1", "Slot 2")]
+        legacy = install_module(second, "Slot 1", "HOLDER-CARD")
+        Module.objects.filter(pk__in=[holder.pk for holder in holders]).update(serial="00SPARE123")
+        # An earlier release stored the rule output; the rule strips its own output again.
+        Module.objects.filter(pk=legacy.pk).update(serial="0SPARE123")
+        rules = SerialRules.load()
+        context = rules.for_module_target(first)
+        # The excluded row of the first query makes the batch read one spare match.
+        queries = [
+            HolderQuery("00SPARE123", first.pk, context, (holders[0].pk,)),
+            HolderQuery("00SPARE123", second.pk, context),
+        ]
+
+        held_first, held_second = held_on_devices(queries, rules=rules)
+
+        assert [row.pk for row in held_first.matches] == [holders[1].pk]
+        assert held_second is not None
+        assert ([row.pk for row in held_second.matches], [row.pk for row in held_second.uncertain]) == ([], [legacy.pk])
 
     @pytest.mark.parametrize("requested", ["ab", "ba", "ac", "abc", "cba", "bd"])
     def test_one_read_of_nested_roots_gives_each_root_its_whole_tree(self, requested):
