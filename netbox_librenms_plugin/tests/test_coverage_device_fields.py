@@ -29,6 +29,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_user_with_perms,
     message_texts,
     messages_on,
+    retype_shape,
     update_change,
 )
 
@@ -1661,29 +1662,6 @@ class TestSetPreferredServerView:
         assert any("server key must be a non-empty string" in text for text in _messages(response, "error"))
 
 
-def _retype_shape(target, shape, new_maker):
-    """Give *target* two serials that only the rule of *new_maker* keys to one value: on chassis members or on modules."""
-    from dcim.models import VirtualChassis
-
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.tests.conftest import install_module, make_module_bay, make_virtual_chassis
-
-    NormalizationRule.objects.create(
-        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=new_maker
-    )
-    if shape == "chassis-members":
-        target.serial = "XABC"
-        target.save()
-        member = make_device(f"{target.name}-member", serial="ABC")
-        chassis = make_virtual_chassis(f"{target.name}-chassis", target, member)
-        VirtualChassis.objects.filter(pk=chassis.pk).update(master=target)
-    else:
-        for number, serial in ((1, "XABC"), (2, "ABC")):
-            make_module_bay(target, f"Slot {number}", position=str(number))
-            install_module(target, f"Slot {number}", f"{target.name}-card-{number}".upper(), serial=serial)
-    target.refresh_from_db()
-
-
 @pytest.mark.django_db
 class TestUpdateDeviceTypeSerialIdentity:
     def test_a_type_change_refuses_when_another_device_then_holds_the_stored_serial(
@@ -1728,7 +1706,7 @@ class TestUpdateDeviceTypeSerialIdentity:
 
         device = make_device(f"retype-sync-{shape}", librenms_cf={SERVER_KEY: 6572})
         new_maker = Manufacturer.objects.create(name=f"Retype sync {shape}", slug=f"retype-sync-{shape}-maker")
-        _retype_shape(device, shape, new_maker)
+        retype_shape(device, shape, new_maker)
         new_type = DeviceType.objects.create(
             manufacturer=new_maker,
             model=f"Retype sync {shape}",
