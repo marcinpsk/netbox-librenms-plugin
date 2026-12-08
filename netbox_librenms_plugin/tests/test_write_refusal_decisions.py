@@ -137,7 +137,14 @@ TRANSPORT_REFUSALS = frozenset(
 ALLOWED_NAMES = STALE_REFUSALS | TRANSPORT_REFUSALS
 REFUSAL_EXCEPTIONS = frozenset({"_WriteRefused", "StackRefused", "_SerialsRefused"})
 # Callables that show a refusal: the index of the argument that carries the text.
-REPORTERS = {"error": 1, "warning": 1, "add_message": 2, "_report_refusal": 1, "_htmx_error_response": 0}
+# The position and the keyword name of the message parameter of each reporter.
+REPORTERS = {
+    "error": (1, "message"),
+    "warning": (1, "message"),
+    "add_message": (2, "message"),
+    "_report_refusal": (1, "refusal"),
+    "_htmx_error_response": (0, "message"),
+}
 
 
 def _callee(node):
@@ -280,6 +287,14 @@ def _own_text(expr, scope, handlers, seen=frozenset()):
     return ast.unparse(expr)
 
 
+def _reported_message(node, reporter):
+    """Return the message argument of the reporter call *node*, or None when the call passes none."""
+    index, name = reporter
+    if len(node.args) > index:
+        return node.args[index]
+    return next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
+
+
 def _refusal_messages(function):
     """Yield ``(line, message)`` for each refusal site of *function*."""
     for node in ast.walk(function):
@@ -287,13 +302,13 @@ def _refusal_messages(function):
             yield node.lineno, node.exc.args[0] if node.exc.args else None
         elif isinstance(node, ast.Call):
             callee = _callee(node)
-            index = REPORTERS.get(callee)
+            reporter = REPORTERS.get(callee)
             if callee in ("error", "warning", "add_message") and not (
                 isinstance(node.func, ast.Attribute) and ast.unparse(node.func.value) == "messages"
             ):
-                index = None
-            if index is not None and len(node.args) > index:
-                yield node.lineno, node.args[index]
+                reporter = None
+            if reporter is not None and (message := _reported_message(node, reporter)) is not None:
+                yield node.lineno, message
             elif callee == "HttpResponse" and node.args:
                 status = next((kw.value for kw in node.keywords if kw.arg == "status"), None)
                 if isinstance(status, ast.Constant) and status.value >= 400:
@@ -489,6 +504,23 @@ OWN_TEXT_CASES = {
             messages.error(request, DEVICE_GONE)
             failed_list.append({"device_id": device_id, "error": LIBRENMS_DEVICE_UNREADABLE.format(device_id=device_id)})
             failed_list.append({"device_id": device_id, "error": result["error"]})
+        """,
+        False,
+    ),
+    "a literal passed by keyword": (
+        """
+        def post(request, device):
+            _report_refusal(request, refusal="Serial sync is unavailable.")
+            messages.error(request, message="Serial sync is unavailable.")
+        """,
+        True,
+    ),
+    "a decision text passed by keyword": (
+        """
+        def post(request, device):
+            if refusal := device_serial_refusal(row=device):
+                _report_refusal(request, refusal=refusal)
+                return _htmx_error_response(message=refusal)
         """,
         False,
     ),
