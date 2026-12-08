@@ -21,6 +21,7 @@ from netbox_librenms_plugin.module_grants import (
     Placement,
     installed_module_target,
     sign_module_grant,
+    signed_device_id,
 )
 from netbox_librenms_plugin.utils import (
     SYNC_TABLE_HEADER_ATTRS,
@@ -251,7 +252,7 @@ class LibreNMSModuleTable(tables.Table):
         """Sign one action of *record* for this page, snapshot, policy and render mode."""
         return sign_module_grant(
             page_device_id=self.device.pk,
-            device_id=record.get("selected_device_id") or self.device.pk,
+            device_id=signed_device_id(record, self.device.pk),
             server_key=self.server_key,
             action=action,
             ent_index=record.get("ent_physical_index"),

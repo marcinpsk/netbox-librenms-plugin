@@ -238,6 +238,13 @@ class ModuleGrant:
         return self
 
 
+def signed_device_id(row, page_device_id) -> int:
+    """Return the device that a grant of the table *row* signs: its member, or the page device for a hidden member."""
+    if row.get("member_withheld"):
+        return page_device_id
+    return row.get("selected_device_id") or page_device_id
+
+
 def installed_module_target(module_id, module_bay_id, parent_index=None) -> dict:
     """Return the action target of a write to an installed module: the module, its bay and the row of the bay's holder."""
     return {"module_id": module_id, **Placement(module_bay_id, None, parent_index).action_target}

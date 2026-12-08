@@ -36,6 +36,7 @@ from netbox_librenms_plugin.module_grants import (
     duplicate_inventory_indices,
     module_inventory_snapshot_digest,
     sign_module_grant,
+    signed_device_id,
 )
 from netbox_librenms_plugin.serial_identity import (
     RELOCATION_HELD,
@@ -2124,7 +2125,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if index is not None:
                 # A row that the manifest does not authorize signs no placement: its bay can be one the user cannot see.
                 placement = Placement.of(row) if row["selectable"] else Placement()
-                rows.setdefault(index, [index, row["selected_device_id"], row["selectable"], *placement.columns])
+                target = signed_device_id(row, table.device.pk)
+                rows.setdefault(index, [index, target, row["selectable"], *placement.columns])
         return sign_module_grant(
             page_device_id=table.device.pk,
             device_id=table.device.pk,

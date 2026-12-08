@@ -3644,6 +3644,16 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
     assert not any(f"ent_index={OPTIC_1}" in link.get("hx-get", "") for link in parsed.links)
     (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{OPTIC_1}"[^>]*>', content)
     assert " disabled" in checkbox
+    # The grants are readable base64 JSON, so they sign no pk of the hidden member.
+    from netbox_librenms_plugin.module_grants import ACTION_INSTALL_SELECTED, ACTION_VERIFY_MODULE, read_module_grant
+
+    scope = {"page_device_id": page.pk, "server_key": SERVER_KEY}
+    _action, fields = rendered_module_form(content, "install-selected")
+    manifest = read_module_grant(fields["inventory_binding"], action=ACTION_INSTALL_SELECTED, **scope)
+    (select,) = [attrs for attrs in parsed.selects if attrs.get("data-module") == str(OPTIC_1)]
+    verify_grant = read_module_grant(select["data-verify-binding"], action=ACTION_VERIFY_MODULE, **scope)
+    assert member.pk not in {row[1] for row in manifest.rows}
+    assert verify_grant.device_id == page.pk
     # The page member keeps its rows: Card Slot still offers its install.
     assert rendered_module_form(content, "install-module", CARD)
 
