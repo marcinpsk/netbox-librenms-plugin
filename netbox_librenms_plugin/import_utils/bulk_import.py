@@ -34,6 +34,7 @@ from .cache import (
     fetch_time,
     get_cache_index_key,
     get_cache_metadata_key,
+    search_metadata_read_time,
     serial_rules_version,
 )
 from .collisions import detect_bulk_collisions, scope_bulk_collisions
@@ -742,13 +743,11 @@ def validate_search_row(
 
 def _metadata_of_a_later_list(metadata, rules_version: str, fetched_at: float) -> bool:
     """Return whether *metadata* describes a list of *rules_version* that LibreNMS returned after *fetched_at*."""
-    from datetime import datetime
-
-    return (
-        isinstance(metadata, dict)
-        and metadata.get("serial_rules") == rules_version
-        and datetime.fromisoformat(metadata["cached_at"]).timestamp() > fetched_at
-    )
+    if not isinstance(metadata, dict) or metadata.get("serial_rules") != rules_version:
+        return False
+    # A read time that is no time is not later, so the search writes its own metadata.
+    read_time = search_metadata_read_time(metadata)
+    return read_time is not None and read_time.timestamp() > fetched_at
 
 
 def _empty_return(return_cache_status: bool):

@@ -98,6 +98,17 @@ def _is_valid_cached_search_metadata(metadata, server_key: str) -> bool:
     )
 
 
+def search_metadata_read_time(metadata: dict) -> datetime | None:
+    """Return the list read time that *metadata* records, in UTC when it has no zone; None when it is no time."""
+    cached_at = metadata.get("cached_at")
+    try:
+        if not isinstance(cached_at, datetime):
+            cached_at = datetime.fromisoformat(cached_at)
+    except (TypeError, ValueError):
+        return None
+    return cached_at if cached_at.tzinfo is not None else cached_at.replace(tzinfo=timezone.utc)
+
+
 def get_active_cached_searches(server_key: str, serial_rules) -> list[dict]:
     """
     Retrieve all active cached searches for a server and enrich with display-friendly values.
@@ -150,19 +161,7 @@ def get_active_cached_searches(server_key: str, serial_rules) -> list[dict]:
             # Cache still exists, calculate time remaining
             cache_timeout = metadata.get("cache_timeout", 300)
             now = datetime.now(timezone.utc)
-            try:
-                cached_at_raw = metadata.get("cached_at")
-                if isinstance(cached_at_raw, datetime):
-                    cached_at = cached_at_raw
-                elif cached_at_raw:
-                    cached_at = datetime.fromisoformat(cached_at_raw)
-                else:
-                    cached_at = datetime.fromtimestamp(0, timezone.utc)
-                # Normalize naive datetimes (e.g., stored without tzinfo) to UTC
-                if cached_at.tzinfo is None:
-                    cached_at = cached_at.replace(tzinfo=timezone.utc)
-            except (ValueError, TypeError):
-                cached_at = datetime.fromtimestamp(0, timezone.utc)
+            cached_at = search_metadata_read_time(metadata) or datetime.fromtimestamp(0, timezone.utc)
             age_seconds = (now - cached_at).total_seconds()
             remaining_seconds = max(0, cache_timeout - age_seconds)
 
