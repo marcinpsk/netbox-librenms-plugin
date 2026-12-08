@@ -185,9 +185,12 @@ def test_a_detection_cached_under_the_previous_cache_version_is_not_reused(recor
         "member_count": 2,
         "members": [{"serial": "A", "position": 0}, {"serial": "B", "position": 1}],
     }
-    cache.set(f"librenms_vc_detection_v5_{server_key}_{_DEVICE_ID}_{rules.digest[:16]}", stale, timeout=300)
+    # The key of the base revision: version v5 and no rules digest.
+    cache.set(f"librenms_vc_detection_v5_{server_key}_{_DEVICE_ID}", stale, timeout=300)
 
-    assert get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=rules)["is_stack"] is False
+    result = get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=rules)
+
+    assert (result["is_stack"], result["detection_failed"]) == (False, False)
 
 
 @pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
