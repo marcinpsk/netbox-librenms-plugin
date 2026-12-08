@@ -2532,8 +2532,8 @@ def test_a_duplicate_index_in_the_snapshot_issues_no_grant(ui, ambiguous_c8300):
     assert 'id="install-selected-btn" disabled' in content
 
 
-def test_the_table_reads_the_rules_and_serial_rules_once_per_render(ui, vc_grants):
-    """The collector and the fingerprint share one policy load: one query per rule table."""
+def test_a_refresh_reads_the_rules_once_to_render_and_once_to_publish(ui, vc_grants):
+    """The collector and the fingerprint share one policy load; the publication check reads the policy once more."""
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
@@ -2546,8 +2546,9 @@ def test_the_table_reads_the_rules_and_serial_rules_once_per_render(ui, vc_grant
     serial_reads = [
         sql for sql in statements if 'FROM "netbox_librenms_plugin_normalizationrule"' in sql and "'serial'" in sql
     ]
-    assert len(rule_reads) == 1, rule_reads
-    assert len(serial_reads) == 1, serial_reads
+    # One read for the render and one for the publication check, which must see a rule edit made during the refresh.
+    assert len(rule_reads) == 2, rule_reads
+    assert len(serial_reads) == 2, serial_reads
 
 
 # --- A Virtual Chassis: verify, selection overrides and the J1 shape -------------------------------
