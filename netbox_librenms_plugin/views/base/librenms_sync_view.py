@@ -618,6 +618,7 @@ class BaseLibreNMSSyncView(
             "librenms_device_serial": "-",
             "serial_matches": False,
             "serial_stored_form_differs": False,
+            "serial_sync_offered": False,
             "librenms_device_os": "-",
             "librenms_device_version": "-",
             "librenms_device_features": "-",
@@ -740,6 +741,10 @@ class BaseLibreNMSSyncView(
                 # For Virtual Chassis, fetch inventory
                 if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
                     librenms_device_details["vc_inventory_serials"] = self._get_vc_inventory_serials(obj)
+                # The serial row and its stored-form badge offer Sync to NetBox on one condition.
+                librenms_device_details["serial_sync_offered"] = (
+                    is_device and not serial_refusal and not librenms_device_details["vc_inventory_serials"]
+                )
 
                 # Device was retrieved successfully via librenms_id — trust the ID
                 found_in_librenms = True
@@ -999,7 +1004,12 @@ class BaseLibreNMSSyncView(
                     "model": component["model"] or "-",
                     "assigned_member": assigned_member,
                     "holder_visible": assigned_member is not None and assigned_member.pk in viewable,
-                    "member_options": assignable,
+                    # The writer refuses a member whose own rules give the serial no identity, and rolls back the post.
+                    "member_options": [
+                        member
+                        for member in assignable
+                        if is_identity(component["serial"], self._serial_context(member))
+                    ],
                     "assign_refusal": assign_refusal,
                 }
             )

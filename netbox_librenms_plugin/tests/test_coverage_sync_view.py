@@ -799,6 +799,65 @@ class TestVirtualChassisInventory:
 
         assert [(item["serial"], item["assigned_member"]) for item in result] == [("VC-DUP", None), ("VC-OTHER", None)]
 
+    @pytest.mark.parametrize("vc_serials", [True, False], ids=["vc-serials", "no-vc-serials"])
+    def test_the_stored_form_badge_offers_a_sync_only_with_the_direct_button(
+        self, logged_in_client, librenms_server, vc_serials
+    ):
+        """With VC Serials the row offers no Sync to NetBox, so the stored-form badge offers no sync either."""
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        _vc, (owner, _member) = make_virtual_chassis_members(f"badge-vc-{vc_serials}", count=2)
+        owner.serial = "BADGE-OWNER"
+        owner.save()
+        seed_mapping(owner, SERVER_KEY, own=6751)
+        inventory = (
+            _stack_inventory({"entPhysicalSerialNum": "S/N BADGE-OWNER"}, {"entPhysicalSerialNum": "BADGE-OTHER"})
+            if vc_serials
+            else []
+        )
+        _register_device(librenms_server, 6751, owner.name, serial="S/N BADGE-OWNER", inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(owner), {"server_key": SERVER_KEY})
+
+        content = response.content.decode()
+        assert response.context["serial_stored_form_differs"] is True
+        assert bool(response.context["vc_inventory_serials"]) is vc_serials
+        sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": owner.pk})
+        assert (sync_serial_url in content) is not vc_serials
+        assert ("data-stored-form-sync" in content) is not vc_serials
+
+    def test_a_masterless_dialog_offers_only_the_members_whose_rules_admit_the_serial(self, librenms_server):
+        """The page maker strips "TAG-" to a short value, so only the member that keeps "TAG-AB" is offered for it."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        _vc, (page, member) = make_virtual_chassis_members("inventory-offers", count=2)
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=page.device_type.manufacturer, match_pattern=r"^TAG-(.+)$", replacement=r"\1"
+        )
+        other = Manufacturer.objects.create(name="Offered member vendor", slug="offered-member-vendor")
+        member.device_type = DeviceType.objects.create(
+            manufacturer=other, model="Offered member", slug="offered-member"
+        )
+        member.save()
+        _register_device(
+            librenms_server,
+            6752,
+            page.name,
+            inventory=_stack_inventory({"entPhysicalSerialNum": "TAG-AB"}, {"entPhysicalSerialNum": "VC-OFFER-4"}),
+        )
+        view = _device_view()
+        view.librenms_id = 6752
+
+        result = view._get_vc_inventory_serials(page)
+
+        offered = {item["serial"]: [option.pk for option in item["member_options"]] for item in result}
+        assert offered == {"TAG-AB": [member.pk], "VC-OFFER-4": [page.pk, member.pk]}
+
     def test_real_inventory_links_chassis_serials_to_members(self, librenms_server):
         _vc, members = make_virtual_chassis_members("inventory-members", count=2)
         members[0].serial = "VC-SERIAL-A"
