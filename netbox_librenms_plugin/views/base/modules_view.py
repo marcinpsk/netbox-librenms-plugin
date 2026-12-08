@@ -3841,8 +3841,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Each method runs over the whole candidate list before the next method starts: exact mappings, then regex
         mappings, then a bay named like a candidate, then the position. A name that more than one bay of *scope*
-        carries makes the row ambiguous, whatever bay types the bays accept; a bay of another FPC than the name's
-        locator does not count. A mapping whose target names a bay of the scope decides: when that bay refuses the
+        carries makes the row ambiguous, whatever bay types the bays accept; a bay of another FPC than a locator
+        of the row does not count. A mapping whose target names a bay of the scope decides: when that bay refuses the
         module, a later mapping may still place the row, but no name or position does. A bay that refuses the
         module is never chosen.
 
@@ -3870,13 +3870,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             norm_rules_bay=norm_rules_bay,
         )
         mapped = False
+
+        def on_row_fpc(bay):
+            # Every locator of the row counts, also for a candidate without one.
+            return all(BaseModuleTableView._fpc_slot_matches(candidate, bay) for candidate in candidates)
+
         targets = [
             *BaseModuleTableView._exact_mapping_targets(candidates, phys_class, exact_mappings, manufacturer_id),
             *BaseModuleTableView._regex_mapping_targets(candidates, phys_class, regex_mappings, manufacturer_id),
         ]
-        for name, target in targets:
+        for _name, target in targets:
             named = _bays_named(scope, target)
-            bays = [bay for bay in named if BaseModuleTableView._fpc_slot_matches(name, bay)]
+            bays = [bay for bay in named if on_row_fpc(bay)]
             if len(bays) > 1:
                 return _SHARED_NAME
             if bays and module_bay_fits(bays[0], accepted_bay_types):
@@ -3885,7 +3890,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if mapped:
             return _NO_BAY
         for name in candidates:
-            bays = [bay for bay in _bays_named(scope, name) if BaseModuleTableView._fpc_slot_matches(name, bay)]
+            bays = [bay for bay in _bays_named(scope, name) if on_row_fpc(bay)]
             if len(bays) > 1:
                 return _SHARED_NAME
             if bays and module_bay_fits(bays[0], accepted_bay_types):
