@@ -1295,6 +1295,59 @@ class TestAssignVCSerialView:
         errors = _messages(response, "error")
         assert any(f"assigned to device '{holder.name}'" in text for text in errors), errors
 
+    def test_an_unchanged_selection_reads_no_rule_of_another_manufacturer(self, logged_in_client, librenms_server):
+        """The member stores the posted serial already, so the post takes no identity lock and reads no other rule."""
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+        first = make_device("vc-serial-unchanged-first", serial="UNCHANGED-AAA")
+        second = make_device("vc-serial-unchanged-second")
+        make_virtual_chassis("vc-serial-unchanged", first, second)
+        _broken_serial_rule("vc-unchanged")
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            first,
+            {"librenms_serial_1": "UNCHANGED-AAA", "member_id_1": str(first.pk)},
+        )
+
+        assert response.status_code == 302
+        assert [level for level, _text in messages_on(response.wsgi_request)] == ["info"]
+        first.refresh_from_db()
+        assert first.serial == "UNCHANGED-AAA"
+
+    def test_an_unchanged_selection_refuses_when_the_serial_changes_before_the_row_lock(
+        self, logged_in_client, librenms_server
+    ):
+        """The unchanged row took no identity lock, so a serial that changed before the row lock refuses the post."""
+        from django.db import connection
+
+        from netbox_librenms_plugin.views.sync.device_fields import VC_MEMBER_SERIAL_CHANGED
+
+        first = make_device("vc-serial-changed-first", serial="UNCHANGED-BBB")
+        second = make_device("vc-serial-changed-second")
+        make_virtual_chassis("vc-serial-changed", first, second)
+        changed = []
+
+        def change_before_the_row_lock(execute, sql, params, many, context):
+            if not changed and sql.startswith("SELECT") and 'FROM "dcim_device"' in sql and " FOR UPDATE" in sql:
+                changed.append(sql)
+                with connection.cursor() as cursor:
+                    cursor.execute('UPDATE "dcim_device" SET serial = %s WHERE id = %s', ["CHANGED-BBB", first.pk])
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(change_before_the_row_lock):
+            response = _post(
+                logged_in_client,
+                "assign_vc_serial",
+                first,
+                {"librenms_serial_1": "UNCHANGED-BBB", "member_id_1": str(first.pk)},
+            )
+
+        assert changed
+        assert _messages(response, "success") == []
+        assert _messages(response, "error") == [VC_MEMBER_SERIAL_CHANGED.format(member=first.name)]
+
     def test_assignment_without_a_member_id_is_ignored(self, logged_in_client, librenms_server):
         device = make_device("vc-serial-no-member")
         make_virtual_chassis("vc-serial-no-member-chassis", device)

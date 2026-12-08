@@ -48,6 +48,7 @@ from netbox_librenms_plugin.serial_identity import (
     display,
     is_serial_value,
     is_sole_holder,
+    keeps_stored_serial,
     lock_chassis_of,
     locked_context,
     retype_conflict,
@@ -115,6 +116,7 @@ VC_SERIALS_DIALOG_STALE = "The VC Serials dialog is out of date. Reload the page
 VC_SERIALS_MEMBER_TWICE = "One member is selected for more than one serial. Select each member once."
 VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
+VC_MEMBER_SERIAL_CHANGED = "{member}: the serial changed while the dialog was open. Reload the page and try again."
 DEVICE_TYPE_GONE = "The matched device type no longer exists. Reload the page and try again."
 
 
@@ -990,14 +992,21 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             # A later row would overwrite an earlier one, and the success count would count both rows.
             raise _SerialsRefused([*errors, VC_SERIALS_MEMBER_TWICE])
         serial_rules = SerialRules.load()
-        # One set of serial identity locks for every row of the attempt, before any member row lock.
-        assignment_lock([raw_serial for _member_pk, raw_serial in targets], model=Device, rules=serial_rules)
+        unchanged = self._unchanged_member_pks(targets)
+        # One set of serial identity locks for every row that writes, before any member row lock.
+        assignment_lock(
+            [raw_serial for member_pk, raw_serial in targets if member_pk not in unchanged],
+            model=Device,
+            rules=serial_rules,
+        )
         # Every member that the attempt writes must be in this chassis, so one chassis lock covers them.
         lock_chassis_of(device.pk)
         saved = []
         for member_pk, raw_serial in targets:
             try:
-                if member := self._assign_member_serial(device, member_pk, raw_serial, serial_rules, write_set_pks):
+                if member := self._assign_member_serial(
+                    device, member_pk, raw_serial, serial_rules, write_set_pks, unchanged=member_pk in unchanged
+                ):
                     saved.append((member, raw_serial))
             except Device.DoesNotExist:
                 errors.append(VC_MEMBER_NOT_FOUND.format(member_id=member_pk))
@@ -1022,9 +1031,24 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             raise _SerialsRefused(errors)
         return len(saved)
 
-    def _assign_member_serial(self, device, member_id, raw_serial, serial_rules, write_set_pks):
+    def _unchanged_member_pks(self, targets):
+        """Return the pks of the posted members that store their posted serial already, read without a lock."""
+        stored = dict(
+            self.restricted_queryset(Device, "change")
+            .filter(pk__in=[member_pk for member_pk, _raw_serial in targets])
+            .values_list("pk", "serial")
+        )
+        return {
+            member_pk
+            for member_pk, raw_serial in targets
+            if member_pk in stored and keeps_stored_serial(stored[member_pk], raw_serial, Device)
+        }
+
+    def _assign_member_serial(self, device, member_id, raw_serial, serial_rules, write_set_pks, *, unchanged=False):
         """
         Write *raw_serial* to the locked member *member_id* of the chassis of *device*; return the saved member.
+
+        An *unchanged* member took no identity lock, so a serial that changed since the read refuses.
 
         Raises:
             _WriteRefused: The member refuses the serial; the message is for the user.
@@ -1037,6 +1061,8 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             locked.append(member)
             if member.virtual_chassis_id != device.virtual_chassis_id:
                 raise _WriteRefused(VC_MEMBER_LEFT.format(member=member.name))
+            if unchanged and not keeps_stored_serial(member.serial, raw_serial, Device):
+                raise _WriteRefused(VC_MEMBER_SERIAL_CHANGED.format(member=member.name))
             refusal, assignment = device_serial_sync(
                 member,
                 raw_serial,
