@@ -228,12 +228,15 @@ class TestInstallSingleResolutionPaths:
         from dcim.models import Interface, ModuleBay
 
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
+        from netbox_librenms_plugin.views.sync.modules import (
+            InstallBranchView,
+            _module_component_specs,
+            _resolve_install_module_type,
+        )
 
         module_types = {mt.model: mt for mt in overrides.pop("module_types", [])}
         kwargs = {
             "module_bays": ModuleBay.objects.all(),
-            "allowed_module_type_ids": {mt.pk for mt in module_types.values()},
             "changeable_components": {model: model.objects.all() for _, _, model in _module_component_specs()},
             "changeable_interfaces": Interface.objects.all(),
             "deletable_interfaces": Interface.objects.all(),
@@ -248,7 +251,7 @@ class TestInstallSingleResolutionPaths:
         return InstallBranchView._install_single(
             device,
             item,
-            module_types,
+            _resolve_install_module_type(device, item, module_types, {mt.pk for mt in module_types.values()}),
             placement=placement,
             installed_for=installed_for or {},
             naming_map=index_map,

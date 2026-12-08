@@ -1534,3 +1534,58 @@ def test_the_branch_places_no_optic_below_a_row_with_no_module_type(live_librenm
         assert (optic_bay.module_id, optic_bay.name) == (daughter.pk, "Cage 1")
     else:
         assert not Module.objects.filter(device=device, module_type=optic).exists()
+
+
+@pytest.mark.parametrize("action", ["branch", "selected"])
+def test_a_type_rule_edit_after_the_final_check_installs_no_other_type(live_librenms, monkeypatch, action):
+    """Each row resolves its type once, before the final grant check, so a later rule edit changes no installed type."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+    from netbox_librenms_plugin.views.sync import modules as sync_modules
+
+    tag = f"type-edit-{action}"
+    librenms_id = 95 if action == "branch" else 96
+    device = make_device_with_module_bays(tag, ["Slot 1"] if action == "branch" else ["Slot 1", "Slot 2"])
+    seed_mapping(device, "default", own=librenms_id)
+    manufacturer = device.device_type.manufacturer
+    type_a = make_module_type_with_bays(f"{tag}-A", manufacturer=manufacturer)
+    type_b = make_module_type_with_bays(f"{tag}-B", manufacturer=manufacturer)
+    rule = NormalizationRule.objects.create(
+        scope="module_type", match_pattern=rf"^{tag}-RAW$", replacement=type_a.model
+    )
+    if action == "branch":
+        carrier = make_module_type_with_bays(
+            f"{tag}-CARRIER", manufacturer=manufacturer, bay_names=["Cage 1", "Cage 2"]
+        )
+        rows = [
+            _item(10, carrier.model, "Slot 1", entPhysicalSerialNum=f"{tag.upper()}-CARRIER-SN"),
+            _item(11, f"{tag}-RAW", "Cage 1", parent=10, entPhysicalSerialNum=f"{tag.upper()}-RAW-SN"),
+            _item(12, type_b.model, "Cage 2", parent=10, entPhysicalSerialNum=f"{tag.upper()}-B-SN"),
+        ]
+    else:
+        rows = [
+            _item(11, f"{tag}-RAW", "Slot 1", entPhysicalSerialNum=f"{tag.upper()}-RAW-SN"),
+            _item(12, type_b.model, "Slot 2", entPhysicalSerialNum=f"{tag.upper()}-B-SN"),
+        ]
+    checks = []
+    authorize = sync_modules._authorize_module_grant
+
+    def edit_the_rule_after_the_final_check(*args, **kwargs):
+        granted = authorize(*args, **kwargs)
+        checks.append(granted)
+        if len(checks) == 2:
+            NormalizationRule.objects.filter(pk=rule.pk).update(replacement=type_b.model)
+        return granted
+
+    monkeypatch.setattr(sync_modules, "_authorize_module_grant", edit_the_rule_after_the_final_check)
+
+    if action == "branch":
+        _post_branch(device, rows, 10, librenms_id, live_librenms)
+    else:
+        _post_selected(device, rows, [11, 12], librenms_id, live_librenms)
+
+    assert len(checks) == 2
+    assert Module.objects.get(device=device, serial=f"{tag.upper()}-RAW-SN").module_type == type_a
+    assert Module.objects.get(device=device, serial=f"{tag.upper()}-B-SN").module_type == type_b

@@ -83,14 +83,13 @@ class TestInstallSerialRulePreloading:
             result = InstallBranchView._install_single(
                 device,
                 item,
-                {module_type.model: module_type},
+                module_type,
                 write_scope=scope,
                 placement=Placement(bay.pk),
                 installed_for={},
                 naming_map=index_map,
                 ancestry_map=index_map,
                 module_bays=ModuleBay.objects.all(),
-                allowed_module_type_ids={module_type.pk},
                 changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
                 changeable_interfaces=Interface.objects.all(),
                 deletable_interfaces=Interface.objects.all(),
@@ -254,23 +253,27 @@ def _run_install_single(device, item, index_map, module_types):
 
     from netbox_librenms_plugin.module_grants import Placement
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
-    from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
+    from netbox_librenms_plugin.views.sync.modules import (
+        InstallBranchView,
+        _module_component_specs,
+        _resolve_install_module_type,
+    )
 
     scope = lock_module_write(
         observe_module_write(device_ids=[device.pk]), incoming=[item.get("entPhysicalSerialNum")]
     ).lock_module_types(module_type.pk for module_type in module_types.values())
     bay = ModuleBay.objects.filter(device=device, name=item["entPhysicalName"]).first()
+    allowed = {module_type.pk for module_type in module_types.values()}
     return InstallBranchView._install_single(
         device,
         item,
-        module_types,
+        _resolve_install_module_type(device, item, module_types, allowed),
         write_scope=scope,
         placement=Placement(bay.pk if bay else None),
         installed_for={},
         naming_map=index_map,
         ancestry_map=index_map,
         module_bays=ModuleBay.objects.all(),
-        allowed_module_type_ids={module_type.pk for module_type in module_types.values()},
         changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
         changeable_interfaces=Interface.objects.all(),
         deletable_interfaces=Interface.objects.all(),

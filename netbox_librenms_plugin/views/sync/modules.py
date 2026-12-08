@@ -1340,7 +1340,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
 
 
 def _resolve_install_module_type(device, item, module_types, allowed_module_type_ids):
-    """Return the permitted type that both batch planning and the row writer resolve."""
+    """Return the permitted type of a batch row; the batch reads it once, before its final grant check."""
     from netbox_librenms_plugin.utils import module_type_lookup_candidates, resolve_module_type
 
     if _never_installable_reason(item):
@@ -1444,17 +1444,14 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         # The parent-module walk keeps a row's whole attributed subtree, hidden holders too.
         member_index_maps = self._ancestry_maps(granted, set(targets))
 
-        # Load module types (with mappings)
+        # Each row resolves its type once, before the final check, so the check covers the type rules too.
         module_types = get_module_types_indexed()
         allowed_module_type_ids = set(self.restricted_queryset(ModuleType).values_list("pk", flat=True))
-        scope = scope.lock_module_types(
-            matched.pk
-            for item, target_id in entries
-            if (
-                matched := _resolve_install_module_type(targets[target_id], item, module_types, allowed_module_type_ids)
-            )
-            is not None
-        )
+        resolved_types = {
+            index: _resolve_install_module_type(targets[target_id], item, module_types, allowed_module_type_ids)
+            for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True)
+        }
+        scope = scope.lock_module_types(matched.pk for matched in resolved_types.values() if matched is not None)
 
         # Preload all ModuleBayMappings once to avoid N+1 per-item queries.
         # Filter by device manufacturer so vendor-scoped mappings only apply to
@@ -1497,7 +1494,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     result = self._install_single(
                         target_device,
                         item,
-                        module_types,
+                        resolved_types[index],
                         write_scope=scope,
                         placement=placements[index],
                         installed_for=installed_for,
@@ -1510,7 +1507,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
                         module_bays=module_bays,
-                        allowed_module_type_ids=allowed_module_type_ids,
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
@@ -1596,7 +1592,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
     def _install_single(
         device,
         item,
-        module_types,
+        module_type,
         *,
         write_scope,
         placement,
@@ -1604,7 +1600,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         naming_map,
         ancestry_map,
         module_bays,
-        allowed_module_type_ids,
         changeable_components,
         changeable_interfaces,
         deletable_interfaces,
@@ -1625,14 +1620,13 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         Args:
             device (Device): The NetBox device that receives the module.
             item (dict): The LibreNMS inventory item to install.
-            module_types (dict): The available module types indexed for matching.
+            module_type (ModuleType | None): The type that the batch resolved for the item before its final check.
             write_scope: The complete Device and ModuleType claims of the batch.
             placement (Placement): The bay or the providing row that the grant signs for the item.
             installed_for (dict): The pk of each module that this request installed, keyed by its row index.
             naming_map (dict): The rendered inventory items keyed by index, for the bay names.
             ancestry_map (dict): The items keyed by index that the render attributes to the device.
             module_bays (QuerySet): The module bays available to the caller.
-            allowed_module_type_ids (set[int]): The module type IDs available to the caller.
             changeable_components (dict): The component querysets available for adoption.
             changeable_interfaces (QuerySet): The interfaces the caller can change.
             deletable_interfaces (QuerySet): The interfaces the caller can delete.
@@ -1660,9 +1654,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         never_installable = _never_installable_reason(item) or ""
         serial_context = locked_type_context(device, rules=serial_rules)
         unlinked_optic = bool(_unlinked_optic_refusal(item, incoming, serial_context))
-        matched_type = matched_bay = None
-        if not never_installable and not unlinked_optic:
-            matched_type = _resolve_install_module_type(device, item, module_types, allowed_module_type_ids)
+        matched_type = None if never_installable or unlinked_optic else module_type
+        matched_bay = None
         if matched_type is not None:
             write_scope.require_module_types([matched_type.pk])
 
@@ -1962,15 +1955,15 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     incoming=[row.item.get("entPhysicalSerialNum") for row in plan],
                     rules=granted.policy.serial_identity_rules,
                 )
-                scope = scope.lock_module_types(
-                    matched.pk
-                    for row in plan
-                    if (
-                        matched := _resolve_install_module_type(
-                            scope.devices[row.target.pk], row.item, module_types, allowed_module_type_ids
-                        )
+                # Each row resolves its type once, before the final check, so the check covers the type rules too.
+                resolved_types = {
+                    (row.index, row.target.pk): _resolve_install_module_type(
+                        scope.devices[row.target.pk], row.item, module_types, allowed_module_type_ids
                     )
-                    is not None
+                    for row in plan
+                }
+                scope = scope.lock_module_types(
+                    matched.pk for matched in resolved_types.values() if matched is not None
                 )
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
@@ -1999,7 +1992,8 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     result = InstallBranchView._install_single(
                         target_device,
                         item,
-                        module_types,
+                        # A row whose target changed after the type read gets no type, so it is skipped.
+                        resolved_types.get((row.index, target_device.pk)),
                         write_scope=scope,
                         placement=row.placement,
                         installed_for=installed_for,
@@ -2012,7 +2006,6 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
                         module_bays=module_bays,
-                        allowed_module_type_ids=allowed_module_type_ids,
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
