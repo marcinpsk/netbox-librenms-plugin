@@ -126,7 +126,7 @@ class FilterDevicesJob(JobRunner):
         device_ids = [device["device_id"] for device in validated_devices]
 
         # Store only metadata in job data (not the full device list)
-        # _load_job_results reads the raw rows from the cache, validates them again and counts down from their reads
+        # _load_job_results reads the raw rows from the cache and validates them again
         self.job.data = {
             "device_ids": device_ids,
             "total_processed": len(validated_devices),
@@ -137,7 +137,6 @@ class FilterDevicesJob(JobRunner):
             "exclude_existing": exclude_existing,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
-            "cache_timeout": api.cache_timeout,
             "completed": True,
         }
 

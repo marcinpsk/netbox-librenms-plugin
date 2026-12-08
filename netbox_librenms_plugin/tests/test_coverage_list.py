@@ -226,8 +226,6 @@ class TestCompletedJobResults:
         django_user_model,
         librenms_server,
     ):
-        from datetime import datetime, timezone
-
         from core.models import Job
 
         from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
@@ -248,11 +246,9 @@ class TestCompletedJobResults:
                 "vc_detection_enabled": True,
                 "use_sysname": False,
                 "strip_domain": True,
-                "cache_timeout": 600,
             },
         )
-        read_at = fetch_time()
-        store_device_rows([_device(4201)], read_at, SERVER_KEY, 600)
+        store_device_rows([_device(4201)], fetch_time(), SERVER_KEY, 600)
         # Mapped after the job cached the row: the loader validates the row again.
         mapped = make_device("completed-job-mapped", librenms_cf={SERVER_KEY: {"id": 4201}})
 
@@ -263,8 +259,6 @@ class TestCompletedJobResults:
         assert result[0]["_validation"]["existing_device"] == mapped
         assert result[0]["_validation"]["existing_match_type"] == "librenms_id"
         assert view._active_server_key == SERVER_KEY
-        assert view._cache_timestamp == datetime.fromtimestamp(read_at, timezone.utc).isoformat()
-        assert view._cache_timeout == 600
         assert view._vc_detection_enabled is True
         assert view._use_sysname is False
         assert view._strip_domain is True

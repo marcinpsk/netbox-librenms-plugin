@@ -217,7 +217,6 @@ class TestFilterDevicesJob:
         assert job.data["vc_detection_enabled"] is False
         assert job.data["use_sysname"] is False
         assert job.data["strip_domain"] is True
-        assert job.data["cache_timeout"] == 300
         assert job.data["show_disabled"] is False
         assert job.data["completed"] is True
 
@@ -268,33 +267,36 @@ class TestFilterDevicesJob:
         view = LibreNMSImportView()
         return view, view._load_job_results(job.pk, job.user)
 
-    def test_job_results_count_down_from_the_read_of_their_rows(self, librenms_server):
-        """A job that reuses a list read 290 seconds ago gives its results the 10 seconds that its rows have left."""
-        from datetime import datetime
-
+    def test_job_results_page_claims_no_countdown_that_outlives_its_rows(self, client, librenms_server):
+        """A job reuses a 60-second list read 30 seconds ago, and the timeout is now 300: no countdown of 270."""
+        from core.models import Job
         from django.core.cache import cache
+        from django.urls import reverse
 
         from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key, store_device_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         row = _device_payload(6311)
-        read_at = fetch_time() - 290
+        read_at = fetch_time() - 30
         # The read of the list stored its raw rows.
-        store_device_rows([row], read_at, SERVER_KEY, 300)
+        store_device_rows([row], read_at, SERVER_KEY, 60)
         cache.set(
             get_import_search_cache_key(SERVER_KEY, {}, {}),
-            {"devices": [row], "fetched_at": read_at, "timeout": 300},
-            timeout=10,
+            {"devices": [row], "fetched_at": read_at, "timeout": 60},
+            timeout=30,
         )
         job = _job(make_superuser("background-countdown-owner"), "countdown")
-
         FilterDevicesJob(job).run(
             filters={}, vc_detection_enabled=False, clear_cache=False, show_disabled=True, server_key=SERVER_KEY
         )
-        view, rows = self._completed_results(job)
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        client.force_login(job.user)
 
-        assert [found["device_id"] for found in rows] == [6311]
-        assert datetime.fromisoformat(view._cache_timestamp).timestamp() == pytest.approx(read_at, abs=1)
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        assert [found["device_id"] for found in response.context["table"].data] == [6311]
+        assert response.context["cache_timestamp"] is None
 
     def test_job_results_leave_out_a_device_that_librenms_disabled_after_the_job(self, librenms_server):
         """A job without disabled devices keeps them out when a later search stores the newer, disabled row."""
