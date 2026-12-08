@@ -4166,21 +4166,33 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
 _TRANSACTION_HELPERS = {"transaction.atomic", "atomic_with_events", "row_savepoint"}
 
 
-def _is_transaction(expression):
+def _is_transaction(expression, helpers):
     import ast
 
     helper = expression.func if isinstance(expression, ast.Call) else expression
-    return ast.unparse(helper) in _TRANSACTION_HELPERS
+    return ast.unparse(helper) in helpers
 
 
 def _responses_under_module_owner_locks(source):
     """Return the lines where a transaction that takes a Module owner lock renders a module response."""
     import ast
 
+    tree = ast.parse(source)
+    # An import alias of a helper, as in "from ... import atomic_with_events as write_transaction", is a helper too.
+    helpers = _TRANSACTION_HELPERS | {
+        alias.asname
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.asname and alias.name in _TRANSACTION_HELPERS
+    }
     violations = set()
-    for node in ast.walk(ast.parse(source)):
-        atomic = (isinstance(node, ast.With) and any(_is_transaction(item.context_expr) for item in node.items)) or (
-            isinstance(node, ast.FunctionDef) and any(_is_transaction(decorator) for decorator in node.decorator_list)
+    for node in ast.walk(tree):
+        atomic = (
+            isinstance(node, ast.With) and any(_is_transaction(item.context_expr, helpers) for item in node.items)
+        ) or (
+            isinstance(node, ast.FunctionDef)
+            and any(_is_transaction(decorator, helpers) for decorator in node.decorator_list)
         )
         if not atomic:
             continue
@@ -4235,6 +4247,22 @@ def test_the_owner_lock_scan_reads_only_transaction_blocks(outer, inner, found):
         f"        with {inner}:\n"
         "            scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
         "        return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_transaction_helper(inside, found):
+    """An import alias of atomic_with_events opens the same transaction, so a response inside it holds the lock."""
+    indent = "        " if inside else "    "
+    source = (
+        "from netbox_librenms_plugin.transactions import atomic_with_events as write_transaction\n"
+        "def _install(self, request, page_device):\n"
+        "    with write_transaction():\n"
+        "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
     )
 
     assert _responses_under_module_owner_locks(source) == found
