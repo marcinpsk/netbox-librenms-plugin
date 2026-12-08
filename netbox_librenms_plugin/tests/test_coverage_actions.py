@@ -1921,7 +1921,9 @@ class TestDeviceValidationDetailsView:
         reason = RuleConfigurationError(rule, "replacement").public_message
         assert escape(reason) in re.sub(r"<[^>]*>", "", serial_row)
 
-    @pytest.mark.parametrize("holders", ["sole", "shared", "unavailable", "broken-rule", "query-error", "changed"])
+    @pytest.mark.parametrize(
+        "holders", ["sole", "shared", "unavailable", "broken-rule", "query-error", "changed", "moved"]
+    )
     def test_the_legacy_id_conversion_offers_the_force_checkbox_unless_the_device_holds_the_serial_alone(self, holders):
         """The conversion POST needs the one holder of the serial; a second or an unreadable holder needs force."""
         from dcim.models import Manufacturer
@@ -1942,6 +1944,8 @@ class TestDeviceValidationDetailsView:
                 scope="serial", manufacturer=other, match_pattern=r"^OTHER-(.+)$", replacement=r"\1"
             )
             NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"KEY-\1")
+        elif holders == "moved":
+            new_holder = make_device("details-legacy-new-holder", serial="OTHER-SN")
         shared = holders != "sole"
         self.primary_server.device_info_response(
             device_id=1,
@@ -1960,11 +1964,15 @@ class TestDeviceValidationDetailsView:
             if holders == "query-error" and "BTRIM" in sql and '"dcim_device"' in sql:
                 raise OperationalError("canceling statement due to statement timeout")
             # Another request changes the serial between the pairwise comparison and the holder lookup.
-            if holders == "changed" and not changed and "BTRIM" in sql and '"dcim_device"' in sql:
+            if holders in ("changed", "moved") and not changed and "BTRIM" in sql and '"dcim_device"' in sql:
                 changed.append(sql)
                 execute(
                     'UPDATE "dcim_device" SET "serial" = %s WHERE "id" = %s', ["NEW-SN", existing.pk], False, context
                 )
+                # The serial moves to one other Device: the lookup finds one holder, and it is not the target.
+                if holders == "moved":
+                    update = 'UPDATE "dcim_device" SET "serial" = %s WHERE "id" = %s'
+                    execute(update, ["LEGACY-HOLDER-SN", new_holder.pk], False, context)
             return execute(sql, params, many, context)
 
         with connection.execute_wrapper(holder_query_fails):
@@ -1978,7 +1986,9 @@ class TestDeviceValidationDetailsView:
         button = re.search(r"<button[^>]*migrate-btn[^>]*>", form).group(0)
         assert (" disabled" in button) is shared
         # One serial badge, and it names the state of the other holders.
-        badge = {"sole": "confirmed", "shared": "shared", "changed": "unconfirmed"}.get(holders, "unavailable")
+        badge = {"sole": "confirmed", "shared": "shared", "changed": "unconfirmed", "moved": "unconfirmed"}.get(
+            holders, "unavailable"
+        )
         assert re.findall(r'data-serial-state="([a-z]+)"', content) == [badge]
         assert re.findall(r'data-force-reason="([a-z]+)"', form) == ([] if holders == "sole" else [badge])
 

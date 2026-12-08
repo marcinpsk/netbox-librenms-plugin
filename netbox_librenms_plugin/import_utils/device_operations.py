@@ -525,10 +525,8 @@ def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> Non
     confirmed = holder is not None and holder.pk == device.pk
     result["legacy_id_serial_confirmed"] = confirmed
     result["legacy_id_serial_unavailable"] = holders.kind is ResolutionKind.UNAVAILABLE
-    # No holder (the serial changed after the comparison) leaves the serial unconfirmed, not shared.
-    result["legacy_id_serial_shared"] = holders.kind is ResolutionKind.AMBIGUOUS or (
-        holder is not None and not confirmed
-    )
+    # One holder that is not the device (the serial changed after the comparison) leaves it unconfirmed, not shared.
+    result["legacy_id_serial_shared"] = holders.kind is ResolutionKind.AMBIGUOUS
 
 
 def serial_unavailable_issue(incoming_serial) -> str:
@@ -845,7 +843,7 @@ def validate_device_for_import(  # noqa: C901
                 'serial_confirmed': bool,  # librenms_id match and serial matches
                 'legacy_id_serial_confirmed': bool,  # Legacy-linked device is the one holder of the serial
                 'legacy_id_serial_unavailable': bool,  # The holder lookup of that serial cannot read every row
-                'legacy_id_serial_shared': bool,  # The holder lookup found another Device with that serial
+                'legacy_id_serial_shared': bool,  # The holder lookup found several Devices with that serial
                 'serial_duplicate': bool,  # Incoming serial already on a different device
                 'serial_unavailable': bool,  # Validation stopped at an Unavailable serial lookup
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid
@@ -937,7 +935,7 @@ def validate_device_for_import(  # noqa: C901
         "serial_confirmed": False,  # True when librenms_id match and serial matches
         "legacy_id_serial_confirmed": False,  # True when the legacy-linked device is the one holder of the serial
         "legacy_id_serial_unavailable": False,  # True when the holder lookup of that serial cannot read every row
-        "legacy_id_serial_shared": False,  # True when the holder lookup found another Device with that serial
+        "legacy_id_serial_shared": False,  # True when the holder lookup found several Devices with that serial
         "serial_duplicate": False,  # True when incoming serial is already on a different device
         # {"pk", "serial", "phase"} for the device already holding the incoming serial. The
         # lookup is unrestricted, so only the display gate may name it (see disclosure.py).
