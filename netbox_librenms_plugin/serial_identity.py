@@ -893,12 +893,13 @@ def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeSco
     """Return whether the serial context of the new *device_type* gives a serial of *scope* a new holder."""
     from dcim.models import Device
 
-    # A member without Modules keeps the master's context, so the change decides no serial and reads no rule.
-    if not scope.devices and not scope.modules:
+    rows = [(pk, device.serial if pk == device.pk else serial) for pk, serial in scope.devices]
+    # A blank serial has no key under any chain, so a change that decides only blank serials reads no rule.
+    if not any(display(serial) for _pk, serial in (*rows, *scope.devices, *scope.modules)):
         return False
     new = rules.for_device_type(device_type)
     stored = Device.objects.select_related("device_type", "virtual_chassis__master__device_type").get(pk=device.pk)
-    rows = [(pk, device.serial if pk == device.pk else serial) for pk, serial in scope.devices]
+    old = None
     if scope.devices:
         old = rules.for_device(stored)
         if old.unavailable:
@@ -908,6 +909,9 @@ def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeSco
             return True
     if scope.modules and _new_shared_key(scope.modules, rules.for_module_target(stored), new):
         return True
+    # The same chain keeps every identity, so a change that writes no Device serial gives no serial a new holder.
+    if old is new and rows == list(scope.devices):
+        return False
     # Another holder refuses the change, also one that held a serial before: the read stops at two
     # rows, so it cannot tell a new holder from an old one.
     admitted = [serial for _pk, serial in rows if new._key(serial)]

@@ -692,6 +692,23 @@ class TestWriters:
         assert retype_conflict(master, same_rules_type, rules=rules, scope=scope) is False
         assert retype_scope(member).devices == ()
 
+    @pytest.mark.parametrize("writes_serial", [False, True], ids=["type-only", "serial-in-the-same-write"])
+    def test_a_type_change_with_the_same_rules_refuses_only_a_serial_that_the_same_write_sets(self, writes_serial):
+        """Two devices store "SHARED-SN1"; the type alone gives it no new holder, a write of the held serial does."""
+        from netbox_librenms_plugin.serial_identity import SerialRules, retype_conflict, retype_scope
+        from netbox_librenms_plugin.tests.conftest import make_device
+
+        _rules_only((SEEDED, r"\1", None))
+        device = make_device(f"same-rules-retype-{writes_serial}", serial="OWN-SN1" if writes_serial else "SHARED-SN1")
+        make_device(f"same-rules-retype-holder-{writes_serial}", serial="SHARED-SN1")
+        scope = retype_scope(device)
+        maker = _manufacturer(f"same-rules-{writes_serial}")
+        new_type = _device_of(maker, f"same-rules-type-{writes_serial}", "").device_type
+        if writes_serial:
+            device.serial = "SHARED-SN1"
+
+        assert retype_conflict(device, new_type, rules=SerialRules.load(), scope=scope) is writes_serial
+
     @pytest.mark.parametrize("broken", ["master", "member", "new"])
     def test_a_member_type_change_without_modules_reads_no_serial_rule(self, broken):
         """A member keeps the master's context and has no Module serials, so the change decides no serial."""

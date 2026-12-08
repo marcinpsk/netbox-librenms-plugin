@@ -1820,6 +1820,67 @@ def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_
 
 
 @pytest.mark.django_db
+def test_a_type_change_of_a_device_without_a_serial_reads_no_serial_rule(logged_in_client, librenms_server):
+    """The new type's rule does not conform, but no serial needs a key, so the page offers the change and it saves."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
+
+    device = make_device("sync-retype-no-serial", serial="", librenms_cf={SERVER_KEY: 6740})
+    new_type = DeviceType.objects.create(
+        manufacturer=Manufacturer.objects.create(name="Sync retype blank maker", slug="sync-retype-blank-maker"),
+        model="Sync retype blank model",
+        slug="sync-retype-blank-model",
+        part_number="SYNC-RETYPE-BLANK-HW",
+    )
+    _broken_serial_rule("sync-retype-blank", manufacturer=new_type.manufacturer)
+    _register_device(librenms_server, 6740, device.name, serial="", hardware=new_type.part_number)
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.context["device_type_refusal"] == ""
+    assert _offered(page.content.decode(), "update_device_type", device)
+    assert Device.objects.get(pk=device.pk).device_type_id == new_type.pk
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("new_maker_rule", "saved"), [(False, True), (True, False)], ids=["same-rules", "new-rule"])
+def test_a_type_change_keeps_a_serial_that_two_devices_share_when_the_rules_stay(
+    logged_in_client, librenms_server, new_maker_rule, saved
+):
+    """Two devices store "ABC123"; a type with the same rules gives it no new holder, a type with a new rule does."""
+    from dcim.models import Device, DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+
+    device = make_device(f"sync-retype-shared-{saved}", serial="ABC123", librenms_cf={SERVER_KEY: 6741})
+    make_device(f"sync-retype-shared-peer-{saved}", serial="ABC123")
+    new_maker = Manufacturer.objects.create(name=f"Sync retype shared {saved}", slug=f"sync-retype-shared-{saved}")
+    if new_maker_rule:
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^ABC(\d+)$", replacement=r"\1", manufacturer=new_maker
+        )
+    new_type = DeviceType.objects.create(
+        manufacturer=new_maker, model="Sync retype shared model", slug="sync-retype-shared", part_number="SHARED-HW"
+    )
+    old_type_id = device.device_type_id
+    _register_device(librenms_server, 6741, device.name, serial="ABC123", hardware=new_type.part_number)
+
+    page = logged_in_client.get(_sync_url(device), {"server_key": SERVER_KEY})
+    logged_in_client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_type", args=[device.pk]), {"server_key": SERVER_KEY}
+    )
+
+    assert page.context["device_type_refusal"] == ("" if saved else RETYPE_HELD)
+    assert _offered(page.content.decode(), "update_device_type", device) is saved
+    assert Device.objects.get(pk=device.pk).device_type_id == (new_type.pk if saved else old_type_id)
+
+
+@pytest.mark.django_db
 def test_a_broken_serial_rule_of_another_manufacturer_refuses_only_the_serial_row(logged_in_client, librenms_server):
     """The holder lookup reads every manufacturer's rules; the page stays up and names the rule in the serial row."""
     from html import unescape
