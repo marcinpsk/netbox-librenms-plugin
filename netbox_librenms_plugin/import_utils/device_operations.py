@@ -495,10 +495,12 @@ def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> Non
         return
     holder = holders.object
     confirmed = holder is not None and holder.pk == device.pk
-    unavailable = holders.kind is ResolutionKind.UNAVAILABLE
     result["legacy_id_serial_confirmed"] = confirmed
-    result["legacy_id_serial_unavailable"] = unavailable
-    result["legacy_id_serial_shared"] = not confirmed and not unavailable
+    result["legacy_id_serial_unavailable"] = holders.kind is ResolutionKind.UNAVAILABLE
+    # No holder (the serial changed after the comparison) leaves the serial unconfirmed, not shared.
+    result["legacy_id_serial_shared"] = holders.kind is ResolutionKind.AMBIGUOUS or (
+        holder is not None and not confirmed
+    )
 
 
 def serial_unavailable_issue(incoming_serial) -> str:

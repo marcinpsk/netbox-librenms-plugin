@@ -596,8 +596,10 @@
         {% endif %}
         {% if validation.serial_confirmed and validation.librenms_id_needs_migration and validation.legacy_id_serial_shared %}
           <span class="badge bg-warning-lt me-1" data-serial-state="shared"><i class="mdi mdi-alert"></i> Serial matches, but other devices hold it too</span>
-        {% elif validation.serial_confirmed and validation.librenms_id_needs_migration and not validation.legacy_id_serial_confirmed %}
+        {% elif validation.serial_confirmed and validation.librenms_id_needs_migration and validation.legacy_id_serial_unavailable %}
           <span class="badge bg-warning-lt me-1" data-serial-state="unavailable"><i class="mdi mdi-alert"></i> Serial matches, but its other holders cannot be checked</span>
+        {% elif validation.serial_confirmed and validation.librenms_id_needs_migration and not validation.legacy_id_serial_confirmed %}
+          <span class="badge bg-warning-lt me-1" data-serial-state="unconfirmed"><i class="mdi mdi-alert"></i> Serial not confirmed</span>
         {% elif validation.serial_confirmed %}
           <span class="badge bg-success-lt me-1" data-serial-state="confirmed"><i class="mdi mdi-check-circle-outline"></i> Serial confirmed</span>
         {% elif validation.serial_action == 'conflict' %}
@@ -632,7 +634,7 @@
               <label class="form-check-label text-warning" for="force-migrate-{{ libre_device.device_id }}">
                 {% if validation.legacy_id_serial_shared %}
                   <span data-force-reason="shared"><i class="mdi mdi-alert"></i> Several devices hold this serial — check to migrate anyway</span>
-                {% elif validation.serial_confirmed %}
+                {% elif validation.legacy_id_serial_unavailable %}
                   <span data-force-reason="unavailable"><i class="mdi mdi-alert"></i> The other holders of this serial cannot be checked — check to migrate anyway</span>
                 {% else %}
                   <span data-force-reason="unconfirmed"><i class="mdi mdi-alert"></i> Serial not confirmed — check to migrate anyway</span>
