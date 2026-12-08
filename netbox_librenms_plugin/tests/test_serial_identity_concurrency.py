@@ -1234,8 +1234,9 @@ def test_module_serial_writes_wait_for_a_type_change_of_their_device(librenms_se
     user = make_superuser("ctx-module-race-user")
     rendered = render_module_tab(device, user=user)
     updates = [rendered_module_form(rendered, "update-module-serial", index) for index in (7, 8)]
-    checked, release, arrived = Event(), Event(), Event()
-    writer_pids = []
+    checked, release = Event(), Event()
+    # Each module POST runs in its own session, so both are in flight while the type change waits.
+    arrivals = [(Event(), []) for _update in updates]
     original = device_fields.retype_conflict
 
     def check_then_wait(*args, **kwargs):
@@ -1246,17 +1247,18 @@ def test_module_serial_writes_wait_for_a_type_change_of_their_device(librenms_se
 
     monkeypatch.setattr(device_fields, "retype_conflict", check_then_wait)
 
-    def session(posts, observe=False):
+    def session(posts, observe=None):
         close_old_connections()
         try:
             with connection.cursor() as cursor:
                 cursor.execute("SET lock_timeout = '20s'")
 
             def observe_lock(execute, sql, params, many, context):
-                if observe and (
+                if observe is not None and (
                     "pg_advisory_xact_lock" in sql or ('"dcim_device"' in sql and "FOR NO KEY UPDATE" in sql)
                 ):
-                    writer_pids.append(connection.connection.info.backend_pid)
+                    arrived, pids = observe
+                    pids.append(connection.connection.info.backend_pid)
                     arrived.set()
                 return execute(sql, params, many, context)
 
@@ -1270,7 +1272,7 @@ def test_module_serial_writes_wait_for_a_type_change_of_their_device(librenms_se
         finally:
             connection.close()
 
-    with bounded_executor(max_workers=2) as executor:
+    with bounded_executor(max_workers=3) as executor:
         retype = executor.submit(
             session,
             [
@@ -1281,15 +1283,18 @@ def test_module_serial_writes_wait_for_a_type_change_of_their_device(librenms_se
             ],
         )
         assert checked.wait(timeout=20)
-        modules = executor.submit(session, updates, True)
+        modules = [
+            executor.submit(session, [update], arrival) for update, arrival in zip(updates, arrivals, strict=True)
+        ]
         try:
-            assert arrived.wait(timeout=20)
-            wait_for_lock_wait(connection, writer_pids[0])
-            assert not modules.done()
+            for arrived, pids in arrivals:
+                assert arrived.wait(timeout=20)
+                wait_for_lock_wait(connection, pids[0])
+            assert not any(module.done() for module in modules)
         finally:
             release.set()
         retype.result(timeout=30)
-        stale = modules.result(timeout=30)
+        stale = [module.result(timeout=30)[0] for module in modules]
 
     assert Device.objects.get(pk=device.pk).device_type_id == new_type.pk, "the type change itself must commit"
     assert stale[0] == [("error", GrantRefusal.POLICY.message)]
