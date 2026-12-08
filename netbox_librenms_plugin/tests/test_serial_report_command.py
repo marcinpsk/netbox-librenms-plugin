@@ -27,10 +27,18 @@ class TestSerialReportCommand:
 
     def test_legacy_rule_output_keeps_matching_the_librenms_text_under_the_seeded_rule(self):
         """An older release stored "MEMBER-SN1" for "S/N MEMBER-SN1" on chassis members; the migrated rule matches."""
+        import importlib
+        from types import SimpleNamespace
+
+        from django.apps import apps as global_apps
+
         from netbox_librenms_plugin.serial_identity import resolve_device
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        # The rule of a fresh install, as migration 0017 seeds it: the test adds no rule.
+        # The rules of a fresh install: the forward step of migration 0017 seeds them into an empty rule table.
+        _rules_only()
+        migration = importlib.import_module("netbox_librenms_plugin.migrations.0017_inventory_class_include_rule")
+        migration.add_default_rule(global_apps, SimpleNamespace(connection=SimpleNamespace(alias="default")))
         member = make_device("legacy-keyed-member", serial="MEMBER-SN1")
 
         assert resolve_device("S/N MEMBER-SN1").object == member
