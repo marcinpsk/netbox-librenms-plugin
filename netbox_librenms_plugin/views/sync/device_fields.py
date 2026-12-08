@@ -1,7 +1,7 @@
 import logging
 from urllib.parse import urlencode
 
-from dcim.models import Device, Manufacturer, Platform
+from dcim.models import Device, DeviceType, Manufacturer, Platform
 from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -115,6 +115,7 @@ VC_SERIALS_DIALOG_STALE = "The VC Serials dialog is out of date. Reload the page
 VC_SERIALS_MEMBER_TWICE = "One member is selected for more than one serial. Select each member once."
 VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
+DEVICE_TYPE_GONE = "The matched device type no longer exists. Reload the page and try again."
 
 
 # The Sync page shows the field rows only on the page of the chassis sync member.
@@ -690,7 +691,10 @@ class UpdateDeviceTypeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         scope = retype_scope(device)
 
         def no_new_holder(row):
-            held = retype_conflict(row, device_type, rules=serial_rules, scope=scope)
+            try:
+                held = retype_conflict(row, device_type, rules=serial_rules, scope=scope)
+            except DeviceType.DoesNotExist:
+                raise _WriteRefused(DEVICE_TYPE_GONE) from None
             if refusal := device_type_refusal(
                 permission_refusal="",
                 hardware=hardware,

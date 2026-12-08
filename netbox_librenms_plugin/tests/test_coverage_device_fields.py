@@ -348,6 +348,34 @@ class TestUpdateDeviceTypeView:
             slug=f"device-type-{tag}",
         )
 
+    def test_a_type_deleted_before_the_locked_check_refuses_and_redirects(self, logged_in_client, librenms_server):
+        """Another session deletes the matched type after the lookup, so the locked type read finds no row."""
+        from django.db import connection
+
+        from netbox_librenms_plugin.views.sync.device_fields import DEVICE_TYPE_GONE
+
+        device = _linked_device("device-type-deleted", 6531)
+        old_type_id = device.device_type_id
+        replacement = self._device_type("deleted-before-lock", "Deleted Router")
+        librenms_server.device_info_response(device_id=6531, hostname=device.name, hardware=replacement.model)
+        deleted = []
+
+        def delete_before_the_type_lock(execute, sql, params, many, context):
+            if not deleted and 'FROM "dcim_devicetype"' in sql and " FOR NO KEY UPDATE" in sql:
+                deleted.append(sql)
+                with connection.cursor() as cursor:
+                    cursor.execute('DELETE FROM "dcim_devicetype" WHERE id = %s', [replacement.pk])
+            return execute(sql, params, many, context)
+
+        with connection.execute_wrapper(delete_before_the_type_lock):
+            response = _post(logged_in_client, "update_device_type", device)
+
+        assert deleted
+        assert response.status_code == 302
+        assert _messages(response, "error") == [DEVICE_TYPE_GONE]
+        device.refresh_from_db()
+        assert device.device_type_id == old_type_id
+
     def test_an_error_the_write_itself_caused_is_not_called_pre_existing(self, logged_in_client, librenms_server):
         """A new device type can invalidate the platform, which the sync caused rather than found."""
         from dcim.models import Platform
