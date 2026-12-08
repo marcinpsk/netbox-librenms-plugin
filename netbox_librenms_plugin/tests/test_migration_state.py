@@ -441,17 +441,20 @@ def test_the_trigram_migration_finds_its_indexes_in_the_schema_of_their_table():
         (extension_schema,) = cursor.fetchone()
         # The tables can live outside public; the search path keeps their schema after the probe schema.
         cursor.execute(
-            "SELECT relname, relnamespace::regnamespace::text FROM pg_class"
-            " WHERE oid IN ('dcim_device'::regclass, 'dcim_module'::regclass)"
+            # nspname is the bare name for the search path; regnamespace::text is quoted, as the index query reads it.
+            "SELECT relname, nspname, relnamespace::regnamespace::text"
+            " FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace"
+            " WHERE pg_class.oid IN ('dcim_device'::regclass, 'dcim_module'::regclass)"
         )
-        table_schemas = dict(cursor.fetchall())
-    assert len(set(table_schemas.values())) == 1, table_schemas
+        rows = cursor.fetchall()
+    (table_schema,) = {name for _table, name, _quoted in rows}
+    table_schemas = {table: quoted for table, _name, quoted in rows}
     schema = _probe_schema_name()
     try:
         with connection.cursor() as cursor:
             cursor.execute(f"CREATE SCHEMA {schema}")
             search_path = sql.SQL("SET search_path = {}, {}").format(
-                sql.Identifier(schema), sql.Identifier(table_schemas["dcim_device"])
+                sql.Identifier(schema), sql.Identifier(table_schema)
             )
             cursor.execute(search_path.as_string(connection.connection))
         _run_index_step("ensure_serial_trigram_indexes")
