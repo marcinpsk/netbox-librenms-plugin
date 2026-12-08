@@ -2879,9 +2879,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_ambiguous_by_depth[depth + 1] = scope_ambiguous
                 provider_by_depth[depth + 1] = provider
                 holder_by_depth[depth + 1] = holder
-                if not sub_row.get("module_type_id"):
-                    # A row with no module type brings no bays, so its children keep the parent row above it.
-                    parent_row_by_depth[depth + 1] = parent_row
                 # Integrated children (e.g. Nokia MDA fused into a XIOM) share
                 # the integrating ancestor's bay scope at the correct hierarchical
                 # level, so propagate the parent's scope_preserved flag rather

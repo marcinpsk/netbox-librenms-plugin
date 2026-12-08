@@ -1502,8 +1502,8 @@ def test_the_serial_update_reads_its_device_again_when_the_lookup_stops_early(li
 
 
 @pytest.mark.parametrize("daughter_known", [False, True], ids=["unknown-daughter", "known-daughter"])
-def test_the_branch_places_an_optic_below_an_unmatched_row_into_the_carriers_bay(live_librenms, daughter_known):
-    """A row with no module type brings no bays, so the optic below it takes the cage of the new carrier."""
+def test_the_branch_places_no_optic_below_a_row_with_no_module_type(live_librenms, daughter_known):
+    """The unknown daughtercard holds the optic, and no install adds it, so the branch skips the optic."""
     from dcim.models import Module
 
     from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
@@ -1527,10 +1527,10 @@ def test_the_branch_places_an_optic_below_an_unmatched_row_into_the_carriers_bay
 
     _post_branch(device, rows, 10, 94, live_librenms)
 
-    new_carrier = Module.objects.get(device=device, module_type=carrier)
-    optic_bay = Module.objects.get(device=device, module_type=optic).module_bay
+    new_carrier = Module.objects.get(device=device, module_type=carrier, module_bay__name="Slot 1")
     if daughter_known:
+        optic_bay = Module.objects.get(device=device, module_type=optic).module_bay
         daughter = Module.objects.get(device=device, module_bay__module=new_carrier, module_bay__name="Daughter 1")
-        assert optic_bay.module_id == daughter.pk
+        assert (optic_bay.module_id, optic_bay.name) == (daughter.pk, "Cage 1")
     else:
-        assert optic_bay.module_id == new_carrier.pk
+        assert not Module.objects.filter(device=device, module_type=optic).exists()
