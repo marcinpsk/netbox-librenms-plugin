@@ -179,14 +179,16 @@ def _name_match(names) -> str:
 
 
 def _ip_names_another_object(primary_ip, name) -> bool:
-    """Return whether *primary_ip* resolves to one NetBox Device or VM that does not carry *name*."""
+    """Return whether *primary_ip* resolves to several objects, or to one Device or VM that does not carry *name*."""
     if not primary_ip:
         return False
     try:
-        matched, _ambiguous, _ips = resolve_device_by_host_ip(primary_ip)
+        matched, ambiguous, _ips = resolve_device_by_host_ip(primary_ip)
     except ValueError:
         # An address that does not parse names no object.
         return False
+    if ambiguous:
+        return True
     return matched is not None and not type(matched).objects.filter(pk=matched.pk, name__iexact=name).exists()
 
 
@@ -1188,7 +1190,7 @@ def validate_device_for_import(  # noqa: C901
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             matched_name = _name_match([hostname, _raw_hostname, _raw_sysname])
-            # A raw name binds only when the management IP names no other object; else the IP match below decides.
+            # A raw name binds only when the management IP names no other object; else the IP stage below decides.
             if matched_name != hostname and _ip_names_another_object(libre_device.get("ip"), matched_name):
                 matched_name = hostname
             # A raw name binds only when the serial names no Device; else the serial match below decides.
