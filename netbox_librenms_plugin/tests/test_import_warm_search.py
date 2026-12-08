@@ -1350,6 +1350,8 @@ class TestSearchMetadata:
 
     def test_a_longer_cache_timeout_does_not_extend_a_list_of_the_shorter_timeout(self, librenms, monkeypatch):
         """A list read 30 seconds ago under a 60-second timeout has 30 seconds left after the timeout becomes 300."""
+        from datetime import datetime, timezone
+
         from netbox_librenms_plugin.import_utils.cache import (
             DEVICE_ROW_FETCHED_AT,
             get_cache_metadata_key,
@@ -1366,11 +1368,43 @@ class TestSearchMetadata:
         read_at = cached_list["fetched_at"] - 30
         cache.set(list_key, {**cached_list, "fetched_at": read_at}, timeout=30)
         cache.set(row_key, {**cache.get(row_key), DEVICE_ROW_FETCHED_AT: read_at}, timeout=30)
+        metadata_key = get_cache_metadata_key("default", {}, True)
+        cached_at = datetime.fromtimestamp(read_at, timezone.utc).isoformat()
+        cache.set(metadata_key, {**cache.get(metadata_key), "cached_at": cached_at}, timeout=30)
         monkeypatch.setattr(librenms.api, "cache_timeout", 300)
 
         _search(librenms)
 
-        metadata_key = get_cache_metadata_key("default", {}, True)
         assert 0 < cache.ttl(row_key) <= 30
         assert 0 < cache.ttl(metadata_key) <= 30
         assert cache.get(metadata_key)["cache_timeout"] == 60
+
+    def test_a_search_with_an_older_list_keeps_the_metadata_of_a_newer_list(self, librenms, monkeypatch):
+        """A refresh publishes a newer list while a warm search validates an older one; the countdown stays new."""
+        from datetime import datetime
+
+        from netbox_librenms_plugin.import_utils import bulk_import
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key, get_import_search_cache_key
+
+        _serve(librenms, _row(5555, "search-metadata-newer-list", ip=""))
+        _search(librenms)
+        list_key = get_import_search_cache_key("default", {}, {})
+        cached_list = cache.get(list_key)
+        cache.set(list_key, {**cached_list, "fetched_at": cached_list["fetched_at"] - 30}, timeout=270)
+        validate = bulk_import.validate_search_row
+        refreshed = []
+
+        def validate_after_a_refresh(*args, **kwargs):
+            if not refreshed:
+                refreshed.append(True)
+                # A refresh of the same filters reads a newer list while this search validates its older list.
+                _search(librenms, clear_cache=True)
+            return validate(*args, **kwargs)
+
+        monkeypatch.setattr(f"{bulk_import.__name__}.validate_search_row", validate_after_a_refresh)
+        _search(librenms)
+
+        newer_read = cache.get(list_key)["fetched_at"]
+        cached_at = datetime.fromisoformat(cache.get(get_cache_metadata_key("default", {}, True))["cached_at"])
+        assert refreshed
+        assert cached_at.timestamp() == pytest.approx(newer_read, abs=1)

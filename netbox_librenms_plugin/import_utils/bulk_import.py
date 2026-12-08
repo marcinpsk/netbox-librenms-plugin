@@ -28,6 +28,8 @@ from ..utils import (
     row_identity_matches,
 )
 from .cache import (
+    DEVICE_ROW_LOCK_TIMEOUT,
+    DEVICE_ROW_LOCK_WAIT,
     device_row,
     fetch_time,
     get_cache_index_key,
@@ -738,6 +740,17 @@ def validate_search_row(
     return validation
 
 
+def _metadata_of_a_later_list(metadata, rules_version: str, fetched_at: float) -> bool:
+    """Return whether *metadata* describes a list of *rules_version* that LibreNMS returned after *fetched_at*."""
+    from datetime import datetime
+
+    return (
+        isinstance(metadata, dict)
+        and metadata.get("serial_rules") == rules_version
+        and datetime.fromisoformat(metadata["cached_at"]).timestamp() > fetched_at
+    )
+
+
 def _empty_return(return_cache_status: bool):
     """Centralised empty-result return value for process_device_filters."""
     return ([], False) if return_cache_status else []
@@ -906,8 +919,13 @@ def process_device_filters(  # noqa: C901
             "serial_rules": rules_version,
         }
         try:
-            # The metadata expires with its list.
-            cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
+            # A search that holds an older list keeps the metadata of a newer list of the same rules.
+            with cache.lock(
+                f"{cache_metadata_key}_lock", timeout=DEVICE_ROW_LOCK_TIMEOUT, blocking_timeout=DEVICE_ROW_LOCK_WAIT
+            ):
+                if not _metadata_of_a_later_list(cache.get(cache_metadata_key), rules_version, listing.fetched_at):
+                    # The metadata expires with its list.
+                    cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
 
             # Maintain cache index for this server to enable listing active searches
             cache_index = cache.get(cache_index_key, [])
