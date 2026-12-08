@@ -34,13 +34,18 @@ def _rows_with_device_id(devices) -> List[dict]:
 
 
 def _safe_disabled(device: dict) -> int:
+    """Return 1 if the device is disabled, 0 otherwise."""
+    return _safe_flag(device, "disabled")
+
+
+def _safe_flag(device: dict, key: str) -> int:
     """
-    Return 1 if the device is disabled, 0 otherwise.
+    Return 1 if the LibreNMS flag *key* of the device is set, 0 otherwise.
 
     Handles None, booleans, numeric strings, and common truthy/falsy tokens
     (e.g. "true"/"yes"/"on" → 1, "false"/"no"/"off" → 0) without raising.
     """
-    val = device.get("disabled", 0)
+    val = device.get(key, 0)
     if isinstance(val, bool):
         return int(val)
     if isinstance(val, str):
@@ -329,8 +334,13 @@ def _apply_api_filter(devices: List[dict], api_filters: dict) -> List[dict]:
     """Return the *devices* that LibreNMS returns for the one API filter *api_filters*, without a case difference."""
     kind = api_filters.get("type")
     if kind in ("up", "down"):
-        status = "1" if kind == "up" else "0"
-        return [d for d in devices if str(d.get("status")) == status]
+        # LibreNMS lists an up or down device only when it is neither ignored nor disabled.
+        status = 1 if kind == "up" else 0
+        return [
+            d
+            for d in devices
+            if _safe_flag(d, "status") == status and not _safe_flag(d, "ignore") and not _safe_flag(d, "disabled")
+        ]
     if not isinstance(kind, str) or kind not in _API_FILTER_FIELDS:
         return devices
     query, field = str(api_filters["query"]).casefold(), _API_FILTER_FIELDS[kind]

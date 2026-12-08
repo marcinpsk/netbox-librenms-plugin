@@ -339,8 +339,23 @@ class TestFilterDevicesJob:
             (6317, {"hostname": "edge_a"}, "hostname", "edge-a", "edge-a", True),
             (6318, {"hostname": "ed%a"}, "hostname", "edge-a", "edge-a", True),
             (6319, {"hostname": "edge_a"}, "hostname", "edge-a", "edge--a", False),
+            # LibreNMS lists an up or down device only when it is neither ignored nor disabled.
+            (6320, {"status": 1}, "ignore", 0, 1, False),
+            (6321, {"status": 1}, "disabled", 0, 1, False),
+            (6322, {"status": 1}, "ignore", "0", 0, True),
         ],
-        ids=["hardware", "sysname-longer", "os-longer", "sysname-case", "hostname-one", "hostname-any", "hostname-two"],
+        ids=[
+            "hardware",
+            "sysname-longer",
+            "os-longer",
+            "sysname-case",
+            "hostname-one",
+            "hostname-any",
+            "hostname-two",
+            "up-ignored",
+            "up-disabled",
+            "up-active",
+        ],
     )
     def test_job_results_apply_the_job_filters_to_a_newer_row(
         self, librenms_server, device_id, filters, field, read, newer, kept
