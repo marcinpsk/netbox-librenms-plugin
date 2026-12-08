@@ -155,7 +155,7 @@ def test_numeric_serials_are_masked_and_share_string_identity():
     assert device_serial == inventory_serial == expected_serials[0] == expected_serials[1]
     assert transceiver_serial == expected_serials[2] == expected_serials[3]
     assert device_serial.startswith("SN-")
-    assert transceiver_serial != "0"
+    assert isinstance(transceiver_serial, str) and transceiver_serial != "0"
     assert display(transceiver_serial) and not is_identity(transceiver_serial, plain_context())
     assert device_serial != transceiver_serial
     assert expected_serials[4:] == [None, "-"]
