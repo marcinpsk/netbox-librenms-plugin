@@ -494,8 +494,9 @@ class _Attribution:
         }
         self.results = {}
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
-        # A member row without an index holds no row below it, so it refuses the inventory too.
-        if vc_members and rows and (not self.stack.positions or None in self.stack.positions):
+        # A member row without an index holds no row below it, and index 0 is the parent of the root rows.
+        unindexed = any((index := _as_int(raw)) is None or index < 1 for raw in self.stack.positions)
+        if vc_members and rows and (not self.stack.positions or unindexed):
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
 
     def member_at(self, position):

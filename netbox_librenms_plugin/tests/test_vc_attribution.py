@@ -850,9 +850,10 @@ def test_a_masterless_junos_stack_is_detected_under_the_rules_of_any_member():
     assert (owner[121], owner[4]) == (member, member)
 
 
+@pytest.mark.parametrize("index", [None, 0], ids=["no-index", "root-sentinel"])
 @pytest.mark.parametrize("missing", [(), (301,), (301, 302)], ids=["none", "one", "both"])
-def test_a_member_row_without_an_index_refuses_the_inventory(missing):
-    """A row below a member row with no index cannot reach that member, so it would land on the page device."""
+def test_a_member_row_without_an_index_refuses_the_inventory(missing, index):
+    """A member row with no index holds no row below it, and index 0 would claim the root rows."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, VCNumberingError
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -860,8 +861,9 @@ def test_a_member_row_without_an_index_refuses_the_inventory(missing):
     member_rows = [_row(301, "chassis", 300, position=1), _row(302, "chassis", 300, position=2)]
     inventory = [
         _row(300, "stack", 0),
-        *({**row, "entPhysicalIndex": None} if row["entPhysicalIndex"] in missing else row for row in member_rows),
+        *({**row, "entPhysicalIndex": index} if row["entPhysicalIndex"] in missing else row for row in member_rows),
         _row(311, "module", 302, entPhysicalModelName="CARD"),
+        _row(320, "module", 0, entPhysicalModelName="ROOT-CARD"),
     ]
     context = SerialRules.load().for_device(first)
 
@@ -869,4 +871,7 @@ def test_a_member_row_without_an_index_refuses_the_inventory(missing):
         with pytest.raises(VCNumberingError, match=VC_NUMBERING_UNRECOGNIZED):
             attribute_inventory(inventory, [first, second], context)
     else:
-        assert attribute_inventory(inventory, [first, second], context)[-1][0] == second
+        assert [owner for owner, _source in attribute_inventory(inventory, [first, second], context)[-2:]] == [
+            second,
+            None,
+        ]
