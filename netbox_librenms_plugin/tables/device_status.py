@@ -14,7 +14,9 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.import_plan import ImportObjectType, VMPlacementMethod, import_row_hx_include
 from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
+from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.serial_identity import display
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
@@ -363,8 +365,7 @@ class DeviceImportTable(tables.Table):
                 '<div class="small text-secondary">Import setup is not applicable</div>'
             )
 
-        intent = validation.get("_import_intent")
-        is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
+        is_vm = shows_vm_setup(validation)
         device_id = record.get("device_id")
         if is_vm:
             placement = validation.get("vm_placement", {})
@@ -784,8 +785,7 @@ class DeviceImportTable(tables.Table):
         is_ready = validation.get("is_ready", False)
         can_import = validation.get("can_import", False)
         existing = validation.get("existing_device")
-        intent = validation.get("_import_intent")
-        is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
+        is_vm = shows_vm_setup(validation)
 
         vc_attributes = self._build_vc_attributes(validation, record)
 
@@ -1123,7 +1123,7 @@ class DeviceImportTable(tables.Table):
             members_payload.append(
                 {
                     "position": member.get("position"),
-                    "serial": member.get("serial"),
+                    "serial": display(member.get("serial")),
                     "suggested_name": member.get("suggested_name"),
                 }
             )
