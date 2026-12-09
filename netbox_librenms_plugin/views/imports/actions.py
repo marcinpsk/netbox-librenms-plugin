@@ -1271,6 +1271,10 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         cache_expired_count = 0
         serial_rules = SerialRules.load()
 
+        def refuse(device_id, device_name, validation, error):
+            refused.append({"device_id": device_id, "device_name": device_name, "validation": validation})
+            errors.append(error)
+
         for raw_device_id in device_ids:
             try:
                 device_id = int(raw_device_id)
@@ -1335,7 +1339,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             role_id = target.role_id
             role = DeviceRole.objects.restrict(request.user, "view").filter(pk=role_id).first() if role_id else None
             if role_id and role is None:
-                errors.append(f"Device ID {device_id} has an unavailable role selection")
+                refuse(device_id, device_name, validation, f"Device ID {device_id} has an unavailable role selection")
                 continue
             rack = None
             cluster = None
@@ -1348,7 +1352,9 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     else None
                 )
                 if target.rack_id and rack is None:
-                    errors.append(f"Device ID {device_id} has an unavailable rack selection")
+                    refuse(
+                        device_id, device_name, validation, f"Device ID {device_id} has an unavailable rack selection"
+                    )
                     continue
             else:
                 placement_method = (
@@ -1382,13 +1388,28 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                         matched_site is None
                         or not Site.objects.restrict(request.user, "view").filter(pk=matched_site.pk).exists()
                     ):
-                        errors.append(f"Device ID {device_id} has no matching NetBox site for VM placement")
+                        refuse(
+                            device_id,
+                            device_name,
+                            validation,
+                            f"Device ID {device_id} has no matching NetBox site for VM placement",
+                        )
                         continue
                 if isinstance(target.placement, ClusterPlacement) and cluster is None:
-                    errors.append(f"Device ID {device_id} has an unavailable cluster selection")
+                    refuse(
+                        device_id,
+                        device_name,
+                        validation,
+                        f"Device ID {device_id} has an unavailable cluster selection",
+                    )
                     continue
                 if isinstance(target.placement, HostPlacement) and host_device is None:
-                    errors.append(f"Device ID {device_id} has an unavailable host-device selection")
+                    refuse(
+                        device_id,
+                        device_name,
+                        validation,
+                        f"Device ID {device_id} has an unavailable host-device selection",
+                    )
                     continue
 
             # The import writer refuses this row, so the form does not submit it. The text names no NetBox object.
@@ -1411,8 +1432,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     serial_rules=serial_rules,
                 )
             if refusal:
-                refused.append({"device_id": device_id, "device_name": device_name, "validation": validation})
-                errors.append(f"Device ID {device_id} cannot be imported: {refusal}")
+                refuse(device_id, device_name, validation, f"Device ID {device_id} cannot be imported: {refusal}")
                 continue
 
             if is_vm:

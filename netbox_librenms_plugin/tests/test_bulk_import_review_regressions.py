@@ -9,7 +9,13 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
 from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
-from netbox_librenms_plugin.tests.conftest import make_device, make_superuser, make_vm, transactional_db_with_all_apps
+from netbox_librenms_plugin.tests.conftest import (
+    make_cluster,
+    make_device,
+    make_superuser,
+    make_vm,
+    transactional_db_with_all_apps,
+)
 from netbox_librenms_plugin.tests.lock_conflict_helpers import (
     failing_statement,
     lock_row,
@@ -1409,6 +1415,55 @@ def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, 
     refusal = import_permission_refusal(["virtualization.add_virtualmachine"])
     assert submitted == ({str(device_id), str(vm_id)} if vm_grant else {str(device_id)})
     assert (f"Device ID {vm_id} cannot be imported: {refusal}" in content) is (not vm_grant)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("refusal", ["hidden-site", "unavailable-role", "unavailable-cluster"])
+def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(refusal):
+    """Two rows that match one NetBox VM block the batch, also when the form refuses one of them first."""
+    from dcim.models import Site
+    from virtualization.models import Cluster, VirtualMachine
+
+    from netbox_librenms_plugin.views.imports.actions import BulkImportConfirmView
+
+    hidden_site = Site.objects.create(name=f"collision-hidden-site-{refusal}", slug=f"collision-hidden-site-{refusal}")
+    target = make_vm(f"collision-refused-target-{refusal}")
+    cluster = make_cluster(f"collision-refused-cluster-{refusal}")
+    user = make_user_with_perms(f"collision-refused-{refusal}", [("add", VirtualMachine), ("view", VirtualMachine)])
+    user = grant(user, "view", Cluster)
+    user = grant(user, "view", Site, constraints={"name": "another site"})
+    rows = _collision_rows(96431, 96432, target.name)
+    for row in rows.values():
+        row["location"] = hidden_site.name
+    _cache_rows(rows)
+    refused_row = {
+        "hidden-site": {"vm_placement_96431": "site"},
+        "unavailable-role": {"vm_placement_96431": "cluster", "cluster_96431": str(cluster.pk), "role_96431": "999999"},
+        "unavailable-cluster": {"vm_placement_96431": "cluster", "cluster_96431": "999999"},
+    }[refusal]
+    request = make_request(
+        data={
+            "select": ["96431", "96432"],
+            "server_key": "default",
+            "object_type_96431": "virtualmachine",
+            "object_type_96432": "virtualmachine",
+            "vm_placement_96432": "cluster",
+            "cluster_96432": str(cluster.pk),
+            **refused_row,
+        },
+        user=user,
+        path="/bulk-import/",
+        HTTP_HX_REQUEST="true",
+    )
+    view = BulkImportConfirmView()
+    view._librenms_api = _LibreNMSBoundary(rows)
+
+    response = post(view, request)
+
+    html = response.content.decode()
+    assert response.status_code == 200
+    # The collision answer offers no row; the confirmation form would offer the other row.
+    assert 'name="select"' not in html
 
 
 @pytest.mark.django_db
