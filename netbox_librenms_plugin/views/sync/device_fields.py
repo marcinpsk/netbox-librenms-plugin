@@ -1130,7 +1130,7 @@ def _posted_vc_serial_rows(data):
     Return ``[(LibreNMS serial, member id)]`` for each row of the VC Serials dialog, in row order.
 
     Each row posts ``member_id_N`` and the raw LibreNMS serial ``librenms_serial_N``. A row without
-    the raw serial comes from a page rendered before the field existed, so None refuses the post.
+    the raw serial is malformed, so None refuses the post.
     """
     rows = []
     while f"member_id_{len(rows) + 1}" in data:

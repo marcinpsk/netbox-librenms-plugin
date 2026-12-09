@@ -433,29 +433,6 @@ class TestDetectVirtualChassisFailures:
             assert result["is_stack"] is True
             assert [member["suggested_name"] for member in result["members"]] == ["sw-7307-M1", "sw-7307-M2"]
 
-    def test_a_detection_payload_cached_before_this_shape_is_not_trusted(self, settings, librenms_server):
-        """A v3 payload stored a master decision; reading it now would import a stack standalone for good."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-
-        api = _api(settings, librenms_server, "vc_detect_version")
-        device_id = 7304
-        _seed_stack(librenms_server, device_id, serials=("SN-V-A", "SN-V-B"))
-        stale = {
-            "is_stack": True,
-            "member_count": 2,
-            "members": [{"serial": "SN-V-A", "position": 1, "is_master": False}],
-            "master_identified": False,
-            "detection_failed": False,
-            "detection_error": None,
-        }
-        cache.set(f"librenms_vc_detection_v3_{api.server_key}_{device_id}", stale, timeout=300)
-
-        result = vc_module.get_virtual_chassis_data(api, device_id)
-
-        assert [member["serial"] for member in result["members"]] == ["SN-V-A", "SN-V-B"]
-
     def test_a_cache_outage_during_detection_is_contained(self, settings, librenms_server, monkeypatch, caplog):
         from netbox_librenms_plugin import librenms_api as api_module
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module

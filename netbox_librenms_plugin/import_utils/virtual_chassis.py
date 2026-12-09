@@ -82,14 +82,11 @@ def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> 
     return data
 
 
-_VC_CACHE_VERSION = "v5"
-
-
 def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:
     """Return the cache key of one detection; the serial rules decide the result, so a rule edit changes the key."""
     server_key = getattr(api, "server_key", "default")
     digest = (serial_rules or SerialRules.load()).digest[:16]
-    return f"librenms_vc_detection_{_VC_CACHE_VERSION}_{server_key}_{device_id}_{digest}"
+    return f"librenms_vc_detection_{server_key}_{device_id}_{digest}"
 
 
 def get_virtual_chassis_data(

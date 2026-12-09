@@ -817,7 +817,7 @@ class TestAssignVCSerialView:
         assert messages_on(response.wsgi_request) == [("error", TRY_AGAIN_MESSAGE)]
 
     def test_a_post_without_the_librenms_serial_writes_nothing(self, logged_in_client, librenms_server):
-        """A page rendered before the raw serial field posts only the keyed serial, so the view refuses it."""
+        """A post that sends only the keyed serial of a member is malformed, so the view refuses it."""
         first = make_device("vc-serial-stale-first")
         second = make_device("vc-serial-stale-second")
         make_virtual_chassis("vc-serial-stale", first, second)
