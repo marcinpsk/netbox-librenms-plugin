@@ -7,6 +7,7 @@ from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import render
 from netbox.views import generic
+from redis.exceptions import RedisError
 from utilities.rqworker import get_workers_for_queue
 
 from netbox_librenms_plugin.forms import LibreNMSImportFilterForm
@@ -35,6 +36,22 @@ def _cached_search_option(data, key, fallback):
     if values == ["0"]:
         return False
     return fallback
+
+
+# The LibreNMS search filter of each import filter form field.
+_SEARCH_FILTER_FIELDS = {
+    "librenms_location": "location",
+    "librenms_type": "type",
+    "librenms_os": "os",
+    "librenms_hostname": "hostname",
+    "librenms_sysname": "sysname",
+    "librenms_hardware": "hardware",
+}
+
+
+def _search_filters(form_data) -> dict:
+    """Return the LibreNMS search filters of the cleaned import filter form data; an empty value is no filter."""
+    return {name: value for field, name in _SEARCH_FILTER_FIELDS.items() if (value := form_data.get(field))}
 
 
 class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
@@ -151,7 +168,12 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             return []
         self._active_server_key = resolved_server_key
 
-        entry = filter_job_rows(job.pk)
+        try:
+            entry = filter_job_rows(job.pk)
+        except RedisError:
+            # The URL filters then search, as for an expired job.
+            logger.warning("Job %s results could not be read from the cache", job_id, exc_info=True)
+            entry = None
         if entry is None:
             logger.error(f"Job {job_id} results expired from the cache.")
             return []
@@ -190,15 +212,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
     def get(self, request, *args, **kwargs):  # noqa: C901
         """Render the import table backed by LibreNMS data."""
-        libre_filter_fields = (
-            "librenms_location",
-            "librenms_type",
-            "librenms_os",
-            "librenms_hostname",
-            "librenms_sysname",
-            "librenms_hardware",
-        )
-        filters_present = any(request.GET.get(field) for field in libre_filter_fields)
+        filters_present = any(request.GET.get(field) for field in _SEARCH_FILTER_FIELDS)
         filters_requested = bool(request.GET.get("apply_filters") or filters_present)
         job_id = request.GET.get("job_id")
         # The page that a finished job opens: the job decides the server and the rows that it can read.
@@ -326,21 +340,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         # IMPORTANT: Only process if form is valid (filter requirement enforced)
         device_count = 0
         if filters_submitted and form_valid and not self._job_results_loaded and not request.GET.get("job_id"):
-            # Build filter dict
-            libre_filters = {}
-
-            if location := request.GET.get("librenms_location"):
-                libre_filters["location"] = location
-            if device_type := request.GET.get("librenms_type"):
-                libre_filters["type"] = device_type
-            if os := request.GET.get("librenms_os"):
-                libre_filters["os"] = os
-            if hostname := request.GET.get("librenms_hostname"):
-                libre_filters["hostname"] = hostname
-            if sysname := request.GET.get("librenms_sysname"):
-                libre_filters["sysname"] = sysname
-            if hardware := request.GET.get("librenms_hardware"):
-                libre_filters["hardware"] = hardware
+            # The job searches the cleaned form values, as the search in the request does.
+            libre_filters = _search_filters(self._filter_form_data)
 
             from netbox_librenms_plugin.import_utils import (
                 get_cache_metadata_key,
@@ -439,8 +440,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         result_read = self._search_read or self._job_results_loaded
         # A link that removes one filter starts a new search of the page server, as a link of a search page.
         applied_filter_params = request.GET.copy()
-        if self._job_results_loaded:
-            # A link cannot start the job poller, so the search runs in the request.
+        if job_page and not self._server_selection_error:
+            # A link cannot start the job poller, and must not open the job later, so it searches in the request.
             for job_param in ("job_id", "use_background_job"):
                 applied_filter_params.pop(job_param, None)
             if server_key is not None:
@@ -513,7 +514,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             return []
 
         data_source = getattr(self, "_filter_form_data", None) or {}
-        libre_filters = {}
         vc_detection_enabled = (
             data_source.get("enable_vc_detection")
             if "enable_vc_detection" in data_source
@@ -525,20 +525,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         self._vc_detection_enabled = vc_detection_enabled
         self._cache_cleared = clear_cache
 
-        if location := data_source.get("librenms_location"):
-            libre_filters["location"] = location
-        if device_type := data_source.get("librenms_type"):
-            libre_filters["type"] = device_type
-        if os := data_source.get("librenms_os"):
-            libre_filters["os"] = os
-        if hostname := data_source.get("librenms_hostname"):
-            libre_filters["hostname"] = hostname
-        if sysname := data_source.get("librenms_sysname"):
-            libre_filters["sysname"] = sysname
-        if hardware := data_source.get("librenms_hardware"):
-            libre_filters["hardware"] = hardware
-
-        self._libre_filters = libre_filters
+        self._libre_filters = libre_filters = _search_filters(data_source)
 
         # Form validation already ensures at least one filter is present
         # No need for redundant check here

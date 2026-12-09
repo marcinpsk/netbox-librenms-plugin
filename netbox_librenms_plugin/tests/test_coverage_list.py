@@ -1239,6 +1239,7 @@ class TestImportListRequest:
         assert message_texts(response.wsgi_request, "warning") == []
 
     @pytest.mark.django_db
+    @pytest.mark.parametrize("entry", ["absent", "unreadable"])
     @pytest.mark.parametrize("status", ["completed", "running", "errored"])
     @pytest.mark.parametrize("page", ["bare", "redirect"])
     def test_a_job_page_without_job_rows_shows_the_search_of_its_url(
@@ -1246,8 +1247,10 @@ class TestImportListRequest:
         client,
         django_user_model,
         librenms_server,
+        monkeypatch,
         page,
         status,
+        entry,
     ):
         """
         A job whose rows the page cannot read (expired, still running, or failed) shows no job rows.
@@ -1256,11 +1259,13 @@ class TestImportListRequest:
         filters, so the page runs that search, as without a job.
         """
         from core.models import Job
+        from redis.exceptions import RedisError
 
+        from netbox_librenms_plugin.import_utils import cache as import_cache
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
 
         requests = _register_devices(librenms_server, [_device(4901)])
-        user = _create_user(django_user_model, f"unread-job-results-{page}-{status}")
+        user = _create_user(django_user_model, f"unread-job-results-{page}-{status}-{entry}")
         client.force_login(user)
         job = Job.objects.create(
             name="Unread import search",
@@ -1269,10 +1274,19 @@ class TestImportListRequest:
             status=status,
             data=_job_data(),
         )
+        if entry == "unreadable":
+            import_cache.store_filter_job_rows(job.pk, [_device(4999)], import_cache.fetch_time(), 300)
+
+            def redis_down(job_pk):
+                raise RedisError("cache read timed out")
+
+            # The cache is the external boundary: a failed read of the entry is a miss.
+            monkeypatch.setattr(import_cache, "filter_job_rows", redis_down)
 
         params = {"job_id": job.pk}
         if page == "redirect":
-            params.update(_search_params(clear_cache="on", use_background_job="on"))
+            # The URL search differs from the job search, so the page shows the search of its URL.
+            params.update(_search_params(librenms_hostname="url-edge", clear_cache="on", use_background_job="on"))
 
         response = client.get(_import_url(), params)
 
@@ -1285,6 +1299,44 @@ class TestImportListRequest:
             assert message_texts(response.wsgi_request, "warning") == []
             assert [row["device_id"] for row in response.context["table"].data] == [4901]
             assert requests
+            assert all(seen["query"].get("query") == ["url-edge"] for seen in requests)
+            # A filter link of this page searches in the request: it cannot open the job when the job finishes.
+            links = re.findall(
+                r'<a href="(\?[^"]*)" class="badge rounded-pill text-bg-primary', response.content.decode()
+            )
+            assert links
+            for link in links:
+                query = parse_qs(unescape(link)[1:])
+                assert "job_id" not in query and "use_background_job" not in query
+                assert query["server_key"] == [SERVER_KEY]
+
+    @pytest.mark.django_db
+    def test_a_background_search_queues_the_cleaned_filter_values(
+        self, client, django_user_model, librenms_server, django_capture_on_commit_callbacks
+    ):
+        """The form trims a filter value, so the job searches the same value as a search in the request."""
+        from unittest.mock import patch
+
+        from core.models import Job
+        from django_rq import get_queue
+
+        requests = _register_devices(librenms_server, [_device(4906)])
+        client.force_login(_create_user(django_user_model, "background-cleaned-filters"))
+
+        with (
+            patch("netbox_librenms_plugin.views.imports.list.get_workers_for_queue", return_value=1),
+            django_capture_on_commit_callbacks(execute=True),
+        ):
+            response = client.get(
+                _import_url(), _search_params(librenms_hostname="  edge  ", use_background_job="1", clear_cache="on")
+            )
+
+        assert response.json()["use_polling"] is True
+        job = Job.objects.get()
+        queued = get_queue("default").fetch_job(str(job.job_id))
+        assert queued.kwargs["filters"] == {"hostname": "edge"}
+        assert requests and all(seen["query"].get("query") == ["edge"] for seen in requests)
+        queued.delete()
 
     @pytest.mark.django_db
     def test_a_job_page_of_an_unusable_server_runs_no_search(self, client, django_user_model, librenms_server):
