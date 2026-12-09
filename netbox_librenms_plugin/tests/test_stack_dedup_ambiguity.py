@@ -2,7 +2,7 @@
 
 import pytest
 
-from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
+from netbox_librenms_plugin.import_utils.bulk_import import LIBRENMS_ROW_UNREADABLE, detect_collisions_for_device_ids
 from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
 
 # Two members with no serial: a stack whose master cannot be identified.
@@ -147,7 +147,7 @@ def test_transient_vc_detection_failure_fails_closed_without_poisoning_retry():
     )
     retried = get_virtual_chassis_data(api, failed_id)
 
-    assert list(unresolved) == [failed_id]
+    assert unresolved == {failed_id: LIBRENMS_ROW_UNREADABLE}
     assert retried["is_stack"] is True
     assert api.root_attempts[failed_id] == 2
 
