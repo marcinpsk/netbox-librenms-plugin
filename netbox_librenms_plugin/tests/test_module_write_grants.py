@@ -1736,27 +1736,42 @@ def test_the_dialog_offers_no_replace_for_a_module_outside_the_change_scope(clie
     assert MODULE_ACTION_NOT_PERMITTED in html
 
 
-def test_the_table_offers_update_interface_only_for_a_module_in_the_view_scope(client, c8300):
-    """The Update Interface POST reads the module in its view scope, so a change grant alone offers no form."""
-    from dcim.models import Module
+@pytest.mark.parametrize("action", ["update-interface", "review-interface-types", "replace"])
+def test_the_table_offers_a_module_action_only_for_a_module_in_the_view_scope(client, c8300, action):
+    """The interface writers and the comparison dialog read the module in its view scope, not by a change grant."""
+    from dcim.models import Interface, InterfaceTemplate, ModuleType
     from users.models import ObjectPermission
 
     device, entities = c8300
-    _adoptable_nim(device, entities)
     model, serial = _nim(entities)
-    client.force_login(_module_writer("interface-view-scope", view_scope={"serial__in": [serial]}))
+    if action == "update-interface":
+        _adoptable_nim(device, entities)
+    elif action == "replace":
+        # A stored serial that differs from LibreNMS offers the comparison dialog.
+        serial = "OLD"
+        install_module(device, entities[entities[REAL_NIM]["entPhysicalContainedIn"]]["entPhysicalName"], model, serial)
+    else:
+        InterfaceTemplate.objects.create(
+            module_type=ModuleType.objects.get(model=model), name="grant-uplink", type="1000base-t"
+        )
+        module = install_module(
+            device, entities[entities[REAL_NIM]["entPhysicalContainedIn"]]["entPhysicalName"], model, serial
+        )
+        Interface.objects.filter(module=module, name="grant-uplink").update(type="10gbase-x-sfpp")
+    name = f"{action}-view-scope"
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
 
-    def interface_forms():
-        forms = module_tab_forms(render(client, device)).forms
-        return [form for form in forms if "update-module-interface" in form["action"]]
+    client.force_login(grant(_module_writer(name, view_scope={"serial__in": [serial]}), "view", Interface))
 
-    assert len(interface_forms()) == 1
+    def controls():
+        return re.findall(rf'data-action="{action}"', render(client, device))
+
+    assert len(controls()) == 1
     # The change grant keeps the module pk on the page, but the view grant now covers only other modules.
-    scoped = ObjectPermission.objects.filter(name__regex=r"^interface-view-scope-view-module-\d+$")
+    scoped = ObjectPermission.objects.filter(name__regex=rf"^{name}-view-module-\d+$")
     assert scoped.update(constraints={"serial__in": ["OTHER"]}) == 1
-    assert Module.objects.filter(device=device, module_type__model=model, serial=serial).exists()
 
-    assert interface_forms() == []
+    assert controls() == []
 
 
 def test_the_replace_grant_tokens_are_keyed_by_the_server_secret(client, settings, c8300):

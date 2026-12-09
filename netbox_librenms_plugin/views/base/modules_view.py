@@ -497,11 +497,11 @@ class WriteScope:
         self._types = set(
             view.restricted_queryset(ModuleType).filter(pk__in=type_ids - {None}).values_list("pk", flat=True)
         )
-        # Only Update Interface reads an installed module in its view scope.
-        module_ids = {row.get("installed_module_id") for row in table_data if row.get("can_update_interface_binding")}
+        # The interface writers and the comparison dialog read an installed module in its view scope.
+        module_ids = {row.get("installed_module_id") for row in table_data} - {None}
         self._modules = (
-            set(view.restricted_queryset(Module).filter(pk__in=module_ids - {None}).values_list("pk", flat=True))
-            if module_ids - {None}
+            set(view.restricted_queryset(Module).filter(pk__in=module_ids).values_list("pk", flat=True))
+            if module_ids
             else set()
         )
 
@@ -514,7 +514,7 @@ class WriteScope:
         return pk in self._types
 
     def accepts_module(self, pk) -> bool:
-        """Return True when Update Interface may bind to the installed module *pk*."""
+        """Return True when the interface writers and the comparison dialog may read the installed module *pk*."""
         return pk in self._modules
 
 
@@ -2000,9 +2000,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if row.get("installed_module_id") and not shown.shows("module", row["installed_module_id"]):
                 # Each control of an installed module sends its pk, so a module that the user cannot see has none.
                 del row["installed_module_id"]
-            if not writable.accepts_module(row.get("installed_module_id")):
-                # The Update Interface POST reads the module in the view scope, so the change grant does not offer it.
-                row.pop("can_update_interface_binding", None)
+            # The interface writers and the comparison dialog read the module in the view scope, not by a change grant.
+            row["module_outside_view"] = bool(row.get("installed_module_id")) and not writable.accepts_module(
+                row["installed_module_id"]
+            )
             if (bay_id := row.get("module_bay_id")) is not None:
                 row["module_bay"] = shown.name("bay", bay_id)
                 row["module_bay_url"] = shown.url("bay", bay_id)

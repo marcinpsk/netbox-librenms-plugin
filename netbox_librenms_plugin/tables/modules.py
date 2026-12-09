@@ -68,6 +68,8 @@ ROW_FLAG_WITHHELD_ACTIONS = {
     "member_unattributed": MODULE_WRITE_ACTIONS | PAGE_DEVICE_WRITE_ACTIONS,
     # Nothing links the optic to an entity or the occupant, so no control may write a module for it.
     "unlinked_optic": MODULE_WRITE_ACTIONS,
+    # The interface writers and the comparison dialog read the installed module in the view scope, which lacks it.
+    "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace"}),
 }
 
 
