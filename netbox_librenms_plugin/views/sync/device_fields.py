@@ -40,6 +40,7 @@ from netbox_librenms_plugin.server_mappings import (
     set_preference,
 )
 from netbox_librenms_plugin.serial_identity import (
+    DEVICE_TYPE_GONE,
     RETYPE_HELD,
     SerialRules,
     assignment_fit_refusal,
@@ -117,7 +118,6 @@ VC_SERIALS_MEMBER_TWICE = "One member is selected for more than one serial. Sele
 VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
 VC_MEMBER_SERIAL_CHANGED = "{member}: the serial changed while the dialog was open. Reload the page and try again."
-DEVICE_TYPE_GONE = "The matched device type no longer exists. Reload the page and try again."
 
 
 # The Sync page shows the field rows only on the page of the chassis sync member.

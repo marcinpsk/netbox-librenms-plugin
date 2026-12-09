@@ -153,6 +153,23 @@ def _scoped_device_writer(in_scope_device, username):
     return _constrained_device_writer({"pk": in_scope_device.pk}, username)
 
 
+@contextmanager
+def _type_deleted_at_its_lock(device_type):
+    """Delete *device_type* just before the first ``FOR NO KEY UPDATE`` read of a DeviceType row, as another request."""
+    deleted = []
+
+    def delete_before_the_type_lock(execute, sql, params, many, context):
+        if not deleted and 'FROM "dcim_devicetype"' in sql and " FOR NO KEY UPDATE" in sql:
+            deleted.append(sql)
+            with connection.cursor() as cursor:
+                cursor.execute('DELETE FROM "dcim_devicetype" WHERE id = %s', [device_type.pk])
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(delete_before_the_type_lock):
+        yield
+    assert deleted, "no locked DeviceType read ran"
+
+
 class TestSaveDevice:
     """Tests for _save_device (lines 44-56)."""
 
@@ -4916,6 +4933,35 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, RETYPE_HELD)
         assert Device.objects.get(pk=target.pk).device_type_id == old_type_id
 
+    @pytest.mark.parametrize("action", ["link", "update", "update_serial", "update_type", "sync_device_type"])
+    def test_a_type_deleted_before_the_locked_type_read_refuses_with_no_write(self, client, action):
+        """Another request deletes the new type after validation; the action refuses and writes nothing."""
+        from dcim.models import Device, DeviceType
+
+        from netbox_librenms_plugin.serial_identity import DEVICE_TYPE_GONE
+
+        tag = f"branches-type-gone-{action}".replace("_", "-")
+        target = make_device(tag, serial="GONE-SERIAL")
+        new_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer, model=tag, slug=f"{tag}-type", part_number=tag.upper()
+        )
+        old_type_id = target.device_type_id
+        self._register_device(42, target.name, hardware=new_type.part_number)
+        client.force_login(make_view_user(f"{tag}-user", [("change", Device)]))
+        force = {} if action == "sync_device_type" else {"force": "on"}
+
+        with _type_deleted_at_its_lock(new_type):
+            response = client.post(
+                url_for("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
+                {"server_key": self.server_key, "action": action, "existing_device_id": target.pk, **force},
+                HTTP_HX_REQUEST="true",
+            )
+
+        self._assert_htmx_error(response, DEVICE_TYPE_GONE)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("GONE-SERIAL", old_type_id)
+        assert stored_mapping_for_test(reloaded) is None
+
     @pytest.mark.parametrize("action", ["update", "update_serial"])
     def test_a_forced_type_change_decides_the_serial_under_the_new_manufacturer(self, action):
         """Under the old manufacturer's rule "OLD-0" has no identity; under the new type it does, so it is written."""
@@ -7531,6 +7577,39 @@ class TestPromoteToHostViewPost:
         reloaded = Device.objects.get(pk=existing_device.pk)
         assert response["HX-Reswap"] == "none"
         assert _SERIAL_MATCH_LOST.encode() in response.content
+        assert reloaded.device_type_id == old_type_id
+        assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+
+    def test_a_type_override_deleted_before_the_locked_type_read_refuses_with_no_write(self, client):
+        """Another request deletes the override type after its lookup; the promotion refuses and writes nothing."""
+        from dcim.models import Device, DeviceType
+
+        from netbox_librenms_plugin.serial_identity import DEVICE_TYPE_GONE
+
+        tag = "promote-type-gone"
+        existing_device = make_device(tag, serial="ABC123", librenms_cf={self.server_key: {"id": 10}})
+        new_type = DeviceType.objects.create(
+            manufacturer=existing_device.device_type.manufacturer, model=f"{tag} type", slug=f"{tag}-type"
+        )
+        old_type_id = existing_device.device_type_id
+        self._register_host_device(17, f"{tag}-host", serial="ABC123")
+        client.force_login(self._device_writer(f"{tag}-user", (("view", DeviceType),)))
+
+        with _type_deleted_at_its_lock(new_type):
+            response = client.post(
+                url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 17}),
+                {
+                    "server_key": self.server_key,
+                    "existing_device_id": str(existing_device.pk),
+                    "override_device_type_id": str(new_type.pk),
+                },
+                HTTP_HX_REQUEST="true",
+            )
+
+        assert response.status_code == 200
+        assert response["HX-Reswap"] == "none"
+        assert DEVICE_TYPE_GONE.encode() in response.content
+        reloaded = Device.objects.get(pk=existing_device.pk)
         assert reloaded.device_type_id == old_type_id
         assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
 

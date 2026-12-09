@@ -794,6 +794,8 @@ RETYPE_HELD = (
     "This device type would give one serial identity to two rows, or the serials changed while the type was "
     "checked. Resolve the duplicate serial, or try again."
 )
+# The refusal of a DeviceType change when another request deleted the type before ``locked_device_type`` read it.
+DEVICE_TYPE_GONE = "The matched device type no longer exists. Reload the page and try again."
 
 
 @dataclass(frozen=True)

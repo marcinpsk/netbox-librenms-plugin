@@ -354,7 +354,7 @@ class TestUpdateDeviceTypeView:
         """Another session deletes the matched type after the lookup, so the locked type read finds no row."""
         from django.db import connection
 
-        from netbox_librenms_plugin.views.sync.device_fields import DEVICE_TYPE_GONE
+        from netbox_librenms_plugin.serial_identity import DEVICE_TYPE_GONE
 
         device = _linked_device("device-type-deleted", 6531)
         old_type_id = device.device_type_id

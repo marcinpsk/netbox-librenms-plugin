@@ -103,6 +103,7 @@ from netbox_librenms_plugin.platform_versions import (
     target_label,
 )
 from netbox_librenms_plugin.serial_identity import (
+    DEVICE_TYPE_GONE,
     RETYPE_HELD,
     Comparison,
     Resolution,
@@ -638,6 +639,16 @@ def _hold_device_row(device_pk) -> None:
     list(Device.objects.select_for_update(no_key=True, of=("self",)).filter(pk=device_pk).values_list("pk"))
 
 
+def _locked_new_type(device_type) -> tuple[object, HttpResponse | None]:
+    """Return ``(locked type, None)``, or ``(None, error response)`` when another request deleted *device_type*."""
+    from dcim.models import DeviceType
+
+    try:
+        return locked_device_type(device_type), None
+    except DeviceType.DoesNotExist:
+        return None, _htmx_error_response(DEVICE_TYPE_GONE)
+
+
 def _retype_refusal(device, device_type, serial_rules, scope) -> HttpResponse | None:
     """Return an error response when *device_type* must not be saved on the locked *device*; see ``retype_conflict``."""
     if scope is not None and retype_conflict(device, device_type, rules=serial_rules, scope=scope):
@@ -657,6 +668,9 @@ def _save_retyped_device(device, device_type, request) -> HttpResponse | None:
         locked = Device.objects.select_for_update(of=("self",)).filter(pk=device.pk).first()
         if locked is None:
             return _htmx_error_response("Device no longer exists; it may have been deleted concurrently.")
+        device_type, err = _locked_new_type(device_type)
+        if err:
+            return err
         if err := _retype_refusal(locked, device_type, serial_rules, scope):
             return err
         device.device_type = device_type
@@ -2482,7 +2496,9 @@ class DeviceConflictActionView(
                     return lock_error
                 if retyped is not None:
                     # The serial decision and the retype check both read the new type's maker under its row lock.
-                    librenms_device_type = locked_device_type(librenms_device_type)
+                    librenms_device_type, err = _locked_new_type(librenms_device_type)
+                    if err:
+                        return err
                 if serial_matched and not is_sole_holder(
                     existing_device, libre_device.get("serial"), rules=serial_rules
                 ):
@@ -3968,7 +3984,9 @@ class PromoteToHostView(
                 update_fields.append("name")
             if override_device_type and existing_device.device_type_id != override_device_type.pk:
                 # The serial decision and the save use the maker that the locked type row holds now.
-                override_device_type = locked_device_type(override_device_type)
+                override_device_type, err = _locked_new_type(override_device_type)
+                if err:
+                    return err
                 existing_device.device_type = override_device_type
                 update_fields.append("device_type")
                 if err := _retype_refusal(existing_device, override_device_type, serial_rules, retyped):
