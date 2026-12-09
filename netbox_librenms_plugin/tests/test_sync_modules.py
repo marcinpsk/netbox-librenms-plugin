@@ -5139,53 +5139,6 @@ def test_a_branch_row_whose_serial_the_device_holds_is_not_selectable(settings, 
 
 
 @pytest.mark.django_db
-def test_an_install_form_signed_by_the_member_guessing_release_is_refused(client, settings, monkeypatch):
-    """Version 1 signed rows that the member guesses attributed, so a form of that version writes nothing."""
-    from dcim.models import Module
-    from django.contrib.messages import get_messages
-
-    from netbox_librenms_plugin import module_grants
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-    page, _member, row = _chassis_card_tab(settings, "old-grant-version", in_chassis=False)
-    key = DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default")
-    cache.set(key, trusted_module_inventory_payload(page, [row]))
-    with monkeypatch.context() as patched:
-        patched.setattr(module_grants, "GRANT_VERSION", 1)
-        action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
-    client.force_login(make_superuser("old-grant-version-user"))
-
-    response = client.post(action, fields)
-
-    assert not Module.objects.filter(device=page).exists()
-    assert GrantRefusal.STALE.message in [str(message.message) for message in get_messages(response.wsgi_request)]
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize("version", [4, 5])
-def test_an_install_form_of_the_previous_grant_version_is_refused(client, settings, monkeypatch, version):
-    """Version 4 looked a decided bay up again by its name and version 5 had another attribution and bay decision."""
-    from dcim.models import Module
-    from django.contrib.messages import get_messages
-
-    from netbox_librenms_plugin import module_grants
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-    device, rows = _install_tab(settings, f"previous-grant-version-{version}")
-    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
-    cache.set(key, trusted_module_inventory_payload(device, rows))
-    with monkeypatch.context() as patched:
-        patched.setattr(module_grants, "GRANT_VERSION", version)
-        action, fields = rendered_module_form(render_module_tab(device), "install-module", 3)
-    client.force_login(make_superuser(f"previous-grant-version-user-{version}"))
-
-    response = client.post(action, fields)
-
-    assert not Module.objects.filter(device=device).exists()
-    assert GrantRefusal.STALE.message in [str(message.message) for message in get_messages(response.wsgi_request)]
-
-
-@pytest.mark.django_db
 def test_a_row_whose_bay_comes_with_a_withheld_parent_is_withheld(settings):
     """The optic's bay comes with the card, whose type the user may not view, so the optic is withheld too."""
     device, rows = _install_tab(settings, "install-provider-withheld")

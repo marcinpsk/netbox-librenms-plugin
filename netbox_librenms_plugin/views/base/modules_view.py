@@ -438,18 +438,14 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     """
     Return the token of one Move offer.
 
-    It signs the grant version, the *source* module's row, place and serial, the bay, the pks, serials and module
-    types of the occupant tree, the *incoming* LibreNMS serial that the offer compared with the source's serial, and the
-    fingerprint of the inventory policy it compared under.
+    It signs the *source* module's row, place and serial, the bay, the pks, serials and module types of the occupant
+    tree, the *incoming* LibreNMS serial that the offer compared with the source's serial, and the fingerprint of the
+    inventory policy it compared under.
     """
-    from netbox_librenms_plugin import module_grants
-
     place = [source.pk, source.device_id, source.module_bay_id, source.serial]
     # A serial or type edit after the preview is not the occupant that the offer showed.
     occupants = [list(node) for node in occupant_tree]
-    # The grant version changes with the bay decision, so a Move offered by another release refuses as stale.
-    version = module_grants.GRANT_VERSION
-    return keyed_token(["move-offer", version, *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
+    return keyed_token(["move-offer", *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
 
 
 # NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.

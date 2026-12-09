@@ -12,10 +12,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 # Change this when the fingerprint reads other inputs or the collector reads them differently.
-# 3: the Modules tab keys its serials in the serial identity owner.
-# 4: the fingerprint signs the bay mappings.
-# 5: the fingerprint signs every rule table of the Modules table.
-INVENTORY_POLICY_VERSION = 5
+INVENTORY_POLICY_VERSION = 1
 
 
 def _concrete_values(obj):
