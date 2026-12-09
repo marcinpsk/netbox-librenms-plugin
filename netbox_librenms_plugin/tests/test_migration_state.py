@@ -455,6 +455,10 @@ def test_the_trigram_migration_creates_its_indexes_in_the_schema_of_their_table(
         assert _trigram_index_schemas() == []
         _run_index_step("ensure_serial_trigram_indexes")
         built = _trigram_index_schemas()
+        first_oids = _trigram_index_oids()
+        # A second run under the same search path finds both indexes in the table schema and keeps them.
+        _run_index_step("ensure_serial_trigram_indexes")
+        rerun_oids = _trigram_index_oids()
     finally:
         with connection.cursor() as cursor:
             cursor.execute("RESET search_path")
@@ -462,6 +466,8 @@ def test_the_trigram_migration_creates_its_indexes_in_the_schema_of_their_table(
             cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {}").format(sql.Identifier(probe)))
 
     assert built == [(name, table_schema, extension_schema, True) for name, _ in indexes]
+    assert rerun_oids == first_oids
+    assert [name for name, _ in first_oids] == [name for name, _ in indexes]
 
 
 @pytest.mark.django_db(transaction=True)
