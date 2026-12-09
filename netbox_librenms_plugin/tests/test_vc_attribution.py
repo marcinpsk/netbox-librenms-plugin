@@ -932,3 +932,31 @@ def test_a_stack_row_at_index_0_refuses_the_inventory(shape):
     else:
         with pytest.raises(VCNumberingError, match=VC_NUMBERING_UNRECOGNIZED):
             attribute_inventory(inventory, members, context)
+
+
+@pytest.mark.parametrize(
+    ("root_serial", "row_serial", "unattributed"),
+    [("", "", False), ("12", "", False), ("12", "34", True)],
+    ids=["blank-root", "root-without-identity", "row-without-identity"],
+)
+def test_the_stack_root_serial_unattributes_no_row(root_serial, row_serial, unattributed):
+    """The stack root owns no member, so its serial without an identity leaves the rows below it on the page device."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import UNATTRIBUTED_SOURCE
+    from netbox_librenms_plugin.serial_identity import SerialRules
+
+    first, second = _vc_members([f"ROOT-ONE-{root_serial}{row_serial}", f"ROOT-TWO-{root_serial}{row_serial}"])
+    inventory = [
+        _row(900, "stack", 0, entPhysicalSerialNum=root_serial),
+        _row(901, "chassis", 900, position=1, entPhysicalSerialNum=first.serial),
+        _row(902, "chassis", 900, position=2, entPhysicalSerialNum=second.serial),
+        _row(905, "module", 900, entPhysicalSerialNum=row_serial),
+        # A row between the root and a module can be a member that NetBox does not hold.
+        _row(906, "container", 900, entPhysicalSerialNum="56"),
+        _row(907, "module", 906),
+    ]
+
+    owners = attribute_inventory(inventory, [first, second], SerialRules.load().for_device(first))
+
+    owner = {row["entPhysicalIndex"]: found for row, found in zip(inventory, owners, strict=True)}
+    assert owner[905] == ((None, UNATTRIBUTED_SOURCE) if unattributed else (None, "default"))
+    assert owner[907] == (None, UNATTRIBUTED_SOURCE)

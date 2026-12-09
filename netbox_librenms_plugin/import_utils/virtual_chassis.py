@@ -533,10 +533,13 @@ class _Attribution:
         return member, source
 
     def _reports_serial_without_identity(self, row):
-        """Return whether the row or an ancestor reports serial text that no member's rules give an identity."""
+        """Return whether the row or an ancestor below the stack root reports serial text without an identity."""
         current, visited = row, set()
         while isinstance(current, dict) and id(current) not in visited:
             visited.add(id(current))
+            # The stack root owns no member, so its serial names none.
+            if current is not row and current.get("entPhysicalIndex") == self.stack.root_index:
+                return False
             if self._has_serial_without_identity(current):
                 return True
             current = self.by_index.get(current.get("entPhysicalContainedIn"))
@@ -603,7 +606,7 @@ def attribute_inventory(rows: list, vc_members: list, context, member_context=No
     names another member, and the stack root and the other rows directly under it own no member. A
     Junos PSU or fan tray named "FPC <n> ..." follows the FPC that reports slot n. A row that no
     rule attributes has the source "default", or :data:`UNATTRIBUTED_SOURCE` when it or an ancestor
-    reports a serial that has no identity, because such a serial names no member.
+    below the stack root reports a serial that has no identity, because such a serial names no member.
 
     Args:
         rows: The main inventory rows of one device; OOB controller rows are no part of it.
