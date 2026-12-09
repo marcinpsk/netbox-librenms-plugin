@@ -3866,8 +3866,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope (dict | ChainMap): The bays in scope keyed by name; a ChainMap keeps two bays of one name.
             exact_mappings (list): The exact ModuleBayMapping entries.
             regex_mappings (list): The regex ModuleBayMapping entries.
-            manufacturer (Manufacturer | None): The manufacturer of the device whose bays are matched; its bay
-                mappings and module bay rules apply before the global ones.
+            manufacturer (Manufacturer | None): The manufacturer of the device whose bays are matched; its module bay
+                rules apply, and inside each class tier its bay mappings apply before the global ones.
             norm_rules_bay (dict | None): Preloaded module bay normalization rules; None reads them per name.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
