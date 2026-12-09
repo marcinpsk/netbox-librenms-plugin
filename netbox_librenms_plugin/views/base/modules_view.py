@@ -4,7 +4,7 @@ import operator
 import re
 from collections import ChainMap, Counter, defaultdict
 from dataclasses import dataclass, field
-from functools import reduce
+from functools import cached_property, reduce
 
 from django.contrib import messages
 from django.core.cache import cache
@@ -46,6 +46,7 @@ from netbox_librenms_plugin.serial_identity import (
     compare,
     display,
     is_identity,
+    is_serial_value,
     HolderQuery,
     held_on_devices,
     module_move_identity,
@@ -170,8 +171,11 @@ _NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupp
 
 
 def _never_an_optic(item: dict) -> bool:
-    """Return whether an entity's class names hardware that is never a transceiver, whatever its serial."""
-    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES
+    """Return whether an entity is never a transceiver: its class names other hardware, or its serial is a bool."""
+    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
+    return _normalize_librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES or not is_serial_value(
+        item.get("entPhysicalSerialNum")
+    )
 
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
@@ -209,7 +213,7 @@ def _is_holder(item) -> bool:
 
     """
     model = _normalize_librenms_text(item.get("entPhysicalModelName")).lower()
-    has_serial = bool(_clean_librenms_value(item.get("entPhysicalSerialNum")))
+    has_serial = bool(display(item.get("entPhysicalSerialNum")))
     if model in GENERIC_CONTAINER_MODELS and (model or not has_serial):
         return True
     return (
@@ -523,18 +527,19 @@ RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
 
 class ModuleDisplay:
     """
-    Name and link a bay, a module type or a device type, and send a Module pk, only when the user may see it.
+    Name and link a bay, a module type or a device type, and send a Module or Manufacturer pk, only when shown.
 
     The bay match and the writers read every bay and type, so a hidden object still blocks a write. Only the
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label); a Module has no name, so only ``shows`` reads it.
+    # kind -> (model name, name field, label); a Module or a Manufacturer has no label, so only ``shows`` reads it.
     _KINDS = {
         "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
         "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
         "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
         "module": ("Module", "pk", None),
+        "manufacturer": ("Manufacturer", "name", None),
     }
 
     def __init__(self, view, **pks):
@@ -543,11 +548,17 @@ class ModuleDisplay:
         self._names = {kind: {} for kind in self._KINDS}
         self.prefetch(**pks)
 
-    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=()):
+    def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=(), manufacturer_ids=()):
         """Read the objects of each kind in the given pks that the user may see; one query for each kind."""
         from dcim import models
 
-        asked = (("bay", bay_ids), ("type", type_ids), ("device_type", device_type_ids), ("module", module_ids))
+        asked = (
+            ("bay", bay_ids),
+            ("type", type_ids),
+            ("device_type", device_type_ids),
+            ("module", module_ids),
+            ("manufacturer", manufacturer_ids),
+        )
         for kind, pks in asked:
             missing = {pk for pk in pks if pk is not None} - self._asked[kind]
             if missing:
@@ -1949,32 +1960,60 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             timezone.now() + timezone.timedelta(seconds=cache_ttl) if cache_ttl is not None and cache_ttl > 0 else None
         )
 
+        refused_shown, refused_hidden = self._devices_without_inventory_class(obj, ignore_rules, item_ignore_contexts)
         return {
             "table": table,
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": self._active_server_key,
             # An empty table must not read as a device without hardware.
-            "devices_without_inventory_class": self._devices_without_inventory_class(
-                obj, ignore_rules, item_ignore_contexts
-            ),
+            "devices_without_inventory_class": refused_shown,
+            "hidden_devices_without_inventory_class": refused_hidden,
             "inventory_index_ambiguous": index_ambiguous,
             "install_selected_inventory_binding": self._selection_manifest(table, table_data),
         }
 
-    @staticmethod
-    def _devices_without_inventory_class(obj, ignore_rules, item_ignore_contexts):
-        """Return each device whose rows follow a policy that has no include rule, in row order."""
+    def _devices_without_inventory_class(self, obj, ignore_rules, item_ignore_contexts):
+        """
+        Return the devices whose rows follow a policy that has no include rule.
+
+        Returns:
+            tuple[list, int]: The devices that the user may see, in row order, and the count of the others.
+
+        """
+        from dcim.models import Device
+
         # A VC row follows the rules of the member it targets, so each policy that a row uses counts.
         policies = {
             context["selected_device"].pk: (context["selected_device"], context["ignore_rules"])
             for context in item_ignore_contexts.values()
         } or {obj.pk: (obj, ignore_rules)}
-        return [
+        refused = [
             device
             for device, rules in policies.values()
             if not any(rule.action == rule.ACTION_INCLUDE for rule in rules)
         ]
+        shown_pks = set(
+            displayable(self, Device).filter(pk__in=[device.pk for device in refused]).values_list("pk", flat=True)
+        )
+        shown = [device for device in refused if device.pk in shown_pks]
+        return shown, len(refused) - len(shown)
+
+    @cached_property
+    def _row_display(self):
+        """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
+        return ModuleDisplay(self)
+
+    def _shown_manufacturer_pk(self, manufacturer):
+        """Return the pk of *manufacturer* for a fix link prefill when the user may see it, else None."""
+        pk = getattr(manufacturer, "pk", None)
+        return pk if self._row_display.shows("manufacturer", pk) else None
+
+    def _bay_shown(self, *scopes):
+        """Return a check of the bays of *scopes* that the user may see; one read for the bays not read yet."""
+        maps = [scope_map for scope in scopes if scope for scope_map in getattr(scope, "maps", [scope])]
+        self._row_display.prefetch(bay_ids=[bay.pk for scope_map in maps for bay in scope_map.values()])
+        return lambda bay: self._row_display.shows("bay", bay.pk)
 
     def _module_display(self, table_data):
         """Return the ModuleDisplay of the bays, types and modules of *table_data*: one query for each model."""
@@ -2628,8 +2667,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         selected_type = getattr(selected_device, "device_type", None)
         manufacturer = getattr(selected_type, "manufacturer", None)
         self._current_manufacturer = manufacturer
-        self._current_manufacturer_id = getattr(manufacturer, "id", None)
-        self._current_manufacturer_name = getattr(manufacturer, "name", None)
         self._carrier_install_rules = self._carrier_install_rules_for(manufacturer)
 
     @staticmethod
@@ -3069,7 +3106,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 continue
 
             model = _clean_librenms_value(txr.get("model"))
-            serial = _clean_librenms_value(txr.get("serial"))
+            serial = display(txr.get("serial"))
             txr_type = _clean_librenms_value(txr.get("type"))
 
             # Skip containers and entries with no useful data
@@ -3085,7 +3122,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 existing_model = _clean_librenms_value(existing.get("entPhysicalModelName"))
                 if not existing_model and display_model:
                     existing["entPhysicalModelName"] = display_model
-                existing_serial = _clean_librenms_value(existing.get("entPhysicalSerialNum"))
+                existing_serial = display(existing.get("entPhysicalSerialNum"))
                 if not existing_serial and serial:
                     existing["entPhysicalSerialNum"] = serial
                     inv_serials.add(serial, existing)
@@ -3725,7 +3762,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return
         # Always expose empty bay names on No Bay rows so the table can
         # pre-fill an "Add Carrier Rule" form even when no rule matches.
-        row["device_empty_bay_names"] = [name for name, _ in empty_bays]
+        bay_shown = self._bay_shown(device_bays)
+        row["device_empty_bay_names"] = [name for name, bay in empty_bays if bay_shown(bay)]
         # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
         all_bays = getattr(self, "_current_all_bays", None) or device_bays
         row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
@@ -4403,20 +4441,24 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 item, index_map, getattr(self, "_current_foreign_indices", frozenset())
             )
             row["mapping_source_name"] = name if name in candidates else next(iter(candidates), "")
+            device_bays = getattr(self, "_current_device_bays", None)
+            bay_shown = self._bay_shown(module_bays, device_bays)
             suggestion = self._suggest_bay_mapping(
                 item,
                 module_bays,
                 scope_preserved=scope_preserved,
                 accepted_bay_types=self._accepted_bay_types(matched_type),
+                bay_shown=bay_shown,
             )
             holder_hint = None
             if suggestion is None:
                 holder_hint = self._build_holder_install_hint(
                     item,
                     phys_class,
-                    getattr(self, "_current_device_bays", None),
+                    device_bays,
                     scope_uninstalled=scope_uninstalled,
                     scope_empty_installed_bays=scope_empty_installed_bays,
+                    bay_shown=bay_shown,
                 )
             row["model_warning"] = self._build_no_bay_warning(
                 item,
@@ -4430,12 +4472,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # Pre-fill manufacturer from current device so the new mapping
                 # is auto-scoped to the vendor (the user can clear it in the
                 # form to make it global).
-                mfr_id = getattr(self, "_current_manufacturer_id", None)
-                mfr_name = getattr(self, "_current_manufacturer_name", None)
-                if mfr_id:
-                    suggestion.setdefault("manufacturer", mfr_id)
-                    if mfr_name:
-                        suggestion.setdefault("manufacturer_name", mfr_name)
+                if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                    suggestion["manufacturer"] = mfr_id
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
@@ -4452,33 +4490,30 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             ambiguity_candidates = self._find_ambiguity_candidates(
                 model_name, ambiguities, manufacturer=row_manufacturer, norm_rules=norm_rules_type
             )
-            row["model_warning"] = self._build_no_type_warning(item, ambiguity_candidates=ambiguity_candidates)
-            if ambiguity_candidates:
-                row["module_type_ambiguity"] = [
-                    {
-                        "pk": mt.pk,
-                        "model": mt.model,
-                        "manufacturer": mt.manufacturer.name if getattr(mt, "manufacturer", None) else "",
-                        "url": mt.get_absolute_url() if hasattr(mt, "get_absolute_url") else "",
-                    }
-                    for mt in ambiguity_candidates
-                ]
-                # Don't offer "Add Module Type" or auto-mapping when the user
-                # already has too many — they need to disambiguate first.
-            else:
+            self._row_display.prefetch(
+                type_ids=[mt.pk for mt in ambiguity_candidates],
+                manufacturer_ids=[mt.manufacturer_id for mt in ambiguity_candidates],
+            )
+            row["model_warning"] = self._build_no_type_warning(
+                item,
+                ambiguity_candidates=ambiguity_candidates,
+                type_shown=lambda mt: self._row_display.shows("type", mt.pk),
+                maker_shown=lambda mt: self._row_display.shows("manufacturer", mt.manufacturer_id),
+            )
+            # Don't offer "Add Module Type" or auto-mapping when the user
+            # already has too many; they must disambiguate first.
+            if not ambiguity_candidates:
                 type_suggestion = self._suggest_type_mapping(item, matched_bay)
                 if type_suggestion:
                     # Pre-fill manufacturer from current device so the new
                     # mapping is auto-scoped to the vendor (the user can clear
                     # it in the form to make it global).
-                    mfr_id = getattr(self, "_current_manufacturer_id", None)
-                    mfr_name = getattr(self, "_current_manufacturer_name", None)
-                    if mfr_id:
-                        type_suggestion.setdefault("manufacturer", mfr_id)
-                        if mfr_name:
-                            type_suggestion.setdefault("manufacturer_name", mfr_name)
+                    if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                        type_suggestion["manufacturer"] = mfr_id
                     row["type_suggestion"] = type_suggestion
-                module_type_create = self._suggest_module_type_create(item, manufacturer)
+                module_type_create = self._suggest_module_type_create(
+                    item, manufacturer if self._shown_manufacturer_pk(manufacturer) else None
+                )
                 if module_type_create:
                     row["module_type_create"] = module_type_create
 
@@ -4751,7 +4786,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     @staticmethod
     def _build_holder_install_hint(
-        item, phys_class, device_bays, scope_uninstalled=False, scope_empty_installed_bays=False
+        item, phys_class, device_bays, scope_uninstalled=False, scope_empty_installed_bays=False, *, bay_shown
     ):
         """
         Vendor-agnostic hint that surfaces the "missing holder/carrier module" pattern.
@@ -4780,6 +4815,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope_uninstalled (bool): Whether an ancestor matched an empty module bay.
             scope_empty_installed_bays (bool): Whether the installed parent type has
                 no bay templates.
+            bay_shown (Callable): Returns True for a bay that the user may see; the hint names no other bay.
 
         Returns:
             str | None: The holder installation hint, or None when the pattern does not apply.
@@ -4808,7 +4844,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return None
         if not device_bays:
             return None
-        empty_names = sorted(name for name, bay in device_bays.items() if not getattr(bay, "installed_module", None))
+        empty_names = sorted(
+            name for name, bay in device_bays.items() if not getattr(bay, "installed_module", None) and bay_shown(bay)
+        )
         if not empty_names:
             return None
         # Cap the listed names to keep the message readable on wide chassis.
@@ -4824,7 +4862,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
     @staticmethod
-    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset()):
+    def _suggest_bay_mapping(item, module_bays, scope_preserved=False, accepted_bay_types=frozenset(), *, bay_shown):
         r"""
         Suggest a ModuleBayMapping that would resolve a No Bay row.
 
@@ -4848,6 +4886,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
           Tray/FT named bays; a power supply only to Power Supply / PSU /
           PEM / PM bays.  Module/port classes accept Slot/SFP/Bay/Port.
 
+        A bay that ``bay_shown`` refuses still counts for the uniqueness check, but the
+        suggestion never names it.
+
         Returns a dict with the suggested mapping fields, or None when no
         plausible mapping can be derived.
         """
@@ -4860,7 +4901,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         unique_names = [
             name
             for name in module_bays
-            if len(bays := _bays_named(module_bays, name)) == 1 and module_bay_fits(bays[0], accepted_bay_types)
+            if len(bays := _bays_named(module_bays, name)) == 1
+            and module_bay_fits(bays[0], accepted_bay_types)
+            and bay_shown(bays[0])
         ]
 
         # Match either trailing digits (e.g. "Slot 1", "0/0") or a trailing
@@ -5165,7 +5208,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return suggestion
 
     @staticmethod
-    def _build_no_type_warning(item, ambiguity_candidates=None):
+    def _build_no_type_warning(item, ambiguity_candidates=None, *, type_shown, maker_shown):
         """
         Hint when LibreNMS reports a model that NetBox doesn't define.
 
@@ -5173,11 +5216,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         instances, the warning explains that NetBox has *multiple* types
         sharing the same model/part_number string, so the plugin refuses to
         guess.  The message names each conflicting ``manufacturer / model``
-        pair so the user can resolve the data issue in NetBox itself.
+        pair that the user may see, and counts the others as restricted. It
+        leaves out the manufacturer of a shown type that the user may not see.
 
         Args:
             item (dict): The LibreNMS inventory item to describe.
             ambiguity_candidates (list | None): Conflicting NetBox ModuleType instances.
+            type_shown (Callable): Returns True for a ModuleType that the user may see.
+            maker_shown (Callable): Returns True for a ModuleType whose Manufacturer the user may see.
 
         Returns:
             str: The warning for the missing or ambiguous module type.
@@ -5187,14 +5233,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not model:
             return "LibreNMS did not report a model name for this item; cannot match to a NetBox ModuleType."
         if ambiguity_candidates:
-            names = ", ".join(
-                f"{(mt.manufacturer.name if getattr(mt, 'manufacturer', None) else '?')} / {mt.model}"
-                for mt in ambiguity_candidates
-            )
+            shown = [mt for mt in ambiguity_candidates if type_shown(mt)]
+            names = [f"{mt.manufacturer.name} / {mt.model}" if maker_shown(mt) else mt.model for mt in shown]
+            if hidden := len(ambiguity_candidates) - len(shown):
+                names.append(f"{hidden} {RESTRICTED_TYPE_LABEL}{'s' if hidden > 1 else ''}")
             return (
                 f"Cannot match LibreNMS model '{model}': NetBox has "
                 f"{len(ambiguity_candidates)} ModuleTypes sharing this model or part_number "
-                f"({names}). Resolve the duplicate in NetBox (delete one, "
+                f"({', '.join(names)}). Resolve the duplicate in NetBox (delete one, "
                 "rename, or set distinct part_numbers) so the lookup becomes unambiguous."
             )
         return (
@@ -5268,7 +5314,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if item_class not in _INTEGRATED_MODULE_CLASSES:
             return None
         item_serial = item.get("entPhysicalSerialNum")
-        item_serial_text = _clean_librenms_value(item_serial)
+        item_serial_text = display(item_serial)
         if not item_serial_text:
             return None
         item_model = _clean_librenms_value(item.get("entPhysicalModelName")).lower()

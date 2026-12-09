@@ -716,7 +716,15 @@ class TestBulkImportConfirmView:
                         "device_name": "unknown-master-stack",
                         "validation": {
                             "virtual_chassis": vc_master_view(
-                                _clone_virtual_chassis_data({"is_stack": True, "member_count": 2, "members": members}),
+                                _clone_virtual_chassis_data(
+                                    {
+                                        "is_stack": True,
+                                        "member_count": 2,
+                                        "members": members,
+                                        "detection_failed": False,
+                                        "detection_error": None,
+                                    }
+                                ),
                                 "SN-1001" if master_identified else "ROOT",
                                 plain_context(),
                             )
@@ -3247,6 +3255,55 @@ class TestApplyImportIntentToValidation:
         assert validation["issues"] == []
         assert validation["can_import"] is True
         assert validation["is_ready"] is True
+
+    @pytest.mark.parametrize("placement_found", [True, False], ids=["site-found", "cluster-missing"])
+    def test_vm_placement_keeps_an_issue_that_quotes_the_placement_text(self, placement_found):
+        """Another issue can quote LibreNMS text with "VM placement"; a placement change removes only its own issue."""
+        from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent, VMPlacementMethod
+        from netbox_librenms_plugin.import_validation_helpers import VM_PLACEMENT_ISSUE
+        from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
+
+        quoted = "Stack member 2: Cannot check VC member serial 'VM placement requires a matching site'"
+        validation = {
+            "site": {"found": placement_found},
+            "cluster": {"found": False, "cluster": None},
+            "vm_placement": {"method": "site", "found": False, "host_device": None},
+            "issues": [VM_PLACEMENT_ISSUE, quoted],
+        }
+        method = VMPlacementMethod.SITE if placement_found else VMPlacementMethod.CLUSTER
+        intent = ImportRowIntent(
+            source_device_id=1, object_type=ImportObjectType.VIRTUAL_MACHINE, vm_placement_method=method
+        )
+
+        _apply_import_intent_to_validation(validation, intent, is_vm=True, user=make_superuser())
+
+        assert VM_PLACEMENT_ISSUE not in validation["issues"]
+        assert quoted in validation["issues"]
+
+    def test_a_selected_cluster_removes_the_clustered_host_refusal(self):
+        """A standalone host refused the VM; a cluster selection then places it, so that refusal goes."""
+        from netbox_librenms_plugin.import_plan import ImportObjectType, ImportRowIntent, VMPlacementMethod
+        from netbox_librenms_plugin.import_validation_helpers import VM_HOST_CLUSTER_ISSUE
+        from netbox_librenms_plugin.views.imports.actions import _apply_import_intent_to_validation
+
+        cluster = make_cluster("selection-cluster-after-host")
+        validation = {
+            "cluster": {"found": False, "cluster": None},
+            "vm_placement": {"method": "host", "found": False, "host_device": None},
+            "device_role": {"found": True, "role": make_device("selection-host-refusal-role").role},
+            "issues": [VM_HOST_CLUSTER_ISSUE],
+        }
+        intent = ImportRowIntent(
+            source_device_id=1,
+            object_type=ImportObjectType.VIRTUAL_MACHINE,
+            vm_placement_method=VMPlacementMethod.CLUSTER,
+            cluster_id=cluster.pk,
+        )
+
+        _apply_import_intent_to_validation(validation, intent, is_vm=True, user=make_superuser())
+
+        assert validation["issues"] == []
+        assert validation["can_import"] is True
 
     def test_vm_rejects_a_cluster_outside_the_user_view_scope(self):
         """A forged cluster selection must stay unavailable during row validation."""

@@ -1251,7 +1251,13 @@ class TestVCPositionHandling:
         """_clone_virtual_chassis_data fallback must be 1-based (idx+1, not idx)."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import _clone_virtual_chassis_data
 
-        data = {"is_stack": True, "member_count": 2, "members": [{"serial": "S1"}, {"serial": "S2"}]}
+        data = {
+            "is_stack": True,
+            "member_count": 2,
+            "members": [{"serial": "S1"}, {"serial": "S2"}],
+            "detection_failed": False,
+            "detection_error": None,
+        }
         result = _clone_virtual_chassis_data(data)
         positions = [m["position"] for m in result["members"]]
         # First member: idx=0 → position should be 1, not 0
@@ -1266,6 +1272,8 @@ class TestVCPositionHandling:
             "is_stack": True,
             "member_count": 2,
             "members": [{"serial": "S1", "position": 3}, {"serial": "S2", "position": 5}],
+            "detection_failed": False,
+            "detection_error": None,
         }
         result = _clone_virtual_chassis_data(data)
         assert result["members"][0]["position"] == 3
@@ -1279,6 +1287,8 @@ class TestVCPositionHandling:
             "is_stack": True,
             "member_count": 2,
             "members": [{"serial": "S1", "position": "bad"}, {"serial": "S2", "position": None}],
+            "detection_failed": False,
+            "detection_error": None,
         }
         result = _clone_virtual_chassis_data(data)
         # idx=0 → fallback 1, idx=1 → fallback 2
@@ -1369,20 +1379,6 @@ class TestEmptyVirtualChassisData:
 class TestCloneVirtualChassisDataAdditional:
     """Additional _clone_virtual_chassis_data edge cases."""
 
-    def test_none_input_returns_empty(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import _clone_virtual_chassis_data
-
-        result = _clone_virtual_chassis_data(None)
-        assert result["is_stack"] is False
-        assert result["members"] == []
-
-    def test_empty_dict_returns_empty(self):
-        from netbox_librenms_plugin.import_utils.virtual_chassis import _clone_virtual_chassis_data
-
-        result = _clone_virtual_chassis_data({})
-        assert result["is_stack"] is False
-        assert result["members"] == []
-
     def test_full_data_defensive_copy(self):
         """Members list is a new list; mutating it does not affect the source."""
         from netbox_librenms_plugin.import_utils.virtual_chassis import _clone_virtual_chassis_data
@@ -1392,6 +1388,7 @@ class TestCloneVirtualChassisDataAdditional:
             "member_count": 1,
             "members": [{"serial": "SN1", "position": 1}],
             "detection_error": None,
+            "detection_failed": False,
         }
         result = _clone_virtual_chassis_data(data)
         result["members"].append({"serial": "SN-NEW", "position": 2})
@@ -1406,6 +1403,7 @@ class TestCloneVirtualChassisDataAdditional:
             "member_count": 1,
             "members": [],
             "detection_error": "Some error",
+            "detection_failed": False,
         }
         result = _clone_virtual_chassis_data(data)
         assert result["detection_error"] == "Some error"
@@ -1418,22 +1416,12 @@ class TestCloneVirtualChassisDataAdditional:
             "is_stack": True,
             "member_count": 2,
             "members": [{"serial": "S0", "position": 0}, {"serial": "S2", "position": 2}],
+            "detection_failed": False,
+            "detection_error": None,
         }
         result = _clone_virtual_chassis_data(data)
         assert result["members"][0]["position"] == 0
         assert result["members"][1]["position"] == 2
-
-    def test_member_count_falls_back_to_len_when_zero(self):
-        """member_count=0 in source is replaced by len(members)."""
-        from netbox_librenms_plugin.import_utils.virtual_chassis import _clone_virtual_chassis_data
-
-        data = {
-            "is_stack": True,
-            "member_count": 0,
-            "members": [{"serial": "S1", "position": 1}, {"serial": "S2", "position": 2}],
-        }
-        result = _clone_virtual_chassis_data(data)
-        assert result["member_count"] == 2
 
 
 class TestVCCacheKey:

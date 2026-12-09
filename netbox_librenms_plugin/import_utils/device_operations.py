@@ -14,8 +14,11 @@ from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..import_validation_helpers import (
+    DEVICE_TYPE_ISSUES,
     OOB_CONTROLLER_ROLES,
     ROLE_SELECTION_ISSUE,
+    SITE_ISSUE_PREFIX,
+    VM_PLACEMENT_ISSUE,
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
@@ -57,7 +60,6 @@ from ..platform_versions import (
     reason_text,
 )
 from ..utils import (
-    cached_row_matches,
     exception_text_for,
     find_matching_location,
     find_matching_site,
@@ -1108,6 +1110,10 @@ def validate_device_for_import(  # noqa: C901
             logger.info(f"Found existing VM: {existing_vm.name} (matched by librenms_id={librenms_id})")
             result["existing_device"] = existing_vm
             result["existing_match_type"] = "librenms_id"
+            # The OOB sub-key matched, as on the device path: the row is the VM's controller, not its host.
+            existing_oob_id = read_mapping(existing_vm).oob_id(server_key)
+            if existing_oob_id is not None and existing_oob_id == coerce_librenms_id(librenms_id):
+                result["existing_match_type"] = "librenms_oob"
             result["import_as_vm"] = True  # Force VM mode since VM exists
             result["can_import"] = False
             # Surface the host/OOB linkage so a librenms_id-matched VM renders as linked
@@ -1119,7 +1125,10 @@ def validate_device_for_import(  # noqa: C901
                 result["librenms_id_needs_migration"] = True
 
             # Check if name matches resolved name (accounts for use_sysname/strip_domain)
-            if hostname and existing_vm.name == hostname:
+            if result["existing_match_type"] == "librenms_oob":
+                # The row carries the controller's hostname, so it never names the VM.
+                pass
+            elif hostname and existing_vm.name == hostname:
                 result["name_matches"] = True
             elif hostname and existing_vm.name != hostname:
                 result["name_sync_available"] = True
@@ -1733,9 +1742,7 @@ def validate_device_for_import(  # noqa: C901
             if not result.get("existing_device"):
                 result["vm_placement"].update(method="site", found=site_match["found"])
                 if not site_match["found"]:
-                    result["issues"].append(
-                        "VM placement requires a matching site, selected cluster, or selected host device"
-                    )
+                    result["issues"].append(VM_PLACEMENT_ISSUE)
 
             # Skip device-specific validations for all VMs (new and existing)
             result["device_type"]["found"] = True  # Not required for VMs
@@ -1745,7 +1752,7 @@ def validate_device_for_import(  # noqa: C901
             # 2. For Devices: Validate Site (required)
             if not site_match["found"]:
                 if not result.get("existing_device"):
-                    result["issues"].append(f"No matching site found for location: '{location}'")
+                    result["issues"].append(f"{SITE_ISSUE_PREFIX} '{location}'")
                 # Get alternative suggestions
                 if location:
                     all_sites = Site.objects.all()[:10]  # Limit for performance
@@ -1765,9 +1772,7 @@ def validate_device_for_import(  # noqa: C901
                 result["device_type"]["device_type"] = None
                 result["device_type"]["match_type"] = "ambiguous"
                 if not result.get("existing_device"):
-                    result["issues"].append(
-                        f"Multiple device types match hardware '{hardware}' — resolve the ambiguity in NetBox."
-                    )
+                    result["issues"].append(f"{DEVICE_TYPE_ISSUES[1]} '{hardware}' — resolve the ambiguity in NetBox.")
             else:
                 # Update result keys individually to preserve the existing schema (especially "found")
                 result["device_type"]["found"] = dt_match["matched"]
@@ -1777,7 +1782,7 @@ def validate_device_for_import(  # noqa: C901
             if not result["device_type"]["found"] and result["device_type"].get("match_type") != "ambiguous":
                 result["device_type"]["found"] = False
                 if not result.get("existing_device"):
-                    result["issues"].append(f"No matching device type found for hardware: '{hardware}'")
+                    result["issues"].append(f"{DEVICE_TYPE_ISSUES[0]} '{hardware}'")
                 # Get some device types for user to choose from
                 all_device_types = DeviceType.objects.all()[:10]
                 result["device_type"]["suggestions"] = [
@@ -2450,11 +2455,9 @@ def fetch_device_with_cache(
         >>> libre_device = fetch_device_with_cache(123, api, libre_devices_cache=cache_dict)
 
     """
-    # Check pre-fetched cache dict first (fastest) — but only when the cached row's OWN device_id
-    # doesn't contradict the requested id (cached_row_matches), so a mis-keyed/stale entry isn't
-    # served AS this device. A contradiction falls through to the Django cache / API fetch below.
+    # A pre-fetched row serves only the device that it names; any other row falls through to the reads below.
     cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
-    if cached_row_matches(cached_row, device_id):
+    if row_identity_matches(cached_row, device_id):
         return cached_row
 
     # Check Django cache

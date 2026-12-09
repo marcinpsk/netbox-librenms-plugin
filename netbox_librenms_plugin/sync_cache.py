@@ -30,10 +30,6 @@ _ACKNOWLEDGED_REVISIONS_SESSION_KEY = "librenms_sync_cache_acknowledged_revision
 _MAX_ACKNOWLEDGED_REVISIONS = 200
 
 
-# Increase when cached inventory rows change meaning; a reader treats any other payload as a miss.
-MODULE_INVENTORY_CACHE_VERSION = 4
-
-
 def module_snapshot_serial_context(policy, sync_device):
     """
     Return the serial context of the module snapshot that *sync_device* owns; every member that shares it reads it.
@@ -57,7 +53,7 @@ def module_snapshot_serial_context(policy, sync_device):
 
 def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, serial_context) -> dict:
     """
-    Return the cached module inventory payload, stamped with the current schema version and serial context.
+    Return the cached module inventory payload, stamped with its serial context.
 
     Args:
         inventory (list[dict]): The merged inventory rows.
@@ -70,7 +66,6 @@ def module_inventory_cache_payload(inventory, librenms_id, oob_librenms_id, *, s
 
     """
     return {
-        "version": MODULE_INVENTORY_CACHE_VERSION,
         "inventory": inventory,
         "librenms_id": librenms_id,
         "oob_librenms_id": oob_librenms_id,
@@ -89,13 +84,10 @@ def cached_module_inventory(payload):
         payload (object): The cached value.
 
     Returns:
-        list[dict] | None: The rows, or None for an older schema version or a malformed payload.
+        list[dict] | None: The rows, or None for a malformed payload.
 
     """
     if not isinstance(payload, dict):
-        return None
-    version = payload.get("version")
-    if type(version) is not int or version != MODULE_INVENTORY_CACHE_VERSION:
         return None
     inventory = payload.get("inventory")
     if not isinstance(inventory, list) or any(not isinstance(item, dict) for item in inventory):

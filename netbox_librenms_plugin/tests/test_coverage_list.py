@@ -270,6 +270,30 @@ class TestCompletedJobResults:
     """Completed jobs are resolved through the real Job model and cache."""
 
     @pytest.mark.django_db
+    def test_an_empty_completed_job_shows_its_own_naming_options(self, client, django_user_model, librenms_server):
+        """The search found no row; the results page still names the search by the options that the job used."""
+        from core.models import Job
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
+
+        user = _create_user(django_user_model, "completed-job-empty")
+        client.force_login(user)
+        job = Job.objects.create(
+            name="Completed import search",
+            user=user,
+            job_id=uuid4(),
+            status="completed",
+            data=_job_data(total_processed=0, use_sysname=False, strip_domain=True),
+        )
+        store_filter_job_rows(job.pk, [], {}, fetch_time(), 300)
+
+        response = client.get(_import_url(), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        assert list(response.context["table"].data) == []
+        assert (response.context["use_sysname"], response.context["strip_domain"]) == (False, True)
+
+    @pytest.mark.django_db
     def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
         self,
         django_user_model,
@@ -878,6 +902,46 @@ class TestImportListRequest:
 
         (row,) = results.context["table"].data
         assert row["_validation"]["existing_device"] == first
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("linked", [True, False])
+    def test_the_background_results_page_validates_a_row_whose_location_quotes_the_unavailable_text(
+        self,
+        client,
+        django_user_model,
+        librenms_server,
+        linked,
+    ):
+        """The site issue quotes the LibreNMS location, so a location with the blocker's words is no blocker."""
+        from netbox_librenms_plugin.import_validation_helpers import SITE_ISSUE_PREFIX
+
+        device_id = 4114 if linked else 4115
+        location = "Site cannot be matched: annex"
+        device = {**_device(device_id), "location": location}
+        _register_devices(librenms_server, [device])
+        user = _create_user(django_user_model, f"results-quoted-location-{linked}")
+        client.force_login(user)
+        (searched,) = client.get(_import_url(), _search_params()).context["table"].data
+        site_issue = f"{SITE_ISSUE_PREFIX} '{location}'"
+        assert site_issue in searched["_validation"]["issues"]
+        job = _completed_filter_job(user)
+        if linked:
+            holder = make_device("results-quoted-location-linked", librenms_cf={SERVER_KEY: {"id": device_id}})
+
+        results = client.get(_import_url(), {"job_id": job.pk})
+
+        (row,) = results.context["table"].data
+        validation = row["_validation"]
+        if linked:
+            # The page validates the row again and finds the Device that was linked after the search.
+            assert validation["existing_device"] == holder
+            assert site_issue not in validation["issues"]
+        else:
+            assert validation["existing_device"] is None
+            assert site_issue in validation["issues"]
+            # The site issue is no serial blocker, so the import refusal names the site, not the serial.
+            assert validation["serial_unavailable"] is False
+        assert validation["can_import"] is False
 
     @pytest.mark.django_db
     def test_clear_cache_forces_a_fresh_http_search(

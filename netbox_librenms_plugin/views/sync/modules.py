@@ -305,9 +305,9 @@ def _get_cached_module_snapshot(sync_device, server_key, get_cache_key):
     Cache entries are namespaced by server key and include ``librenms_id``.
     When both current and cached IDs are valid positive integers, they must
     match; otherwise cached data is treated as stale. The OOB controller link must
-    match too, the same check the module table makes. A malformed payload or one
-    from an older schema version reads as absent. The reader deletes nothing, because
-    another request can store a fresh snapshot under the key after this read.
+    match too, the same check the module table makes. A malformed payload reads as
+    absent. The reader deletes nothing, because another request can store a fresh
+    snapshot under the key after this read.
 
     Args:
         sync_device (object): The NetBox device whose inventory is requested.

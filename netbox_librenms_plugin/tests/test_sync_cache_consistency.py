@@ -350,36 +350,6 @@ def test_cable_cache_fragment_does_not_rewrite_the_snapshot(client, settings, pr
 
 
 @pytest.mark.django_db
-def test_module_cache_status_reads_the_inventory_snapshot_like_the_tab(client, settings):
-    """A snapshot from an older inventory writer is one the Modules tab rejects, so status must not call it ready."""
-    from netbox_librenms_plugin.serial_identity import SerialRules
-
-    _configure_servers(settings)
-    device = make_device("cache-status-module-version", librenms_cf={"primary": {"id": 6406}})
-    key = _cache_key("inventory", device, "primary")
-    cache.set(key, {"inventory": [], "librenms_id": 6406, "oob_librenms_id": None}, timeout=300)
-    client.force_login(make_superuser("cache-status-module-version-user"))
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_cache_status",
-        kwargs={"object_type": "device", "pk": device.pk},
-    )
-
-    stale = client.get(url, {"server_key": "primary"})
-    cache.set(
-        key,
-        module_inventory_cache_payload([], 6406, None, serial_context=SerialRules.load().for_device(device)),
-        timeout=300,
-    )
-    current = client.get(url, {"server_key": "primary"})
-
-    assert stale.status_code == current.status_code == 200
-    stale_modules = stale.json()["tabs"]["modules"]
-    current_modules = current.json()["tabs"]["modules"]
-    assert (stale_modules["state"], stale_modules["snapshot_available"]) == ("missing", False)
-    assert (current_modules["state"], current_modules["snapshot_available"]) == ("ready", True)
-
-
-@pytest.mark.django_db
 def test_module_cache_status_keeps_the_module_snapshot_when_an_applicable_serial_rule_is_broken(client, settings):
     """The tab names a broken serial rule over the snapshot of LibreNMS facts, so the status keeps that snapshot."""
     from netbox_librenms_plugin.models import NormalizationRule
