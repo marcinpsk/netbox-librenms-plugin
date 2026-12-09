@@ -74,7 +74,7 @@
           <i class="mdi mdi-filter"></i> Toggle Filters
         </button>
       </div>
-      <div class="collapse {% if not filter_form.changed_data %}show{% endif %}" id="filter-collapse">
+      <div class="collapse {% if not filter_form.changed_data or show_filter_warning %}show{% endif %}" id="filter-collapse">
         <div class="card-body">
           <div class="row">
             {# Instructions column #}

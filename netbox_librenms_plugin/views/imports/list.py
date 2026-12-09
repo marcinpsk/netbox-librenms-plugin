@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 
 from dcim.models import Device
 from django.contrib import messages
+from django.core.exceptions import NON_FIELD_ERRORS
 from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import render
@@ -322,13 +323,14 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 self._filter_form_data = filter_form.cleaned_data
                 self._cache_cleared = self._filter_form_data.get("clear_cache")
             elif filters_submitted:
-                # The page shows why it runs no search: the form error, or the first field error.
-                errors = filter_form.non_field_errors() or [
+                # The page shows why it runs no search: a field error first, it names the value to change.
+                field_errors = [
                     f"{filter_form[name].label}: {error}"
-                    for name, field_errors in filter_form.errors.items()
-                    for error in field_errors
+                    for name, errors in filter_form.errors.items()
+                    if name != NON_FIELD_ERRORS
+                    for error in errors
                 ]
-                self._filter_warning = errors[0]
+                self._filter_warning = (field_errors or filter_form.non_field_errors())[0]
 
         # A job page that shows the rows of its job runs no search; without them, the URL filters search.
         # An invalid filter form searches nothing: its cleaned data holds no filter.

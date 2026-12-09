@@ -1347,14 +1347,20 @@ class TestImportListRequest:
 
     @pytest.mark.django_db
     @pytest.mark.parametrize("job", [False, True], ids=["search", "expired-job"])
-    def test_an_invalid_filter_form_searches_nothing(self, client, django_user_model, librenms_server, job):
+    @pytest.mark.parametrize("only_location", [False, True], ids=["with-hostname", "location-only"])
+    def test_an_invalid_filter_form_searches_nothing(
+        self, client, django_user_model, librenms_server, job, only_location
+    ):
         """A location that LibreNMS no longer lists makes the form invalid; the page must not search without it."""
         from core.models import Job
 
         requests = _register_devices(librenms_server, [_device(4907)])
-        user = _create_user(django_user_model, f"invalid-filter-form-{job}")
+        user = _create_user(django_user_model, f"invalid-filter-form-{job}-{only_location}")
         client.force_login(user)
         params = _search_params(librenms_location="gone-location")
+        if only_location:
+            # The form also misses its one required filter, so it has a form-wide error too.
+            del params["librenms_hostname"]
         if job:
             expired = Job.objects.create(
                 name="Expired import search", user=user, job_id=uuid4(), status="completed", data=_job_data()
@@ -1365,9 +1371,11 @@ class TestImportListRequest:
 
         assert response.status_code == 200
         (location_error,) = response.context["filter_form"].errors["librenms_location"]
-        # The page shows the field error, so the user sees why it ran no search.
+        # The page shows the field error in the open filter panel, so the user sees why it ran no search.
         assert response.context["show_filter_warning"] is True
+        assert location_error in response.context["filter_warning"]
         assert escape(location_error) in response.content.decode()
+        assert re.search(r'class="collapse show" id="filter-collapse"', response.content.decode())
         assert list(response.context["table"].data) == []
         assert requests == []
 
