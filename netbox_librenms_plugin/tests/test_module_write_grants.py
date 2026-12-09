@@ -1736,6 +1736,29 @@ def test_the_dialog_offers_no_replace_for_a_module_outside_the_change_scope(clie
     assert MODULE_ACTION_NOT_PERMITTED in html
 
 
+def test_the_table_offers_update_interface_only_for_a_module_in_the_view_scope(client, c8300):
+    """The Update Interface POST reads the module in its view scope, so a change grant alone offers no form."""
+    from dcim.models import Module
+    from users.models import ObjectPermission
+
+    device, entities = c8300
+    _adoptable_nim(device, entities)
+    model, serial = _nim(entities)
+    client.force_login(_module_writer("interface-view-scope", view_scope={"serial__in": [serial]}))
+
+    def interface_forms():
+        forms = module_tab_forms(render(client, device)).forms
+        return [form for form in forms if "update-module-interface" in form["action"]]
+
+    assert len(interface_forms()) == 1
+    # The change grant keeps the module pk on the page, but the view grant now covers only other modules.
+    scoped = ObjectPermission.objects.filter(name__regex=r"^interface-view-scope-view-module-\d+$")
+    assert scoped.update(constraints={"serial__in": ["OTHER"]}) == 1
+    assert Module.objects.filter(device=device, module_type__model=model, serial=serial).exists()
+
+    assert interface_forms() == []
+
+
 def test_the_replace_grant_tokens_are_keyed_by_the_server_secret(client, settings, c8300):
     """The client can read a signed grant, so a token of module pks must not be computable from pks alone."""
     from django.core import signing

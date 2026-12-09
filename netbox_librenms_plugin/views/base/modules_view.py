@@ -483,10 +483,10 @@ def replace_removable_holders(view):
 
 
 class WriteScope:
-    """The bays and module types that the Install and Move writers accept: the view scope, never the display rule."""
+    """The bays, module types and modules that the writers accept: the view scope, never the display rule."""
 
     def __init__(self, view, table_data):
-        from dcim.models import ModuleBay, ModuleType
+        from dcim.models import Module, ModuleBay, ModuleType
 
         options = [option for row in table_data for option in row.get("carrier_install_options", ())]
         bay_ids = {row.get("module_bay_id") for row in table_data} | {option["bay_id"] for option in options}
@@ -497,6 +497,13 @@ class WriteScope:
         self._types = set(
             view.restricted_queryset(ModuleType).filter(pk__in=type_ids - {None}).values_list("pk", flat=True)
         )
+        # Only Update Interface reads an installed module in its view scope.
+        module_ids = {row.get("installed_module_id") for row in table_data if row.get("can_update_interface_binding")}
+        self._modules = (
+            set(view.restricted_queryset(Module).filter(pk__in=module_ids - {None}).values_list("pk", flat=True))
+            if module_ids - {None}
+            else set()
+        )
 
     def accepts_bay(self, pk) -> bool:
         """Return True when a writer may write into the bay *pk*."""
@@ -505,6 +512,10 @@ class WriteScope:
     def accepts_type(self, pk) -> bool:
         """Return True when a writer may write a module of the type *pk*."""
         return pk in self._types
+
+    def accepts_module(self, pk) -> bool:
+        """Return True when Update Interface may bind to the installed module *pk*."""
+        return pk in self._modules
 
 
 # A bay, a module type or a device type that the user cannot see shows this text in place of its name, and no link.
@@ -1989,6 +2000,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if row.get("installed_module_id") and not shown.shows("module", row["installed_module_id"]):
                 # Each control of an installed module sends its pk, so a module that the user cannot see has none.
                 del row["installed_module_id"]
+            if not writable.accepts_module(row.get("installed_module_id")):
+                # The Update Interface POST reads the module in the view scope, so the change grant does not offer it.
+                row.pop("can_update_interface_binding", None)
             if (bay_id := row.get("module_bay_id")) is not None:
                 row["module_bay"] = shown.name("bay", bay_id)
                 row["module_bay_url"] = shown.url("bay", bay_id)
