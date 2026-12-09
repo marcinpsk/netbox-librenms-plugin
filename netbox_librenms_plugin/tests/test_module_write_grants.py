@@ -3111,6 +3111,26 @@ def test_a_row_order_position_attributes_no_stack_member_with_a_short_serial(
         assert fields["selected_device_id"] == str(member.pk)
 
 
+@pytest.mark.parametrize("index_twice", [False, True], ids=["indexes-unique", "index-twice"])
+def test_an_unattributed_row_asks_for_a_member_only_when_the_member_check_can_run(ui, vc_grants, index_twice):
+    """An index that two rows report disables the member check, so the row asks for a refresh, not for a member."""
+    from django.utils.html import escape
+
+    from netbox_librenms_plugin.tables.modules import UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON
+
+    rows = _stack_rows((-1, -1))
+    if index_twice:
+        fan = {"entPhysicalIndex": 99, "entPhysicalContainedIn": 1, "entPhysicalClass": "fan"}
+        rows += [{**fan, "entPhysicalName": "Fan 1"}, {**fan, "entPhysicalName": "Fan 2"}]
+    page, _member = vc_grants(rows=rows)
+
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', render(ui, page), flags=re.S)
+
+    shown, hidden = (UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON)[:: 1 if index_twice else -1]
+    assert escape(shown) in row
+    assert escape(hidden) not in row
+
+
 def _assert_numbering_refused(content, message):
     """Assert that the tab shows the numbering refusal *message* in place of the table, so no row offers a control."""
     from django.utils.html import escape

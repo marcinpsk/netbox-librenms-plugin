@@ -42,6 +42,12 @@ UNATTRIBUTED_ROW_REASON = (
     "The plugin cannot tell which stack member reported this part, so it offers no write action. "
     "Select the member to show its actions."
 )
+# The member check signs the row's index, so it cannot run while LibreNMS reports an index twice.
+UNATTRIBUTED_ROW_INDEX_AMBIGUOUS = (
+    "The plugin cannot tell which stack member reported this part, so it offers no write action. "
+    "LibreNMS reports one index for more than one row, so no member check runs. "
+    "Refresh Modules when LibreNMS reports each index once."
+)
 # The data-action of each control that writes the row's modules or interfaces, or an inventory rule for the row.
 MODULE_WRITE_ACTIONS = frozenset(
     {
@@ -785,7 +791,7 @@ class LibreNMSModuleTable(tables.Table):
             buttons.append(
                 format_html(
                     '<span class="d-inline-block text-muted small" style="min-width: 12rem" data-member-unattributed>{}</span>',
-                    UNATTRIBUTED_ROW_REASON,
+                    UNATTRIBUTED_ROW_REASON if self.grant_index(record) else UNATTRIBUTED_ROW_INDEX_AMBIGUOUS,
                 )
             )
 
