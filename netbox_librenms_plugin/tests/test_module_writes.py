@@ -1003,3 +1003,123 @@ def test_an_interface_writer_reads_its_module_under_the_row_lock(writer, setting
         assert INTERFACE_MODULE_OTHER in shown
     else:
         assert module_views.MODULE_GONE in shown
+
+
+def _nul_serial_page(settings, tag):
+    """Return a page with two empty bays whose rows match one type; row 7 reports a serial with a NUL byte."""
+    from dcim.models import ModuleBay
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.tests.conftest import (
+        configure_default_librenms_server,
+        make_module_type_with_bays,
+        make_superuser,
+    )
+    from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+
+    configure_default_librenms_server(settings)
+    device = make_device_with_module_bays(f"nul-serial-{tag}", ["Slot 1", "Slot 2"])
+    module_type = make_module_type_with_bays(f"NUL-SERIAL-CARD-{tag}".upper())
+    rows = [
+        {
+            "entPhysicalIndex": index,
+            "entPhysicalClass": "module",
+            "entPhysicalName": f"Slot {index - 6}",
+            "entPhysicalModelName": module_type.model,
+            "entPhysicalSerialNum": serial,
+            "entPhysicalContainedIn": 0,
+        }
+        for index, serial in ((7, "NUL\x00SN-0007"), (8, "GOOD-SN-0008"))
+    ]
+    cache.set(
+        CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, rows)
+    )
+    bays = {index: ModuleBay.objects.get(device=device, name=f"Slot {index - 6}") for index in (7, 8)}
+    return device, module_type, bays, make_superuser(f"nul-serial-{tag}")
+
+
+def _signed_page_grant(device, action, **fields):
+    """Sign a grant of *action* for the page's current snapshot and policy, as the table signs one."""
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.module_grants import (
+        RENDER_ATTRIBUTED,
+        module_inventory_snapshot_digest,
+        sign_module_grant,
+    )
+    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+
+    inventory = cached_module_inventory(cache.get(CacheMixin().get_cache_key(device, "inventory", "default")))
+    return sign_module_grant(
+        page_device_id=device.pk,
+        device_id=device.pk,
+        server_key="default",
+        action=action,
+        inventory_digest=module_inventory_snapshot_digest(inventory),
+        policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
+        render_mode=RENDER_ATTRIBUTED,
+        **fields,
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("action", ["table", "install-module", "install-selected"])
+def test_a_serial_with_a_nul_byte_installs_no_module_and_keeps_the_other_rows(settings, client, action):
+    """NetBox cannot store a NUL byte, so the table offers no install of that row and the writers refuse it."""
+    from dcim.models import Module
+    from django.contrib.messages import get_messages
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.module_grants import (
+        ACTION_INSTALL_MODULE,
+        ACTION_INSTALL_SELECTED,
+        Placement,
+    )
+    from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
+    from netbox_librenms_plugin.tests.view_test_helpers import (
+        module_tab_forms,
+        render_module_tab,
+        rendered_module_form,
+    )
+
+    device, module_type, bays, user = _nul_serial_page(settings, action)
+    html = render_module_tab(device, user=user)
+    if action == "table":
+        installs = {f["fields"]["ent_index"] for f in module_tab_forms(html).forms if "install-module" in f["action"]}
+        assert installs == {"8"}
+        return
+    client.force_login(user)
+    if action == "install-module":
+        placement = Placement(bays[7].pk)
+        url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": device.pk})
+        data = {
+            "server_key": "default",
+            "selected_device_id": device.pk,
+            "ent_index": 7,
+            "module_bay_id": bays[7].pk,
+            "holder_index": "",
+            "module_type_id": module_type.pk,
+            "inventory_binding": _signed_page_grant(
+                device,
+                ACTION_INSTALL_MODULE,
+                ent_index=7,
+                action_target={**placement.action_target, "module_type_id": module_type.pk},
+            ),
+        }
+    else:
+        url, data = rendered_module_form(html, "install-selected")
+        # A manifest that still names row 7 selectable reaches the writer's own check.
+        rows = [[index, device.pk, True, *Placement(bays[index].pk).columns] for index in (7, 8)]
+        data["inventory_binding"] = _signed_page_grant(device, ACTION_INSTALL_SELECTED, rows=rows)
+        data["select"] = ["7", "8"]
+
+    response = client.post(url, data)
+
+    assert response.status_code == 302
+    installed = set(Module.objects.filter(device=device).values_list("module_bay_id", flat=True))
+    assert installed == (set() if action == "install-module" else {bays[8].pk})
+    shown = " ".join(str(message.message) for message in get_messages(response.wsgi_request))
+    assert SERIAL_UNSTORABLE_REFUSAL in shown
