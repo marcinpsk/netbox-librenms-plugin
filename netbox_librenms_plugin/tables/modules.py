@@ -66,7 +66,7 @@ MODULE_WRITE_ACTIONS = frozenset(
 PAGE_DEVICE_WRITE_ACTIONS = frozenset(
     {"add-bay-mapping", "map-existing-bay", "add-carrier-rule", "fix-model", "fix-device-type"}
 )
-# The controls that no row flag withholds: rules and types keyed by LibreNMS text, and the read-only VC report.
+# The controls that no write flag withholds: rules and types keyed by LibreNMS text, and the read-only VC report.
 UNGATED_ACTIONS = frozenset({"add-type-mapping", "add-module-type", "report-vc-issue"})
 # The one rule of the controls that a row flag withholds.
 ROW_FLAG_WITHHELD_ACTIONS = {
@@ -74,8 +74,8 @@ ROW_FLAG_WITHHELD_ACTIONS = {
     "member_unattributed": MODULE_WRITE_ACTIONS | PAGE_DEVICE_WRITE_ACTIONS,
     # Nothing links the optic to an entity or the occupant, so no control may write a module for it.
     "unlinked_optic": MODULE_WRITE_ACTIONS,
-    # The interface writers and the comparison dialog read the installed module in the view scope, which lacks it.
-    "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace"}),
+    # The interface writers, the comparison dialog and the VC report read the installed module in the view scope.
+    "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace", "report-vc-issue"}),
 }
 
 
@@ -1367,7 +1367,11 @@ class LibreNMSModuleTable(tables.Table):
         # the installed module's interface templates (typically: unsupported vendor naming).
         # `virtual_chassis_id` is an int in production (or None); MagicMock-only tests
         # see a MagicMock here, which the isinstance check correctly skips.
-        if record.get("installed_module_id") and isinstance(getattr(self.device, "virtual_chassis_id", None), int):
+        if (
+            offered("report-vc-issue")
+            and record.get("installed_module_id")
+            and isinstance(getattr(self.device, "virtual_chassis_id", None), int)
+        ):
             from netbox_librenms_plugin.utils import detect_vc_normalization_noop
 
             # Served from the __init__ batch prefetch (with interface templates), so this

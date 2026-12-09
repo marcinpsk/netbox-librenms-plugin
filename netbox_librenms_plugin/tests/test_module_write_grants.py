@@ -1757,6 +1757,29 @@ def test_the_table_offers_a_module_action_only_for_a_module_in_the_view_scope(cl
     assert controls() == []
 
 
+def test_the_table_offers_the_vc_report_only_for_a_module_in_the_view_scope(client, vc_grants):
+    """The VC report reads the module in its view scope, so a change grant alone gives no Report VC issue."""
+    from dcim.models import InterfaceTemplate, ModuleType
+    from users.models import ObjectPermission
+
+    page, _member = vc_grants()
+    # A template name without a member position is what the VC naming report is for.
+    InterfaceTemplate.objects.create(module_type=ModuleType.objects.get(model="GR-CARD"), name="mgmt", type="other")
+    install_module(page, "Card Slot", "GR-CARD", "SN-CARD")
+    name = "vc-report-view-scope"
+    client.force_login(_module_writer(name, view_scope={"serial__in": ["SN-CARD"]}))
+
+    def controls():
+        return re.findall(r'data-action="report-vc-issue"', render(client, page))
+
+    assert len(controls()) == 1
+    # The change grant keeps the module pk on the page, but the view grant now covers only other modules.
+    scoped = ObjectPermission.objects.filter(name__regex=rf"^{name}-view-module-\d+$")
+    assert scoped.update(constraints={"serial__in": ["OTHER"]}) == 1
+
+    assert controls() == []
+
+
 def test_the_replace_grant_tokens_are_keyed_by_the_server_secret(client, settings, c8300):
     """The client can read a signed grant, so a token of module pks must not be computable from pks alone."""
     from django.core import signing
@@ -3823,9 +3846,13 @@ WRITE_ACTIONS = frozenset(
 PAGE_DEVICE_ACTIONS = frozenset(
     {"add-bay-mapping", "map-existing-bay", "add-carrier-rule", "fix-model", "fix-device-type"}
 )
-# The controls that keep a flagged row's actions: rules and types keyed by LibreNMS text, and the VC report.
+# The controls that no write flag withholds: rules and types keyed by LibreNMS text, and the VC report.
 UNGATED_ACTIONS = frozenset({"add-type-mapping", "add-module-type", "report-vc-issue"})
-FLAG_WITHHOLDS = {"member_unattributed": WRITE_ACTIONS | PAGE_DEVICE_ACTIONS, "unlinked_optic": WRITE_ACTIONS}
+FLAG_WITHHOLDS = {
+    "member_unattributed": WRITE_ACTIONS | PAGE_DEVICE_ACTIONS,
+    "unlinked_optic": WRITE_ACTIONS,
+    "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace", "report-vc-issue"}),
+}
 
 
 def _flag_guard_records():
