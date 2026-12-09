@@ -390,16 +390,15 @@ class BaseLibreNMSSyncView(
                     # The page object's own mapping, not the sync owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": sync_device_has_primary_ip,
-                    "librenms_sync_device": librenms_sync_device,
                     "sync_device_has_librenms_id": sync_device_has_librenms_id,
                     # field_sync_device() of the writers, from the read above: the refusal and its link agree.
                     "chassis_member_refusal": chassis_member_refusal(
                         is_sync_device=(librenms_sync_device or obj).pk == obj.pk
                     ),
-                    # The reason names and links the sync member only for a viewer who may view it.
+                    # The only sync member the page names and links: one that the viewer may view or change.
                     "viewable_sync_device": (
-                        Device.objects.restrict(request.user, "view").filter(pk=librenms_sync_device.pk).first()
-                        if librenms_sync_device
+                        librenms_sync_device
+                        if librenms_sync_device and visible_pks(Device, [librenms_sync_device.pk], request.user)
                         else None
                     ),
                 }

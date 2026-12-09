@@ -175,7 +175,7 @@ class TestSyncPageRouting:
 
         assert response.status_code == 200
         assert response.context["mapping_owner_pk"] == linked.pk
-        assert response.context["librenms_sync_device"] == linked
+        assert response.context["viewable_sync_device"] == linked
         assert response.context["sync_device_has_librenms_id"] is True
 
     @pytest.mark.parametrize(
@@ -195,7 +195,7 @@ class TestSyncPageRouting:
         response = logged_in_client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["librenms_sync_device"] == linked
+        assert response.context["viewable_sync_device"] == linked
         assert response.context["object_has_recorded_mapping"] is (not delegation_shown)
         notice = "LibreNMS sync for this virtual chassis is managed by"
         assert (notice in response.content.decode()) is delegation_shown
@@ -2261,7 +2261,7 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
         reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
     )
 
-    assert page.context["librenms_sync_device"] == master
+    assert page.context["viewable_sync_device"] == master
     # The member's own recorded mapping hides the chassis banner, so the page shows the reason itself.
     assert CHASSIS_MEMBER_FIELDS_REFUSAL in page.content.decode()
     assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
@@ -2295,7 +2295,7 @@ def test_the_chassis_member_refusal_and_its_link_read_the_sync_member_once(
     page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
 
     assert moved
-    assert page.context["librenms_sync_device"] == member
+    assert page.context["viewable_sync_device"] == member
     assert page.context["chassis_member_refusal"] == ""
 
 
@@ -2393,3 +2393,38 @@ def test_the_form_parser_keys_each_option_by_the_value_that_the_form_submits(sel
         "options": {"Member A": True, "7": False},
     }
     assert form["fields"] == ({} if select_disabled else {"member_id_1": "Member A"})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("sync_member_state", ["mapped", "primary_ip", "bare"])
+@pytest.mark.parametrize("grant_on_sync_member", ["view", "change", None], ids=["view", "change", "hidden"])
+def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
+    client, librenms_server, sync_member_state, grant_on_sync_member
+):
+    """The banner of a member names and links the sync member only for a viewer with a view or change grant on it."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    tag = f"banner-scope-{sync_member_state}-{grant_on_sync_member}"
+    _chassis, (sync_member, member) = make_virtual_chassis_members(tag)
+    if sync_member_state == "mapped":
+        seed_mapping(sync_member, SERVER_KEY, own=6696)
+        # A mapping for a server that is gone renders its row with the owner tooltip.
+        seed_mapping(sync_member, "retired-server", own=6697)
+        _register_device(librenms_server, 6696, "banner-scope-librenms")
+    elif sync_member_state == "primary_ip":
+        sync_member.primary_ip4 = make_ip("198.18.50.9/32", assigned_object=make_interface(sync_member, "mgmt"))
+        sync_member.save()
+    user = make_user_with_perms(tag, [("view", Device)], constraints={"pk": member.pk})
+    if grant_on_sync_member:
+        user = grant(user, grant_on_sync_member, Device, constraints={"pk": sync_member.pk})
+    client.force_login(user)
+
+    page = client.get(_sync_url(member))
+
+    content = page.content.decode()
+    shown = grant_on_sync_member is not None
+    assert page.context["is_vc_member"] is True
+    assert (sync_member.name in content) is shown
+    assert (sync_member.get_absolute_url() in content) is shown
