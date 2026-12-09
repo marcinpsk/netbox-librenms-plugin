@@ -118,6 +118,7 @@ VC_SERIALS_MEMBER_TWICE = "One member is selected for more than one serial. Sele
 VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
 VC_MEMBER_SERIAL_CHANGED = "{member}: the serial changed while the dialog was open. Reload the page and try again."
+NOT_MAPPING_OWNER = "The server mappings of this virtual chassis are on another member. Reload the page and try again."
 
 
 # The Sync page shows the field rows only on the page of the chassis sync member.
@@ -127,7 +128,7 @@ CHASSIS_MEMBER_FIELDS_REFUSAL = (
 
 
 def chassis_member_refusal(*, is_sync_device) -> str:
-    """Return why the Sync page and the name, type and serial writers sync no field of a member that is not the sync member."""
+    """Return why the Sync page and the name, type, serial and legacy ID writers change no member but the sync member."""
     return "" if is_sync_device else CHASSIS_MEMBER_FIELDS_REFUSAL
 
 
@@ -135,6 +136,17 @@ def field_sync_device(device, *, server_key):
     """Return the device whose LibreNMS link the Sync page fields read: for a chassis member, the chassis sync member."""
     # A legacy ID on the member must not shadow the scoped ID of another member; the helper orders them.
     return get_librenms_sync_device(device, server_key=server_key) or device
+
+
+def mapping_owner(obj):
+    """Return the object whose server mappings the Sync page table shows and its forms change."""
+    # The rule of resolve_object_server(): a chassis member with a mapping on any server, not on the active one.
+    return get_librenms_sync_device(obj, server_key=None) or obj
+
+
+def mapping_owner_refusal(obj) -> str:
+    """Return why the server mapping writers change no mapping of *obj*, a chassis member that is not the owner."""
+    return "" if mapping_owner(obj).pk == obj.pk else NOT_MAPPING_OWNER
 
 
 def device_field_permissions():
@@ -1167,6 +1179,9 @@ class RemoveServerMappingView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
         active_sync_tab = _validated_sync_tab(request)
         active_server_key = _validated_active_server_key(request)
         obj, model = self._get_object(object_type, pk)
+        if refusal := mapping_owner_refusal(obj):
+            messages.error(request, refusal)
+            return _server_mapping_redirect(object_type, pk, active_server_key, active_sync_tab)
         server_key = request.POST.get("server_key", "").strip()
 
         if not server_key:
@@ -1286,6 +1301,9 @@ class SetPreferredServerView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixi
                 self.restricted_queryset(model, "change").select_for_update(of=("self",)),
                 pk=pk,
             )
+            if refusal := mapping_owner_refusal(owner):
+                messages.error(request, refusal)
+                return self._redirect(object_type, pk, _validated_active_server_key(request), active_sync_tab)
             mappings = build_server_mappings(owner)
             selectable_keys = {mapping.server_key for mapping in mappings if mapping.is_selectable}
             active_server_key = submitted_active_key if submitted_active_key in selectable_keys else None
@@ -1381,6 +1399,10 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
+            return self._sync_url(object_type, pk)
+        # The Sync page offers the conversion with the field rows, on the page of the chassis sync member only.
+        if refusal := chassis_member_refusal(is_sync_device=field_sync_device(obj, server_key=server_key).pk == obj.pk):
+            messages.error(request, refusal)
             return self._sync_url(object_type, pk)
 
         # Verify the device actually has a legacy bare-int librenms_id. The reader's wide rule

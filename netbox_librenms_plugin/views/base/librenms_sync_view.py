@@ -12,6 +12,7 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import extract_vc_members
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
@@ -71,6 +72,7 @@ from netbox_librenms_plugin.views.sync.device_fields import (
     device_type_refusal,
     field_permission_refusal,
     field_sync_device,
+    mapping_owner,
     vc_serials_permissions,
     vc_serials_refusal,
 )
@@ -271,12 +273,19 @@ class BaseLibreNMSSyncView(
 
         return render(request, self.template_name, context)
 
-    def _can_manage_server_preference(self, selection):
-        """Check plugin write and object change scope for the mapping owner."""
-        if not selection or not selection.has_multiple_usable_mappings or not self.has_write_permission():
-            return False
-        owner = selection.mapping_owner
-        return self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).exists()
+    def _mapping_table_context(self, obj, owner, selection):
+        """Return the form context of the server mapping table of *owner*; its pk only for a viewer who may see it."""
+        can_change = (
+            self.has_write_permission() and self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).exists()
+        )
+        visible = can_change or owner.pk == obj.pk or bool(visible_pks(type(owner), [owner.pk], self.request.user))
+        return {
+            "mapping_owner_pk": owner.pk if visible else None,
+            "can_manage_server_mappings": can_change,
+            "can_manage_server_preference": (
+                can_change and selection is not None and selection.has_multiple_usable_mappings
+            ),
+        }
 
     def _render_server_selection_blocked(self, request, obj, selection):
         """Render the object page shell without constructing or querying an API client."""
@@ -286,8 +295,7 @@ class BaseLibreNMSSyncView(
         applicable_tab_names = {tab.value for tab in applicable_tabs}
         requested_tab = request.GET.get("tab") or SyncTab.INTERFACES.value
         active_sync_tab = requested_tab if requested_tab in applicable_tab_names else SyncTab.INTERFACES.value
-        mapping_owner = selection.mapping_owner
-        self._librenms_lookup_device = mapping_owner
+        self._librenms_lookup_device = selection.mapping_owner
         self._server_key_unresolved = True
         self._scoped_render_server_key = selection.active_key
         self.librenms_id = None
@@ -306,15 +314,13 @@ class BaseLibreNMSSyncView(
                 "server_selection_active_name": selection.active_display_name,
                 "server_selection_preferred_key": selection.preferred_key,
                 "server_selection_has_usable_mapping": selection.has_usable_mapping,
-                "can_manage_server_preference": self._can_manage_server_preference(selection),
+                **self._mapping_table_context(obj, selection.mapping_owner, selection),
                 "server_selection_blocked": True,
                 "has_librenms_id": False,
                 "found_in_librenms": False,
                 "librenms_device_details": {},
                 "platform_info": {},
                 "has_write_permission": self.has_write_permission(),
-                "lookup_device_pk": mapping_owner.pk,
-                "lookup_device_model_name": mapping_owner._meta.model_name,
                 "object_model_name": obj._meta.model_name,
                 **build_migrated_context(obj, selection.active_key),
             },
@@ -442,6 +448,8 @@ class BaseLibreNMSSyncView(
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
         show_add_device = not librenms_info["found_in_librenms"] and not device_info_unavailable
         selection = getattr(self, "_server_selection", None)
+        # The mapping table and its forms read one owner, which can differ from the sync member of the active server.
+        table_owner = selection.mapping_owner if selection is not None else mapping_owner(obj)
 
         context.update(
             {
@@ -483,7 +491,7 @@ class BaseLibreNMSSyncView(
                     selection.mappings
                     if selection is not None
                     else self._build_all_server_mappings(
-                        _lookup_device, self._scoped_render_server_key or self.active_server_key
+                        table_owner, self._scoped_render_server_key or self.active_server_key
                     )
                 ),
                 "server_selection_state": selection.state if selection is not None else None,
@@ -491,16 +499,10 @@ class BaseLibreNMSSyncView(
                 "server_selection_warning": selection.warning if selection is not None else None,
                 "server_selection_active_name": selection.active_display_name if selection is not None else None,
                 "server_selection_preferred_key": selection.preferred_key if selection is not None else None,
-                "can_manage_server_preference": self._can_manage_server_preference(selection),
+                **self._mapping_table_context(obj, table_owner, selection),
                 "librenms_id_is_legacy": librenms_id_is_legacy,
                 "librenms_id_serial_confirmed": librenms_id_serial_confirmed,
                 "librenms_id_serial_unavailable": librenms_id_serial_unavailable,
-                # Lookup device may differ from object (e.g. VC master vs member).
-                # Used by the Remove server mapping form to post to the correct device.
-                "lookup_device_pk": _lookup_device.pk if _lookup_device else obj.pk,
-                "lookup_device_model_name": (
-                    _lookup_device._meta.model_name if _lookup_device else obj._meta.model_name
-                ),
                 "object_model_name": obj._meta.model_name,
                 # Build migrated mode from obj (the viewed device), NOT a re-resolved sync/lookup
                 # device, so the full page and the HTMX tab partials — which also pass obj — stay

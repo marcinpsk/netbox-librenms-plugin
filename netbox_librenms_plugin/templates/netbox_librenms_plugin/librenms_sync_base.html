@@ -60,10 +60,11 @@
     <div>
         <strong>No mapped LibreNMS server is usable.</strong>
         Every mapping below is disabled, so no sync tab can run against this object.
-        {% if lookup_device_pk != object.pk %}
+        {% if mapping_owner_pk != object.pk %}
+        {# Only a chassis member has another owner; the link names it only to a viewer who may see it. #}
         The mappings belong to the virtual chassis sync device. Correct or remove them on
-        <a href="{% if lookup_device_model_name == 'virtualmachine' %}{% url 'plugins:netbox_librenms_plugin:vm_librenms_sync' pk=lookup_device_pk %}{% else %}{% url 'plugins:netbox_librenms_plugin:device_librenms_sync' pk=lookup_device_pk %}{% endif %}"
-           class="alert-link">that device&#39;s LibreNMS tab</a>.
+        {% if mapping_owner_pk %}<a href="{% url 'plugins:netbox_librenms_plugin:device_librenms_sync' pk=mapping_owner_pk %}"
+           class="alert-link">that device&#39;s LibreNMS tab</a>{% else %}that device&#39;s LibreNMS tab{% endif %}.
         {% else %}
         A mapping for a server that is no longer configured has a Remove button beside it. A mapping
         for a configured server stays until its URL and API token are repaired in the plugin
@@ -213,13 +214,13 @@
                     {% if can_manage_server_preference and mapping.is_selectable %}
                     {% if not mapping.is_preferred %}
                     <form method="post"
-                          action="{% url 'plugins:netbox_librenms_plugin:set_preferred_server' pk=lookup_device_pk %}"
+                          action="{% url 'plugins:netbox_librenms_plugin:set_preferred_server' pk=mapping_owner_pk %}"
                           class="d-inline me-2">
                         {% csrf_token %}
                         <input type="hidden" name="server_key" value="{{ mapping.server_key }}">
                         <input type="hidden" name="active_server_key" value="{{ server_key|default:'' }}">
                         <input type="hidden" name="tab" value="{{ active_sync_tab|default:'' }}">
-                        <input type="hidden" name="object_type" value="{{ lookup_device_model_name }}">
+                        <input type="hidden" name="object_type" value="{{ object_model_name }}">
                         <button type="submit" class="btn btn-sm btn-outline-warning"
                                 title="Make {{ mapping.display_name }} the preferred server"
                                 aria-label="Make {{ mapping.display_name }} the preferred server">
@@ -234,28 +235,20 @@
                         <i class="mdi mdi-information-outline me-1"></i>Repair this server in the plugin configuration
                     </span>
                     {% endif %}
-                    {% if not mapping.is_configured %}
-                    {% if lookup_device_model_name == "device" or lookup_device_model_name == "virtualmachine" %}
-                    {% if lookup_device_pk == object.pk %}
+                    {% if can_manage_server_mappings and not mapping.is_configured %}
                     <form method="post"
-                          action="{% url 'plugins:netbox_librenms_plugin:remove_server_mapping' pk=lookup_device_pk %}"
+                          action="{% url 'plugins:netbox_librenms_plugin:remove_server_mapping' pk=mapping_owner_pk %}"
                           style="display:inline">
                         {% csrf_token %}
                         <input type="hidden" name="server_key" value="{{ mapping.server_key }}">
                         <input type="hidden" name="active_server_key" value="{{ server_key|default:'' }}">
-                        <input type="hidden" name="object_type" value="{{ lookup_device_model_name }}">
+                        <input type="hidden" name="object_type" value="{{ object_model_name }}">
                         <button type="submit" class="btn btn-sm btn-danger"
                                 data-confirm="Remove mapping for server '{{ mapping.server_key }}'? This cannot be undone."
                                 title="Remove stale mapping for unconfigured server '{{ mapping.server_key }}'">
                             <i class="mdi mdi-trash-can-outline"></i> Remove
                         </button>
                     </form>
-                    {% else %}
-                    <span class="text-muted small" title="Mapping belongs to VC sync device {{ librenms_sync_device|escape }} — navigate there to remove it">
-                        <i class="mdi mdi-information-outline me-1"></i>Managed by VC sync device
-                    </span>
-                    {% endif %}
-                    {% endif %}
                     {% endif %}
                 </td>
             </tr>
@@ -332,7 +325,7 @@
                                 {{ librenms_device_id }}
                                 {% if librenms_id_is_legacy %}
                                 <form style="display:inline" method="post"
-                                      action="{% url 'plugins:netbox_librenms_plugin:convert_legacy_librenms_id' pk=lookup_device_pk %}">
+                                      action="{% url 'plugins:netbox_librenms_plugin:convert_legacy_librenms_id' pk=object.pk %}">
                                     {% csrf_token %}
                                     {% comment %}
                                     Scope the conversion to the tab's server: the view rebinds from the POSTed
@@ -340,7 +333,7 @@
                                     GLOBAL selected server, not the ?server_key tab the user is acting on.
                                     {% endcomment %}
                                     {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-                                    <input type="hidden" name="object_type" value="{{ lookup_device_model_name }}">
+                                    <input type="hidden" name="object_type" value="{{ object_model_name }}">
                                     {% if librenms_id_serial_confirmed %}
                                     <button type="submit" class="btn btn-sm btn-outline-warning py-0 px-1 ms-1"
                                             title="Convert legacy ID to server-scoped format">

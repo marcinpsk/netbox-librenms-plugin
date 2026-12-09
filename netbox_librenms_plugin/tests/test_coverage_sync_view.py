@@ -15,7 +15,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 
 
@@ -122,7 +122,7 @@ class TestSyncPageRouting:
         response = logged_in_client.get(_sync_url(device))
 
         assert response.status_code == 200
-        assert response.context["lookup_device_pk"] == device.pk
+        assert response.context["mapping_owner_pk"] == device.pk
         assert response.context["librenms_device_id"] == 6601
         assert response.context["found_in_librenms"] is True
         assert response.context["librenms_device_serial"] == "PAGE-SERIAL"
@@ -157,7 +157,7 @@ class TestSyncPageRouting:
         assert response.status_code == 200
         assert response.context["server_selection_blocked"] is True
         assert response.context["server_key"] == "retired"
-        assert response.context["lookup_device_pk"] == mapped.pk
+        assert response.context["mapping_owner_pk"] == mapped.pk
         assert response.context["has_librenms_id"] is False
         assert [mapping.server_key for mapping in response.context["all_server_mappings"]] == [SERVER_KEY]
 
@@ -174,7 +174,7 @@ class TestSyncPageRouting:
         response = logged_in_client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["lookup_device_pk"] == linked.pk
+        assert response.context["mapping_owner_pk"] == linked.pk
         assert response.context["librenms_sync_device"] == linked
         assert response.context["sync_device_has_librenms_id"] is True
 
@@ -208,7 +208,7 @@ class TestSyncPageRouting:
 
         response = logged_in_client.get(_sync_url(viewed))
 
-        assert response.context["lookup_device_pk"] == viewed.pk
+        assert response.context["mapping_owner_pk"] == viewed.pk
         assert response.context["librenms_device_id"] == 6606
 
     def test_vc_context_reports_the_linked_members_primary_ip(self, logged_in_client, librenms_server):
@@ -235,7 +235,7 @@ class TestSyncPageRouting:
 
         assert response.status_code == 200
         assert response.context["object_model_name"] == "virtualmachine"
-        assert response.context["lookup_device_model_name"] == "virtualmachine"
+        assert response.context["mapping_owner_pk"] == vm.pk
         assert response.context["librenms_device_id"] == 6608
 
     def test_all_applicable_tabs_and_active_tab_are_exposed(self, logged_in_client, librenms_server):
@@ -373,7 +373,7 @@ class TestSyncPageRouting:
 
         response = logged_in_client.get(_sync_url(viewed))
 
-        assert response.context["lookup_device_pk"] == owner.pk
+        assert response.context["librenms_device_id"] == 6615
         assert response.context["librenms_id_serial_confirmed"] is True
         assert response.context["serial_matches"] is False
 
@@ -628,6 +628,155 @@ class TestServerMappingContext:
         assert mappings[0]["is_configured"] is False
         assert mappings[0]["is_selectable"] is False
         assert mappings[0]["device_url"] is None
+
+
+def _split_owner_chassis(tag, *, member_mapping=None):
+    """
+    Return ``(owner, member)`` of a chassis whose mapping owner is not the sync member of the secondary server.
+
+    The owner holds a host ID on the default server, only an OOB ID on the secondary server, and a
+    mapping on the unconfigured ``retired`` server. The member holds the secondary host ID and its
+    own ``retired`` mapping, or *member_mapping* as stored.
+    """
+    _chassis, (owner, member) = make_virtual_chassis_members(tag, count=2)
+    seed_mapping(owner, SERVER_KEY, own=6801, save=False)
+    seed_mapping(owner, SECONDARY_KEY, oob=6802, save=False)
+    seed_mapping(owner, "retired", own=6803)
+    if member_mapping is None:
+        seed_mapping(member, SECONDARY_KEY, own=6804, save=False)
+        seed_mapping(member, "retired", own=6805)
+    else:
+        seed_stored_mapping(member, member_mapping, save=True)
+    return owner, member
+
+
+def _mapping_forms(html, path_part, server_key=None):
+    """Return ``(action, fields)`` of each rendered form whose action holds *path_part*, for *server_key* if given."""
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+
+    return [
+        (form["action"], form["fields"])
+        for form in module_tab_forms(html).forms
+        if path_part in form["action"] and (server_key is None or form["fields"].get("server_key") == server_key)
+    ]
+
+
+_MAPPING_FORM_URLS = ("remove_server_mapping", "set_preferred_server", "convert_legacy_librenms_id")
+
+
+@pytest.mark.django_db
+class TestServerMappingForms:
+    """The forms of the server mapping table change the owner that the table shows, from every member page."""
+
+    def test_remove_deletes_only_the_mapping_of_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
+        owner, member = _split_owner_chassis("table-remove")
+        _register_device(librenms_server, 6804, member.name)
+        owner_mapping, member_mapping = stored_mapping_for_test(owner), stored_mapping_for_test(member)
+
+        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
+        (action, fields), *others = _mapping_forms(page.content.decode(), "/remove-server-mapping/", "retired")
+        response = logged_in_client.post(action, fields)
+
+        # The table shows the owner's mappings, and the secondary server reads the member.
+        shown = {mapping.server_key: mapping.device_id for mapping in page.context["all_server_mappings"]}
+        assert shown == {SERVER_KEY: 6801, SECONDARY_KEY: 6802, "retired": 6803}
+        assert page.context["librenms_device_id"] == 6804
+        assert others == []
+        assert response.status_code == 302
+        owner.refresh_from_db()
+        member.refresh_from_db()
+        owner_mapping.pop("retired")
+        assert stored_mapping_for_test(owner) == owner_mapping
+        assert stored_mapping_for_test(member) == member_mapping
+
+    def test_the_preferred_server_is_stored_on_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
+        from netbox_librenms_plugin.server_mappings import PREFERRED_SERVER_FIELD
+
+        owner, member = _split_owner_chassis("table-preference")
+        _register_device(librenms_server, 6804, member.name)
+
+        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
+        (action, fields), *others = _mapping_forms(page.content.decode(), "/preferred-server/", SERVER_KEY)
+        response = logged_in_client.post(action, fields)
+
+        assert others == []
+        assert response.status_code == 302
+        owner.refresh_from_db()
+        member.refresh_from_db()
+        assert stored_mapping_for_test(owner)[PREFERRED_SERVER_FIELD] == SERVER_KEY
+        assert PREFERRED_SERVER_FIELD not in stored_mapping_for_test(member)
+
+    def test_convert_id_converts_the_legacy_id_that_the_status_card_shows(self, logged_in_client, librenms_server):
+        """The legacy ID is on the sync member of the active server, so the conversion changes that member."""
+        owner, member = _split_owner_chassis("table-convert", member_mapping=6806)
+        member.serial = "SPLIT-OWNER-LEGACY"
+        member.save()
+        _register_device(librenms_server, 6806, member.name, serial="SPLIT-OWNER-LEGACY")
+        owner_mapping = stored_mapping_for_test(owner)
+
+        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
+        (action, fields), *others = _mapping_forms(page.content.decode(), "/convert-legacy-id/")
+        response = logged_in_client.post(action, fields)
+
+        assert page.context["librenms_device_id"] == 6806
+        assert others == []
+        assert response.status_code == 302
+        owner.refresh_from_db()
+        member.refresh_from_db()
+        assert stored_mapping_for_test(member) == {SECONDARY_KEY: 6806}
+        assert stored_mapping_for_test(owner) == owner_mapping
+
+    def test_the_forms_carry_no_pk_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
+        """The viewer may change the owner only, and the sync member of the secondary server is another member."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        owner, member = _split_owner_chassis("table-hidden-member")
+        _register_device(librenms_server, 6804, member.name)
+        client.force_login(
+            make_user_with_perms(
+                "table-hidden-member-viewer", [("view", Device), ("change", Device)], constraints={"pk": owner.pk}
+            )
+        )
+
+        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
+
+        html = page.content.decode()
+        assert page.status_code == 200
+        actions = {action for action, _fields in _mapping_forms(html, "/devices/")}
+        for name in _MAPPING_FORM_URLS:
+            assert reverse(f"plugins:netbox_librenms_plugin:{name}", args=[member.pk]) not in actions
+        assert _mapping_forms(html, "/remove-server-mapping/", "retired")
+        assert _mapping_forms(html, "/preferred-server/", SERVER_KEY)
+        card = html[
+            html.index('id="librenms-connections"') : html.index("</table>", html.index('id="librenms-connections"'))
+        ]
+        assert member.name not in card
+
+    @pytest.mark.parametrize("may_view_owner", [True, False], ids=["viewable-owner", "hidden-owner"])
+    def test_a_blocked_member_page_links_the_owner_only_to_its_viewer(self, client, librenms_server, may_view_owner):
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        _chassis, (owner, member) = make_virtual_chassis_members(f"table-blocked-{may_view_owner}", count=2)
+        seed_mapping(owner, "retired", own=6811)
+        viewable = [owner.pk, member.pk] if may_view_owner else [member.pk]
+        client.force_login(
+            make_user_with_perms(
+                f"table-blocked-{may_view_owner}", [("view", Device)], constraints={"pk__in": viewable}
+            )
+        )
+
+        page = client.get(_sync_url(member))
+
+        html = page.content.decode()
+        assert page.context["server_selection_blocked"] is True
+        assert (_sync_url(owner) in html) is may_view_owner
+        assert page.context["mapping_owner_pk"] == (owner.pk if may_view_owner else None)
+        for name in _MAPPING_FORM_URLS:
+            assert reverse(f"plugins:netbox_librenms_plugin:{name}", args=[owner.pk]) not in html
 
 
 @pytest.mark.django_db
