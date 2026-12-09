@@ -660,31 +660,22 @@ class TestImportListRequest:
         django_user_model,
         librenms_server,
     ):
-        """The page that a finished search opens keeps the form options, so the cached search filters again."""
-        from core.models import Job
-
+        """The page that a finished search opens shows the job's rows, and exclude_existing of the job applies again."""
         requests = _register_devices(librenms_server, [_device(4801), _device(4802)])
         user = _create_user(django_user_model, "results-exclude-existing")
         client.force_login(user)
-        params = _search_params(exclude_existing="on")
-        first = client.get(_import_url(), params)
-        assert sorted(row["device_id"] for row in first.context["table"].data) == [4801, 4802]
+        job = _completed_filter_job(user, exclude_existing=True)
         make_device("results-exclude-existing-mapped", librenms_cf={SERVER_KEY: {"id": 4801}})
-        job = Job.objects.create(
-            name="Completed import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data=_job_data(),
-        )
 
         # The background search opens this URL: the form parameters and the job ID.
-        results = client.get(_import_url(), {**params, "use_background_job": "on", "job_id": job.pk})
+        params = _search_params(exclude_existing="on", clear_cache="on", use_background_job="on")
+        results = client.get(_import_url(), {**params, "job_id": job.pk})
 
         assert results.status_code == 200
-        # Only the mapped row goes: the unmapped row stays in the cached result.
+        # Only the mapped row goes: the unmapped row stays in the job's rows.
         assert [row["device_id"] for row in results.context["table"].data] == [4802]
         assert results.context["from_cache"] is True
+        # The job read the list once; the page reads no list, also with Clear cache in the URL.
         assert len(requests) == 1
 
     @pytest.mark.django_db
@@ -1109,7 +1100,7 @@ class TestImportListRequest:
         matches[0].delete()
         one_match_deleted = client.get(_import_url(), {"job_id": job.pk})
 
-        assert sorted(row["device_id"] for row in filter_job_rows(job.pk)) == [4131, 4132]
+        assert sorted(row["device_id"] for row in filter_job_rows(job.pk)["devices"]) == [4131, 4132]
         assert list(every_row_matched.context["table"].data) == []
         assert b"Job results have expired" not in every_row_matched.content
         assert [row["device_id"] for row in one_match_deleted.context["table"].data] == [4131]
@@ -1141,7 +1132,7 @@ class TestImportListRequest:
 
         page = client.get(_import_url(), {"job_id": job.pk})
 
-        assert filter_job_rows(job.pk) == []
+        assert filter_job_rows(job.pk)["devices"] == []
         assert list(page.context["table"].data) == []
         assert message_texts(page.wsgi_request) == []
         assert b"No Results Found" in page.content

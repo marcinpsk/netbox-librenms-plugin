@@ -314,11 +314,17 @@ def store_filter_job_rows(job_pk: int, rows, fetched_at: float, timeout) -> None
     remaining = timeout - (fetch_time() - fetched_at)
     if remaining > 0:
         stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
-        cache.set(get_filter_job_rows_cache_key(job_pk), stored, timeout=math.ceil(remaining))
+        entry = {"devices": stored, "fetched_at": fetched_at, "timeout": timeout}
+        cache.set(get_filter_job_rows_cache_key(job_pk), entry, timeout=math.ceil(remaining))
 
 
-def filter_job_rows(job_pk: int) -> list[dict] | None:
-    """Return the raw rows that the filter job *job_pk* stored; None when the entry has expired."""
+def filter_job_rows(job_pk: int) -> dict | None:
+    """
+    Return the entry of the filter job *job_pk*, or None when it has expired.
+
+    The entry holds the raw rows (``devices``), and the read time (``fetched_at``) and lifetime (``timeout``) of
+    the LibreNMS list read that the job used.
+    """
     return cache.get(get_filter_job_rows_cache_key(job_pk))
 
 

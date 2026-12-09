@@ -1,4 +1,5 @@
 import logging
+from datetime import datetime, timezone
 
 from dcim.models import Device
 from django.contrib import messages
@@ -150,11 +151,15 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             return []
         self._active_server_key = resolved_server_key
 
-        devices = filter_job_rows(job.pk)
-        if devices is None:
+        entry = filter_job_rows(job.pk)
+        if entry is None:
             logger.error(f"Job {job_id} results expired from the cache.")
             return []
         self._job_results_read = True
+        devices = entry["devices"]
+        # The countdown ends when the job's rows expire.
+        self._cache_timestamp = datetime.fromtimestamp(entry["fetched_at"], timezone.utc).isoformat()
+        self._cache_timeout = entry["timeout"]
 
         # The page keeps the job's options for the follow-up actions (confirm and import).
         vc_enabled = self._vc_detection_enabled = job_data["vc_detection_enabled"]
@@ -196,7 +201,9 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         filters_present = any(request.GET.get(field) for field in libre_filter_fields)
         filters_requested = bool(request.GET.get("apply_filters") or filters_present)
         job_id = request.GET.get("job_id")
-        if job_id and not filters_requested:
+        # The page that a finished job opens: the job decides the server and the rows; the URL filters fill the form.
+        job_page = bool(job_id) and request.user.is_superuser
+        if job_page or (job_id and not filters_requested):
             self._active_server_key = None
             self._server_selection_error = None
             self._librenms_api = None
@@ -244,9 +251,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         # Determine if new filters are being submitted
         filters_submitted = filters_requested and not self._server_selection_error
 
-        # Check if loading results from completed background job
-        # Only load job results if NOT submitting new filters
-        if job_id and not filters_submitted and request.user.is_superuser:
+        if job_page:
             try:
                 job_id = int(job_id)
                 logger.info(f"Loading results from job {job_id}")
@@ -302,7 +307,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 if non_field_errors:
                     self._filter_warning = non_field_errors[0]
 
-        self._filters_submitted = filters_submitted
+        # A job page shows the rows of its job only, so it runs no search of its own.
+        self._filters_submitted = filters_submitted and not job_page
 
         from netbox_librenms_plugin.serial_identity import SerialRules
 

@@ -2,6 +2,7 @@
 
 import pickle
 from copy import deepcopy
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -188,7 +189,7 @@ class TestFilterDevicesJob:
         )
 
         job.refresh_from_db()
-        assert [row["device_id"] for row in filter_job_rows(job.pk)] == [6301, 6303]
+        assert [row["device_id"] for row in filter_job_rows(job.pk)["devices"]] == [6301, 6303]
         assert job.data == {
             "total_processed": 2,
             "filters": {"hostname": ""},
@@ -215,7 +216,7 @@ class TestFilterDevicesJob:
         )
 
         job.refresh_from_db()
-        assert filter_job_rows(job.pk) == []
+        assert filter_job_rows(job.pk)["devices"] == []
         assert job.data["total_processed"] == 0
 
     def test_job_rejects_a_server_key_removed_after_enqueue(self, settings, librenms_server):
@@ -264,11 +265,18 @@ class TestFilterDevicesJob:
 
         assert response.status_code == 200
         assert [found["device_id"] for found in response.context["table"].data] == [6311]
-        assert response.context["cache_timestamp"] is None
+        # The countdown ends with the 60-second list read of the job, not with the current timeout.
+        assert response.context["cache_timestamp"] == datetime.fromtimestamp(read_at, timezone.utc).isoformat()
+        assert response.context["cache_timeout"] == 60
 
+    @pytest.mark.parametrize("page", ["bare", "redirect"])
     @pytest.mark.parametrize("change", ["newer-read", "forgotten"])
-    def test_job_results_page_shows_exactly_the_rows_of_the_job(self, client, librenms_server, change):
-        """A later search replaces or deletes the shared raw row of a job device; the page shows the job's own rows."""
+    def test_job_results_page_shows_exactly_the_rows_of_the_job(self, client, librenms_server, change, page):
+        """
+        A later search replaces or deletes the shared raw row of a job device; the page shows the job's own rows.
+
+        The browser opens the page with the filters of the search, Clear cache included; the page reads no list.
+        """
         from core.choices import JobStatusChoices
 
         from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
@@ -304,12 +312,18 @@ class TestFilterDevicesJob:
         else:
             forget_device_row(6331, SERVER_KEY)
         client.force_login(job.user)
+        params = {"job_id": job.pk}
+        if page == "redirect":
+            # The query that the job poller opens: the search form fields and the job pk.
+            params.update(librenms_hostname="edge", clear_cache="on", server_key=SERVER_KEY)
+        list_reads = len([seen for seen in librenms_server.requests if seen["path"] == "/api/v0/devices"])
 
-        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), params)
 
         assert response.status_code == 200
         shown = {row["device_id"]: row["hostname"] for row in response.context["table"].data}
         assert shown == {6331: "edge-6331.example.test", 6332: "edge-6332"}
+        assert len([seen for seen in librenms_server.requests if seen["path"] == "/api/v0/devices"]) == list_reads
 
     def test_the_job_entry_holds_only_the_raw_rows_of_its_own_job(self, librenms_server):
         """The entry of each job holds its own rows as raw rows: an int ID, the read time, and no validation."""
@@ -333,7 +347,7 @@ class TestFilterDevicesJob:
             )
 
         for device_id, job in jobs.items():
-            (row,) = filter_job_rows(job.pk)
+            (row,) = filter_job_rows(job.pk)["devices"]
             assert row["device_id"] == device_id
             assert isinstance(row[DEVICE_ROW_FETCHED_AT], float)
             assert "_validation" not in row
@@ -364,7 +378,7 @@ class TestFilterDevicesJob:
         )
 
         if stored:
-            assert [found["device_id"] for found in filter_job_rows(job.pk)] == [6351]
+            assert [found["device_id"] for found in filter_job_rows(job.pk)["devices"]] == [6351]
             assert 0 < cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= 300 - read_age
         else:
             assert filter_job_rows(job.pk) is None

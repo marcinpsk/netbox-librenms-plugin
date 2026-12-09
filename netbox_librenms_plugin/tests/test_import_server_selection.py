@@ -853,7 +853,7 @@ def test_background_filter_job_uses_and_records_its_transient_server(settings, s
 
     job.refresh_from_db()
     assert job.data["server_key"] == "secondary"
-    assert [row["hostname"] for row in filter_job_rows(job.pk)] == ["secondary-background-edge"]
+    assert [row["hostname"] for row in filter_job_rows(job.pk)["devices"]] == ["secondary-background-edge"]
     assert cache.get(get_import_device_cache_key(46104, "secondary"))["hostname"] == "secondary-background-edge"
     assert cache.get(get_import_device_cache_key(46104, "primary")) is None
     requests = _requests_by_server(servers)
