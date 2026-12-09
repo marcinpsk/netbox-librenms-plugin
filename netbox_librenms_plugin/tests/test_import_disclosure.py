@@ -247,6 +247,60 @@ def test_the_serial_write_guard_names_its_conflict_only_within_the_view_scope(
 
 
 @pytest.mark.django_db
+def test_the_serial_write_guard_labels_a_visible_holder_without_a_name(client, librenms_server, settings):
+    """A NetBox Device can have no name; the refusal shows the unnamed label and the pk, not 'None'."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.disclosure import UNNAMED_OBJECT_LABEL
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    target = make_device("disclosure-import-host.example.net", serial="AAA-VISIBLE")
+    owner = make_device("disclosure-unnamed-serial-owner", serial=HIDDEN_SERIAL)
+    Device.objects.filter(pk=owner.pk).update(name=None)
+    _register_device(librenms_server, serial=HIDDEN_SERIAL)
+    client.force_login(make_superuser("disclosure-unnamed-owner-superuser"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[IMPORT_DEVICE_ID]),
+        {
+            "action": "update_serial",
+            "existing_device_id": target.pk,
+            "existing_device_type": "device",
+            "server_key": server_key,
+        },
+        headers={"HX-Request": "true"},
+    )
+    body = unescape(response.content.decode())
+
+    target.refresh_from_db()
+    assert target.serial == "AAA-VISIBLE"
+    assert f"'{UNNAMED_OBJECT_LABEL}' (ID: {owner.pk})" in body
+    assert "'None'" not in body
+
+
+@pytest.mark.django_db
+def test_a_conflict_names_its_holder_by_the_row_that_passed_the_scope_check():
+    """Another request renames the holder after the unrestricted lookup; the grant admits only the new name."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
+    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+
+    holder = make_device("disclosure-private-edge", serial=HIDDEN_SERIAL)
+    Device.objects.filter(pk=holder.pk).update(name="disclosure-public-edge")
+    viewer = make_user_with_perms(
+        "disclosure-renamed-holder-viewer", [("view", Device)], constraints={"name": "disclosure-public-edge"}
+    )
+
+    text = serial_conflict_text(Resolution(ResolutionKind.UNIQUE, (holder,)), HIDDEN_SERIAL, viewer)
+
+    assert holder.name == "disclosure-private-edge"
+    assert "disclosure-private-edge" not in text
+    assert f"'disclosure-public-edge' (ID: {holder.pk})" in text
+    assert visible_object_label(holder, viewer) == ("device", "disclosure-public-edge")
+
+
+@pytest.mark.django_db
 def test_a_second_viewers_request_is_unaffected_by_the_first_ones_redaction(client, librenms_server, settings):
     """
     Redaction must stay per-request, because the row data behind it is cached with no user in its key.

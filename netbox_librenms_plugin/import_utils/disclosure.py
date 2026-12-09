@@ -34,6 +34,9 @@ OUT_OF_SCOPE_MERGE_MESSAGE = (
     "Ask an administrator to merge them before importing."
 )
 
+# A visible NetBox Device can have no name; the label and the pk still identify it.
+UNNAMED_OBJECT_LABEL = "(unnamed)"
+
 _SERIAL_CONFLICT_HIDDEN = (
     "Serial conflict: incoming serial '{serial}' is already assigned to a NetBox device outside "
     "your view scope. Ask an administrator to resolve the duplicate serial."
@@ -127,11 +130,14 @@ def visible_pks(model, pks, user) -> set:
 
 
 def visible_object_label(obj, user) -> tuple[str, str] | None:
-    """Return ``(object_label, name)`` when *user* may see *obj*, else ``None``."""
+    """Return ``(object_label, name)`` when *user* may see *obj*, else ``None``; the name comes from the scoped read."""
     model_name = obj._meta.model_name
-    if not ViewerScope(user).can_see(model_name, obj.pk):
+    scope = ViewerScope(user)
+    if not scope.can_see(model_name, obj.pk):
         return None
-    return ("VM" if model_name == "virtualmachine" else "device", obj.name)
+    # The scoped read, not *obj*: another request can rename the row after the caller read it.
+    name = scope.name_of(model_name, obj.pk) or UNNAMED_OBJECT_LABEL
+    return ("VM" if model_name == "virtualmachine" else "device", name)
 
 
 def serial_conflict_text(conflict, serial: str, user) -> str:
@@ -154,9 +160,10 @@ def serial_conflict_text(conflict, serial: str, user) -> str:
     if conflict.kind is ResolutionKind.AMBIGUOUS:
         return f"Serial conflict: '{serial}' is already assigned to more than one device."
     holder = conflict.object
-    if visible_object_label(holder, user) is None:
+    visible = visible_object_label(holder, user)
+    if visible is None:
         return f"Serial conflict: '{serial}' is already assigned to a device outside your view scope."
-    return f"Serial conflict: '{serial}' is already assigned to device '{holder.name}' (ID: {holder.pk})"
+    return f"Serial conflict: '{serial}' is already assigned to device '{visible[1]}' (ID: {holder.pk})"
 
 
 def scope_validation_disclosures(validations, user) -> None:
@@ -291,8 +298,7 @@ def _render_serial_conflict(validation: dict, scope: ViewerScope) -> None:
     else:
         message = _SERIAL_CONFLICT_VISIBLE.format(
             serial=serial,
-            # A NetBox Device may have no name; the pk still identifies it for the reader.
-            name=scope.name_of("device", pk) or "(unnamed)",
+            name=scope.name_of("device", pk) or UNNAMED_OBJECT_LABEL,
             pk=pk,
             phase=conflict.get("phase") or "importing",
         )
