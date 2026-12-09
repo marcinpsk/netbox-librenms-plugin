@@ -179,7 +179,7 @@ class ImportDevicesJob(JobRunner):
 
         name = "LibreNMS Device Import"
 
-    def run(self, request=None, **payload):
+    def run(self, request, **payload):
         """
         Run the import inside the NetBox request processors, as the request that queued it.
 
@@ -191,12 +191,9 @@ class ImportDevicesJob(JobRunner):
             **payload: The import arguments that ``_import`` takes.
 
         Raises:
-            TypeError: The payload has no request. The job was queued before an upgrade.
             PermissionDenied: The user who queued the job no longer exists or is inactive.
 
         """
-        if request is None:
-            raise TypeError("Import job payload has no request. Submit the import again.")
         request.user = _load_job_user(self.job)
         # NetBox before 4.7 keeps the request bound when the body raises; a copied context drops it.
         contextvars.copy_context().run(self._import_as_request, request, payload)

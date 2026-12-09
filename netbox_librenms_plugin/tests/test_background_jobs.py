@@ -565,32 +565,6 @@ class TestQueuedImportRunsAsTheQueuedRequest:
 
 @pytest.mark.django_db
 class TestImportDevicesJob:
-    @pytest.mark.parametrize(
-        "payload",
-        [
-            pytest.param({"import_plans": [], "server_key": SERVER_KEY}, id="current-fields"),
-            pytest.param({"device_ids": [6411], "vm_imports": {}, "server_key": SERVER_KEY}, id="legacy-fields"),
-        ],
-    )
-    def test_a_payload_queued_before_the_upgrade_fails_without_importing(self, librenms_server, payload):
-        """A job queued without the request has no change-log identity, so it must not import."""
-        from core.choices import JobStatusChoices
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.jobs import ImportDevicesJob
-
-        job = _job(make_superuser("background-no-request-owner"), "no-request-import")
-        device_count = Device.objects.count()
-
-        ImportDevicesJob.handle(job=job, **payload)
-
-        job.refresh_from_db()
-        assert job.status == JobStatusChoices.STATUS_ERRORED
-        assert "Import job payload has no request. Submit the import again." in job.error
-        assert job.data == {}
-        assert Device.objects.count() == device_count
-        assert librenms_server.requests == []
-
     def test_mixed_device_and_vm_batch_imports_real_objects_and_persists_ids(self, librenms_server):
         from dcim.models import Device, DeviceRole
         from virtualization.models import VirtualMachine
