@@ -179,7 +179,10 @@ def test_the_refusal_of_a_field_row_wraps_inside_its_cell(page, width):
     )
     page.add_style_tag(path=str(STYLE_PATH))
     selector = "[data-name-refusal], [data-device-type-refusal], [data-serial-refusal]"
+    refusals = page.locator(selector)
 
+    # A hidden card keeps its refusals in the DOM with zero-size boxes, which pass the checks below.
+    assert [refusals.nth(index).is_visible() for index in range(refusals.count())] == [True] * len(ROW_REFUSALS)
     state = page.evaluate(
         """(selector) => ({
             scrollWidth: document.documentElement.scrollWidth,
