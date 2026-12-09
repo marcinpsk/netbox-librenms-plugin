@@ -12,6 +12,12 @@ class UpdateModuleSerialView(View):
         )
         # ruleid: module-writer-claims-released-identities
         lock_module_write(observe_module_write(device_ids=[device_id], module_ids=[]), incoming=[incoming], rules=rules)
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=()), incoming=[incoming])
+        # ruleid: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], subtree_roots=[]), incoming=[incoming])
+        # ok: module-writer-claims-released-identities
+        lock_module_write(observe_module_write(device_ids=[device_id], module_ids=[module_id], subtree_roots=()))
 
 
 class ReplaceModuleView(View):
