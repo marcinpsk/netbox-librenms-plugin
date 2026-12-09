@@ -1377,7 +1377,7 @@ def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, 
     import re
     from html import unescape
 
-    from dcim.models import Device, DeviceRole
+    from dcim.models import Device, DeviceRole, Site
     from virtualization.models import VirtualMachine
 
     from netbox_librenms_plugin.import_utils.device_operations import import_permission_refusal
@@ -1387,7 +1387,9 @@ def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, 
     _vm_prerequisites, vm_row = _importable_row(live_librenms, vm_id, f"decision-vm-row-{vm_grant}")
     for row in (device_row, vm_row):
         cache.set(get_import_device_cache_key(row["device_id"], "default"), row, timeout=300)
-    grants = [("add", Device), ("change", Device), ("view", DeviceRole)] + [("add", VirtualMachine)] * vm_grant
+    # The VM writer places a VM only on a Site that the user can view.
+    grants = [("add", Device), ("change", Device), ("view", DeviceRole), ("view", Site)]
+    grants += [("add", VirtualMachine)] * vm_grant
     client.force_login(make_user_with_perms(f"decision-vm-user-{vm_grant}", grants))
 
     response = client.post(
