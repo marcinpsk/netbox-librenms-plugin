@@ -10,6 +10,7 @@ import pytest
 from django.http import QueryDict
 from django.test import RequestFactory
 from django.urls import reverse
+from django.utils.html import escape
 
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
@@ -1363,7 +1364,10 @@ class TestImportListRequest:
         response = client.get(_import_url(), params)
 
         assert response.status_code == 200
-        assert response.context["filter_form"].errors
+        (location_error,) = response.context["filter_form"].errors["librenms_location"]
+        # The page shows the field error, so the user sees why it ran no search.
+        assert response.context["show_filter_warning"] is True
+        assert escape(location_error) in response.content.decode()
         assert list(response.context["table"].data) == []
         assert requests == []
 

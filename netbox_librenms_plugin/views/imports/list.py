@@ -322,9 +322,13 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 self._filter_form_data = filter_form.cleaned_data
                 self._cache_cleared = self._filter_form_data.get("clear_cache")
             elif filters_submitted:
-                non_field_errors = filter_form.non_field_errors()
-                if non_field_errors:
-                    self._filter_warning = non_field_errors[0]
+                # The page shows why it runs no search: the form error, or the first field error.
+                errors = filter_form.non_field_errors() or [
+                    f"{filter_form[name].label}: {error}"
+                    for name, field_errors in filter_form.errors.items()
+                    for error in field_errors
+                ]
+                self._filter_warning = errors[0]
 
         # A job page that shows the rows of its job runs no search; without them, the URL filters search.
         # An invalid filter form searches nothing: its cleaned data holds no filter.
