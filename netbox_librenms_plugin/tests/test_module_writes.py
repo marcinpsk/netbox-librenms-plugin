@@ -1070,6 +1070,7 @@ def _signed_page_grant(device, action, **fields):
 def test_a_serial_with_a_nul_byte_installs_no_module_and_keeps_the_other_rows(settings, client, action):
     """NetBox cannot store a NUL byte, so the table offers no install of that row and the writers refuse it."""
     from dcim.models import Module
+    from django.contrib import messages
     from django.contrib.messages import get_messages
     from django.urls import reverse
 
@@ -1121,5 +1122,10 @@ def test_a_serial_with_a_nul_byte_installs_no_module_and_keeps_the_other_rows(se
     assert response.status_code == 302
     installed = set(Module.objects.filter(device=device).values_list("module_bay_id", flat=True))
     assert installed == (set() if action == "install-module" else {bays[8].pk})
-    shown = " ".join(str(message.message) for message in get_messages(response.wsgi_request))
-    assert SERIAL_UNSTORABLE_REFUSAL in shown
+    shown = [(message.level, str(message.message)) for message in get_messages(response.wsgi_request)]
+    if action == "install-module":
+        assert shown == [(messages.ERROR, SERIAL_UNSTORABLE_REFUSAL)]
+    else:
+        # The serial-fit check skips the row; a stored_form() ValidationError would record it as failed.
+        assert any(level == messages.INFO and SERIAL_UNSTORABLE_REFUSAL in text for level, text in shown)
+        assert not [text for level, text in shown if level == messages.WARNING]
