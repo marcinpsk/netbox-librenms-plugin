@@ -276,7 +276,7 @@
 
   {# Applied filters #}
   {% if filter_form %}
-    {% applied_filters model filter_form request.GET %}
+    {% applied_filters model filter_form applied_filter_params %}
   {% endif %}
 
   {# Results Section #}

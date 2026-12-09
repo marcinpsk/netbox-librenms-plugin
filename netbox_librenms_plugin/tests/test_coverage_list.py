@@ -2,6 +2,8 @@
 
 import re
 from copy import deepcopy
+from html import unescape
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 import pytest
@@ -1269,6 +1271,36 @@ class TestImportListRequest:
         assert b"Job results have expired. Please re-apply your filters." in response.content
         assert list(response.context["table"].data) == []
         assert requests == []
+
+    @pytest.mark.django_db
+    def test_a_filter_removal_link_of_a_job_page_starts_a_new_search(self, client, django_user_model, librenms_server):
+        """The applied-filter links of a job page drop the job pk, so removing a filter searches again."""
+        requests = _register_devices(librenms_server, [_device(4903)])
+        user = _create_user(django_user_model, "job-page-filter-links")
+        client.force_login(user)
+        job = _completed_filter_job(user)
+        assert len(requests) == 1
+        # LibreNMS now lists one more device; only a new search shows it.
+        _register_devices(librenms_server, [_device(4903), _device(4904)], requests)
+
+        page = client.get(_import_url(), {**_search_params(show_disabled="on", clear_cache="on"), "job_id": job.pk})
+
+        links = [
+            unescape(link)
+            for link in re.findall(
+                r'<a href="(\?[^"]*)" class="badge rounded-pill text-bg-primary', page.content.decode()
+            )
+        ]
+        (removal,) = [link for link in links if "show_disabled" not in parse_qs(link[1:])]
+        assert all("job_id" not in parse_qs(link[1:]) for link in links)
+        assert len(requests) == 1
+
+        searched = client.get(_import_url() + removal)
+
+        assert searched.status_code == 200
+        assert sorted(row["device_id"] for row in searched.context["table"].data) == [4903, 4904]
+        # The new search reads LibreNMS again (its count and its list), as Clear cache asks.
+        assert len(requests) > 1
 
     @pytest.mark.django_db
     def test_a_job_page_keeps_the_vc_detection_setting_of_its_job(self, client, django_user_model, librenms_server):

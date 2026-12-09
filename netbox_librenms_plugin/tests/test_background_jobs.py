@@ -298,6 +298,8 @@ class TestFilterDevicesJob:
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
         found = [_device_payload(6331, hostname="edge-6331.example.test"), _device_payload(6332, hostname="edge-6332")]
+        # LibreNMS can match a row that no Python filter matches (its own scopes and collation): the job keeps it.
+        found.append(_device_payload(6333, hostname="core-6333", sysName="core-6333"))
         librenms_server.register("/api/v0/devices", {"status": "ok", "devices": found})
         job = _job(make_superuser(f"background-own-rows-{change}"), f"own-rows-{change}")
         FilterDevicesJob.handle(
@@ -335,7 +337,7 @@ class TestFilterDevicesJob:
 
         assert response.status_code == 200
         shown = {row["device_id"]: row["hostname"] for row in response.context["table"].data}
-        assert shown == {6331: "edge-6331.example.test", 6332: "edge-6332"}
+        assert shown == {6331: "edge-6331.example.test", 6332: "edge-6332", 6333: "core-6333"}
         assert len([seen for seen in librenms_server.requests if seen["path"] == "/api/v0/devices"]) == list_reads
 
     def test_the_job_entry_holds_only_the_raw_rows_of_its_own_job(self, librenms_server):
@@ -379,9 +381,10 @@ class TestFilterDevicesJob:
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         row = _device_payload(6351)
+        read_at = fetch_time() - read_age
         cache.set(
             get_import_search_cache_key(SERVER_KEY, {}, {}),
-            {"devices": [row], "fetched_at": fetch_time() - read_age, "timeout": 300},
+            {"devices": [row], "fetched_at": read_at, "timeout": 300},
             timeout=60,
         )
         job = _job(make_superuser(f"background-entry-expiry-{read_age}"), f"entry-expiry-{read_age}")
@@ -392,8 +395,9 @@ class TestFilterDevicesJob:
 
         if stored:
             assert [found["device_id"] for found in filter_job_rows(job.pk)["devices"]] == [6351]
-            # The entry lives exactly as long as the rest of the list read, with one second for the test run.
-            assert 300 - read_age - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= 300 - read_age
+            # The entry lives exactly as long as the rest of the list read; Redis counts whole seconds.
+            remaining = 300 - (fetch_time() - read_at)
+            assert remaining - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= remaining + 1
         else:
             assert filter_job_rows(job.pk) is None
 
