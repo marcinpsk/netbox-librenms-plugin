@@ -4164,13 +4164,30 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
 
 # The package's transaction helpers, as a with-statement context or a decorator.
 _TRANSACTION_HELPERS = {"transaction.atomic", "atomic_with_events", "row_savepoint"}
+# The names whose import alias the scans read as the name itself.
+_ALIASED_NAMES = {"transaction", "atomic_with_events", "row_savepoint", "lock_module_write", "_modules_action_response"}
 
 
-def _is_transaction(expression, helpers):
+def _import_aliases(tree):
+    """Return {alias: name} of each "from ... import name as alias" in *tree* whose name the scans read."""
+    import ast
+
+    return {
+        alias.asname: alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        for alias in node.names
+        if alias.asname and alias.name in _ALIASED_NAMES
+    }
+
+
+def _called_name(expression, aliases):
+    """Return the dotted name that *expression* calls or names, with an import alias read as its name."""
     import ast
 
     helper = expression.func if isinstance(expression, ast.Call) else expression
-    return ast.unparse(helper) in helpers
+    head, _dot, rest = ast.unparse(helper).partition(".")
+    return ".".join(filter(None, [aliases.get(head, head), rest]))
 
 
 def _responses_under_module_owner_locks(source):
@@ -4178,46 +4195,40 @@ def _responses_under_module_owner_locks(source):
     import ast
 
     tree = ast.parse(source)
-    # An import alias of a helper, as in "from ... import atomic_with_events as write_transaction", is a helper too.
-    helpers = _TRANSACTION_HELPERS | {
-        alias.asname
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-        for alias in node.names
-        if alias.asname and alias.name in _TRANSACTION_HELPERS
-    }
+    # An import alias, as in "from ... import atomic_with_events as write_transaction", names the same helper.
+    aliases = _import_aliases(tree)
+
+    def named(call, name):
+        return _called_name(call, aliases) == name
+
     violations = set()
     for node in ast.walk(tree):
         atomic = (
-            isinstance(node, ast.With) and any(_is_transaction(item.context_expr, helpers) for item in node.items)
+            isinstance(node, ast.With)
+            and any(_called_name(item.context_expr, aliases) in _TRANSACTION_HELPERS for item in node.items)
         ) or (
             isinstance(node, ast.FunctionDef)
-            and any(_is_transaction(decorator, helpers) for decorator in node.decorator_list)
+            and any(_called_name(decorator, aliases) in _TRANSACTION_HELPERS for decorator in node.decorator_list)
         )
         if not atomic:
             continue
         calls = [item for item in ast.walk(node) if isinstance(item, ast.Call)]
         # A call runs after its arguments, so its end position orders it after a lock in an argument.
-        locks = [
-            (call.end_lineno, call.end_col_offset) for call in calls if ast.unparse(call.func) == "lock_module_write"
-        ]
+        locks = [(call.end_lineno, call.end_col_offset) for call in calls if named(call, "lock_module_write")]
         if not locks:
             continue
         # A response that ends before the first lock is safe.
         violations.update(
             call.lineno
             for call in calls
-            if ast.unparse(call.func) == "_modules_action_response"
-            and (call.end_lineno, call.end_col_offset) > min(locks)
+            if named(call, "_modules_action_response") and (call.end_lineno, call.end_col_offset) > min(locks)
         )
         # A later loop iteration renders under the lock of an earlier iteration.
         for loop in ast.walk(node):
             if isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
                 inner = [item for item in ast.walk(loop) if isinstance(item, ast.Call)]
-                if any(ast.unparse(call.func) == "lock_module_write" for call in inner):
-                    violations.update(
-                        call.lineno for call in inner if ast.unparse(call.func) == "_modules_action_response"
-                    )
+                if any(named(call, "lock_module_write") for call in inner):
+                    violations.update(call.lineno for call in inner if named(call, "_modules_action_response"))
     return violations
 
 
@@ -4260,6 +4271,38 @@ def test_the_owner_lock_scan_reads_an_aliased_transaction_helper(inside, found):
         "from netbox_librenms_plugin.transactions import atomic_with_events as write_transaction\n"
         "def _install(self, request, page_device):\n"
         "    with write_transaction():\n"
+        "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_owner_lock(inside, found):
+    """An import alias of lock_module_write takes the same owner lock, so a response inside the block holds it."""
+    indent = "        " if inside else "    "
+    source = (
+        "from netbox_librenms_plugin.module_writes import lock_module_write as take_owner_locks\n"
+        "def _install(self, request, page_device):\n"
+        "    with atomic_with_events():\n"
+        "        scope = take_owner_locks(observe_module_write(device_ids=[page_device.pk]))\n"
+        "        assert scope\n"
+        f"{indent}return _modules_action_response(request, page_device)\n"
+    )
+
+    assert _responses_under_module_owner_locks(source) == found
+
+
+@pytest.mark.parametrize(("inside", "found"), [(True, {6}), (False, set())], ids=["inside", "after"])
+def test_the_owner_lock_scan_reads_an_aliased_transaction_module(inside, found):
+    """A module alias of django.db.transaction opens the same transaction, so a response inside it holds the lock."""
+    indent = "        " if inside else "    "
+    source = (
+        "from django.db import transaction as db_transaction\n"
+        "def _install(self, request, page_device):\n"
+        "    with db_transaction.atomic():\n"
         "        scope = lock_module_write(observe_module_write(device_ids=[page_device.pk]))\n"
         "        assert scope\n"
         f"{indent}return _modules_action_response(request, page_device)\n"
@@ -4323,10 +4366,12 @@ def _plain_transactions(source):
         for alias in node.names
         if alias.name == "atomic"
     }
+    # An import alias of the transaction module, as in "from django.db import transaction as db_transaction".
+    aliases = _import_aliases(tree)
     return sorted(
         node.lineno
         for node in ast.walk(tree)
-        if (isinstance(node, ast.Attribute) and ast.unparse(node) == "transaction.atomic")
+        if (isinstance(node, ast.Attribute) and _called_name(node, aliases) == "transaction.atomic")
         or (isinstance(node, ast.Name) and node.id in direct)
     )
 
@@ -4369,6 +4414,18 @@ def test_the_plain_transaction_scan_finds_a_directly_imported_atomic():
     )
 
     assert _plain_transactions(source) == [4, 5]
+
+
+def test_the_plain_transaction_scan_finds_an_aliased_transaction_module():
+    """The control: atomic of an aliased django.db.transaction module is a plain transaction."""
+    source = (
+        "from django.db import transaction as db_transaction\n"
+        "def _write(self):\n"
+        "    with db_transaction.atomic():\n"
+        "        save()\n"
+    )
+
+    assert _plain_transactions(source) == [3]
 
 
 @pytest.mark.parametrize("decorator", ["atomic_with_events()", "transaction.atomic"])
