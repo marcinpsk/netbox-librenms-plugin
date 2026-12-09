@@ -379,7 +379,7 @@ class TestFilterDevicesJob:
             get_filter_job_rows_cache_key,
             get_import_search_cache_key,
         )
-        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.jobs import FILTER_JOB_ROWS_EXPIRED, FilterDevicesJob
 
         row = _device_payload(6351)
         read_at = fetch_time() - read_age
@@ -404,6 +404,8 @@ class TestFilterDevicesJob:
             assert remaining - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= remaining + 1
         else:
             assert filter_job_rows(job.pk) is None
+        # The job log tells that the job stored no results, so the expired results page is no surprise.
+        assert (FILTER_JOB_ROWS_EXPIRED in [entry["message"] for entry in job.log_entries]) is (not stored)
 
     def test_the_job_page_matches_the_chassis_model_that_the_job_read(self, client, librenms_server):
         """A row whose hardware matches no DeviceType matches by the job's chassis read; the page reads no inventory."""

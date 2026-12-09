@@ -12,6 +12,12 @@ from netbox.jobs import JobRunner
 
 logger = logging.getLogger(__name__)
 
+# The job log entry of a filter job whose LibreNMS list read expired before the job ended.
+FILTER_JOB_ROWS_EXPIRED = (
+    "The LibreNMS list read of the job expired before the job ended, so the job stored no results. "
+    "Run the search again."
+)
+
 
 def _build_job_api(server_key):
     """Build a client for one exact configured server key."""
@@ -133,11 +139,14 @@ class FilterDevicesJob(JobRunner):
         )
 
         # The results page reads the rows of this job only, so a newer read of another search cannot change them.
+        rows_stored = False
         if list_reads:
             (list_read,) = list_reads
-            store_filter_job_rows(
+            rows_stored = store_filter_job_rows(
                 self.job.pk, validated_devices, chassis_models, list_read.fetched_at, list_read.timeout
             )
+            if not rows_stored:
+                self.logger.warning(FILTER_JOB_ROWS_EXPIRED)
 
         # The job data holds the options of the results page, not the rows.
         self.job.data = {
@@ -152,10 +161,9 @@ class FilterDevicesJob(JobRunner):
 
         self.job.save(update_fields=["data"])
 
-        self.logger.info(
-            f"Job completed successfully. Processed {len(validated_devices)} devices. "
-            "Results stay in the cache until the LibreNMS list read of the job expires."
-        )
+        self.logger.info(f"Job completed. Processed {len(validated_devices)} devices.")
+        if rows_stored:
+            self.logger.info("Results stay in the cache until the LibreNMS list read of the job expires.")
 
 
 class ImportDevicesJob(JobRunner):
