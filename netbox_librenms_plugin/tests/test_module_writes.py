@@ -947,7 +947,7 @@ def test_an_interface_writer_reads_its_module_under_the_row_lock(writer, setting
     InterfaceTemplate.objects.create(module_type=module.module_type, name="Ethernet1", type="10gbase-x-sfpp")
     interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
     user = make_superuser(f"locked-module-read-{writer}")
-    changed = []
+    changed, locked = [], []
     if writer == "interface":
         row = {
             "entPhysicalIndex": 7,
@@ -987,6 +987,9 @@ def test_an_interface_writer_reads_its_module_under_the_row_lock(writer, setting
         monkeypatch.setattr(module_views, "_working_policy", delete_after_the_owner_lock)
 
         def change_module(execute, sql, params, many, context):
+            # The writer reads the module with a row lock, which a later delete must wait for.
+            if 'FOR UPDATE OF "dcim_module"' in sql:
+                locked.append(sql)
             return execute(sql, params, many, context)
 
     client = Client()
@@ -1003,6 +1006,7 @@ def test_an_interface_writer_reads_its_module_under_the_row_lock(writer, setting
         assert INTERFACE_MODULE_OTHER in shown
     else:
         assert module_views.MODULE_GONE in shown
+        assert locked
 
 
 def _nul_serial_page(settings, tag):
