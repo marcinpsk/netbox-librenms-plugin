@@ -133,6 +133,8 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         return _clone_virtual_chassis_data(empty)
 
     if detection_data.get("detection_failed"):
+        # A failed read must not leave an older detection for the later readers.
+        cache.delete(cache_key)
         # A fresh payload that is never cached; it keeps netbox_failed, which the clone drops.
         return detection_data
 

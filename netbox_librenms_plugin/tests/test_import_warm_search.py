@@ -1434,6 +1434,33 @@ class TestCachedLibreNMSInputs:
         assert warm[5530]["virtual_chassis"]["is_stack"] is True
         assert warm[5531]["device_type"]["found"] is True
 
+    def test_a_failed_clear_cache_inventory_read_leaves_no_older_detection_to_import(self, client, librenms):
+        """The Clear Cache read of a cached stack fails; the search and the import must not use the older members."""
+        from dcim.models import Device, VirtualChassis
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
+
+        row = _row(394, "warm-failed-refresh-stack", serial="SN-FAILED-REFRESH-1", ip="")
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        members = [_chassis(100, "SN-FAILED-REFRESH-1"), _chassis(200, "SN-FAILED-REFRESH-2", position=2)]
+        _register_stack(librenms, 394, row, members)
+        assert _search(librenms, clear_cache=True)[394]["virtual_chassis"]["member_count"] == 2
+        for path in ("/api/v0/inventory/394", "/api/v0/inventory/394/all"):
+            librenms.server.register(path, {"status": "error", "message": "down"}, status=500, method="GET")
+
+        refreshed = _search(librenms, clear_cache=True)[394]["virtual_chassis"]
+        client.force_login(make_superuser("warm-failed-refresh-stack"))
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {"server_key": "default", "select": ["394"], "role_394": str(_shared_infra()[3].pk)},
+        )
+
+        assert refreshed["detection_failed"] is True
+        assert response.status_code == 302
+        assert not Device.objects.filter(serial__startswith="SN-FAILED-REFRESH").exists()
+        assert not VirtualChassis.objects.exists()
+
     def test_a_rule_edit_after_the_clear_cache_prefetch_gives_validation_the_fresh_detection(
         self, librenms, monkeypatch
     ):
