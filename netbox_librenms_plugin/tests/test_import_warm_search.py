@@ -1103,23 +1103,6 @@ class TestLibreNMSChanges:
         assert list(shown) == [363]
         assert _import(client, row).serial == "SN-NEW-363"
 
-    def test_a_cached_list_row_without_a_librenms_id_leaves_the_search(self, librenms):
-        """A cached list that holds a row without a valid ID gives the search only its valid rows."""
-        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key
-
-        row = _row(376, "warm-cached-valid-row", ip="")
-        missing = {key: value for key, value in row.items() if key != "device_id"}
-        _serve(librenms, row)
-        # LibreNMS now lists nothing, so a search that reads LibreNMS again shows no row.
-        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": []})
-        cache.set(
-            get_import_search_cache_key("default", {}, {}),
-            {"devices": [missing, row, {**row, "device_id": "abc"}], "fetched_at": fetch_time(), "timeout": 300},
-            timeout=300,
-        )
-
-        assert list(_search(librenms)) == [376]
-
     def test_a_full_cache_outage_still_returns_the_fetched_rows(self, librenms, monkeypatch):
         """Redis is down for the device list and for the raw row store; the search still shows what LibreNMS holds."""
         from netbox_librenms_plugin.import_utils import cache as cache_module
@@ -1158,11 +1141,11 @@ class TestLibreNMSChanges:
 
     def test_a_cached_row_of_another_device_is_read_live(self, librenms):
         """The cache holds the row of 368 under the key of 367; the fetch of 367 reads 367 from LibreNMS."""
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.cache import device_row, fetch_time, get_import_device_cache_key
         from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
 
         right = _row(367, "warm-right-row", serial="SN-RIGHT-367", ip="")
-        wrong = _row(368, "warm-wrong-row", serial="SN-WRONG-368", ip="")
+        wrong = device_row(_row(368, "warm-wrong-row", serial="SN-WRONG-368", ip=""), fetch_time())
         _serve(librenms, right)
         cache.set(get_import_device_cache_key(367, "default"), wrong, timeout=300)
 
@@ -1319,35 +1302,6 @@ class TestLibreNMSChanges:
 
         assert response.status_code == 200
         assert len(reads) == reads_before_the_write + 1
-
-    def test_a_padded_id_stored_before_the_upgrade_reaches_the_dialog_and_the_job_page_as_an_int(self, librenms):
-        """A raw row stored before the int ID fix holds "0391"; the role field of its row must still read role_391."""
-        from uuid import uuid4
-
-        from core.models import Job
-
-        from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, fetch_time
-        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
-        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
-        from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
-
-        row = _row(391, "warm-padded-stored-id", ip="")
-        stored = {**row, "device_id": "0391", DEVICE_ROW_FETCHED_AT: fetch_time()}
-        cache.set(get_import_device_cache_key(391, "default"), stored, timeout=300)
-        user = make_superuser("warm-padded-stored-id")
-        job = Job.objects.create(
-            name="Padded stored ID",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [391], "filters": {}, "server_key": "default", "show_disabled": True},
-        )
-
-        job_rows = LibreNMSImportView()._load_job_results(job.pk, user)
-
-        assert [found["device_id"] for found in job_rows] == [391]
-        assert fetch_device_with_cache(391, librenms.api)["device_id"] == 391
-        assert librenms.server.requests == []
 
     def test_two_forms_of_one_device_id_share_one_row(self, client, librenms):
         """LibreNMS can report the ID 366 as the text "0366"; both forms are one device, so the newer row wins."""

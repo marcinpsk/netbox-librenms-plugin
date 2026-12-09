@@ -263,9 +263,8 @@ def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, 
             except Exception:
                 logger.warning("Import device cache read failed; fetching fresh", exc_info=True)
                 cached_result = None
-            # A cached value of another shape has no read time or timeout, so it is a miss.
-            if isinstance(cached_result, dict) and {"devices", "fetched_at", "timeout"} <= cached_result.keys():
-                devices = _rows_with_device_id(cached_result["devices"])
+            if cached_result is not None:
+                devices = cached_result["devices"]
                 fetched_at, timeout = cached_result["fetched_at"], cached_result["timeout"]
                 # The dialog and the import never read a row older than a list that a search shows.
                 store_device_rows(devices, fetched_at, api.server_key, timeout, replace_only=True)

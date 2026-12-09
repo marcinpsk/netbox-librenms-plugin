@@ -360,30 +360,17 @@ def _invalidate_device_rows(keys, server_key: str, timeout) -> None:
 
 
 def cached_device_rows(device_ids, server_key: str) -> dict:
-    """
-    Return ``{device_id: row}`` of the shared raw rows of *device_ids* that name their device, each with an int ID.
-
-    A row stored before the plugin stored int IDs can hold a text ID such as "0386"; the readers get the int.
-    """
+    """Return ``{device_id: row}`` of the shared raw rows of *device_ids* that name their device."""
     from ..utils import row_identity_matches
 
     keys = {key: device_id for device_id in device_ids if (key := get_import_device_cache_key(device_id, server_key))}
-    rows = {}
-    for key, row in cache.get_many(list(keys)).items():
-        if row_identity_matches(row, keys[key]):
-            device_id = coerce_librenms_id(row["device_id"])
-            rows[keys[key]] = row if row["device_id"] == device_id else {**row, "device_id": device_id}
-    return rows
+    return {keys[key]: row for key, row in cache.get_many(list(keys)).items() if row_identity_matches(row, keys[key])}
 
 
 def row_fetched_at(row) -> float:
-    """
-    Return when the plugin read the stored *row*; an unstamped row is older than every stamped row.
-
-    An invalidation entry (a float) gives its own time.
-    """
+    """Return when the plugin read the stored *row*; an invalidation entry (a float) gives its own time."""
     if isinstance(row, float):
         return row
     if not isinstance(row, dict):
         return float("-inf")
-    return row.get(DEVICE_ROW_FETCHED_AT, 0.0)
+    return row[DEVICE_ROW_FETCHED_AT]
