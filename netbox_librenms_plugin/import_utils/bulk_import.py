@@ -34,6 +34,7 @@ from .cache import (
     fetch_time,
     get_cache_index_key,
     get_cache_metadata_key,
+    read_lifetime_left,
     search_metadata_read_time,
     serial_rules_version,
 )
@@ -919,7 +920,7 @@ def process_device_filters(  # noqa: C901
     # The metadata stamps the serial rule version; a version that NetBox cannot read is not published.
     rules_version = serial_rules_version(serial_rules, reader="the search metadata") if validated_devices else None
     # Each search writes the metadata of its list again, so the countdown always starts at the read of that list.
-    remaining = listing.timeout - (fetch_time() - listing.fetched_at)
+    remaining = read_lifetime_left(listing.fetched_at, listing.timeout)
     if rules_version is not None and remaining > 0:
         from datetime import datetime, timezone
 

@@ -286,6 +286,11 @@ def fetch_time() -> float:
     return datetime.now(timezone.utc).timestamp()
 
 
+def read_lifetime_left(fetched_at: float, timeout) -> float:
+    """Return the seconds left of a LibreNMS read sent at *fetched_at* that lives *timeout* seconds."""
+    return timeout - (fetch_time() - fetched_at)
+
+
 def device_row(payload: dict, fetched_at: float) -> dict:
     """Return a LibreNMS device *payload* that names its device as a raw row: an int device ID and its read time."""
     return {**payload, "device_id": coerce_librenms_id(payload["device_id"]), DEVICE_ROW_FETCHED_AT: fetched_at}
@@ -305,7 +310,7 @@ def store_filter_job_rows(job_pk: int, rows, chassis_models: dict, fetched_at: f
     The results page validates each row again, so the entry holds no validation.
     Return whether the entry is stored.
     """
-    remaining = timeout - (fetch_time() - fetched_at)
+    remaining = read_lifetime_left(fetched_at, timeout)
     if remaining <= 0:
         return False
     stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
@@ -342,7 +347,7 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
     try:
         with _device_rows_lock(server_key, DEVICE_ROW_LOCK_WAIT):
             # A row lives only for the rest of the lifetime of its read, so a reopened search never extends it.
-            remaining = timeout - (fetch_time() - fetched_at)
+            remaining = read_lifetime_left(fetched_at, timeout)
             stored = cache.get_many(list(keyed))
             newer = {
                 key: device_row(row, fetched_at)

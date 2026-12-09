@@ -703,6 +703,27 @@ class TestProcessDeviceFilters:
         assert second[0]["_validation"]["suggested_name"] == row["sysName"]
         assert len(live_librenms.server.requests) == request_count
 
+    def test_a_list_read_slower_than_its_lifetime_stores_no_list(self, live_librenms):
+        """The lifetime of a list starts when the read is sent, so a read that takes longer stores nothing."""
+        import time
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_search_cache_key
+        from netbox_librenms_plugin.import_utils.filters import read_librenms_devices_for_import
+
+        live_librenms.api.cache_timeout = 1
+        row = _libre_device(151, "slow-list-device")
+
+        def slow_answer(**_request):
+            time.sleep(1.2)
+            return 200, {"status": "ok", "devices": [row]}
+
+        live_librenms.server.register("/api/v0/devices", slow_answer)
+
+        listing = read_librenms_devices_for_import(live_librenms.api, {}, force_refresh=True)
+
+        assert [device["device_id"] for device in listing.devices] == [151]
+        assert cache.get(get_import_search_cache_key(live_librenms.api.server_key, {}, {})) is None
+
     def test_disabled_rows_are_removed_before_validation(self, live_librenms):
         from netbox_librenms_plugin.import_utils.bulk_import import process_device_filters
 

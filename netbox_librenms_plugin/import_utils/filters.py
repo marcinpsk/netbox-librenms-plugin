@@ -1,6 +1,7 @@
 """Device filtering and retrieval from LibreNMS."""
 
 import logging
+import math
 from typing import List, NamedTuple
 
 from django.core.cache import cache
@@ -12,6 +13,7 @@ from .cache import (
     DEVICE_ROW_LOCK_WAIT,
     fetch_time,
     get_import_search_cache_key,
+    read_lifetime_left,
     store_device_rows,
 )
 
@@ -295,11 +297,13 @@ def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, 
                 f"{cache_key}_lock", timeout=DEVICE_ROW_LOCK_TIMEOUT, blocking_timeout=DEVICE_ROW_LOCK_WAIT
             ):
                 published = cache.get(cache_key)
-                if published is None or published["fetched_at"] <= fetched_at:
+                # The list lives only for the rest of the lifetime of its read, as its rows do.
+                remaining = read_lifetime_left(fetched_at, api.cache_timeout)
+                if remaining > 0 and (published is None or published["fetched_at"] <= fetched_at):
                     cache.set(
                         cache_key,
                         {"devices": devices, "fetched_at": fetched_at, "timeout": api.cache_timeout},
-                        timeout=api.cache_timeout,
+                        timeout=math.ceil(remaining),
                     )
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
