@@ -350,9 +350,10 @@ def _forwards_caught(value, binding_handlers, scope, handlers, seen):
 
 def _reports_caught(expr, scope, handlers, seen=frozenset()):
     """Return whether *expr* names a caught exception, also through a local name that every reaching binding forwards."""
-    if isinstance(expr, ast.IfExp):
-        # Each arm can run, also inside a formatted report, so an arm with its own text is no re-report.
-        return all(_reports_caught(arm, scope, handlers, seen) for arm in (expr.body, expr.orelse))
+    if isinstance(expr, (ast.IfExp, ast.BoolOp)):
+        # Each arm or operand can give the result, also inside a formatted report, so one with own text is no re-report.
+        arms = (expr.body, expr.orelse) if isinstance(expr, ast.IfExp) else expr.values
+        return all(_reports_caught(arm, scope, handlers, seen) for arm in arms)
     if not isinstance(expr, ast.Name):
         return any(_reports_caught(child, scope, handlers, seen) for child in ast.iter_child_nodes(expr))
     if expr.id in seen:
@@ -506,6 +507,9 @@ def literal_permissions(tree, qualname):
     method = _function(tree, qualname)
     found = []
     for value in _permission_assignments([*cls.body, *ast.walk(method)]):
+        # A call gives the whole mapping, as a call gives the permissions of one method.
+        if isinstance(value, ast.Call):
+            continue
         if not isinstance(value, ast.Dict):
             found.append(ast.unparse(value))
             continue
@@ -729,6 +733,22 @@ OWN_TEXT_CASES = {
         """,
         True,
     ),
+    "a module writer that refuses with its own sentence by keyword": (
+        """
+        def post(self, request):
+            if gone:
+                raise _ModuleActionRefused(message="Module is gone")
+        """,
+        True,
+    ),
+    "a module writer that refuses with a decision by keyword": (
+        """
+        def post(self, request):
+            if refusal := move_refusal(identity=identity):
+                raise _ModuleActionRefused(message=refusal)
+        """,
+        False,
+    ),
     "a module writer that reports the decision of a local function": (
         """
         def install(item):
@@ -893,6 +913,36 @@ OWN_TEXT_CASES = {
             except ValidationError as exc:
                 detail = str(exc)
                 messages.error(request, f"Failed: {detail if detailed else exception_text_for(exc)}")
+        """,
+        False,
+    ),
+    "a literal fallback of a caught exception's text": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                messages.error(request, str(exc) or "Module is gone")
+        """,
+        True,
+    ),
+    "a literal that an and-expression reports after a caught exception's text": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                messages.error(request, str(exc) and "Module is gone")
+        """,
+        True,
+    ),
+    "a fallback between two re-reports of the caught exception": (
+        """
+        def post(self, request):
+            try:
+                write()
+            except ValidationError as exc:
+                messages.error(request, str(exc) or exception_text_for(exc))
         """,
         False,
     ),
@@ -1068,6 +1118,10 @@ def test_the_permission_scan_on_its_controls():
     assert literal_permissions(in_method, "View.post") == ["[('add', Module)]"]
     assert literal_permissions(annotated, "View.post") == ["[('add', Module)]"]
     assert literal_permissions(annotated_call, "View.post") == []
+    whole_call = ast.parse(
+        "class View:\n    def post(self):\n        self.required_object_permissions = permissions_by_method()\n"
+    )
+    assert literal_permissions(whole_call, "View.post") == []
 
 
 def test_the_registry_reads_the_installed_sources():
