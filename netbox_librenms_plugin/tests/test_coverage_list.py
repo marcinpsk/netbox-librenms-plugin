@@ -1259,6 +1259,7 @@ class TestImportListRequest:
         filters, so the page runs that search, as without a job.
         """
         from core.models import Job
+        from django.core.cache import caches
         from redis.exceptions import RedisError
 
         from netbox_librenms_plugin.import_utils import cache as import_cache
@@ -1277,12 +1278,16 @@ class TestImportListRequest:
         )
         if entry == "unreadable":
             import_cache.store_filter_job_rows(job.pk, [_device(4999)], import_cache.fetch_time(), 300)
+            backend = caches["default"]
+            read = backend.get
 
-            def redis_down(job_pk):
-                raise RedisError("cache read timed out")
+            def job_entry_read_fails(key, *args, **kwargs):
+                if key == import_cache.get_filter_job_rows_cache_key(job.pk):
+                    raise RedisError("cache read timed out")
+                return read(key, *args, **kwargs)
 
-            # The cache is the external boundary: a failed read of the entry is a miss.
-            monkeypatch.setattr(import_cache, "filter_job_rows", redis_down)
+            # Redis is the external boundary: only the read of the job entry fails, and that read is a miss.
+            monkeypatch.setattr(backend, "get", job_entry_read_fails)
 
         params = {"job_id": job.pk}
         if page == "redirect":
