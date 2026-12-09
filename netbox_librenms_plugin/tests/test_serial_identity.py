@@ -990,6 +990,33 @@ class TestHolderOnDevice:
 
         assert [resolution is not None for resolution in held] == [False, True]
 
+    def test_a_batch_reads_one_device_alone_once_for_rows_that_ask_the_same_question(self, django_assert_num_queries):
+        """The shared read stops at its match cap, so each device is read alone, once for each distinct question."""
+        from netbox_librenms_plugin.serial_identity import HolderQuery, SerialRules, held_on_devices
+        from netbox_librenms_plugin.tests.conftest import install_module
+
+        _rules_only()
+        first, second = self._devices("repeat")
+        rules = SerialRules.load()
+        context = rules.for_module_target(first)
+        holders = [install_module(first, slot, "HOLDER-CARD", serial="REPEAT-SN1") for slot in ("Slot 1", "Slot 2")]
+        install_module(second, "Slot 1", "HOLDER-CARD", serial="REPEAT-SN1")
+        queries = [
+            *[HolderQuery("REPEAT-SN1", first.pk, context)] * 3,
+            HolderQuery("REPEAT-SN1", first.pk, context, (holders[0].pk,)),
+            HolderQuery("REPEAT-SN1", second.pk, context),
+        ]
+
+        # The shared read, then one read of the first device for each exclusion set, then one of the second device.
+        with django_assert_num_queries(4):
+            held = held_on_devices(queries, rules=rules)
+
+        assert [sorted(row.pk for row in resolution.matches) for resolution in held[:3]] == [
+            sorted(holder.pk for holder in holders)
+        ] * 3
+        assert [row.pk for row in held[3].matches] == [holders[1].pk]
+        assert held[4] is not None
+
     def test_a_legacy_row_on_the_device_holds_the_serial(self):
         """A row that stores the rule output of the serial can be the same part, so it refuses a write beside it."""
         from dcim.models import Module

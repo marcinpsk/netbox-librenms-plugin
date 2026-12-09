@@ -964,12 +964,17 @@ def held_on_devices(queries, *, rules: SerialRules | None, lock=False) -> list:
         devices = {query.device_id for _position, query in members}
         excluded = {pk for _position, query in members for pk in query.exclude_pks}
         found = _holder_read([query for _position, query in members], devices, excluded, rules=rules, lock=lock)
+        # Rows that ask the same question of one Device share its read alone.
+        alone = {}
         for position, query in members:
             held = _held_on(found[_text(query.serial)], query, alone=len(devices) == 1)
             if held is None:
                 # The read of several Devices stopped early or met an unreadable row: read this Device alone.
-                one = _holder_read([query], {query.device_id}, set(query.exclude_pks), rules=rules, lock=lock)
-                held = _held_on(one[_text(query.serial)], query, alone=True)
+                key = (query.device_id, _text(query.serial), frozenset(query.exclude_pks))
+                if key not in alone:
+                    one = _holder_read([query], {query.device_id}, set(query.exclude_pks), rules=rules, lock=lock)
+                    alone[key] = _held_on(one[_text(query.serial)], query, alone=True)
+                held = alone[key]
             results[position] = held or None
     return results
 
