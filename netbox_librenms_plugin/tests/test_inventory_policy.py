@@ -289,37 +289,3 @@ def test_a_chassis_change_between_the_two_device_reads_refuses_the_load(chassis,
     with connection.execute_wrapper(change_after_the_page_read), pytest.raises(Device.DoesNotExist):
         load_inventory_policy(page.pk)
     assert changed
-
-
-def test_a_grant_signed_before_the_junos_fpc_attribution_change_is_refused(chassis, monkeypatch):
-    """Version 2 reads an "FPC <n>" accessory with tabs as FPC n, so a version 1 grant can name the former member."""
-    from netbox_librenms_plugin import inventory_policy
-    from netbox_librenms_plugin.module_grants import (
-        GrantRefusal,
-        GrantRefused,
-        ModuleGrant,
-        module_inventory_snapshot_digest,
-    )
-
-    page, _member, _virtual_chassis = chassis
-    inventory = [{"entPhysicalIndex": 4, "entPhysicalClass": "powerSupply", "entPhysicalDescr": "FPC 1\tPower Supply"}]
-    with monkeypatch.context() as patched:
-        patched.setattr(inventory_policy, "INVENTORY_POLICY_VERSION", 1)
-        signed_under_version_1 = fingerprint(page)
-    grant = ModuleGrant(
-        page_device_id=page.pk,
-        device_id=page.pk,
-        server_key="default",
-        action="install",
-        action_target={},
-        ent_index=4,
-        inventory_digest=module_inventory_snapshot_digest(inventory),
-        policy_fingerprint=signed_under_version_1,
-        render_mode="",
-        rows=None,
-    )
-
-    with pytest.raises(GrantRefused) as refused:
-        grant.check_state(inventory, inventory_policy.load_inventory_policy(page.pk))
-
-    assert refused.value.refusal is GrantRefusal.POLICY

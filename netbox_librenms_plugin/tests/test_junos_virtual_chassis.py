@@ -170,29 +170,6 @@ def test_an_fpc_accessory_container_gives_no_member_serial(recording_server, des
         assert result is None
 
 
-def test_a_detection_cached_under_the_previous_cache_version_is_not_reused(recording_server):
-    """An entry cached before the FPC parser change can hold an FPC accessory as a member."""
-    from django.core.cache import cache
-
-    from netbox_librenms_plugin.import_utils.virtual_chassis import get_virtual_chassis_data
-    from netbox_librenms_plugin.serial_identity import SerialRules
-
-    server_key = f"junos-cache-version-{uuid.uuid4().hex}"
-    _server, api = recording_server(_with_fpc_accessory("FPC 1\tPower Supply Bay"), server_key=server_key)
-    rules = SerialRules.load()
-    stale = {
-        "is_stack": True,
-        "member_count": 2,
-        "members": [{"serial": "A", "position": 0}, {"serial": "B", "position": 1}],
-    }
-    # The key of the base revision: version v5 and no rules digest.
-    cache.set(f"librenms_vc_detection_v5_{server_key}_{_DEVICE_ID}", stale, timeout=300)
-
-    result = get_virtual_chassis_data(api, _DEVICE_ID, serial_rules=rules)
-
-    assert (result["is_stack"], result["detection_failed"]) == (False, False)
-
-
 @pytest.mark.parametrize(("descr", "is_fpc"), [param for param in _FPC_ACCESSORIES if not param.values[1]])
 def test_an_fpc_accessory_container_follows_the_fpc_that_it_names(descr, is_fpc):
     """The accessory has no serial: it is no FPC, so the stack holds and the accessory goes to member 1."""

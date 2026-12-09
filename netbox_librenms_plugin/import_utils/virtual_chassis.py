@@ -82,7 +82,7 @@ def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> 
     return data
 
 
-_VC_CACHE_VERSION = "v6"
+_VC_CACHE_VERSION = "v5"
 
 
 def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:

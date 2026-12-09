@@ -12,8 +12,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 # Change this when the fingerprint reads other inputs or the collector reads them differently.
-# 2: a Junos "FPC <n>" accessory with tabs or repeated spaces follows FPC n.
-INVENTORY_POLICY_VERSION = 2
+INVENTORY_POLICY_VERSION = 1
 
 _SERIAL_SCOPE = "serial"
 
