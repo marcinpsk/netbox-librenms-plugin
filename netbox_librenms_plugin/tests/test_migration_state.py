@@ -430,43 +430,38 @@ def _run_index_step(step):
 
 
 @pytest.mark.django_db(transaction=True)
-def test_the_trigram_migration_finds_its_indexes_in_the_schema_of_their_table():
-    """A search path whose first schema exists makes current_schema() differ from the schema of the tables."""
+def test_the_trigram_migration_creates_its_indexes_in_the_schema_of_their_table():
+    """An empty probe schema comes first in the search path, so current_schema() is not the schema of the tables."""
     from django.db import connection
-
     from psycopg import sql
 
     with connection.cursor() as cursor:
         cursor.execute("SELECT extnamespace::regnamespace::text FROM pg_extension WHERE extname = 'pg_trgm'")
         (extension_schema,) = cursor.fetchone()
-        # The tables can live outside public; the search path keeps their schema after the probe schema.
-        cursor.execute(
-            # nspname is the bare name for the search path; regnamespace::text is quoted, as the index query reads it.
-            "SELECT relname, nspname, relnamespace::regnamespace::text"
-            " FROM pg_class JOIN pg_namespace ON pg_namespace.oid = relnamespace"
-            " WHERE pg_class.oid IN ('dcim_device'::regclass, 'dcim_module'::regclass)"
-        )
-        rows = cursor.fetchall()
-    (table_schema,) = {name for _table, name, _quoted in rows}
-    table_schemas = {table: quoted for table, _name, quoted in rows}
-    schema = _probe_schema_name()
+    probe = _probe_schema_name()
+    table_schema = f"{_probe_schema_name()}_tables"
+    indexes = importlib.import_module(_TRGM_MIGRATION)._TRIGRAM_INDEXES
     try:
         with connection.cursor() as cursor:
-            cursor.execute(f"CREATE SCHEMA {schema}")
-            search_path = sql.SQL("SET search_path = {}, {}").format(
-                sql.Identifier(schema), sql.Identifier(table_schema)
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(probe)))
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(table_schema)))
+            for _, table in indexes:
+                table_name = sql.Identifier(table_schema, table)
+                cursor.execute(sql.SQL("CREATE TABLE {} (serial varchar(50))").format(table_name))
+            cursor.execute(
+                sql.SQL("SET search_path = {}, {}").format(sql.Identifier(probe), sql.Identifier(table_schema))
             )
-            cursor.execute(search_path.as_string(connection.connection))
+        # Neither index exists, so the migration must create both.
+        assert _trigram_index_schemas() == []
         _run_index_step("ensure_serial_trigram_indexes")
+        built = _trigram_index_schemas()
     finally:
         with connection.cursor() as cursor:
             cursor.execute("RESET search_path")
-            cursor.execute(f"DROP SCHEMA IF EXISTS {schema}")
+            cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(table_schema)))
+            cursor.execute(sql.SQL("DROP SCHEMA IF EXISTS {}").format(sql.Identifier(probe)))
 
-    assert _trigram_index_schemas() == [
-        ("nblp_dcim_device_serial_trgm_idx", table_schemas["dcim_device"], extension_schema, True),
-        ("nblp_dcim_module_serial_trgm_idx", table_schemas["dcim_module"], extension_schema, True),
-    ]
+    assert built == [(name, table_schema, extension_schema, True) for name, _ in indexes]
 
 
 @pytest.mark.django_db(transaction=True)
@@ -481,15 +476,16 @@ def test_the_trigram_migration_uses_the_operator_class_of_the_installed_extensio
 
     with connection.cursor() as cursor:
         cursor.execute(
-            "SELECT pg_has_role(extowner, 'MEMBER'), pg_get_userbyid(extowner), extnamespace::regnamespace::text,"
+            "SELECT pg_has_role(extowner, 'USAGE'), pg_get_userbyid(extowner), extnamespace::regnamespace::text,"
             " has_schema_privilege(extnamespace, 'CREATE') FROM pg_extension WHERE extname = 'pg_trgm'"
         )
         can_move, owner, home, can_restore = cursor.fetchone()
+    # ALTER EXTENSION runs without SET ROLE, so the test role needs the privileges of the owner (USAGE).
     if not can_move:
-        pytest.fail(f"Only the owner of pg_trgm can move it: run the tests as {owner!r} or as a superuser")
+        pytest.skip(f"Only the owner of pg_trgm can move it: run the tests as {owner!r} or as a superuser")
     # The move back needs CREATE on the original schema, so the test stops before it changes anything.
     if not can_restore:
-        pytest.fail(f"The test role cannot move pg_trgm back: grant it CREATE on schema {home}")
+        pytest.skip(f"The test role cannot move pg_trgm back: grant it CREATE on schema {home}")
     extension_schema = f"{_probe_schema_name()}_trgm{schema_suffix}"
     table_schema = f"{_probe_schema_name()}_tables{schema_suffix}"
     extension = sql.Identifier(extension_schema)
