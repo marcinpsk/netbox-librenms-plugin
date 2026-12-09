@@ -2428,3 +2428,10 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     assert page.context["is_vc_member"] is True
     assert (sync_member.name in content) is shown
     assert (sync_member.get_absolute_url() in content) is shown
+    # Each place that names the sync member does so on its own, not only the member refusal line.
+    (banner,) = re.findall(r"<div [^>]*data-vc-sync-banner>(.*?)</div>\s*</div>", content, flags=re.S)
+    assert (sync_member.get_absolute_url() in banner) is shown
+    assert (sync_member.name in banner) is shown
+    if sync_member_state == "mapped":
+        (hint,) = re.findall(r'<span [^>]*data-mapping-owner-hint title="([^"]*)"', content)
+        assert (sync_member.name in hint) is shown

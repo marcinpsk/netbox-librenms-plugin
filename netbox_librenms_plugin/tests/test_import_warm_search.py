@@ -577,7 +577,7 @@ class TestHostSlotWrites:
         assert _OOB_CONTROLLER_ROW in response.content.decode()
 
     def test_create_platform_never_assigns_the_controller_os_to_the_vm(self, librenms, client):
-        """Only the stored OOB ID of the VM refuses the row; the VM pk differs from the LibreNMS ID."""
+        """The VM matches as its OOB link, so the row is refused; the VM pk differs from the LibreNMS ID."""
         from dcim.models import Platform
         from django.urls import reverse
 
@@ -609,6 +609,19 @@ class TestHostSlotWrites:
         assert vm.platform_id is None
         assert not Platform.objects.filter(name="a3-vm-idrac-os").exists()
         assert _OOB_CONTROLLER_ROW in response.content.decode()
+
+    def test_the_stored_oob_id_refuses_a_row_that_validation_did_not_mark(self):
+        """A validation from before the OOB link has no OOB match; the stored OOB ID of the target still refuses it."""
+        from netbox_librenms_plugin.server_mappings import read_mapping
+        from netbox_librenms_plugin.views.imports.actions import _OOB_CONTROLLER_ROW, _controller_row_refusal
+
+        vm = seed_mapping(make_vm("a3-vm-stored-oob"), oob=5545, oob_type="idrac")
+        validation = {"existing_match_type": "librenms_id", "serial_action": None}
+
+        refusal = _controller_row_refusal(validation, read_mapping(vm), "default", 5545)
+
+        assert refusal is not None and _OOB_CONTROLLER_ROW in refusal.content.decode()
+        assert _controller_row_refusal(validation, read_mapping(vm), "default", 5546) is None
 
     @pytest.mark.parametrize("action", ["link", "update", "sync_name", "sync_platform", "migrate_librenms_id"])
     def test_an_action_never_writes_the_controller_id_as_the_vm(self, librenms, client, action):

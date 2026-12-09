@@ -730,7 +730,7 @@
 <!-- VC Member Message - Non-sync members redirect to the designated sync device -->
     {% if sync_device_has_librenms_id %}
     <!-- A VC member already has librenms_id configured -->
-    <div class="alert alert-info">
+    <div class="alert alert-info" data-vc-sync-banner>
         <div>
             <i class="mdi mdi-information-outline"></i>
             {% if viewable_sync_device %}
@@ -742,7 +742,7 @@
     </div>
     {% elif sync_device_has_primary_ip %}
     <!-- Sync device has primary IP and is ready for LibreNMS configuration -->
-    <div class="alert alert-info">
+    <div class="alert alert-info" data-vc-sync-banner>
         <div>
             <i class="mdi mdi-information-outline"></i>
             {% if viewable_sync_device %}
@@ -754,7 +754,7 @@
     </div>
     {% else %}
     <!-- No member has a primary IP configured - cannot proceed with LibreNMS sync -->
-    <div class="alert alert-warning">
+    <div class="alert alert-warning" data-vc-sync-banner>
         <div>
             <i class="mdi mdi-alert"></i>
             {% if viewable_sync_device %}
