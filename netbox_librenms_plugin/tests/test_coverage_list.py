@@ -1376,6 +1376,7 @@ class TestImportListRequest:
         assert location_error in response.context["filter_warning"]
         assert escape(location_error) in response.content.decode()
         assert re.search(r'class="collapse show" id="filter-collapse"', response.content.decode())
+        assert re.search(r'aria-expanded="true" aria-controls="filter-collapse"', response.content.decode())
         assert list(response.context["table"].data) == []
         assert requests == []
 

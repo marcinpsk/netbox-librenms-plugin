@@ -70,7 +70,7 @@
             {% badge filter_form.changed_data|length bg_color="primary" %}
           {% endif %}
         </h5>
-        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#filter-collapse" aria-expanded="{% if filter_form.changed_data %}false{% else %}true{% endif %}" aria-controls="filter-collapse">
+        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="collapse" data-bs-target="#filter-collapse" aria-expanded="{% if filter_form.changed_data and not show_filter_warning %}false{% else %}true{% endif %}" aria-controls="filter-collapse">
           <i class="mdi mdi-filter"></i> Toggle Filters
         </button>
       </div>
