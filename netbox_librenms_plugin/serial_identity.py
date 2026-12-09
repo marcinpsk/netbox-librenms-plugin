@@ -305,9 +305,15 @@ def keeps_stored_serial(stored, incoming, model) -> bool:
         return False
 
 
+# NetBox stores a serial in a PostgreSQL text column, which refuses a NUL byte.
+SERIAL_NUL_REFUSAL = "The LibreNMS serial holds a NUL byte, which NetBox cannot store."
+
+
 def stored_form_refusal(value, model) -> str:
     """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
     text = display(value)
+    if "\x00" in text:
+        return SERIAL_NUL_REFUSAL
     max_length = model._meta.get_field("serial").max_length
     if max_length is not None and len(text) > max_length:
         return f"The LibreNMS serial has {len(text)} characters; the field holds at most {max_length}."

@@ -1064,6 +1064,46 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("holder", ["device", "stack-member"])
+def test_a_serial_with_a_nul_byte_refuses_its_row_and_the_batch_goes_on(client, live_librenms, holder):
+    """PostgreSQL cannot store a NUL byte, so the form omits the row and the writer refuses it before any write."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+    from netbox_librenms_plugin.serial_identity import SERIAL_NUL_REFUSAL
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    eligible, refused = (331, 332) if holder == "device" else (333, 334)
+    rows = {eligible: _cached_row(eligible, f"nul-eligible-{holder}", f"ELIGIBLE-{eligible}", prerequisites)}
+    _register_device(live_librenms, rows[eligible])
+    if holder == "device":
+        rows[refused] = _cached_row(refused, f"nul-refused-{holder}", f"NUL\x00SERIAL-{refused}", prerequisites)
+        _register_device(live_librenms, rows[refused])
+        reason = SERIAL_NUL_REFUSAL
+    else:
+        rows[refused] = _cached_row(refused, f"nul-refused-{holder}", f"STACK-MASTER-{refused}", prerequisites)
+        _seed_stack(live_librenms.server, refused, serials=(rows[refused]["serial"], f"MEMBER\x00{refused}"))
+        reason = f"Stack member 2: {SERIAL_NUL_REFUSAL}"
+
+    submitted, content = _confirm(client, [eligible, refused], f"nul-{holder}")
+    result = bulk_import_devices(
+        [eligible, refused],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites for device_id in rows},
+        libre_devices_cache=rows,
+        user=make_superuser(f"nul-writer-{holder}"),
+    )
+
+    assert submitted == [eligible]
+    assert f"Device ID {refused} cannot be imported: {reason}" in content
+    assert [row["device_id"] for row in result["success"]] == [eligible]
+    assert [row["device_id"] for row in result["failed"]] == [refused]
+    assert reason in result["failed"][0]["error"]
+    assert not Device.objects.filter(name__startswith=f"nul-refused-{holder}").exists()
+
+
+@pytest.mark.django_db
 def test_the_bulk_confirmation_keeps_a_refusal_beside_the_expiry_notice(client, live_librenms):
     """A refresh does not resolve a refusal, so the expiry notice still names the refused row."""
     prerequisites = TestBulkImportIntegration()._prerequisites()
