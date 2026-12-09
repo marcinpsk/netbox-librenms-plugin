@@ -3601,9 +3601,9 @@ class TestModuleWriterOwnership:
 
             walk(method)
             # A conditional expression arm, a short-circuited operand or a match case can skip a lock, as an if can.
-            # A comprehension over an empty iterable skips its element, as a loop does.
+            # A comprehension over an empty iterable skips its element, as a loop does. A handler runs only on an error.
             conditional = (
-                *(ast.For, ast.AsyncFor, ast.While, ast.If, ast.IfExp, ast.BoolOp, ast.match_case),
+                *(ast.For, ast.AsyncFor, ast.While, ast.If, ast.IfExp, ast.BoolOp, ast.match_case, ast.ExceptHandler),
                 *(ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp),
             )
             order = {id(node): position for position, (_call, node, _parents) in enumerate(calls)}
@@ -3663,6 +3663,8 @@ class TestModuleWriterOwnership:
             "try:\n    lock_module_write(observe_module_write(device_ids=targets))\nexcept ValidationError:\n"
             "    return refusal\nfinally:\n    if dirty:\n        Module().save()",
             "[lock_module_write(observe_module_write(device_ids=[target])) for target in targets]\nModule().save()",
+            "try:\n    prepare()\nexcept ValidationError:\n"
+            "    lock_module_write(observe_module_write(device_ids=targets))\nModule().save()",
         ],
         ids=[
             "missing",
@@ -3682,6 +3684,7 @@ class TestModuleWriterOwnership:
             "write-in-the-finally-of-a-failed-lock",
             "nested-write-in-the-finally-of-a-failed-lock",
             "owner-in-comprehension",
+            "owner-only-in-an-exception-handler",
         ],
     )
     def test_guard_rejects_known_omissions(self, body):
@@ -3746,6 +3749,8 @@ class TestModuleWriterOwnership:
             "try:\n    scope.lock_module_types(types)\nexcept ValidationError:\n    Module().save()",
             "lock_module_write(observe_module_write(device_ids=targets))\n"
             "{scope.lock_module_types([kind]) for kind in types}\nModule().save()",
+            "lock_module_write(observe_module_write(device_ids=targets))\n"
+            "try:\n    prepare()\nexcept ValidationError:\n    scope.lock_module_types(types)\nModule().save()",
         ],
         ids=[
             "missing-type",
@@ -3758,6 +3763,7 @@ class TestModuleWriterOwnership:
             "write-after-a-type-handler-that-falls-through",
             "write-in-the-handler-of-a-failed-type-lock",
             "types-in-comprehension",
+            "types-only-in-an-exception-handler",
         ],
     )
     def test_guard_rejects_known_type_claim_omissions(self, body):
