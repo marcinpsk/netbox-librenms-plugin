@@ -337,7 +337,7 @@ def own_texts(function):
 
 
 def _executed_nodes(function):
-    """Return the nodes that *function* runs; a nested function counts only when the code that runs names it."""
+    """Return the nodes that *function* runs; a nested function or named lambda counts only when running code names it."""
     executed, pending, defined, queued = [], [function], {}, {id(function)}
     while pending:
         stack, used = list(ast.iter_child_nodes(pending.pop())), set()
@@ -345,6 +345,14 @@ def _executed_nodes(function):
             node = stack.pop()
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 defined[node.name] = node
+                continue
+            # A lambda bound to a name is a nested function; a lambda passed as an argument is a use.
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Lambda)
+                and [type(target) for target in node.targets] == [ast.Name]
+            ):
+                defined[node.targets[0].id] = node.value
                 continue
             executed.append(node)
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -648,6 +656,32 @@ DECISION_CASES = {
                     raise _WriteRefused(refusal)
 
             update_existing_row(queryset, convert)
+        """,
+        "device_serial_refusal",
+        True,
+    ),
+    "a page that calls the decision only in a lambda that it never uses": (
+        """
+        def serials(self, obj):
+            unused = lambda: vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+            return True
+        """,
+        "vc_serials_refusal",
+        False,
+    ),
+    "a page that calls the lambda that decides": (
+        """
+        def serials(self, obj):
+            decide = lambda: vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+            assign_refusal = decide()
+        """,
+        "vc_serials_refusal",
+        True,
+    ),
+    "a writer that passes a lambda that decides to another function": (
+        """
+        def post(self, request, pk):
+            update_existing_row(queryset, lambda locked: device_serial_refusal(row=locked))
         """,
         "device_serial_refusal",
         True,
