@@ -959,6 +959,29 @@ class TestLibreNMSChanges:
         assert fetch_device_with_cache(385, librenms.api)["device_id"] == 385
         assert not isinstance(cache.get(key), dict)
 
+    def test_an_invalidation_that_cannot_get_the_lock_keeps_an_older_store_from_its_row(self, monkeypatch):
+        """A store fails and its invalidation cannot get the lock either; a store of an older read then must not win."""
+        from redis.exceptions import LockError
+
+        from netbox_librenms_plugin.import_utils import cache as cache_module
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_device_cache_key, store_device_rows
+
+        class _NoLock:
+            def __getattr__(self, name):
+                return getattr(cache, name)
+
+            def lock(self, *args, **kwargs):
+                raise LockError("another store holds the lock")
+
+        older_read_at = fetch_time()
+        with monkeypatch.context() as patch:
+            patch.setattr(f"{cache_module.__name__}.cache", _NoLock())
+            store_device_rows([{"device_id": 392, "serial": "SN-NEW-392"}], older_read_at + 1, "default", 300)
+
+        store_device_rows([{"device_id": 392, "serial": "SN-OLD-392"}], older_read_at, "default", 300)
+
+        assert not isinstance(cache.get(get_import_device_cache_key(392, "default")), dict)
+
     def test_an_older_store_that_resumes_after_a_newer_store_keeps_the_newer_row(self, monkeypatch):
         """Store A reads the entry, store B writes a later read, then A writes: A must not replace the row of B."""
         import threading

@@ -372,6 +372,12 @@ def _invalidate_device_rows(keys, server_key: str, timeout) -> None:
         # A holder keeps the lock for DEVICE_ROW_LOCK_TIMEOUT seconds at most, so this wait gets the lock.
         with _device_rows_lock(server_key, DEVICE_ROW_LOCK_TIMEOUT):
             cache.set_many(dict.fromkeys(keys, fetch_time()), timeout=math.ceil(timeout))
+        return
+    except RedisError:
+        logger.warning("Import device row invalidation failed; writing it without the lock", exc_info=True)
+    try:
+        # Without the lock the entry still holds its time, so a store of an older read cannot replace it.
+        cache.set_many(dict.fromkeys(keys, fetch_time()), timeout=math.ceil(timeout))
     except RedisError:
         logger.warning("Import device row invalidation failed; deleting the rows", exc_info=True)
         try:
