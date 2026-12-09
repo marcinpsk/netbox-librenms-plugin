@@ -2410,7 +2410,7 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     _chassis, (sync_member, member) = make_virtual_chassis_members(tag)
     if sync_member_state == "mapped":
         seed_mapping(sync_member, SERVER_KEY, own=6696)
-        # A mapping for a server that is gone renders its row with the owner tooltip.
+        # A mapping for a server that is gone renders its row with a Remove form for the owner.
         seed_mapping(sync_member, "retired-server", own=6697)
         _register_device(librenms_server, 6696, "banner-scope-librenms")
     elif sync_member_state == "primary_ip":
@@ -2433,6 +2433,6 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     assert (sync_member.get_absolute_url() in banner) is shown
     assert (sync_member.name in banner) is shown
     if sync_member_state == "mapped":
-        # The table owner can differ from the sync member of the active server, so the hint names no device.
-        (hint,) = re.findall(r'<span [^>]*data-mapping-owner-hint title="([^"]*)"', content)
-        assert sync_member.name not in hint
+        # The Remove form carries the pk of the owner, so it shows only to a viewer who may change the owner.
+        remove_url = reverse("plugins:netbox_librenms_plugin:remove_server_mapping", args=[sync_member.pk])
+        assert (remove_url in content) is (grant_on_sync_member == "change")
