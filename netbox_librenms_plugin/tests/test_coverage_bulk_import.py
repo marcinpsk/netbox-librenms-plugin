@@ -1065,34 +1065,41 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("holder", ["device", "stack-member"])
-def test_a_serial_with_a_nul_byte_refuses_its_row_and_the_batch_goes_on(client, live_librenms, holder):
-    """PostgreSQL cannot store a NUL byte, so the form omits the row and the writer refuses it before any write."""
+@pytest.mark.parametrize("bad", ["\x00", "\ud800"], ids=["nul-byte", "lone-surrogate"])
+def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goes_on(
+    client, live_librenms, holder, bad
+):
+    """PostgreSQL text holds no NUL byte and no lone surrogate, so the form omits the row and the writer refuses it."""
     from dcim.models import Device
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
-    from netbox_librenms_plugin.serial_identity import SERIAL_NUL_REFUSAL
+    from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
 
     prerequisites = TestBulkImportIntegration()._prerequisites()
-    eligible, refused = (331, 332) if holder == "device" else (333, 334)
+    eligible, refused = (
+        ((331, 332) if holder == "device" else (333, 334))
+        if bad == "\x00"
+        else ((335, 336) if holder == "device" else (337, 338))
+    )
     rows = {eligible: _cached_row(eligible, f"nul-eligible-{holder}", f"ELIGIBLE-{eligible}", prerequisites)}
     _register_device(live_librenms, rows[eligible])
     if holder == "device":
-        rows[refused] = _cached_row(refused, f"nul-refused-{holder}", f"NUL\x00SERIAL-{refused}", prerequisites)
+        rows[refused] = _cached_row(refused, f"nul-refused-{holder}", f"NUL{bad}SERIAL-{refused}", prerequisites)
         _register_device(live_librenms, rows[refused])
-        reason = SERIAL_NUL_REFUSAL
+        reason = SERIAL_UNSTORABLE_REFUSAL
     else:
         rows[refused] = _cached_row(refused, f"nul-refused-{holder}", f"STACK-MASTER-{refused}", prerequisites)
-        _seed_stack(live_librenms.server, refused, serials=(rows[refused]["serial"], f"MEMBER\x00{refused}"))
-        reason = f"Stack member 2: {SERIAL_NUL_REFUSAL}"
+        _seed_stack(live_librenms.server, refused, serials=(rows[refused]["serial"], f"MEMBER{bad}{refused}"))
+        reason = f"Stack member 2: {SERIAL_UNSTORABLE_REFUSAL}"
 
-    submitted, content = _confirm(client, [eligible, refused], f"nul-{holder}")
+    submitted, content = _confirm(client, [eligible, refused], f"nul-{holder}-{refused}")
     result = bulk_import_devices(
         [eligible, refused],
         server_key="default",
         manual_mappings_per_device={device_id: prerequisites for device_id in rows},
         libre_devices_cache=rows,
-        user=make_superuser(f"nul-writer-{holder}"),
+        user=make_superuser(f"nul-writer-{holder}-{refused}"),
     )
 
     assert submitted == [eligible]

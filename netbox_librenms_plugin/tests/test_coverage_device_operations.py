@@ -2394,15 +2394,16 @@ def test_a_raw_hostname_links_a_host_row_but_never_a_controller_row(client, live
 
 
 @pytest.mark.django_db
-def test_a_serial_with_a_nul_byte_has_no_identity_and_leaves_the_other_rows_matched(live_librenms):
-    """PostgreSQL text cannot hold a NUL byte; the batch serial lookup of the search must not send one."""
+@pytest.mark.parametrize("serial", ["NUL\x00BATCH2", "NUL\ud800BATCH2"], ids=["nul-byte", "lone-surrogate"])
+def test_a_serial_that_postgresql_cannot_store_has_no_identity_and_leaves_the_other_rows_matched(live_librenms, serial):
+    """PostgreSQL text holds no NUL byte and no lone surrogate; the batch serial lookup of the search sends neither."""
     from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
     from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
 
     holder = make_device("nul-batch-holder", serial="NULBATCH1")
     _serve(
         live_librenms,
-        _row(5548, "nul-batch-row", serial="NUL\x00BATCH2", ip=""),
+        _row(5548, "nul-batch-row", serial=serial, ip=""),
         _row(5549, "nul-batch-match", serial="NULBATCH1", ip=""),
     )
 

@@ -45,6 +45,8 @@ TRIM_CHARACTERS = " \t\n\r\v\f"
 _TRIM_LITERAL = "'" + TRIM_CHARACTERS.replace("'", "''") + "'"
 # A key without three consecutive ASCII letters or digits gives a LIKE pattern without a trigram.
 _IDENTITY_RUN = re.compile(r"[A-Za-z0-9]{3}")
+# PostgreSQL text holds neither a NUL byte nor a lone surrogate, in a column or in a query parameter.
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 _LOCK_PREFIX = "netbox-librenms-plugin:serial-identity"
 # Stop reading candidate rows when every incoming value has this many confirmed matches.
 _AMBIGUOUS_AT = 2
@@ -168,8 +170,8 @@ class SerialContext:
         return key
 
     def _extract(self, text: str) -> str:
-        # No stored serial holds a NUL byte, and PostgreSQL refuses one in a query parameter.
-        if is_librenms_placeholder(text) or "\x00" in text:
+        # No stored serial holds such a character, and PostgreSQL refuses one in a query parameter.
+        if is_librenms_placeholder(text) or _UNSTORABLE.search(text):
             return ""
         for rule in self._rules:
             # The rule's pattern and group reference raise RuleConfigurationError when they do not work.
@@ -306,14 +308,14 @@ def keeps_stored_serial(stored, incoming, model) -> bool:
 
 
 # NetBox stores a serial in a PostgreSQL text column, which refuses a NUL byte.
-SERIAL_NUL_REFUSAL = "The LibreNMS serial holds a NUL byte, which NetBox cannot store."
+SERIAL_UNSTORABLE_REFUSAL = "The LibreNMS serial holds a NUL byte or a lone surrogate, which NetBox cannot store."
 
 
 def stored_form_refusal(value, model) -> str:
     """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
     text = display(value)
-    if "\x00" in text:
-        return SERIAL_NUL_REFUSAL
+    if _UNSTORABLE.search(text):
+        return SERIAL_UNSTORABLE_REFUSAL
     max_length = model._meta.get_field("serial").max_length
     if max_length is not None and len(text) > max_length:
         return f"The LibreNMS serial has {len(text)} characters; the field holds at most {max_length}."
@@ -333,8 +335,8 @@ def display(value) -> str:
 
 
 def message_text(value) -> str:
-    r"""Return the source text of a serial for a message; a NUL byte shows as ``\x00``, which JSON data can hold."""
-    return display(value).replace("\x00", "\\x00")
+    r"""Return the source text of a serial for a message; a NUL byte and a lone surrogate show as escapes, which JSON data can hold."""
+    return display(value).replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def stored_form(value, model) -> str:
