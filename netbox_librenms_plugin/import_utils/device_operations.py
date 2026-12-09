@@ -36,6 +36,7 @@ from ..serial_identity import (
     display,
     is_identity,
     keeps_stored_serial,
+    message_text,
     other_device_holder,
     resolve_device,
     resolve_device_write,
@@ -556,7 +557,7 @@ def check_legacy_id_serial(result, device, incoming_serial, serial_rules) -> Non
 def serial_unavailable_issue(incoming_serial) -> str:
     """Return the blocker of a row whose serial lookup is Unavailable."""
     # The constant, not the lookup's reason: the issue text must carry nothing that an unscoped lookup returned.
-    return f"Serial '{display(incoming_serial)}' cannot be matched: {UNAVAILABLE_MASTER_LINK}"
+    return f"Serial '{message_text(incoming_serial)}' cannot be matched: {UNAVAILABLE_MASTER_LINK}"
 
 
 def _serial_taken_message(device_id, incoming_serial, taken) -> str:
@@ -564,7 +565,7 @@ def _serial_taken_message(device_id, incoming_serial, taken) -> str:
     if taken.kind is ResolutionKind.UNAVAILABLE:
         return f"Cannot import device {device_id}: its serial cannot be matched. {taken.reason}"
     return (
-        f"Cannot import device {device_id}: a NetBox device already has serial '{display(incoming_serial)}'. "
+        f"Cannot import device {device_id}: a NetBox device already has serial '{message_text(incoming_serial)}'. "
         "Refresh the import list."
     )
 
@@ -755,7 +756,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
             serial_action_value = "link"
         else:
             block_warnings.append(
-                f"A device with serial {serial} already exists in NetBox but its hostname differs "
+                f"A device with serial {message_text(serial)} already exists in NetBox but its hostname differs "
                 f"(LibreNMS: '{hostname}'). Device may have been reinstalled."
             )
             serial_action_value = "hostname_differs"
@@ -1210,7 +1211,7 @@ def validate_device_for_import(  # noqa: C901
                         result["serial_action"] = "update_serial"
                         result["warnings"].append(
                             f"Serial number differs from the NetBox record "
-                            f"(LibreNMS: '{display(incoming_serial)}'). Hardware may have been replaced."
+                            f"(LibreNMS: '{message_text(incoming_serial)}'). Hardware may have been replaced."
                         )
 
         # Only check hostname/serial/IP if not already matched by librenms_id.
@@ -1335,7 +1336,7 @@ def validate_device_for_import(  # noqa: C901
                         result["serial_action"] = "update_serial"
                         result["warnings"].append(
                             f"Hostname matches but the serial differs from the NetBox record "
-                            f"(LibreNMS: '{display(incoming_serial)}'). Hardware may have been replaced."
+                            f"(LibreNMS: '{message_text(incoming_serial)}'). Hardware may have been replaced."
                         )
                 elif not same_serial_held:
                     link_note = _describe_link_note(result["existing_librenms_link"])
@@ -1370,7 +1371,7 @@ def validate_device_for_import(  # noqa: C901
                         # against, so the sync-serial UI (which needs one existing_device) can't apply.
                         result["serial_duplicate"] = True
                         result["issues"].append(
-                            f"Multiple NetBox devices share serial '{serial}'; resolve the duplicate "
+                            f"Multiple NetBox devices share serial '{message_text(serial)}'; resolve the duplicate "
                             "serial before importing."
                         )
                         existing_by_serial = None
@@ -1393,7 +1394,7 @@ def validate_device_for_import(  # noqa: C901
                         ):
                             result["serial_duplicate"] = True
                             result["issues"].append(
-                                f"Another NetBox device holds serial '{serial}' under the serial rules of the "
+                                f"Another NetBox device holds serial '{message_text(serial)}' under the serial rules of the "
                                 "matched device; resolve the duplicate serial before importing."
                             )
                             existing_by_serial = None
@@ -1521,7 +1522,7 @@ def validate_device_for_import(  # noqa: C901
                             _serial_match = _serial_peers[0]
                         elif len(_serial_peers) > 1:
                             result["warnings"].append(
-                                f"Multiple NetBox devices share serial '{_serial_for_pair}'; merge suggestion skipped."
+                                f"Multiple NetBox devices share serial '{message_text(_serial_for_pair)}'; merge suggestion skipped."
                             )
                     # Whichever path landed first, look the other one up too. Require a UNIQUE
                     # peer: serial isn't unique in NetBox (and names are only unique per site),
@@ -1534,7 +1535,7 @@ def validate_device_for_import(  # noqa: C901
                             _serial_match = _peer.object
                         elif _peer.kind is ResolutionKind.AMBIGUOUS:
                             result["warnings"].append(
-                                f"Multiple NetBox devices share serial '{_serial_for_pair}'; merge suggestion skipped."
+                                f"Multiple NetBox devices share serial '{message_text(_serial_for_pair)}'; merge suggestion skipped."
                             )
                     elif _serial_match and not _hostname_match and hostname:
                         _hostname_peers = list(

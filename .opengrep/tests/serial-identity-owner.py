@@ -149,3 +149,13 @@ class MemberSerials:
     def __init__(self, members, member_context):
         # ok: member-serials-under-own-context
         self._groups = tuple(group(found, context, serial=lambda member: member.serial) for context, found in members)
+
+
+def unnamed_member_text(position, serial):
+    # ruleid: serial-message-through-message-text
+    return f"Stack member {position}: its serial '{display(serial)}' has no identity."
+
+
+def unnamed_member_message(position, serial):
+    # ok: serial-message-through-message-text
+    return f"Stack member {position}: its serial '{message_text(serial)}' has no identity."

@@ -2084,3 +2084,16 @@ rules:
                   $KEY = $MOD.get_import_device_cache_key(...)
                   ...
           - pattern: $CACHE.get($KEY, ...)
+
+  - id: serial-message-through-message-text
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This puts a LibreNMS serial into a text with display(). A serial without an identity can hold a NUL
+      byte, and the import job stores its texts in JSON data, which refuses a NUL byte. Use
+      serial_identity.message_text(). Limits: it matches only a display() call inside an f-string.
+    metadata:
+      category: correctness
+    paths:
+      include: ["**/import_utils/**", "**/jobs.py"]
+    pattern: f"...{display($SERIAL)}..."

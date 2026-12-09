@@ -29,6 +29,7 @@ from ..serial_identity import (
     compare,
     display,
     group,
+    message_text,
     naming_token,
     plain_context,
     resolve_devices_write,
@@ -813,7 +814,7 @@ STACK_MASTER_CHANGED = "The stack master does not match under the current device
 
 def unnamed_member_refusal(position, serial, pattern) -> str:
     """Return the issue of a stack member at *position* that *pattern* gives no name."""
-    reported = display(serial)
+    reported = message_text(serial)
     reason = f"its serial '{reported}' has no identity" if reported else "it reports no serial"
     return f"Stack member {position}: {reason}, so the member name pattern '{pattern}' gives it no name."
 
@@ -1170,7 +1171,9 @@ def member_name_taken_refusal(position) -> str:
 
 def member_serial_twin_refusal(position, serial, other) -> str:
     """Return the issue of a stack member whose serial names the hardware of stack member *other* too."""
-    return f"Stack member {position}: its serial '{display(serial)}' names the same hardware as stack member {other}."
+    return (
+        f"Stack member {position}: its serial '{message_text(serial)}' names the same hardware as stack member {other}."
+    )
 
 
 def stack_refusal(members_info, master_member, *, pattern, context, taken, planned, master_name, exclude_pks=()) -> str:
@@ -1270,7 +1273,7 @@ def _shared_names(members_info, master_member, planned, master_name, pattern) ->
 
 def member_serial_refusal(serial, resolution) -> str:
     """Return why the member writer refuses the whole stack for a member *serial*, else ""; validation reports it too."""
-    reported = display(serial)
+    reported = message_text(serial)
     if resolution.kind is ResolutionKind.UNAVAILABLE:
         # The constant, not the lookup's reason: a Device lookup is Unavailable only for a broken master link.
         return f"Cannot check VC member serial '{reported}': {UNAVAILABLE_MASTER_LINK}"

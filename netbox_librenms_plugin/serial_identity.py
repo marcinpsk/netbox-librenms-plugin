@@ -332,6 +332,11 @@ def display(value) -> str:
     return "" if is_librenms_placeholder(text) else text
 
 
+def message_text(value) -> str:
+    r"""Return the source text of a serial for a message; a NUL byte shows as ``\x00``, which JSON data can hold."""
+    return display(value).replace("\x00", "\\x00")
+
+
 def stored_form(value, model) -> str:
     """
     Return the text that a plugin writer stores in ``model.serial`` for the LibreNMS *value*.

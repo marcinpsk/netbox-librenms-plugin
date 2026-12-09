@@ -758,6 +758,52 @@ class TestImportDevicesJob:
         assert job.data["errors"][0]["device_id"] == 6421
         assert job.data["errors"][0]["error"] == LIBRENMS_ROW_UNREADABLE
 
+    def test_a_member_serial_with_a_nul_byte_reaches_the_job_data_and_log_as_text(self, librenms_server):
+        """PostgreSQL JSONB refuses a NUL byte, so a refusal that names the serial must not carry one."""
+        from core.choices import JobStatusChoices
+        from dcim.models import Device, DeviceRole, VirtualChassis
+
+        from netbox_librenms_plugin.jobs import ImportDevicesJob
+        from netbox_librenms_plugin.models import LibreNMSSettings
+        from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+        settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = "-{serial}"
+        settings_row.save()
+        infrastructure = make_device("background-nul-member-infrastructure")
+        user = _import_user("nul-member", vms=False)
+        user = grant_view_permission(user, "view", DeviceRole, constraints={"pk": infrastructure.role_id})
+        user = grant_view_permission(user, "add", VirtualChassis)
+        job = _job(user, "nul-member-import")
+        rows = {
+            6431: _device_payload(
+                6431,
+                hostname="background-nul-member-stack",
+                hardware=infrastructure.device_type.model,
+                location=infrastructure.site.name,
+                serial="NUL-MASTER-6431",
+            )
+        }
+        _seed_stack(librenms_server, 6431, serials=("NUL-MASTER-6431", "NUL\x00MEMBER-6431"))
+
+        ImportDevicesJob.handle(
+            job,
+            request=queued_request(job.user),
+            import_plans=[
+                {"source_device_id": 6431, "object_type": "device", "role_id": infrastructure.role_id, "rack_id": None}
+            ],
+            server_key=SERVER_KEY,
+            libre_devices_cache=rows,
+        )
+
+        job.refresh_from_db()
+        assert job.status == JobStatusChoices.STATUS_COMPLETED, (job.error, job.log_entries)
+        assert not Device.objects.filter(name__startswith="background-nul-member-stack").exists()
+        [error] = job.data["errors"]
+        assert error["device_id"] == 6431
+        assert "NUL\\x00MEMBER-6431" in error["error"]
+        assert any("NUL\\x00MEMBER-6431" in entry["message"] for entry in job.log_entries)
+
     def test_cross_mode_collision_blocks_the_whole_batch(self, librenms_server):
         from dcim.models import Device
         from virtualization.models import VirtualMachine
