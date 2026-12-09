@@ -320,11 +320,12 @@ def store_filter_job_rows(job_pk: int, rows, chassis_models: dict, fetched_at: f
     The results page validates each row again, so the entry holds no validation.
     Return whether the entry is stored.
     """
+    stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
+    entry = {"devices": stored, "chassis_models": chassis_models, "fetched_at": fetched_at, "timeout": timeout}
+    # The copy of a large result can use up the rest of the lifetime, so the lifetime is read after it.
     remaining = read_lifetime_left(fetched_at, timeout)
     if remaining <= 0:
         return False
-    stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
-    entry = {"devices": stored, "chassis_models": chassis_models, "fetched_at": fetched_at, "timeout": timeout}
     cache.set(get_filter_job_rows_cache_key(job_pk), entry, timeout=remaining)
     return True
 

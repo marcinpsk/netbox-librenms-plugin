@@ -375,6 +375,22 @@ class TestAnEntryLivesOnlyForItsRead:
 
         assert cached_device_rows([172], server_key) == {}
 
+    def test_a_job_entry_whose_read_lifetime_ends_while_it_is_built_is_not_stored(self, monkeypatch):
+        from netbox_librenms_plugin.import_utils import cache as import_cache
+
+        read_at = 1000.0
+        copied = []
+        build_row = import_cache.device_row
+        monkeypatch.setattr(import_cache, "device_row", lambda *args: copied.append(1) or build_row(*args))
+        # The clock is the only boundary: the lifetime has 0.5 s left before the copy and none after it.
+        monkeypatch.setattr(import_cache, "fetch_time", lambda: read_at + (301.0 if copied else 299.5))
+        rows = [{"device_id": 173, "hostname": "lifetime-job-device"}]
+
+        stored = import_cache.store_filter_job_rows(9173, rows, {}, read_at, 300)
+
+        assert stored is False
+        assert cache.get(import_cache.get_filter_job_rows_cache_key(9173)) is None
+
     def test_search_metadata_whose_read_lifetime_has_passed_is_not_current(self, server_key):
         from netbox_librenms_plugin.import_utils.cache import search_metadata_is_current
 
