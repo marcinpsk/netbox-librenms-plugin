@@ -137,7 +137,8 @@ TRANSPORT_REFUSALS = frozenset(
     }
 )
 ALLOWED_NAMES = STALE_REFUSALS | TRANSPORT_REFUSALS
-REFUSAL_EXCEPTIONS = frozenset({"_WriteRefused", "StackRefused", "_SerialsRefused"})
+# The position and the keyword name of the message parameter of each refusal exception; StackRefused has no keyword.
+REFUSAL_EXCEPTIONS = {"_WriteRefused": (0, "message"), "StackRefused": (0, None), "_SerialsRefused": (0, "errors")}
 # Callables that show a refusal: the index of the argument that carries the text.
 # The position and the keyword name of the message parameter of each reporter.
 REPORTERS = {
@@ -294,14 +295,14 @@ def _reported_message(node, reporter):
     index, name = reporter
     if len(node.args) > index:
         return node.args[index]
-    return next((keyword.value for keyword in node.keywords if keyword.arg == name), None)
+    return next((keyword.value for keyword in node.keywords if name is not None and keyword.arg == name), None)
 
 
 def _refusal_messages(function):
     """Yield ``(line, message)`` for each refusal site of *function*."""
     for node in ast.walk(function):
         if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call) and _callee(node.exc) in REFUSAL_EXCEPTIONS:
-            yield node.lineno, node.exc.args[0] if node.exc.args else None
+            yield node.lineno, _reported_message(node.exc, REFUSAL_EXCEPTIONS[_callee(node.exc)])
         elif isinstance(node, ast.Call):
             callee = _callee(node)
             reporter = REPORTERS.get(callee)
@@ -335,9 +336,31 @@ def own_texts(function):
     return found
 
 
+def _executed_nodes(function):
+    """Return the nodes that *function* runs; a nested function counts only when the code that runs names it."""
+    executed, pending, defined, queued = [], [function], {}, {id(function)}
+    while pending:
+        stack, used = list(ast.iter_child_nodes(pending.pop())), set()
+        while stack:
+            node = stack.pop()
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined[node.name] = node
+                continue
+            executed.append(node)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                used.add(node.id)
+            stack.extend(ast.iter_child_nodes(node))
+        # A call or a reference, such as a callback argument, uses the nested function.
+        for nested in (defined[name] for name in used if name in defined):
+            if id(nested) not in queued:
+                queued.add(id(nested))
+                pending.append(nested)
+    return executed
+
+
 def calls(function, names):
-    """Return whether *function* calls one of *names*."""
-    return any(isinstance(node, ast.Call) and _callee(node) in names for node in ast.walk(function))
+    """Return whether *function* calls one of *names* in the code that it runs."""
+    return any(isinstance(node, ast.Call) and _callee(node) in names for node in _executed_nodes(function))
 
 
 def literal_permissions(tree, qualname):
@@ -530,6 +553,21 @@ OWN_TEXT_CASES = {
         """,
         True,
     ),
+    "a literal passed by keyword to a refusal exception": (
+        """
+        def write(row):
+            raise _WriteRefused(message="Serial sync is unavailable.")
+        """,
+        True,
+    ),
+    "a decision text passed by keyword to a refusal exception": (
+        """
+        def write(row, incoming):
+            if refusal := device_serial_refusal(incoming=incoming):
+                raise _WriteRefused(message=refusal)
+        """,
+        False,
+    ),
     "a decision text passed by keyword": (
         """
         def post(request, device):
@@ -579,6 +617,40 @@ DECISION_CASES = {
         """,
         "vc_serials_refusal",
         False,
+    ),
+    "a page that calls the decision only in a nested function that it never uses": (
+        """
+        def serials(self, obj):
+            def unused():
+                return vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+
+            assign_refusal = VC_SERIALS_PAGE_REFUSAL
+        """,
+        "vc_serials_refusal",
+        False,
+    ),
+    "a page that calls the nested function that decides": (
+        """
+        def serials(self, obj):
+            def decide():
+                return vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+
+            assign_refusal = decide()
+        """,
+        "vc_serials_refusal",
+        True,
+    ),
+    "a writer that passes the nested function that decides to another function": (
+        """
+        def post(self, request, pk):
+            def convert(locked):
+                if refusal := device_serial_refusal(row=locked):
+                    raise _WriteRefused(refusal)
+
+            update_existing_row(queryset, convert)
+        """,
+        "device_serial_refusal",
+        True,
     ),
     "a page that calls the decision": (
         """
