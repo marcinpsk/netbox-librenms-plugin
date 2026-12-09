@@ -45,6 +45,7 @@ from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
     build_server_mappings,
     get_librenms_sync_device,
+    mapping_owner,
     resolve_object_server,
 )
 from netbox_librenms_plugin.sync_cache import (
@@ -72,7 +73,6 @@ from netbox_librenms_plugin.views.sync.device_fields import (
     device_type_refusal,
     field_permission_refusal,
     field_sync_device,
-    mapping_owner,
     vc_serials_permissions,
     vc_serials_refusal,
 )
