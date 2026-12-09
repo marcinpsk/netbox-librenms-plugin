@@ -281,7 +281,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         legacy_skip_flag = request.GET.get("skip_vc_detection")
         truthy_values = {"1", "true", "on", "True"}
 
-        if raw_enable_flag is not None:
+        if self._job_results_loaded:
+            # The job validated its rows with its own setting; the form keeps it.
+            pass
+        elif raw_enable_flag is not None:
             self._vc_detection_enabled = raw_enable_flag in truthy_values
         elif legacy_skip_flag is not None:
             legacy_skip = legacy_skip_flag in truthy_values

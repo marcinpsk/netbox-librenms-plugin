@@ -1237,15 +1237,19 @@ class TestImportListRequest:
         assert message_texts(response.wsgi_request, "warning") == []
 
     @pytest.mark.django_db
+    @pytest.mark.parametrize("page", ["bare", "redirect"])
     def test_expired_completed_job_renders_one_actionable_warning(
         self,
         client,
         django_user_model,
         librenms_server,
+        page,
     ):
+        """An expired job page runs no search: the search URL with Clear cache would read LibreNMS again."""
         from core.models import Job
 
-        user = _create_user(django_user_model, "expired-job-results")
+        requests = _register_devices(librenms_server, [_device(4901)])
+        user = _create_user(django_user_model, f"expired-job-results-{page}")
         client.force_login(user)
         job = Job.objects.create(
             name="Expired import search",
@@ -1255,11 +1259,30 @@ class TestImportListRequest:
             data=_job_data(),
         )
 
-        response = client.get(_import_url(), {"job_id": job.pk})
+        params = {"job_id": job.pk}
+        if page == "redirect":
+            params.update(_search_params(clear_cache="on", use_background_job="on"))
+
+        response = client.get(_import_url(), params)
 
         assert response.status_code == 200
         assert b"Job results have expired. Please re-apply your filters." in response.content
         assert list(response.context["table"].data) == []
+        assert requests == []
+
+    @pytest.mark.django_db
+    def test_a_job_page_keeps_the_vc_detection_setting_of_its_job(self, client, django_user_model, librenms_server):
+        """The URL of a job page cannot change the VC detection setting that validated the job's rows."""
+        _register_devices(librenms_server, [_device(4902)])
+        user = _create_user(django_user_model, "job-page-vc-setting")
+        client.force_login(user)
+        job = _stored_job(user, 4902, vc_detection_enabled=True)
+
+        response = client.get(_import_url(), {**_search_params(enable_vc_detection="0"), "job_id": job.pk})
+
+        assert response.status_code == 200
+        assert [row["device_id"] for row in response.context["table"].data] == [4902]
+        assert response.context["vc_detection_enabled"] is True
 
     @pytest.mark.django_db
     def test_invalid_job_identifier_does_not_break_the_import_page(

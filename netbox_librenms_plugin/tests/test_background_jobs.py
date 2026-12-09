@@ -1,6 +1,7 @@
 """Integration coverage for import decisions and NetBox background jobs."""
 
 import pickle
+import re
 from copy import deepcopy
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -236,7 +237,8 @@ class TestFilterDevicesJob:
                 server_key=SERVER_KEY,
             )
 
-    def test_job_results_page_claims_no_countdown_that_outlives_its_rows(self, client, librenms_server):
+    @pytest.mark.parametrize("page", ["bare", "redirect"])
+    def test_job_results_page_claims_no_countdown_that_outlives_its_rows(self, client, librenms_server, page):
         """A job reuses a 60-second list read 30 seconds ago, and the timeout is now 300: no countdown of 270."""
         from core.models import Job
         from django.core.cache import cache
@@ -261,13 +263,24 @@ class TestFilterDevicesJob:
         Job.objects.filter(pk=job.pk).update(status="completed")
         client.force_login(job.user)
 
-        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+        params = {"job_id": job.pk}
+        if page == "redirect":
+            # The job poller opens the page with the search form fields, so the page renders the countdown.
+            params.update(apply_filters="1", server_key=SERVER_KEY)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), params)
 
         assert response.status_code == 200
+        body = response.content.decode()
         assert [found["device_id"] for found in response.context["table"].data] == [6311]
         # The countdown ends with the 60-second list read of the job, not with the current timeout.
-        assert response.context["cache_timestamp"] == datetime.fromtimestamp(read_at, timezone.utc).isoformat()
+        read_time = datetime.fromtimestamp(read_at, timezone.utc).isoformat()
+        assert response.context["cache_timestamp"] == read_time
         assert response.context["cache_timeout"] == 60
+        countdown = re.search(
+            r'id="cache-info-display"\s+data-cache-timestamp="([^"]*)" data-cache-timeout="(\d+)"', body
+        )
+        assert (countdown.groups() if countdown else None) == ((read_time, "60") if page == "redirect" else None)
 
     @pytest.mark.parametrize("page", ["bare", "redirect"])
     @pytest.mark.parametrize("change", ["newer-read", "forgotten"])
