@@ -262,7 +262,7 @@ def _stored_job(user, device_id, *, status="completed", **data):
     from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
 
     job = Job.objects.create(name="Import search", user=user, job_id=uuid4(), status=status, data=_job_data(**data))
-    store_filter_job_rows(job.pk, [_device(device_id)], fetch_time(), 300)
+    store_filter_job_rows(job.pk, [_device(device_id)], {}, fetch_time(), 300)
     return job
 
 
@@ -289,7 +289,7 @@ class TestCompletedJobResults:
             status="completed",
             data=_job_data(vc_detection_enabled=True, use_sysname=False, strip_domain=True),
         )
-        store_filter_job_rows(job.pk, [_device(4201)], fetch_time(), 600)
+        store_filter_job_rows(job.pk, [_device(4201)], {}, fetch_time(), 600)
         # Mapped after the job stored the row: the loader validates the row again.
         mapped = make_device("completed-job-mapped", librenms_cf={SERVER_KEY: {"id": 4201}})
 
@@ -1276,7 +1276,7 @@ class TestImportListRequest:
             data=_job_data(),
         )
         if entry == "unreadable":
-            import_cache.store_filter_job_rows(job.pk, [_device(4999)], import_cache.fetch_time(), 300)
+            import_cache.store_filter_job_rows(job.pk, [_device(4999)], {}, import_cache.fetch_time(), 300)
             backend = caches["default"]
             read = backend.get
 

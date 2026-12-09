@@ -714,7 +714,7 @@ def test_completed_filter_job_results_are_private_to_the_job_owner(client, setti
         status="completed",
         data=_filter_job_data({"hostname": "private-job-result"}),
     )
-    store_filter_job_rows(job.pk, [librenms_device(device_id, "private-job-result")], fetch_time(), 300)
+    store_filter_job_rows(job.pk, [librenms_device(device_id, "private-job-result")], {}, fetch_time(), 300)
     client.force_login(owner)
     owner_response = client.get(import_url, {"job_id": job.pk})
     assert owner_response.status_code == 200
@@ -746,7 +746,7 @@ def test_non_superuser_job_url_falls_back_to_synchronous_server_search(client, s
         status="completed",
         data=_filter_job_data({"hostname": "private-non-superuser-job-result"}),
     )
-    store_filter_job_rows(job.pk, [librenms_device(46106, "private-non-superuser-job-result")], fetch_time(), 300)
+    store_filter_job_rows(job.pk, [librenms_device(46106, "private-non-superuser-job-result")], {}, fetch_time(), 300)
     client.force_login(user)
     _register_device(servers.primary, librenms_device(46107, "non-superuser-sync-result"))
 
@@ -840,10 +840,8 @@ def test_completed_filter_job_rebinds_results_and_follow_up_forms_to_its_server(
     job_response = client.get(import_url, {"job_id": job.pk})
 
     assert job_response.status_code == 200
-    # The page validates the job's row again on the job's server: the device type fallback reads its chassis.
+    # The page reads its form choices from the job's server; the device type fallback reads the chassis of the job.
     assert [(key, request["path"]) for key, request in _requests_by_server(servers)] == [
-        ("secondary", "/api/v0/inventory/46103"),
-        ("secondary", "/api/v0/inventory/46103/all"),
         ("secondary", "/api/v0/resources/locations"),
     ]
     html = job_response.content.decode()

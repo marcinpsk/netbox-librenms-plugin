@@ -717,13 +717,22 @@ def search_serial_discoveries(devices, serial_rules):
 
 
 def validate_search_row(
-    api: LibreNMSAPI, device: dict, *, vc_detection_enabled, use_sysname, strip_domain, serial_rules, serial_discoveries
+    api: LibreNMSAPI,
+    device: dict,
+    *,
+    vc_detection_enabled,
+    use_sysname,
+    strip_domain,
+    serial_rules,
+    serial_discoveries,
+    chassis_models: Callable[[int], list[str]] | None = None,
 ) -> dict:
     """
     Validate one row of an import search against the current NetBox state.
 
     A search and the completed-job page call it for every row. The NetBox matches are read fresh; the LibreNMS
-    data and the NetBox role, cluster and rack choices come from the cache.
+    data and the NetBox role, cluster and rack choices come from the cache. *chassis_models* gives the chassis
+    model texts of a device in place of a LibreNMS read.
     """
     validation = validate_device_for_import(
         device,
@@ -735,6 +744,7 @@ def validate_search_row(
         strip_domain=strip_domain,
         serial_rules=serial_rules,
         serial_discoveries=serial_discoveries,
+        chassis_models=chassis_models,
     )
     if not vc_detection_enabled:
         validation["virtual_chassis"] = empty_virtual_chassis_data()
@@ -767,6 +777,7 @@ def process_device_filters(  # noqa: C901
     *,
     serial_rules: SerialRules | None = None,
     on_list_read: Callable[[DeviceListRead], None] | None = None,
+    chassis_models: Callable[[int], list[str]] | None = None,
 ) -> List[dict] | tuple[List[dict], bool]:
     """
     Process LibreNMS device filters and return validated devices.
@@ -788,6 +799,7 @@ def process_device_filters(  # noqa: C901
         strip_domain: If True, strip domain suffix from device name
         serial_rules: The serial rule snapshot used to validate and cache the search.
         on_list_read: Optional function that gets the LibreNMS list read of the search.
+        chassis_models: Optional function that gives the chassis model texts of a device in place of a LibreNMS read.
 
     Returns:
         List[dict]: Validated devices with _validation key, or tuple of (devices, from_cache)
@@ -894,6 +906,7 @@ def process_device_filters(  # noqa: C901
             strip_domain=strip_domain,
             serial_rules=serial_rules,
             serial_discoveries=serial_discoveries,
+            chassis_models=chassis_models,
         )
         if exclude_existing and validation["existing_device"]:
             continue

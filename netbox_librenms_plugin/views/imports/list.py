@@ -195,6 +195,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         exclude_existing = job_data["exclude_existing"]
 
         # The job's own rows are validated again as a search validates them; NetBox can change after the job.
+        def job_chassis_models(device_id):
+            # A row that the job matched without a chassis read has no chassis text; the page reads none.
+            return entry["chassis_models"].get(device_id, [])
+
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
@@ -207,6 +211,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 strip_domain=strip_domain,
                 serial_rules=serial_rules,
                 serial_discoveries=serial_discoveries,
+                chassis_models=job_chassis_models,
             )
             if exclude_existing and validation["existing_device"]:
                 continue

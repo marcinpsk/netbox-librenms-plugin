@@ -93,6 +93,7 @@ class FilterDevicesJob(JobRunner):
         """
         from netbox_librenms_plugin.import_utils import process_device_filters
         from netbox_librenms_plugin.import_utils.cache import store_filter_job_rows
+        from netbox_librenms_plugin.import_utils.device_operations import read_chassis_models
 
         self.logger.info("Starting LibreNMS device filter job")
         self.logger.info(f"Filters: {filters}")
@@ -106,6 +107,13 @@ class FilterDevicesJob(JobRunner):
         # Initialize API client
         api = _build_job_api(server_key)
         self.logger.info(f"LibreNMS API initialized (cache timeout: {api.cache_timeout}s)")
+
+        # The results page matches each row by the chassis texts that the job read, so it reads no inventory.
+        chassis_models = {}
+
+        def read_and_keep_chassis_models(device_id):
+            chassis_models[device_id] = read_chassis_models(api, device_id)
+            return chassis_models[device_id]
 
         # Process filters using shared function
         list_reads = []
@@ -121,12 +129,15 @@ class FilterDevicesJob(JobRunner):
             use_sysname=use_sysname,
             strip_domain=strip_domain,
             on_list_read=list_reads.append,
+            chassis_models=read_and_keep_chassis_models,
         )
 
         # The results page reads the rows of this job only, so a newer read of another search cannot change them.
         if list_reads:
             (list_read,) = list_reads
-            store_filter_job_rows(self.job.pk, validated_devices, list_read.fetched_at, list_read.timeout)
+            store_filter_job_rows(
+                self.job.pk, validated_devices, chassis_models, list_read.fetched_at, list_read.timeout
+            )
 
         # The job data holds the options of the results page, not the rows.
         self.job.data = {

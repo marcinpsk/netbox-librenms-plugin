@@ -29,7 +29,7 @@ All background jobs appear in NetBox's **Jobs** interface, where you can view st
 
 When a background search completes, the import page shows the devices that the job found. The plugin keeps these LibreNMS rows in the cache, not in the job data, because a LibreNMS device row contains SNMP credentials. A later search does not change the rows of a job.
 
-The page matches each row against NetBox again, as a search does. When the job used **Exclude Existing Devices**, the page removes each row that now matches a NetBox device.
+The page matches each row against NetBox again, as a search does. When the hardware of a row matches no device type, the page uses the chassis models that the job read from LibreNMS, and does not read them again. A row that the job matched without its chassis models shows no chassis match. When the job used **Exclude Existing Devices**, the page removes each row that now matches a NetBox device.
 
 The page of a job runs no search of its own, also when **Clear Cache** was selected. The page that the finished job opens keeps the search filters in its address, so the filter form shows them. When you open a job page with only the job number, the filter form is empty. The cache countdown shows when the rows of the job expire.
 

@@ -296,17 +296,18 @@ def get_filter_job_rows_cache_key(job_pk: int) -> str:
     return f"librenms_filter_job_rows_{job_pk}"
 
 
-def store_filter_job_rows(job_pk: int, rows, fetched_at: float, timeout) -> None:
+def store_filter_job_rows(job_pk: int, rows, chassis_models: dict, fetched_at: float, timeout) -> None:
     """
     Store the raw *rows* that the filter job *job_pk* found in a LibreNMS list read at *fetched_at*.
 
+    *chassis_models* maps each device ID to the chassis model texts that the job read for its DeviceType match.
     The entry lives for the rest of the lifetime of that read, so a read whose lifetime has elapsed stores nothing.
     The results page validates each row again, so the entry holds no validation.
     """
     remaining = timeout - (fetch_time() - fetched_at)
     if remaining > 0:
         stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
-        entry = {"devices": stored, "fetched_at": fetched_at, "timeout": timeout}
+        entry = {"devices": stored, "chassis_models": chassis_models, "fetched_at": fetched_at, "timeout": timeout}
         cache.set(get_filter_job_rows_cache_key(job_pk), entry, timeout=math.ceil(remaining))
 
 
@@ -314,8 +315,8 @@ def filter_job_rows(job_pk: int) -> dict | None:
     """
     Return the entry of the filter job *job_pk*, or None when it has expired.
 
-    The entry holds the raw rows (``devices``), and the read time (``fetched_at``) and lifetime (``timeout``) of
-    the LibreNMS list read that the job used.
+    The entry holds the raw rows (``devices``), the chassis model texts that the job read (``chassis_models``), and
+    the read time (``fetched_at``) and lifetime (``timeout``) of the LibreNMS list read that the job used.
     """
     return cache.get(get_filter_job_rows_cache_key(job_pk))
 

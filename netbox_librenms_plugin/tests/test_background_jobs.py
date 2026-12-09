@@ -405,6 +405,46 @@ class TestFilterDevicesJob:
         else:
             assert filter_job_rows(job.pk) is None
 
+    def test_the_job_page_matches_the_chassis_model_that_the_job_read(self, client, librenms_server):
+        """A row whose hardware matches no DeviceType matches by the job's chassis read; the page reads no inventory."""
+        from core.models import Job
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
+        from netbox_librenms_plugin.models import DeviceTypeMapping
+
+        manufacturer = Manufacturer.objects.create(name="Background chassis", slug="background-chassis")
+        device_type = DeviceType.objects.create(manufacturer=manufacturer, model="CHASSIS-6361", slug="chassis-6361")
+        DeviceTypeMapping.objects.create(librenms_hardware="CHASSIS-6361", netbox_device_type=device_type)
+        librenms_server.register(
+            "/api/v0/devices", {"status": "ok", "devices": [_device_payload(6361, hardware="UNMAPPED-HW-6361")]}
+        )
+        librenms_server.register(
+            "/api/v0/inventory/6361",
+            {"status": "ok", "inventory": [{"entPhysicalClass": "chassis", "entPhysicalName": "CHASSIS-6361"}]},
+        )
+        job = _job(make_superuser("background-chassis-owner"), "chassis")
+        FilterDevicesJob(job).run(
+            filters={}, vc_detection_enabled=False, clear_cache=True, show_disabled=True, server_key=SERVER_KEY
+        )
+        Job.objects.filter(pk=job.pk).update(status="completed")
+        assert any(seen["path"] == "/api/v0/inventory/6361" for seen in librenms_server.requests)
+        librenms_server.requests.clear()
+        client.force_login(job.user)
+
+        response = client.get(reverse("plugins:netbox_librenms_plugin:librenms_import"), {"job_id": job.pk})
+
+        assert response.status_code == 200
+        (shown,) = response.context["table"].data
+        assert (
+            shown["_validation"]["device_type"]["device_type"],
+            shown["_validation"]["device_type"]["match_type"],
+        ) == (
+            device_type,
+            "chassis",
+        )
+        assert [seen["path"] for seen in librenms_server.requests if seen["path"].startswith("/api/v0/inventory")] == []
+
     def test_meta_name_is_stable(self):
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 

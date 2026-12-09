@@ -348,7 +348,27 @@ def resolve_device_by_host_ip(primary_ip):
     return None, False, matching_ips
 
 
-def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: dict | None = None):
+def read_chassis_models(api, device_id) -> list[str]:
+    """
+    Return the chassis model texts that LibreNMS reports for *device_id*, in the order that the match tries them.
+
+    Each chassis row gives its entPhysicalName (often the chassis part number), then its entPhysicalModelName.
+    A placeholder is left out. A failed read gives no text.
+    """
+    success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis")
+    if not success or not inventory:
+        return []
+    return [
+        value
+        for item in inventory
+        for field in ("entPhysicalName", "entPhysicalModelName")
+        if not is_librenms_placeholder(value := librenms_text(item.get(field)))
+    ]
+
+
+def _try_chassis_device_type_match(
+    api, device_id, preloaded_device_type_rules: dict | None = None, *, chassis_models=None
+):
     """
     Attempt device type matching using chassis inventory fields.
 
@@ -366,30 +386,21 @@ def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: 
         preloaded_device_type_rules (dict | None): Optional device_type NormalizationRule set from
             :func:`preload_normalization_rules`, threaded into the inner match so bulk imports don't
             reissue the rule query per device.
+        chassis_models: Optional function that gives the chassis model texts of a device in place of
+            :func:`read_chassis_models`, for example the texts that a background search job read.
 
     Returns:
         dict | None: Dict with matched/device_type/match_type keys, or None on failure.
 
     """
     try:
-        success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis")
-        if not success or not inventory:
-            return None
-
-        for item in inventory:
-            # Try entPhysicalName first (often the chassis part number like CHAS-BP-MX480-S)
-            for field in ("entPhysicalName", "entPhysicalModelName"):
-                value = librenms_text(item.get(field))
-                if not is_librenms_placeholder(value):
-                    chassis_match = match_librenms_hardware_to_device_type(
-                        value, preloaded_rules=preloaded_device_type_rules
-                    )
-                    if chassis_match is None:
-                        continue
-                    if chassis_match["matched"]:
-                        chassis_match["match_type"] = "chassis"
-                        chassis_match["chassis_model"] = value
-                        return chassis_match
+        values = chassis_models(device_id) if chassis_models is not None else read_chassis_models(api, device_id)
+        for value in values:
+            chassis_match = match_librenms_hardware_to_device_type(value, preloaded_rules=preloaded_device_type_rules)
+            if chassis_match is not None and chassis_match["matched"]:
+                chassis_match["match_type"] = "chassis"
+                chassis_match["chassis_model"] = value
+                return chassis_match
     except RuleConfigurationError:
         raise
     except Exception:
@@ -398,11 +409,14 @@ def _try_chassis_device_type_match(api, device_id, preloaded_device_type_rules: 
     return None
 
 
-def match_import_device_type(libre_device: dict, api=None, preloaded_device_type_rules: dict | None = None):
+def match_import_device_type(
+    libre_device: dict, api=None, preloaded_device_type_rules: dict | None = None, *, chassis_models=None
+):
     """
     Return the DeviceType match for a LibreNMS row: mapping or hardware first, then the chassis model.
 
     Validation and the Virtual Chassis details dialog both read the matched DeviceType from here.
+    *chassis_models* gives the chassis model texts in place of a LibreNMS read; see ``_try_chassis_device_type_match``.
 
     Returns:
         dict | None: ``{matched, device_type, match_type}``, or None when several DeviceTypes match.
@@ -414,7 +428,10 @@ def match_import_device_type(libre_device: dict, api=None, preloaded_device_type
     # When the hardware string matches nothing, the chassis model is a second lookup source.
     if dt_match is not None and not dt_match["matched"] and api and libre_device.get("device_id"):
         chassis_match = _try_chassis_device_type_match(
-            api, libre_device["device_id"], preloaded_device_type_rules=preloaded_device_type_rules
+            api,
+            libre_device["device_id"],
+            preloaded_device_type_rules=preloaded_device_type_rules,
+            chassis_models=chassis_models,
         )
         if chassis_match and chassis_match["matched"]:
             dt_match = chassis_match
@@ -803,6 +820,7 @@ def validate_device_for_import(  # noqa: C901
     preloaded_device_type_rules: dict | None = None,
     serial_rules: SerialRules | None = None,
     serial_discoveries: Callable[[], dict[str, Resolution]] | None = None,
+    chassis_models: Callable[[int], list[str]] | None = None,
 ) -> dict:
     """
     Validate if a LibreNMS device can be imported to NetBox.
@@ -829,6 +847,7 @@ def validate_device_for_import(  # noqa: C901
         preloaded_device_type_rules: Optional device-type normalization rules keyed for lookup.
         serial_rules: The batch's :class:`SerialRules`; None reads them once for this device.
         serial_discoveries: Optional lazy batch of serial lookup results for search fallback.
+        chassis_models: Optional function that gives the chassis model texts of a device in place of a LibreNMS read.
 
     Returns:
         dict: Validation result with structure (the key set is pinned by
@@ -1730,7 +1749,10 @@ def validate_device_for_import(  # noqa: C901
             # 3. Validate DeviceType (required)
             hardware = libre_device.get("hardware", "")
             dt_match = match_import_device_type(
-                libre_device, api, preloaded_device_type_rules=preloaded_device_type_rules
+                libre_device,
+                api,
+                preloaded_device_type_rules=preloaded_device_type_rules,
+                chassis_models=chassis_models,
             )
 
             if dt_match is None:
