@@ -175,13 +175,73 @@ def test_confirmation_refuses_a_site_placed_vm_on_a_site_outside_the_view_scope(
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("surface", ["dialog", "row"])
+@pytest.mark.parametrize("site_visible", [True, False], ids=["visible-site", "hidden-site"])
+def test_vm_row_names_a_mapped_site_only_inside_the_view_scope(client, monkeypatch, settings, surface, site_visible):
+    """A LocationMapping can match a differently named Site; a viewer who cannot see it reads no name and no ready row."""
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.models import LocationMapping
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    source_device_id = 7310
+    private_site = Site.objects.create(name="vm-private-placement-site", slug="vm-private-placement-site")
+    LocationMapping.objects.create(field_type="site", librenms_value="vm-alias-location", netbox_object=private_site)
+    user = make_user_with_perms(f"vm-mapped-site-{surface}-{site_visible}", [("add", VirtualMachine)])
+    user = grant(user, "view", Site, constraints=None if site_visible else {"name": "another site"})
+
+    with librenms_mock_server() as server:
+        configure_servers(
+            settings,
+            {"vm-mapped-site": {"librenms_url": server.url, "api_token": "test-token", "verify_ssl": False}},
+        )
+        server.device_info_response(
+            device_id=source_device_id,
+            hostname="vm-mapped-site.example.test",
+            hardware="VM hardware",
+            serial="",
+            ip="198.18.7.40",
+            location="vm-alias-location",
+        )
+        client.force_login(user)
+        row_state = {
+            "server_key": "vm-mapped-site",
+            f"object_type_{source_device_id}": "virtualmachine",
+            f"vm_placement_{source_device_id}": "site",
+        }
+        if surface == "dialog":
+            response = client.get(
+                _plugin_url("device_validation_details", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+        else:
+            response = client.post(
+                _plugin_url("device_import_plan_update", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+
+    assert response.status_code == 200
+    assert (private_site.name.encode() in response.content) is site_visible
+    if surface == "row":
+        assert (b"device-ready" in response.content) is site_visible
+    else:
+        assert response.context["validation"]["vm_placement"]["found"] is site_visible
+
+
+@pytest.mark.django_db
 def test_search_row_switches_to_ready_site_placed_vm(client, monkeypatch, settings):
     """An HTMX row refresh must show a cluster-less VM as ready when its site matches."""
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
     source_device_id = 7303
+    from dcim.models import Site
+
     placement_source = make_device("vm-row-placement-source")
-    user = make_user_with_perms("vm-row-placement-user", [])
+    user = make_user_with_perms("vm-row-placement-user", [("view", Site)])
 
     with librenms_mock_server() as server:
         configure_servers(

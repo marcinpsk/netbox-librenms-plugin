@@ -13,11 +13,14 @@ object as structured data (``existing_device``, ``merge_candidates``, ``serial_c
 
 from __future__ import annotations
 
+from netbox_librenms_plugin.import_plan import VMPlacementMethod
 from netbox_librenms_plugin.import_validation_helpers import (
     MERGE_CANDIDATE_SLOTS,
+    VM_SITE_PLACEMENT_ISSUE,
     clear_match_derived_action_fields,
     reset_cluster,
     reset_device_role,
+    set_missing_vm_placement,
 )
 
 # Stand-in for a conflict target the viewer may not see. Shared with :mod:`collisions` so the two
@@ -194,6 +197,7 @@ def scope_validation_disclosures(validations, user) -> None:
         scope.prefetch(model_name, pks)
     for validation in rows:
         _scope_one(validation, scope)
+    _scope_vm_sites(rows, user)
 
 
 def scope_validation_disclosure(validation, user):
@@ -216,6 +220,29 @@ def _referenced_objects(validation: dict):
     conflict = validation.get("serial_conflict")
     if isinstance(conflict, dict) and conflict.get("pk") is not None:
         yield "device", conflict["pk"]
+
+
+def _scope_vm_sites(rows: list[dict], user) -> None:
+    """Drop the matched Site of each new VM row that the viewer cannot view, as the VM writer refuses it."""
+    from dcim.models import Site
+
+    vm_rows = [
+        validation
+        for validation in rows
+        if validation.get("import_as_vm")
+        and validation.get("existing_device") is None
+        and (validation.get("site") or {}).get("site") is not None
+    ]
+    if not vm_rows:
+        return
+    site_pks = {validation["site"]["site"].pk for validation in vm_rows}
+    visible = set(Site.objects.restrict(user, "view").filter(pk__in=site_pks).values_list("pk", flat=True))
+    for validation in vm_rows:
+        if validation["site"]["site"].pk in visible:
+            continue
+        validation["site"] = {"found": False, "site": None, "match_type": None, "confidence": 0.0}
+        if (validation.get("vm_placement") or {}).get("method") == VMPlacementMethod.SITE.value:
+            set_missing_vm_placement(validation, VMPlacementMethod.SITE.value, VM_SITE_PLACEMENT_ISSUE)
 
 
 def _scope_one(validation: dict, scope: ViewerScope) -> None:

@@ -73,12 +73,14 @@ from netbox_librenms_plugin.import_utils.permissions import VM_IMPORT_PERMISSION
 from netbox_librenms_plugin.import_utils.virtual_chassis import vc_master_view
 from netbox_librenms_plugin.import_validation_helpers import (
     OOB_CONTROLLER_ROLES,
+    VM_SITE_PLACEMENT_ISSUE,
     apply_cluster_to_validation,
     apply_host_to_validation,
     apply_rack_to_validation,
     apply_role_to_validation,
     merge_candidate_pks,
     reset_cluster,
+    set_missing_vm_placement,
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.ip_rules import ip_rules_for_request
@@ -1153,21 +1155,6 @@ class DeviceImportHelperMixin:
         return _attach_messages_oob(response, request)
 
 
-def _set_missing_vm_placement(validation: dict, method: VMPlacementMethod, issue: str) -> None:
-    """Set an incomplete VM placement and keep the row non-executable."""
-    reset_cluster(validation)
-    validation["vm_placement"] = {
-        "method": method.value,
-        "found": False,
-        "host_device": None,
-    }
-    validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
-    validation["issues"].append(issue)
-    from netbox_librenms_plugin.import_validation_helpers import recalculate_validation_status
-
-    recalculate_validation_status(validation, is_vm=True)
-
-
 def _apply_import_intent_to_validation(
     validation: dict,
     intent: ImportRowIntent,
@@ -1203,19 +1190,15 @@ def _apply_import_intent_to_validation(
             if placement_found:
                 validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
             else:
-                _set_missing_vm_placement(
-                    validation,
-                    method,
-                    "VM placement requires a LibreNMS location that matches a NetBox site",
-                )
+                set_missing_vm_placement(validation, method.value, VM_SITE_PLACEMENT_ISSUE)
         elif method is VMPlacementMethod.CLUSTER:
             cluster = Cluster.objects.restrict(user, "view").filter(pk=intent.cluster_id).first()
             if cluster:
                 apply_cluster_to_validation(validation, cluster)
             else:
-                _set_missing_vm_placement(
+                set_missing_vm_placement(
                     validation,
-                    method,
+                    method.value,
                     "VM placement requires a selected cluster",
                 )
         else:
@@ -1230,9 +1213,9 @@ def _apply_import_intent_to_validation(
             if host_device:
                 apply_host_to_validation(validation, host_device)
             else:
-                _set_missing_vm_placement(
+                set_missing_vm_placement(
                     validation,
-                    method,
+                    method.value,
                     "VM placement requires a selected host device",
                 )
 

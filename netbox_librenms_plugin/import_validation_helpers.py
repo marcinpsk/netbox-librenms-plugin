@@ -20,6 +20,9 @@ OOB_CONTROLLER_ROLES = ("oob_candidate", "oob_already_linked")
 # The issue of a new Device row without a role; a role selection removes exactly this issue.
 ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
 
+# The issue of a VM row with matched-site placement and no Site that the viewer may place it on.
+VM_SITE_PLACEMENT_ISSUE = "VM placement requires a LibreNMS location that matches a NetBox site"
+
 
 def merge_candidate_pks(validation: dict) -> set:
     """
@@ -359,6 +362,15 @@ def reset_cluster(validation: dict) -> None:
         "cluster": None,
         "available_clusters": validation.get("cluster", {}).get("available_clusters", []),
     }
+
+
+def set_missing_vm_placement(validation: dict, method: str, issue: str) -> None:
+    """Set an incomplete VM placement of *method* with *issue*, and keep the row non-executable."""
+    reset_cluster(validation)
+    validation["vm_placement"] = {"method": method, "found": False, "host_device": None}
+    validation["issues"] = [item for item in validation["issues"] if "VM placement" not in item]
+    validation["issues"].append(issue)
+    recalculate_validation_status(validation, is_vm=True)
 
 
 def recalculate_validation_status(validation: dict, is_vm: bool = False) -> None:
