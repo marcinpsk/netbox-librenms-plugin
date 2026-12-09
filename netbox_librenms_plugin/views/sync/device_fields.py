@@ -186,16 +186,20 @@ def device_name_refusal(*, permission_refusal, librenms_name, member_name, membe
     return ""
 
 
-def device_name_sync(device, device_info, *, use_sysname, strip_domain, rules, permission_refusal) -> tuple:
-    """Return the name that the name sync writes on *device*, or None, and its ``device_name_refusal``."""
-    resolved = _existing_member_name(
-        _determine_device_name(device_info, use_sysname=use_sysname, strip_domain=strip_domain), device, rules
-    )
+def device_name_sync(device, device_info, *, use_sysname, strip_domain, rules, permission_refusal, user) -> tuple:
+    """Return the name that the name sync writes on *device*, or None, and its ``device_name_refusal`` for *user*."""
+    name = _determine_device_name(device_info, use_sysname=use_sysname, strip_domain=strip_domain)
+    try:
+        resolved = _existing_member_name(name, device, rules)
+        member_name_refusal = existing_member_name_refusal(device, rules) if resolved is None else ""
+    except RuleConfigurationError as exc:
+        # A member name reads the serial rules of its chassis; the text names the rule only to a viewer of the rule.
+        resolved, member_name_refusal = None, exc.shown_to(user).public_message
     refusal = device_name_refusal(
         permission_refusal=permission_refusal,
         librenms_name=any(_name_candidates(device_info)),
         member_name=resolved,
-        member_name_refusal=existing_member_name_refusal(device, rules) if resolved is None else "",
+        member_name_refusal=member_name_refusal,
         current_name=device.name,
     )
     return resolved, refusal
@@ -552,6 +556,7 @@ class UpdateDeviceNameView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
             strip_domain=strip_domain,
             rules=serial_rules,
             permission_refusal="",
+            user=request.user,
         )
         if refusal:
             _report_refusal(request, refusal, messages.WARNING)

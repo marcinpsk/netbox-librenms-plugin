@@ -1445,6 +1445,35 @@ class TestValidateDeviceForImport:
         assert result["name_sync_available"] is True
         assert result["suggested_name"] == "validation-new-stack-SERIAL-VC-DRIFT"
 
+    def test_virtual_chassis_member_name_refuses_visibly_on_a_broken_serial_rule(self):
+        from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+        from netbox_librenms_plugin.models import HIDDEN_RULE_ERROR_MESSAGE, LibreNMSSettings, NormalizationRule
+
+        settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+        settings_row.vc_member_name_pattern = "-{serial}"
+        settings_row.save()
+        device = make_device("validation-broken-rule-member", serial="SERIAL-VC-BROKEN", librenms_cf={SERVER_KEY: 5433})
+        make_virtual_chassis("validation-member-broken-rule-vc", device)
+        rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"\1")
+        NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
+
+        # No LibreNMS serial: only the member name reads the serial rules.
+        result = self._validate(
+            _device_payload(
+                5433,
+                hostname="validation-broken-rule-stack",
+                sysName="validation-broken-rule-stack",
+                serial="-",
+                hardware=device.device_type.model,
+                location=device.site.name,
+            )
+        )
+
+        # The cached validation has no viewer, so the text does not name the rule.
+        assert result["issues"] == [f"{VALIDATION_ERROR_ISSUE_PREFIX} {HIDDEN_RULE_ERROR_MESSAGE}"]
+        assert result["netbox_failed"] is True
+        assert result["name_sync_available"] is False
+
     def test_ambiguous_device_types_are_a_terminal_prerequisite(self):
         from dcim.models import DeviceType, Manufacturer
 

@@ -1635,7 +1635,7 @@ class TestVirtualChassisInventory:
 def test_vc_name_sync_uses_the_serial_rule_only_for_serial_suffixes(
     logged_in_client, librenms_server, pattern, expected
 ):
-    from netbox_librenms_plugin.models import LibreNMSSettings, NormalizationRule
+    from netbox_librenms_plugin.models import LibreNMSSettings, NormalizationRule, RuleConfigurationError
 
     chassis, (master, member) = make_virtual_chassis_members("rename-rule")
     chassis.master = master
@@ -1658,6 +1658,9 @@ def test_vc_name_sync_uses_the_serial_rule_only_for_serial_suffixes(
     assert response.status_code == 200
     assert (f'action="{action_url}"' in response.content.decode()) is (expected is not None)
     assert response.context["resolved_name"] == expected
+    # A serial suffix reads the broken rule, so the name row names it to a viewer of the rule.
+    rule_error = RuleConfigurationError(NormalizationRule.objects.get(pk=rule.pk), "match_pattern").public_message
+    assert response.context["name_refusal"] == ("" if expected else rule_error)
 
     response = logged_in_client.post(action_url, {"server_key": SERVER_KEY})
     assert response.status_code == 302

@@ -861,11 +861,14 @@ def existing_member_name_refusal(device, rules) -> str:
 
 
 def _existing_member_context(device, rules):
-    """Return the serial context of an existing member, or None when its serial rules are unavailable."""
-    try:
-        context = rules.for_device(device)
-    except RuleConfigurationError:
-        return None
+    """
+    Return the serial context of an existing member, or None when its chassis master link is broken.
+
+    Raises:
+        RuleConfigurationError: A serial rule of the member's chain does not work; the caller shows the rule.
+
+    """
+    context = rules.for_device(device)
     return None if context.unavailable else context
 
 

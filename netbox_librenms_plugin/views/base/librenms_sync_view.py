@@ -677,6 +677,7 @@ class BaseLibreNMSSyncView(
                     strip_domain=strip_domain,
                     rules=self.serial_rules,
                     permission_refusal=permission_refusal,
+                    user=self.request.user,
                 )
                 type_refusal = (
                     device_type_refusal(
