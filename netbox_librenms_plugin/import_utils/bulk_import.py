@@ -465,7 +465,7 @@ def bulk_import_devices_shared(  # noqa: C901
                 # imported nor written into the shared cache — treat it as a failed retrieval.
                 if success and not row_identity_matches(libre_device, device_id):
                     success, libre_device = False, None
-                # The row keeps its read time, so the re-render below stores it as this read.
+                # The row of this request names its device with an int ID, as each raw row does.
                 if success and libre_device is not None:
                     libre_device = device_row(libre_device, fetched_at)
                 # Backfill the shared cache so the synchronous import's post-import row re-render

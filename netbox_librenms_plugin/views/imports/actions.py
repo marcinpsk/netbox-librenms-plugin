@@ -59,7 +59,7 @@ from netbox_librenms_plugin.import_utils import (
     validate_device_for_import,
     visible_object_label,
 )
-from netbox_librenms_plugin.import_utils.cache import cached_device_rows, row_fetched_at, store_device_rows
+from netbox_librenms_plugin.import_utils.cache import cached_device_rows
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
     import_permission_refusal,
@@ -1943,15 +1943,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     validation["import_as_vm"] = is_vm
 
                     libre_device["_validation"] = validation
-                    # Cache the raw LibreNMS payload only. This key is shared by every user, and
-                    # the validation it would otherwise carry holds matches from unrestricted
-                    # searches; the row table and the modal scope or recompute it per request.
-                    raw = {key: value for key, value in libre_device.items() if key != "_validation"}
-                    # The row keeps its own read time, so it never replaces a later read.
-                    store_device_rows(
-                        [raw], row_fetched_at(raw), self.librenms_api.server_key, self.librenms_api.cache_timeout
-                    )
-
+                    # The row only renders: a store could recreate a shared row that another request deleted.
                     refreshed_devices.append(libre_device)
 
             if refreshed_devices:

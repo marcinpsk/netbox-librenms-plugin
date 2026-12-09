@@ -1354,6 +1354,37 @@ class TestLibreNMSChanges:
         assert fetch_device_with_cache(367, librenms.api) is None
         assert _import(client, row).serial == "SN-RIGHT-368"
 
+    def test_the_import_response_does_not_restore_a_deleted_row(self, client, librenms, monkeypatch):
+        """The import reads the cached row; another request then deletes it; the rendered rows must not store it."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils.cache import cached_device_rows, forget_device_row
+        from netbox_librenms_plugin.views.imports import actions
+
+        row = _row(391, "warm-import-response-deleted", ip="")
+        _serve(librenms, row)
+        _search(librenms)
+        assert 391 in cached_device_rows([391], "default")
+        imported = actions.bulk_import_devices
+
+        def import_while_another_request_deletes_the_row(*args, **kwargs):
+            result = imported(*args, **kwargs)
+            forget_device_row(391, "default")
+            return result
+
+        monkeypatch.setattr(actions, "bulk_import_devices", import_while_another_request_deletes_the_row)
+        client.force_login(make_superuser("warm-import-response-deleted"))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {"server_key": "default", "select": ["391"], "role_391": str(_shared_infra()[3].pk)},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert response.status_code == 200
+        assert 'id="device-row-391"' in response.content.decode()
+        assert cached_device_rows([391], "default") == {}
+
 
 class TestCachedLibreNMSInputs:
     """A warm search reads the device list and the stack detection from the cache."""

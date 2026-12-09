@@ -441,6 +441,8 @@ def test_the_shared_device_cache_never_stores_validation(client, librenms_server
     from django.core.cache import cache
 
     from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+    from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 
     server_key = _point_plugin_at(settings, librenms_server.url)
     make_device("disclosure-cache-infra")  # seeds the shared site / device type / role
@@ -455,8 +457,11 @@ def test_the_shared_device_cache_never_stores_validation(client, librenms_server
         headers={"HX-Request": "true"},
     )
 
-    # Precondition: the import really ran, so the re-render path that writes the cache was reached.
+    # Precondition: the import really ran and rendered its row with a validation.
     assert Device.objects.filter(name=name).exists(), "the row did not import"
+    # The import response stores no row; the next dialog read stores the row that the import rendered.
+    assert cache.get(get_import_device_cache_key(IMPORT_DEVICE_ID, server_key)) is None
+    fetch_device_with_cache(IMPORT_DEVICE_ID, LibreNMSAPI(server_key=server_key))
     cached = cache.get(get_import_device_cache_key(IMPORT_DEVICE_ID, server_key))
     assert cached is not None, "the raw device payload was not cached"
     assert "_validation" not in cached
