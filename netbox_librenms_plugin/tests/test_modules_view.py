@@ -1246,6 +1246,46 @@ class TestMergeTransceiverDataPortIdentity:
         # The index is the fan's, so a synthetic row would duplicate it.
         assert inventory == inventory_seed
 
+    @pytest.mark.parametrize(("entity_serial", "merged"), [("PORT-50", False), ("TXR-50", True)], ids=["other", "same"])
+    def test_a_port_at_the_index_merges_the_optic_only_with_its_serial(
+        self, settings, librenms_server, entity_serial, merged
+    ):
+        """A port at the transceiver's index and ifIndex is the optic only when the two serials name one part."""
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        view = _real_api_view(settings, librenms_server, librenms_id=115)
+        librenms_server.register(
+            "/api/v0/devices/115/transceivers",
+            {
+                "status": "ok",
+                "transceivers": [
+                    {"entity_physical_index": 50, "model": "SFP-10G-SR", "serial": "TXR-50", "port_id": 9}
+                ],
+            },
+            method="GET",
+        )
+        librenms_server.register(
+            "/api/v0/devices/115/ports",
+            {"status": "ok", "ports": [{"port_id": 9, "ifName": "xe-0/0/9", "ifIndex": 50}]},
+            method="GET",
+        )
+        port = {
+            "entPhysicalIndex": 50,
+            "entPhysicalName": "xe-0/0/9",
+            "entPhysicalClass": "port",
+            "entPhysicalSerialNum": entity_serial,
+            "ifIndex": 50,
+        }
+
+        inventory, error = view._merge_transceiver_data([dict(port)], serial_context=SerialRules.load().context(None))
+
+        assert error is None
+        # Another serial keeps the port's data and adds no row at its index; the same part takes the port metadata.
+        assert len(inventory) == 1
+        assert inventory[0].get("_librenms_port_id") == (9 if merged else None)
+        if not merged:
+            assert inventory == [port]
+
     @pytest.mark.parametrize(("entity_index", "added"), [(77, [(77, "TX-77", 9)]), (12, [])])
     def test_port_ifindex_alone_does_not_merge_another_serial(self, settings, librenms_server, entity_index, added):
         """An entity that has the port's ifIndex but a different serial is not the optic."""
