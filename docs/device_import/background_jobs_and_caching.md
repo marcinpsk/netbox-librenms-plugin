@@ -31,7 +31,7 @@ When a background search completes, the import page shows the devices that the j
 
 The page matches each row against NetBox again, as a search does. When the job used **Exclude Existing Devices**, the page removes each row that now matches a NetBox device.
 
-The page of a job runs no search of its own, also when **Clear Cache** was selected: the filter form only shows the filters of the job. The cache countdown shows when the rows of the job expire.
+The page of a job runs no search of its own, also when **Clear Cache** was selected. The page that the finished job opens keeps the search filters in its address, so the filter form shows them. When you open a job page with only the job number, the filter form is empty. The cache countdown shows when the rows of the job expire.
 
 The rows stay in the cache only as long as the LibreNMS device list that the job read. After that time, the page shows that the job results have expired. Apply your filters again to run a new search.
 

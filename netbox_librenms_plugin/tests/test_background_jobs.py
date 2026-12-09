@@ -392,7 +392,8 @@ class TestFilterDevicesJob:
 
         if stored:
             assert [found["device_id"] for found in filter_job_rows(job.pk)["devices"]] == [6351]
-            assert 0 < cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= 300 - read_age
+            # The entry lives exactly as long as the rest of the list read, with one second for the test run.
+            assert 300 - read_age - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= 300 - read_age
         else:
             assert filter_job_rows(job.pk) is None
 

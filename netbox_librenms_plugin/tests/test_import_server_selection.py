@@ -758,6 +758,8 @@ def test_non_superuser_job_url_falls_back_to_synchronous_server_search(client, s
             "apply_filters": "1",
             "librenms_hostname": "sync-result",
             "use_background_job": "1",
+            # A job URL carries the search filters too; a non-superuser gets the search, not the job.
+            "job_id": job.pk,
         },
     )
 
@@ -765,6 +767,7 @@ def test_non_superuser_job_url_falls_back_to_synchronous_server_search(client, s
     assert b"private-non-superuser-job-result" not in job_response.content
     assert search_response.status_code == 200
     assert b"non-superuser-sync-result" in search_response.content
+    assert b"private-non-superuser-job-result" not in search_response.content
     assert search_response.context["can_use_background_jobs"] is False
     assert ("primary", "/api/v0/devices") in [(key, request["path"]) for key, request in _requests_by_server(servers)]
 
