@@ -2047,3 +2047,36 @@ rules:
       - metavariable-regex:
           metavariable: $WRITE
           regex: ^(set|add|get_or_set)$
+
+  - id: import-device-row-built-in-cache
+    languages: [python]
+    severity: ERROR
+    message: >-
+      This builds or reads a shared raw LibreNMS device row outside import_utils/cache.py. Such a row can keep a
+      str device ID or a wrong read time. Call import_utils.cache.device_row() or cached_device_rows(). Limits:
+      it matches the DEVICE_ROW_FETCHED_AT name, a "_fetched_at" string literal, a _fetched_at= keyword of
+      dict(), and a get() of a get_import_device_cache_key() key from the call or from a local of the same
+      function; a key that the code builds at run time and a get_many() are not followed.
+    metadata:
+      category: correctness
+    paths:
+      exclude:
+        - "**/tests/**"
+        - "**/import_utils/cache.py"
+    pattern-either:
+      - pattern: DEVICE_ROW_FETCHED_AT
+      - pattern: $MOD.DEVICE_ROW_FETCHED_AT
+      - pattern: from $PKG import DEVICE_ROW_FETCHED_AT
+      - pattern: '"_fetched_at"'
+      - pattern: dict(..., _fetched_at=$VALUE, ...)
+      - pattern: $CACHE.get($MOD.get_import_device_cache_key(...), ...)
+      - pattern: $CACHE.get(get_import_device_cache_key(...), ...)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $KEY = get_import_device_cache_key(...)
+                  ...
+              - pattern-inside: |
+                  $KEY = $MOD.get_import_device_cache_key(...)
+                  ...
+          - pattern: $CACHE.get($KEY, ...)
