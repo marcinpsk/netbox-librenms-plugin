@@ -917,3 +917,89 @@ def test_a_batch_claims_each_json_number_serial_by_its_text():
                 free.append(cursor.fetchone()[0])
 
     assert free == [False, False]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("writer", ["interface", "interface-types"])
+def test_an_interface_writer_reads_its_module_under_the_row_lock(writer, settings, monkeypatch):
+    """A serial change or a delete of the module after the owner lock refuses the write; the writer binds nothing."""
+    from dcim.models import Interface, InterfaceTemplate, Module
+    from django.contrib.messages import get_messages
+    from django.core.cache import cache
+    from django.db import connection
+    from django.test import Client
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_superuser
+    from netbox_librenms_plugin.tests.view_test_helpers import (
+        render_module_tab,
+        rendered_module_form,
+        trusted_module_inventory_payload,
+    )
+    from netbox_librenms_plugin.views.base.modules_view import INTERFACE_MODULE_OTHER
+    from netbox_librenms_plugin.views.mixins import CacheMixin
+    from netbox_librenms_plugin.views.sync import modules as module_views
+
+    configure_default_librenms_server(settings)
+    device = make_device_with_module_bays(f"locked-module-read-{writer}", ["Slot 1"])
+    module = install_module(device, "Slot 1", f"LOCKED-READ-{writer.upper()}", serial="LOCKED-SN-0001")
+    InterfaceTemplate.objects.create(module_type=module.module_type, name="Ethernet1", type="10gbase-x-sfpp")
+    interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+    user = make_superuser(f"locked-module-read-{writer}")
+    changed = []
+    if writer == "interface":
+        row = {
+            "entPhysicalIndex": 7,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Slot 1",
+            "entPhysicalModelName": module.module_type.model,
+            "entPhysicalSerialNum": module.serial,
+            "entPhysicalContainedIn": 0,
+            "_librenms_port_id": 4321,
+            "_librenms_ifname": "Ethernet1",
+        }
+        cache.set(
+            CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, [row])
+        )
+        url, data = rendered_module_form(render_module_tab(device, user=user), "update-module-interface", 7)
+
+        def change_module(execute, sql, params, many, context):
+            # Another writer changes the serial before the module row lock, after the owner lock.
+            if not changed and 'FOR UPDATE OF "dcim_module"' in sql:
+                changed.append(sql)
+                Module.objects.filter(pk=module.pk).update(serial="OTHER-SN-9999")
+            return execute(sql, params, many, context)
+
+    else:
+        url = reverse("plugins:netbox_librenms_plugin:apply_module_interface_types", kwargs={"pk": device.pk})
+        data = {"server_key": "default", "selected_device_id": device.pk, "module_id": module.pk}
+        data.update(interface_id=[interface.pk])
+        data.update({f"current_type_{interface.pk}": "1000base-t", f"template_type_{interface.pk}": "10gbase-x-sfpp"})
+        working_policy = module_views._working_policy
+
+        def delete_after_the_owner_lock(page_device, action):
+            # The Device owner lock does not block a native module delete, so one can land after it.
+            changed.append(action)
+            Module.objects.filter(pk=module.pk).delete()
+            return working_policy(page_device, action)
+
+        monkeypatch.setattr(module_views, "_working_policy", delete_after_the_owner_lock)
+
+        def change_module(execute, sql, params, many, context):
+            return execute(sql, params, many, context)
+
+    client = Client()
+    client.force_login(user)
+    with connection.execute_wrapper(change_module):
+        response = client.post(url, data)
+
+    assert changed
+    assert response.status_code == 302
+    shown = [str(message.message) for message in get_messages(response.wsgi_request)]
+    if writer == "interface":
+        interface.refresh_from_db()
+        assert read_mapping(interface).own_id("default") is None
+        assert INTERFACE_MODULE_OTHER in shown
+    else:
+        assert module_views.MODULE_GONE in shown

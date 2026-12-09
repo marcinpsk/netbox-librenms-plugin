@@ -3520,6 +3520,7 @@ class TestModuleWriterOwnership:
         "_save_module_with_expected_component_adoption",
         "_instantiate_template_on_existing",
         "_bind_and_adopt",
+        "_locked_module",
     }
 
     @staticmethod

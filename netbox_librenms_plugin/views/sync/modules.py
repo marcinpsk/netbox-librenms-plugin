@@ -452,6 +452,18 @@ def _serial_refusal_level(refusal):
     return messages.INFO if refusal == MODULE_SERIAL_UNCHANGED else messages.ERROR
 
 
+def _locked_module(view, module_pk, target_device):
+    """Return the Module *module_pk* in the view scope, locked; refuse a deleted module or one on another device."""
+    from dcim.models import Module
+
+    module = view.restricted_queryset(Module, "view").select_for_update(of=("self",)).filter(pk=module_pk).first()
+    if module is None:
+        raise _ModuleActionRefused(MODULE_GONE)
+    if module.device_id != target_device.pk:
+        raise ValidationError("The module changed devices. Refresh Modules and try again.")
+    return module
+
+
 def _require_posted_module(authorized):
     """Refuse a posted module outside *authorized* as a missing one, before the write observes or locks its device."""
     if not authorized.exists():
@@ -2291,18 +2303,9 @@ class UpdateModuleInterfaceView(
                     self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
                 )
                 target_device = scope.devices[target_device.pk]
-                module.refresh_from_db()
-                if module.device_id != target_device.pk:
-                    raise ValidationError("The module changed devices. Refresh Modules and try again.")
-                # Lock the module row, so it stays in the bay that the row matched while the bind runs.
-                module_bay_id = (
-                    self.restricted_queryset(Module, "view")
-                    .select_for_update(of=("self",))
-                    .filter(pk=module.pk)
-                    .values_list("module_bay_id", flat=True)
-                    .first()
-                )
-                granted.grant.require(action_target=installed_module_target(module.pk, module_bay_id))
+                # The checks and the bind read the module under its row lock, so its bay and serial stay as checked.
+                module = _locked_module(self, module.pk, target_device)
+                granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
                 bind_item = granted.row(granted.grant.ent_index)
                 self._require_row_module(target_device, module, bind_item, granted.policy.serial_identity_rules)
                 bind_result, adoption_failed = self._bind_and_adopt(
@@ -2598,9 +2601,7 @@ class ApplyModuleInterfaceTypesView(
                 scope = lock_module_write(observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]))
                 target_device = scope.devices[target_device.pk]
                 _working_policy(page_device, "apply module interface types")
-                module.refresh_from_db()
-                if module.device_id != target_device.pk:
-                    raise ValidationError("The module changed devices. Refresh Modules and try again.")
+                module = _locked_module(self, module.pk, target_device)
                 template_types = _module_interface_type_targets(target_device, module)
                 interfaces = list(
                     self.restricted_queryset(Interface, "change")
@@ -2637,6 +2638,9 @@ class ApplyModuleInterfaceTypesView(
             return _modules_action_response(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
+            return _modules_action_response(request, page_device, server_key)
+        except _ModuleActionRefused as exc:
+            exc.report(request)
             return _modules_action_response(request, page_device, server_key)
 
         updated_names = outcomes["updated"]
