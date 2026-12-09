@@ -312,12 +312,7 @@
           {% endif %}
         </div>
         {% if filters_submitted and table.rows %}
-          {% if cache_metadata_missing %}
-          <div class="d-flex align-items-center gap-1 text-warning small" title="Cache metadata not found. This may indicate a cache synchronization issue.">
-            <i class="mdi mdi-alert"></i>
-            <span>Cache status: <strong>unavailable</strong></span>
-          </div>
-          {% elif cache_timestamp and cache_timeout %}
+          {% if cache_timestamp and cache_timeout %}
           <div class="d-flex align-items-center gap-1 text-secondary small" id="cache-info-display"
                data-cache-timestamp="{{ cache_timestamp }}" data-cache-timeout="{{ cache_timeout }}">
             <i class="mdi mdi-clock-outline"></i>

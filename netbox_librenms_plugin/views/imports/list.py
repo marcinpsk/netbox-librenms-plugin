@@ -244,7 +244,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         self._from_cache = False
         self._cache_timestamp = None
         self._cache_timeout = 300
-        self._cache_metadata_missing = False
 
         # Resolve naming preferences early so all paths (sync, background job,
         # queryset loading) use the same use_sysname/strip_domain values.
@@ -474,7 +473,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             "from_cache": getattr(self, "_from_cache", False),
             "cache_timestamp": getattr(self, "_cache_timestamp", None),
             "cache_timeout": getattr(self, "_cache_timeout", 300),
-            "cache_metadata_missing": getattr(self, "_cache_metadata_missing", False),
             "cached_searches": cached_searches,
             "librenms_server_info": self.get_server_info() if server_key is not None else None,
             "server_key": server_key,
@@ -543,6 +541,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         show_disabled = bool(data_source.get("show_disabled"))
         exclude_existing = bool(data_source.get("exclude_existing"))
 
+        list_reads = []
         try:
             validated_devices, from_cache = process_device_filters(
                 api=self.librenms_api,
@@ -555,6 +554,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 use_sysname=self._use_sysname,
                 strip_domain=self._strip_domain,
                 serial_rules=self._serial_rules,
+                on_list_read=list_reads.append,
             )
         except LibreNMSUnreachable as exc:
             # Show the reason instead of an empty table, which reads as "nothing matched".
@@ -564,10 +564,11 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         self._search_read = True
         self._from_cache = from_cache
 
-        # Retrieve cache metadata (timestamp) for countdown display
-        # This works for both new caches and existing caches
+        # The countdown ends when the list that this request shows expires, not a list of another request.
         if validated_devices:
-            self._read_cache_metadata(libre_filters, vc_detection_enabled, from_cache)
+            (listing,) = list_reads
+            self._cache_timestamp = datetime.fromtimestamp(listing.fetched_at, timezone.utc).isoformat()
+            self._cache_timeout = listing.timeout
 
         # Mark each device's validation with VC detection flag for downstream views
         for device in validated_devices:
@@ -575,34 +576,3 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 device["_validation"]["_vc_detection_enabled"] = vc_detection_enabled
 
         return validated_devices
-
-    def _read_cache_metadata(self, libre_filters, vc_detection_enabled, from_cache):
-        """Set the countdown fields from the search metadata that the serial rule snapshot of this request wrote."""
-        from netbox_librenms_plugin.import_utils import get_cache_metadata_key
-        from netbox_librenms_plugin.import_utils.cache import search_metadata_is_current
-
-        cache_metadata_key = get_cache_metadata_key(
-            server_key=self.librenms_api.server_key,
-            filters=libre_filters,
-            vc_enabled=vc_detection_enabled,
-            use_sysname=self._use_sysname,
-            strip_domain=self._strip_domain,
-        )
-        cache_metadata = cache.get(cache_metadata_key)
-        if search_metadata_is_current(cache_metadata, self._serial_rules):
-            self._cache_timestamp = cache_metadata["cached_at"]
-            self._cache_timeout = cache_metadata["cache_timeout"]
-            self._cache_metadata_missing = False
-            logger.info(
-                f"Retrieved cache metadata: timestamp={self._cache_timestamp}, "
-                f"timeout={self._cache_timeout}, from_cache={from_cache}"
-            )
-        elif cache_metadata:
-            # A search under other serial rules wrote the key, so its time does not describe these rows.
-            logger.info(f"Cache metadata for key {cache_metadata_key} belongs to other serial rules")
-        else:
-            self._cache_metadata_missing = True
-            logger.warning(
-                f"Cache metadata not found for key: {cache_metadata_key}, from_cache={from_cache}. "
-                f"This may indicate cache key mismatch or metadata expiration."
-            )

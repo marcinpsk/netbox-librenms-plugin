@@ -463,7 +463,6 @@ class TestImportListRequest:
         assert rows[0]["_validation"]["device_type"]["device_type"].model == "Test Router"
         assert response.context["filters_submitted"] is True
         assert response.context["cache_timestamp"]
-        assert response.context["cache_metadata_missing"] is False
         assert len(requests) == 1
 
     @pytest.mark.django_db
@@ -576,38 +575,44 @@ class TestImportListRequest:
         assert warm["legacy_id_serial_shared"] is False
 
     @pytest.mark.django_db
-    def test_a_search_shows_no_countdown_for_metadata_of_other_serial_rules(
+    def test_the_countdown_follows_the_list_read_that_the_page_shows(
         self,
         client,
         django_user_model,
         librenms_server,
         monkeypatch,
     ):
-        """Searches under other serial rules share the metadata key, so the countdown must not use their time."""
+        """A later search of the same filters publishes a newer list and metadata; the countdown stays with this read."""
+        from datetime import datetime, timezone
+
         from netbox_librenms_plugin.import_utils import process_device_filters
-        from netbox_librenms_plugin.models import NormalizationRule
-        from netbox_librenms_plugin.serial_identity import SerialRules
 
-        rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^S/N\s+(.+)$", replacement=r"\1")
         _register_devices(librenms_server, [_device(4131)])
-        client.force_login(_create_user(django_user_model, "countdown-other-rules"))
+        client.force_login(_create_user(django_user_model, "countdown-own-read"))
+        shown_reads = []
 
-        def search_then_other_rules_search(**kwargs):
-            result = process_device_filters(**kwargs)
-            # Another request edits a rule and runs the same search before this response reads the metadata.
-            NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern=r"^SN:\s*(.+)$")
-            process_device_filters(**{**kwargs, "serial_rules": SerialRules.load()})
+        def search_then_a_later_search(**kwargs):
+            on_list_read = kwargs.get("on_list_read")
+
+            def keep(listing):
+                shown_reads.append(listing)
+                if on_list_read:
+                    on_list_read(listing)
+
+            result = process_device_filters(**{**kwargs, "on_list_read": keep})
+            # Another request reads the same filters again before this response renders.
+            process_device_filters(**{**kwargs, "clear_cache": True, "on_list_read": None})
             return result
 
         monkeypatch.setattr(
-            "netbox_librenms_plugin.views.imports.list.process_device_filters", search_then_other_rules_search
+            "netbox_librenms_plugin.views.imports.list.process_device_filters", search_then_a_later_search
         )
         response = client.get(_import_url(), _search_params())
 
+        (shown,) = shown_reads
         assert [row["device_id"] for row in response.context["table"].data] == [4131]
-        assert response.context["cache_timestamp"] is None
-        assert response.context["cache_metadata_missing"] is False
-        assert 'id="cache-info-display"' not in response.content.decode()
+        assert response.context["cache_timestamp"] == datetime.fromtimestamp(shown.fetched_at, timezone.utc).isoformat()
+        assert response.context["cache_timeout"] == shown.timeout
 
     @pytest.mark.django_db
     def test_every_filter_reaches_the_real_search_and_client_side_matching(
