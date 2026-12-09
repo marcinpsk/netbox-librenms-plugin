@@ -1,5 +1,6 @@
 """Virtual chassis detection, creation, and management."""
 
+import glob
 import logging
 import re
 from contextlib import nullcontext
@@ -83,11 +84,28 @@ def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> 
     return data
 
 
+def _vc_cache_key_prefix(api: LibreNMSAPI, device_id: int | str) -> str:
+    """Return the start of the cache keys of every detection of *device_id* on the server of *api*."""
+    return f"librenms_vc_detection_{getattr(api, 'server_key', 'default')}_{device_id}_"
+
+
 def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:
     """Return the cache key of one detection; the serial rules decide the result, so a rule edit changes the key."""
-    server_key = getattr(api, "server_key", "default")
-    digest = (serial_rules or SerialRules.load()).digest[:16]
-    return f"librenms_vc_detection_{server_key}_{device_id}_{digest}"
+    return f"{_vc_cache_key_prefix(api, device_id)}{(serial_rules or SerialRules.load()).digest[:16]}"
+
+
+def _forget_detections(api: LibreNMSAPI, device_id: int | str) -> None:
+    """Delete the cached detections of *device_id* under every serial rule set; a rule revert must not find one."""
+    cache.delete_pattern(f"{glob.escape(_vc_cache_key_prefix(api, device_id))}*")
+
+
+def _publish_detection(api: LibreNMSAPI, device_id, cache_key: str, value: dict, timeout: int) -> None:
+    """Cache *value* as the detection of *device_id*; when the write fails, no older detection stays readable."""
+    try:
+        cache.set(cache_key, value, timeout=timeout)
+    except RedisError:
+        _forget_detections(api, device_id)
+        raise
 
 
 def get_virtual_chassis_data(
@@ -129,12 +147,12 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
         # Cache a confirmed non-stack result so subsequent renders skip repeated reads.
         empty = empty_virtual_chassis_data()
         if cache_timeout != 0:
-            cache.set(cache_key, empty, timeout=cache_timeout)
+            _publish_detection(api, device_id, cache_key, empty, cache_timeout)
         return _clone_virtual_chassis_data(empty)
 
     if detection_data.get("detection_failed"):
         # A failed read must not leave an older detection for the later readers.
-        cache.delete(cache_key)
+        _forget_detections(api, device_id)
         # A fresh payload that is never cached; it keeps netbox_failed, which the clone drops.
         return detection_data
 
@@ -143,7 +161,7 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
 
     cache_value = _clone_virtual_chassis_data(detection_data)
     if cache_timeout != 0:
-        cache.set(cache_key, cache_value, timeout=cache_timeout)
+        _publish_detection(api, device_id, cache_key, cache_value, cache_timeout)
     return _clone_virtual_chassis_data(cache_value)
 
 

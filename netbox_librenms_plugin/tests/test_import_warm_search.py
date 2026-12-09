@@ -1461,6 +1461,102 @@ class TestCachedLibreNMSInputs:
         assert not Device.objects.filter(serial__startswith="SN-FAILED-REFRESH").exists()
         assert not VirtualChassis.objects.exists()
 
+    def test_a_failed_clear_cache_read_leaves_no_detection_of_earlier_rules_to_import(self, client, librenms):
+        """A rule edit, a failed Clear Cache read, and a rule revert: the import must not use the earlier detection."""
+        from dcim.models import Device, VirtualChassis
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
+
+        rule = NormalizationRule.objects.create(
+            scope=NormalizationRule.SCOPE_SERIAL, match_pattern=r"^REVERT:(.+)$", replacement=r"\1", priority=100
+        )
+        row = _row(395, "warm-failed-revert-stack", serial="SN-FAILED-REVERT-1", ip="")
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        members = [_chassis(100, "SN-FAILED-REVERT-1"), _chassis(200, "SN-FAILED-REVERT-2", position=2)]
+        _register_stack(librenms, 395, row, members)
+        assert _search(librenms, clear_cache=True)[395]["virtual_chassis"]["member_count"] == 2
+        NormalizationRule.objects.filter(pk=rule.pk).update(priority=200)
+        for path in ("/api/v0/inventory/395", "/api/v0/inventory/395/all"):
+            librenms.server.register(path, {"status": "error", "message": "down"}, status=500, method="GET")
+
+        refreshed = _search(librenms, clear_cache=True)[395]["virtual_chassis"]
+        NormalizationRule.objects.filter(pk=rule.pk).update(priority=100)
+        client.force_login(make_superuser("warm-failed-revert-stack"))
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {"server_key": "default", "select": ["395"], "role_395": str(_shared_infra()[3].pk)},
+        )
+
+        assert refreshed["detection_failed"] is True
+        assert response.status_code == 302
+        assert not Device.objects.filter(serial__startswith="SN-FAILED-REVERT").exists()
+        assert not VirtualChassis.objects.exists()
+
+    @pytest.mark.parametrize("now_a_stack", [True, False], ids=["replaced-member", "no-stack"])
+    def test_a_failed_clear_cache_detection_write_leaves_no_older_detection_to_import(
+        self, client, librenms, monkeypatch, now_a_stack
+    ):
+        """LibreNMS reports a new detection but its cache write fails; the search and the import must not use the older members."""
+        from dcim.models import Device
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
+
+        row = _row(396, "warm-failed-write-stack", serial="SN-FAILED-WRITE-1", ip="")
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        members = [_chassis(100, "SN-FAILED-WRITE-1"), _chassis(200, "SN-FAILED-WRITE-2", position=2)]
+        _register_stack(librenms, 396, row, members)
+        assert _search(librenms, clear_cache=True)[396]["virtual_chassis"]["member_count"] == 2
+        if now_a_stack:
+            _register_stack(librenms, 396, row, [members[0], _chassis(300, "SN-FAILED-WRITE-3", position=2)])
+        else:
+            librenms.server.vc_inventory_callable(396, [], {})
+        failing = _FailFirstRowWrite(vc_module._vc_cache_key(librenms.api, 396))
+        monkeypatch.setattr(vc_module, "cache", failing)
+
+        refreshed = _search(librenms, clear_cache=True)[396]["virtual_chassis"]
+        client.force_login(make_superuser("warm-failed-write-stack"))
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:bulk_import_devices"),
+            {"server_key": "default", "select": ["396"], "role_396": str(_shared_infra()[3].pk)},
+        )
+
+        assert failing.failed
+        # The search validation reads LibreNMS again, as the older detection is gone.
+        assert [member["serial"] for member in refreshed["members"]] == (
+            ["SN-FAILED-WRITE-1", "SN-FAILED-WRITE-3"] if now_a_stack else []
+        )
+        assert response.status_code == 302
+        assert not Device.objects.filter(serial="SN-FAILED-WRITE-2").exists()
+        assert Device.objects.filter(serial="SN-FAILED-WRITE-3").exists() is now_a_stack
+
+    def test_a_detection_that_can_be_neither_written_nor_deleted_fails_the_device(self, librenms, monkeypatch):
+        """Redis refuses the write and the delete of a new detection; the device reports a failed read, not a stack."""
+        from redis.exceptions import ConnectionError as RedisConnectionError
+
+        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
+
+        row = _row(397, "warm-failed-delete-stack", serial="SN-FAILED-DELETE-1", ip="")
+        librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        members = [_chassis(100, "SN-FAILED-DELETE-1"), _chassis(200, "SN-FAILED-DELETE-2", position=2)]
+        _register_stack(librenms, 397, row, members)
+        key = vc_module._vc_cache_key(librenms.api, 397)
+
+        class _WriteRefusingCache(_FailFirstRowWrite):
+            def delete_pattern(self, *_args, **_kwargs):
+                raise RedisConnectionError("the cache delete failed")
+
+        monkeypatch.setattr(vc_module, "cache", _WriteRefusingCache(key))
+
+        detection = vc_module.get_virtual_chassis_data(librenms.api, 397, force_refresh=True)
+
+        assert detection["detection_failed"] is True
+        assert detection["members"] == []
+
     def test_a_rule_edit_after_the_clear_cache_prefetch_gives_validation_the_fresh_detection(
         self, librenms, monkeypatch
     ):

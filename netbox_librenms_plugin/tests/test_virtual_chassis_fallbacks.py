@@ -41,6 +41,9 @@ class _FailingCache:
     def delete(self, *args, **kwargs):
         return self._cache.delete(*args, **kwargs)
 
+    def delete_pattern(self, *args, **kwargs):
+        return self._cache.delete_pattern(*args, **kwargs)
+
 
 def _chassis(index, serial, position=None):
     """Build one ENTITY-MIB chassis row."""
