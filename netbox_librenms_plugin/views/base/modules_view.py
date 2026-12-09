@@ -154,14 +154,15 @@ def _clean_librenms_value(value) -> str:
     return "" if is_librenms_placeholder(text) else text
 
 
-def _names_another_part(item: dict, transceiver: dict, context: SerialContext) -> bool:
-    """Return whether an entity and a transceiver both report a serial and the serials name two parts."""
+def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext) -> bool:
+    """Return whether an entity and a transceiver both report a serial and the serials do not prove one part."""
     entity_serial, optic_serial = item.get("entPhysicalSerialNum"), transceiver.get("serial")
-    if is_identity(entity_serial, context) and is_identity(optic_serial, context):
-        return compare(entity_serial, optic_serial, context) is Comparison.DIFFERENT
-    entity_text, optic_text = display(entity_serial), display(optic_serial)
-    # A reported serial without an identity still names a part: only the same text names the same part.
-    return bool(entity_text) and bool(optic_text) and entity_text != optic_text
+    # Equal text of a serial without an identity proves no part, so only the SAME identity keeps the merge.
+    return (
+        bool(display(entity_serial))
+        and bool(display(optic_serial))
+        and compare(entity_serial, optic_serial, context) is not Comparison.SAME
+    )
 
 
 # ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
@@ -175,7 +176,7 @@ def _never_an_optic(item: dict) -> bool:
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
     """Return whether an entity matched only by port ifIndex has the optic serial identity, or no model or serial."""
-    if _never_an_optic(item) or _names_another_part(item, transceiver, context):
+    if _never_an_optic(item) or _serials_not_one_part(item, transceiver, context):
         return False
     serial = item.get("entPhysicalSerialNum")
     if is_identity(serial, context):
@@ -3055,7 +3056,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             index_taken = existing is not None
             if existing is not None and (
                 _never_an_optic(existing)
-                or _names_another_part(existing, txr, serial_context)
+                or _serials_not_one_part(existing, txr, serial_context)
                 or (port_ifindex is not None and _coerce_idx(existing.get("ifIndex")) not in {None, port_ifindex})
             ):
                 existing = None

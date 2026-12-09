@@ -1246,9 +1246,19 @@ class TestMergeTransceiverDataPortIdentity:
         # The index is the fan's, so a synthetic row would duplicate it.
         assert inventory == inventory_seed
 
-    @pytest.mark.parametrize(("entity_serial", "merged"), [("PORT-50", False), ("TXR-50", True)], ids=["other", "same"])
+    # "AB-12" has no identity, so its equal text does not prove one part.
+    @pytest.mark.parametrize(
+        ("entity_serial", "transceiver_serial", "merged"),
+        [
+            ("PORT-50", "TXR-50", False),
+            ("TXR-50", "TXR-50", True),
+            ("AB-12", "AB-12", False),
+            ("", "AB-12", True),
+        ],
+        ids=["other", "same", "same-text-without-identity", "port-without-serial"],
+    )
     def test_a_port_at_the_index_merges_the_optic_only_with_its_serial(
-        self, settings, librenms_server, entity_serial, merged
+        self, settings, librenms_server, entity_serial, transceiver_serial, merged
     ):
         """A port at the transceiver's index and ifIndex is the optic only when the two serials name one part."""
         from netbox_librenms_plugin.serial_identity import SerialRules
@@ -1259,7 +1269,7 @@ class TestMergeTransceiverDataPortIdentity:
             {
                 "status": "ok",
                 "transceivers": [
-                    {"entity_physical_index": 50, "model": "SFP-10G-SR", "serial": "TXR-50", "port_id": 9}
+                    {"entity_physical_index": 50, "model": "SFP-10G-SR", "serial": transceiver_serial, "port_id": 9}
                 ],
             },
             method="GET",
@@ -1280,7 +1290,7 @@ class TestMergeTransceiverDataPortIdentity:
         inventory, error = view._merge_transceiver_data([dict(port)], serial_context=SerialRules.load().context(None))
 
         assert error is None
-        # Another serial keeps the port's data and adds no row at its index; the same part takes the port metadata.
+        # Serials that do not prove one part keep the port's data and add no row; the same part takes the port metadata.
         assert len(inventory) == 1
         assert inventory[0].get("_librenms_port_id") == (9 if merged else None)
         if not merged:
@@ -1415,8 +1425,8 @@ class TestMergeTransceiverDataPortIdentity:
         assert error is None
         assert inventory == inventory_seed
 
-    def test_an_entity_index_match_keeps_the_optic_when_both_report_one_short_serial(self, settings, librenms_server):
-        """Both APIs report AB-12 for the optic at its own entity index, so the texts name one part."""
+    def test_an_entity_index_match_takes_no_optic_when_both_report_one_short_serial(self, settings, librenms_server):
+        """Both APIs report AB-12 at one entity index; a serial without an identity proves no part, so nothing merges."""
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         view = _real_api_view(settings, librenms_server, librenms_id=111)
@@ -1444,7 +1454,8 @@ class TestMergeTransceiverDataPortIdentity:
         )
 
         assert error is None
-        assert [(item["entPhysicalModelName"], item["_librenms_port_id"]) for item in inventory] == [("SFP-10G-SR", 42)]
+        # The entity keeps its data, and a synthetic row would duplicate its index.
+        assert inventory == inventory_seed
 
     @pytest.mark.parametrize("port_serial", ["AB-12", "CD-34"], ids=["same-short-serial", "other-short-serial"])
     def test_a_port_ifindex_match_takes_no_optic_by_a_short_serial(self, settings, librenms_server, port_serial):
@@ -1526,7 +1537,7 @@ class TestMergeTransceiverDataPortIdentity:
     def test_an_optic_with_a_short_serial_at_a_free_index_keeps_its_own_row_in_any_order(
         self, settings, librenms_server, index_match_first
     ):
-        """Two optics report serial 0; the one at the entity index takes the entity, the other keeps its own row."""
+        """Two optics report serial 0, which proves no part: the entity keeps its data, the other optic its own row."""
         from netbox_librenms_plugin.serial_identity import SerialRules, display, is_identity
 
         context = SerialRules.load().context(None)
@@ -1561,7 +1572,7 @@ class TestMergeTransceiverDataPortIdentity:
         assert sorted(
             (item["entPhysicalIndex"], item.get("_librenms_port_id"), bool(item.get("_from_transceiver_api")))
             for item in inventory
-        ) == [(10, 1, False), (20, 2, True)]
+        ) == [(10, None, False), (20, 2, True)]
 
     @staticmethod
     def _adoptable_interface(device, occupant):
