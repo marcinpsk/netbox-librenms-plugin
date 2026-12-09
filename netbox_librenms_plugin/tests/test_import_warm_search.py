@@ -1431,6 +1431,36 @@ class TestCachedLibreNMSInputs:
         assert warm[5530]["virtual_chassis"]["is_stack"] is True
         assert warm[5531]["device_type"]["found"] is True
 
+    def test_a_rule_edit_after_the_clear_cache_prefetch_gives_validation_the_fresh_detection(
+        self, librenms, monkeypatch
+    ):
+        """The prefetch reads the new stack; a rule edit restores rules of an old detection; validation keeps the read."""
+        from netbox_librenms_plugin.import_utils import bulk_import
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
+
+        rule = NormalizationRule.objects.create(
+            scope=NormalizationRule.SCOPE_SERIAL, match_pattern=r"^RULE-EDIT:(.+)$", replacement=r"\1", priority=100
+        )
+        row = _row(393, "warm-rule-edit-prefetch", serial="SN-RULE-EDIT-1", ip="")
+        _serve(librenms, row)
+        # Under these rules the cache holds the detection of a device that is no stack yet.
+        assert _search(librenms, clear_cache=True)[393]["virtual_chassis"]["is_stack"] is False
+        NormalizationRule.objects.filter(pk=rule.pk).update(priority=200)
+        _register_stack(
+            librenms, 393, row, [_chassis(100, "SN-RULE-EDIT-1"), _chassis(200, "SN-RULE-EDIT-2", position=2)]
+        )
+        prefetch = bulk_import.prefetch_vc_data_for_devices
+
+        def prefetch_then_restore_the_rule(*args, **kwargs):
+            prefetch(*args, **kwargs)
+            # Another request commits a rule edit that gives back the rules of the old detection.
+            NormalizationRule.objects.filter(pk=rule.pk).update(priority=100)
+
+        monkeypatch.setattr(f"{bulk_import.__name__}.prefetch_vc_data_for_devices", prefetch_then_restore_the_rule)
+
+        assert _search(librenms, clear_cache=True)[393]["virtual_chassis"]["is_stack"] is True
+
 
 class TestSearchMetadata:
     """The search metadata records the serial rule version that the cached stack detection keys on."""

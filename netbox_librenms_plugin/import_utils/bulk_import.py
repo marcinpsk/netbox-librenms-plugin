@@ -847,6 +847,9 @@ def process_device_filters(  # noqa: C901
         job.logger.warning("Job was stopped before VC pre-fetch")
         return _empty_return(return_cache_status)
 
+    # The prefetch and the validation read one rule snapshot, so validation reads the detections that the prefetch read.
+    serial_rules = serial_rules or SerialRules.load()
+
     # Pre-warm VC cache if needed
     if vc_detection_enabled and libre_devices:
         device_ids = [d["device_id"] for d in libre_devices]
@@ -857,14 +860,13 @@ def process_device_filters(  # noqa: C901
         else:
             logger.info(f"Pre-fetching VC data for {len(device_ids)} devices")
 
-        prefetch_vc_data_for_devices(api, device_ids, force_refresh=clear_cache)
+        prefetch_vc_data_for_devices(api, device_ids, force_refresh=clear_cache, serial_rules=serial_rules)
         if job:
             job.logger.info("Virtual chassis data pre-fetch completed")
 
     # Validate each device
     validated_devices = []
     total = len(libre_devices)
-    serial_rules = serial_rules or SerialRules.load()
     serial_discoveries = search_serial_discoveries(libre_devices, serial_rules)
 
     # Always pass api so validate_device_for_import can run hardware/chassis lookups.

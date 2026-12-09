@@ -147,7 +147,9 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
     return _clone_virtual_chassis_data(cache_value)
 
 
-def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, force_refresh: bool = False) -> None:
+def prefetch_vc_data_for_devices(
+    api: LibreNMSAPI, device_ids: List[int], *, force_refresh: bool = False, serial_rules: SerialRules | None = None
+) -> None:
     """
     Pre-warm the virtual chassis cache for multiple devices.
 
@@ -158,6 +160,7 @@ def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, for
         api: LibreNMSAPI instance
         device_ids: List of LibreNMS device IDs to prefetch VC data for
         force_refresh: When True, bypass cache and fetch fresh data
+        serial_rules: The rule snapshot of the search that validates the devices; None reads the rules.
 
     Example:
         >>> # Before rendering import table
@@ -170,7 +173,7 @@ def prefetch_vc_data_for_devices(api: LibreNMSAPI, device_ids: List[int], *, for
 
     logger.debug(f"Pre-warming VC cache for {len(device_ids)} devices")
     # Batch-local: a rule change shows in the next batch.
-    serial_rules = SerialRules.load()
+    serial_rules = serial_rules or SerialRules.load()
 
     for idx, device_id in enumerate(device_ids):
         # This populates the cache if empty, or skips if already cached
