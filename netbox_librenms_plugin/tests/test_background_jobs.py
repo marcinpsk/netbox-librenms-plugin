@@ -368,10 +368,11 @@ class TestFilterDevicesJob:
             assert "_validation" not in row
 
     @pytest.mark.parametrize(("read_age", "stored"), [(290, True), (310, False)], ids=["live", "elapsed"])
-    def test_the_job_entry_expires_with_the_list_read_of_the_job(self, librenms_server, read_age, stored):
-        """A job reuses a list read with 300 seconds of lifetime: the entry lives for the rest, or is not stored."""
+    def test_the_job_entry_expires_with_the_list_read_of_the_job(self, librenms_server, monkeypatch, read_age, stored):
+        """A job uses a list read with 300 seconds of lifetime: the entry lives for the rest, or is not stored."""
         from django.core.cache import cache
 
+        from netbox_librenms_plugin.import_utils import filters
         from netbox_librenms_plugin.import_utils.cache import (
             DEVICE_ROW_FETCHED_AT,
             fetch_time,
@@ -388,6 +389,10 @@ class TestFilterDevicesJob:
             {"devices": [row], "fetched_at": read_at, "timeout": 300},
             timeout=60,
         )
+        if not stored:
+            # A cached list without lifetime is read again; only a read that outlasts its lifetime stores no entry.
+            librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+            monkeypatch.setattr(f"{filters.__name__}.fetch_time", lambda: read_at)
         job = _job(make_superuser(f"background-entry-expiry-{read_age}"), f"entry-expiry-{read_age}")
 
         FilterDevicesJob(job).run(
@@ -403,6 +408,7 @@ class TestFilterDevicesJob:
             remaining = 300 - (fetch_time() - read_at)
             assert remaining - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= remaining + 1
         else:
+            assert "/api/v0/devices" in [request["path"] for request in librenms_server.requests]
             assert filter_job_rows(job.pk) is None
         # The job log tells that the job stored no results, so the expired results page is no surprise.
         assert (FILTER_JOB_ROWS_EXPIRED in [entry["message"] for entry in job.log_entries]) is (not stored)

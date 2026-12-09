@@ -1061,9 +1061,11 @@ class TestLibreNMSChanges:
         # The one-second entry can expire before a later read, so the test checks the timeout where the store writes.
         assert timeouts == [1]
 
+        list_reads = len([request for request in librenms.server.requests if request["path"] == "/api/v0/devices"])
         monkeypatch.setattr(f"{cache_module.__name__}.fetch_time", lambda: read_at + 300)
         _search(librenms)
-        assert cache.get(row_key) is None
+        # At T + 300 the cached list has no lifetime left, so the reopen reads LibreNMS again.
+        assert [request["path"] for request in librenms.server.requests].count("/api/v0/devices") == list_reads + 1
 
     @pytest.mark.parametrize("store_delay", [0.000001, 1.0], ids=["inside-the-lifetime", "after-the-lifetime"])
     def test_a_one_second_timeout_leaves_no_older_row_for_the_import(self, client, librenms, monkeypatch, store_delay):
@@ -1103,7 +1105,7 @@ class TestLibreNMSChanges:
 
         # The one-second entry can expire before a later read, so the test checks the store where it writes.
         row_writes = [(serial, timeout) for written, serial, timeout in writes if written == key]
-        expected = ([("SN-NEW-375", 1)], False) if store_delay < 1 else ([], True)
+        expected = ([("SN-NEW-375", pytest.approx(1 - store_delay))], False) if store_delay < 1 else ([], True)
         assert (row_writes, key in deletes) == expected
         assert _import(client, row).serial == "SN-NEW-375"
 

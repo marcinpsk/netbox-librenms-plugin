@@ -305,6 +305,25 @@ class TestCompletedJobResults:
         assert view._strip_domain is True
 
     @pytest.mark.django_db
+    def test_job_rows_whose_read_lifetime_has_passed_are_expired(self, django_user_model, librenms_server):
+        """Redis keeps the entry for whole seconds; the page must not use it after the lifetime of its read."""
+        from core.models import Job
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_filter_job_rows_cache_key
+        from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
+
+        user = _create_user(django_user_model, "lifetime-job")
+        job = Job.objects.create(name="Import search", user=user, job_id=uuid4(), status="completed", data=_job_data())
+        entry = {"devices": [_device(4251)], "chassis_models": {}, "fetched_at": fetch_time() - 2, "timeout": 1}
+        cache.set(get_filter_job_rows_cache_key(job.pk), entry, timeout=300)
+
+        view = LibreNMSImportView()
+
+        assert view._load_job_results(job.pk, user) == []
+        assert view._job_results_read is False
+
+    @pytest.mark.django_db
     @pytest.mark.parametrize("status", ["pending", "running", "failed", "errored"])
     def test_unfinished_job_has_no_import_rows(self, django_user_model, librenms_server, status):
 

@@ -229,7 +229,12 @@ def serial_rules_version(serial_rules=None, *, reader="a cached search") -> str 
 def search_metadata_is_current(metadata, serial_rules=None) -> bool:
     """Return whether cached search *metadata* exists for the serial rules that its cached stack detection keys on."""
     version = serial_rules_version(serial_rules)
-    return version is not None and isinstance(metadata, dict) and metadata.get("serial_rules") == version
+    return (
+        version is not None
+        and isinstance(metadata, dict)
+        and metadata.get("serial_rules") == version
+        and not read_has_expired(search_metadata_read_time(metadata).timestamp(), metadata["cache_timeout"])
+    )
 
 
 def get_import_device_cache_key(device_id: int | str, server_key: str) -> str | None:
@@ -291,6 +296,11 @@ def read_lifetime_left(fetched_at: float, timeout) -> float:
     return timeout - (fetch_time() - fetched_at)
 
 
+def read_has_expired(fetched_at: float, timeout) -> bool:
+    """Return whether the lifetime of a LibreNMS read sent at *fetched_at* has passed; Redis can keep its entry longer."""
+    return read_lifetime_left(fetched_at, timeout) <= 0
+
+
 def device_row(payload: dict, fetched_at: float) -> dict:
     """Return a LibreNMS device *payload* that names its device as a raw row: an int device ID and its read time."""
     return {**payload, "device_id": coerce_librenms_id(payload["device_id"]), DEVICE_ROW_FETCHED_AT: fetched_at}
@@ -315,7 +325,7 @@ def store_filter_job_rows(job_pk: int, rows, chassis_models: dict, fetched_at: f
         return False
     stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
     entry = {"devices": stored, "chassis_models": chassis_models, "fetched_at": fetched_at, "timeout": timeout}
-    cache.set(get_filter_job_rows_cache_key(job_pk), entry, timeout=math.ceil(remaining))
+    cache.set(get_filter_job_rows_cache_key(job_pk), entry, timeout=remaining)
     return True
 
 
@@ -326,7 +336,8 @@ def filter_job_rows(job_pk: int) -> dict | None:
     The entry holds the raw rows (``devices``), the chassis model texts that the job read (``chassis_models``), and
     the read time (``fetched_at``) and lifetime (``timeout``) of the LibreNMS list read that the job used.
     """
-    return cache.get(get_filter_job_rows_cache_key(job_pk))
+    entry = cache.get(get_filter_job_rows_cache_key(job_pk))
+    return None if entry is None or read_has_expired(entry["fetched_at"], entry["timeout"]) else entry
 
 
 def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, replace_only: bool = False) -> None:
@@ -356,7 +367,8 @@ def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, repl
             }
             if remaining > 0:
                 if newer:
-                    cache.set_many(newer, timeout=math.ceil(remaining))
+                    # No rounding up: a row holds no lifetime that its reader can check.
+                    cache.set_many(newer, timeout=remaining)
             # An elapsed read stores nothing, so an older row must not outlive it.
             elif older := [key for key in newer if key in stored]:
                 cache.delete_many(older)

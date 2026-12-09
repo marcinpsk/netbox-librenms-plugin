@@ -338,3 +338,49 @@ class TestGetActiveCachedSearches:
             ("Secondary LibreNMS", "secondary-edge"),
             ("Primary LibreNMS", "primary-edge"),
         ]
+
+
+class TestAnEntryLivesOnlyForItsRead:
+    """Redis keeps an entry for whole seconds; no reader may use it after the lifetime of its LibreNMS read."""
+
+    def test_a_cached_list_whose_read_lifetime_has_passed_is_read_again(self, live_librenms):
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, get_import_search_cache_key
+        from netbox_librenms_plugin.import_utils.filters import read_librenms_devices_for_import
+
+        row = {"device_id": 171, "hostname": "lifetime-list-device"}
+        live_librenms.server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
+        # The Redis entry outlives the read by up to the rounding of its timeout.
+        cache.set(
+            get_import_search_cache_key(live_librenms.api.server_key, {}, {}),
+            {"devices": [row], "fetched_at": fetch_time() - 2, "timeout": 1},
+            timeout=300,
+        )
+
+        listing = read_librenms_devices_for_import(live_librenms.api, {}, force_refresh=False)
+
+        assert listing.from_cache is False
+        assert [request["path"] for request in live_librenms.server.requests] == ["/api/v0/devices"]
+
+    def test_the_shared_rows_expire_with_their_read(self, server_key):
+        import time
+
+        from netbox_librenms_plugin.import_utils.cache import cached_device_rows, fetch_time, store_device_rows
+
+        read_at = fetch_time() - 0.5
+        store_device_rows([{"device_id": 172, "hostname": "lifetime-row-device"}], read_at, server_key, 1)
+        # Precondition: the row is stored while its read lives.
+        assert list(cached_device_rows([172], server_key)) == [172]
+
+        time.sleep(max(0.0, read_at + 1.2 - fetch_time()))
+
+        assert cached_device_rows([172], server_key) == {}
+
+    def test_search_metadata_whose_read_lifetime_has_passed_is_not_current(self, server_key):
+        from netbox_librenms_plugin.import_utils.cache import search_metadata_is_current
+
+        read_at = datetime.now(timezone.utc) - timedelta(seconds=2)
+        expired = _metadata(server_key, read_at.isoformat(), {}, cache_timeout=1)
+        live = _metadata(server_key, read_at.isoformat(), {}, cache_timeout=300)
+
+        assert search_metadata_is_current(expired, _no_serial_rules()) is False
+        assert search_metadata_is_current(live, _no_serial_rules()) is True

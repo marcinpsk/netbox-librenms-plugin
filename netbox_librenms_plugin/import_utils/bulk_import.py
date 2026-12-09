@@ -2,7 +2,6 @@
 
 import functools
 import logging
-import math
 from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Callable, List
@@ -942,7 +941,7 @@ def process_device_filters(  # noqa: C901
             ):
                 if not _metadata_of_a_later_list(cache.get(cache_metadata_key), rules_version, listing.fetched_at):
                     # The metadata expires with its list.
-                    cache.set(cache_metadata_key, cache_metadata, timeout=math.ceil(remaining))
+                    cache.set(cache_metadata_key, cache_metadata, timeout=remaining)
 
             # Maintain cache index for this server to enable listing active searches
             cache_index = cache.get(cache_index_key, [])
