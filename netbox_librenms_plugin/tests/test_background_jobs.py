@@ -764,8 +764,13 @@ class TestImportDevicesJob:
         assert job.data["errors"][0]["device_id"] == 6421
         assert job.data["errors"][0]["error"] == LIBRENMS_ROW_UNREADABLE
 
-    def test_a_member_serial_with_a_nul_byte_reaches_the_job_data_and_log_as_text(self, librenms_server):
-        """PostgreSQL JSONB refuses a NUL byte, so a refusal that names the serial must not carry one."""
+    @pytest.mark.parametrize(
+        ("bad", "shown"), [("\x00", "\\x00"), ("\ud800", "\\ud800")], ids=["nul-byte", "lone-surrogate"]
+    )
+    def test_a_member_serial_that_postgresql_cannot_store_reaches_the_job_data_and_log_as_text(
+        self, librenms_server, bad, shown
+    ):
+        """PostgreSQL JSONB refuses a NUL byte and a lone surrogate, so a refusal that names the serial carries neither."""
         from core.choices import JobStatusChoices
         from dcim.models import Device, DeviceRole, VirtualChassis
 
@@ -790,7 +795,7 @@ class TestImportDevicesJob:
                 serial="NUL-MASTER-6431",
             )
         }
-        _seed_stack(librenms_server, 6431, serials=("NUL-MASTER-6431", "NUL\x00MEMBER-6431"))
+        _seed_stack(librenms_server, 6431, serials=("NUL-MASTER-6431", f"NUL{bad}MEMBER-6431"))
 
         ImportDevicesJob.handle(
             job,
@@ -807,8 +812,8 @@ class TestImportDevicesJob:
         assert not Device.objects.filter(name__startswith="background-nul-member-stack").exists()
         [error] = job.data["errors"]
         assert error["device_id"] == 6431
-        assert "NUL\\x00MEMBER-6431" in error["error"]
-        assert any("NUL\\x00MEMBER-6431" in entry["message"] for entry in job.log_entries)
+        assert f"NUL{shown}MEMBER-6431" in error["error"]
+        assert any(f"NUL{shown}MEMBER-6431" in entry["message"] for entry in job.log_entries)
 
     def test_cross_mode_collision_blocks_the_whole_batch(self, librenms_server):
         from dcim.models import Device
