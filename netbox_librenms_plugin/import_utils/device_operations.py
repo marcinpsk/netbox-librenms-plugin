@@ -1231,7 +1231,11 @@ def validate_device_for_import(  # noqa: C901
             matched_name = _name_match(hostname, raw_names)
             raw_names_disagree = _raw_names_disagree(hostname, raw_names)
             # A raw name binds only when the management IP names no object; else the IP stage below decides the role.
-            if matched_name != hostname and _ip_resolves_to_an_object(libre_device.get("ip")):
+            # A row that LibreNMS reports as an OOB controller is never the host that a raw name names.
+            if matched_name != hostname and (
+                _ip_resolves_to_an_object(libre_device.get("ip"))
+                or normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
+            ):
                 matched_name, raw_names_disagree = hostname, False
             # A raw name binds only when the serial names no Device; else the serial match below decides.
             if not import_as_vm and _serial_decides(serial_discovery, matched_name, hostname, libre_device):

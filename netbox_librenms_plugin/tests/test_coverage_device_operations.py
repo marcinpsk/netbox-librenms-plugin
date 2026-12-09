@@ -2363,3 +2363,31 @@ def test_an_import_holds_its_device_type_row_until_the_device_exists(librenms_ap
     assert result["success"] is True
     assert DeviceType.objects.get(pk=device_type.pk).manufacturer_id == plain_maker.pk
     assert Device.objects.get(name="type-hold").serial == "XABC-TYPE-HOLD"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("os", "linked"), [("idrac", False), ("linux", True)], ids=["controller", "host"])
+def test_a_raw_hostname_links_a_host_row_but_never_a_controller_row(client, live_librenms, os, linked):
+    """A controller row that only its raw hostname matches gets no host link; a host row keeps the raw name match."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser
+    from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
+
+    host = make_device("edge-raw.example")
+    _serve(live_librenms, _row(5547, "edge-raw.example", sysName="edge-raw-controller", os=os, serial="", ip=""))
+
+    validation = _search(live_librenms, clear_cache=True, use_sysname=True)[5547]
+
+    assert (validation["existing_device"], validation["existing_match_type"]) == (
+        (host, "hostname") if linked else (None, None)
+    )
+    client.force_login(make_superuser(f"raw-hostname-{os}-linker"))
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5547]),
+        {"server_key": "default", "action": "link", "existing_device_id": str(host.pk), "use-sysname-toggle": "on"},
+        HTTP_HX_REQUEST="true",
+    )
+    host.refresh_from_db()
+    expected = ("edge-raw-controller", 5547) if linked else ("edge-raw.example", None)
+    assert (host.name, read_mapping(host).own_id("default")) == expected
