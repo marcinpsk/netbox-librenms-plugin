@@ -20,6 +20,7 @@ from uuid import uuid4
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.tests.conftest import make_superuser
+from netbox_librenms_plugin.tests.lock_conflict_helpers import locks_table
 
 
 def bind_and_call(view, request, method, **kwargs):
@@ -403,13 +404,24 @@ def assert_locked_before_update(captured, table):
     assert locks[0] < updates[0], f"{table} was updated before it was locked: locks={locks} updates={updates}"
 
 
+def first_serial_lock(statements, model, serial):
+    """Return the index of the first captured statement that takes a serial identity lock of *serial* on *model*."""
+    from django.db import connection, transaction
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.serial_identity import SerialRules, assignment_lock
+
+    # The lock statements of the serial itself; a lock of another identity does not count.
+    with transaction.atomic(), CaptureQueriesContext(connection) as own:
+        assignment_lock([serial], model=model, rules=SerialRules.load())
+    locks = {query["sql"] for query in own.captured_queries if "pg_advisory_xact_lock" in query["sql"]}
+    assert locks, f"{serial!r} has no serial identity lock"
+    return next(i for i, sql in enumerate(statements) if sql in locks)
+
+
 def first_table_lock(statements, model):
-    """Return the index of the first captured statement that reads the *model* table and takes a row lock."""
-    table = re.escape(model._meta.db_table)
-    # Any predicate counts: a lock by name or by a join selects the row as well as a lock by id.
-    reads = re.compile(rf'(?:"{table}"|\b{table}\b)')
-    row_lock = re.compile(r"\bFOR (?:UPDATE|NO KEY UPDATE|SHARE|KEY SHARE)\b")
-    return next(i for i, sql in enumerate(statements) if reads.search(sql) and row_lock.search(sql))
+    """Return the index of the first captured statement that locks rows of the *model* table, by any predicate."""
+    return next(i for i, sql in enumerate(statements) if locks_table(sql, model))
 
 
 def retype_shape(target, shape, new_maker):

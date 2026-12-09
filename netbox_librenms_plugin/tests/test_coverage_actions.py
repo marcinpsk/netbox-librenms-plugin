@@ -35,6 +35,7 @@ from netbox_librenms_plugin.tests.test_modules_view import configure_servers as 
 from netbox_librenms_plugin.tests.view_test_helpers import (
     assert_update_logged,
     change_logging,
+    first_serial_lock,
     first_table_lock,
     get as get_view,
     grant as grant_view_permission,
@@ -3668,7 +3669,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         assert response["HX-Trigger"] == "closeModal"
         # The serial identity lock comes before the row lock.
         statements = [query["sql"] for query in queries.captured_queries]
-        identity_lock = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
+        identity_lock = first_serial_lock(statements, Device, "MIGRATE-SERIAL")
         assert identity_lock < first_row_lock(statements, Device, device.pk)
         # A lock by another predicate counts too.
         assert identity_lock < first_table_lock(statements, Device)

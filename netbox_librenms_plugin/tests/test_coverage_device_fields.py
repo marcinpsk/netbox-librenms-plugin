@@ -26,6 +26,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import (
     assert_update_logged,
+    first_serial_lock,
     first_table_lock,
     make_user_with_perms,
     message_texts,
@@ -1899,7 +1900,7 @@ class TestConvertLegacyLibreNMSIdView:
         assert stored_mapping_for_test(device) == {SERVER_KEY: 6566}
         # The serial identity lock comes before the row lock.
         statements = [query["sql"] for query in queries.captured_queries]
-        identity_lock = next(i for i, sql in enumerate(statements) if "pg_advisory_xact_lock" in sql)
+        identity_lock = first_serial_lock(statements, Device, "S/N ABC-LEGACY")
         assert identity_lock < first_row_lock(statements, Device, device.pk)
         # A lock by another predicate counts too.
         assert identity_lock < first_table_lock(statements, Device)
@@ -2011,6 +2012,36 @@ class TestConvertLegacyLibreNMSIdView:
             'SELECT 1 FROM "dcim_device" WHERE (("dcim_device"."id" = 7)) FOR UPDATE',
         ]
         assert first_row_lock(statements, Device, 7) == 1
+
+    def test_the_first_row_lock_compares_whole_list_items(self):
+        """``IN (17, -7)`` does not select Device 7; ``IN (17, 7)`` does."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.lock_conflict_helpers import first_row_lock
+
+        statements = [
+            'SELECT 1 FROM "dcim_device" WHERE "dcim_device"."id" IN (17, -7) FOR UPDATE',
+            'SELECT 1 FROM "dcim_device" WHERE "dcim_device"."id" = -7 FOR UPDATE',
+            'SELECT 1 FROM "dcim_device" WHERE "dcim_device"."id" IN (17, 7) FOR UPDATE',
+        ]
+        assert first_row_lock(statements, Device, 7) == 2
+
+    @pytest.mark.parametrize(
+        ("statement", "counts"),
+        [
+            ("SELECT 1 FROM dcim_site s JOIN dcim_device d ON d.site_id = s.id WHERE d.id = 7 FOR UPDATE OF s", False),
+            ('SELECT 1 FROM "dcim_device" WHERE "dcim_device"."id" = 7', False),
+            ("SELECT 1 FROM dcim_site s JOIN dcim_device d ON d.site_id = s.id WHERE s.id = 3 FOR UPDATE OF d", True),
+            ('SELECT 1 FROM "dcim_device" WHERE "dcim_device"."name" = \'edge\' FOR UPDATE', True),
+        ],
+        ids=["joined-other-table-locked", "no-lock", "joined-device-locked", "by-name"],
+    )
+    def test_the_first_table_lock_counts_only_a_lock_of_the_table(self, statement, counts):
+        """A query that only reads the Device table, or locks another table, takes no Device row lock."""
+        from dcim.models import Device
+
+        recognized = 'SELECT 1 FROM "dcim_device" WHERE id = 7 FOR UPDATE'
+        assert first_table_lock([statement, recognized], Device) == (0 if counts else 1)
 
     @pytest.mark.parametrize(
         "where",
