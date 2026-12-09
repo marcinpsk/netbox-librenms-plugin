@@ -111,7 +111,7 @@ def test_offline_anonymization_does_not_give_identity_to_an_unadmitted_serial(se
     stored = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"][0]["entPhysicalSerialNum"]
     assert not is_identity(serial, plain_context())
     # The serial stays reported, so a reader still tells it apart from a blank one.
-    assert display(stored) and stored != str(serial)
+    assert display(stored) and display(stored) != display(serial)
     assert not is_identity(stored, plain_context())
 
 
