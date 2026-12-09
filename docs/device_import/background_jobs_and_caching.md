@@ -25,6 +25,14 @@ Both device searches and import operations can run as background jobs (default) 
 
 All background jobs appear in NetBox's **Jobs** interface, where you can view status, start time, duration, and results.
 
+### Search Job Results
+
+When a background search completes, the import page shows the devices that the job found. The plugin keeps these LibreNMS rows in the cache, not in the job data, because a LibreNMS device row contains SNMP credentials. A later search does not change the rows of a job.
+
+The page matches each row against NetBox again, as a search does. When the job used **Exclude Existing Devices**, the page removes each row that now matches a NetBox device.
+
+The rows stay in the cache only as long as the LibreNMS device list that the job read. After that time, the page shows that the job results have expired. Apply your filters again to run a new search.
+
 ## Caching
 
 The import table caches data for the configured cache timeout to reduce load times and minimize API calls to LibreNMS. Cache keys are unique per LibreNMS server and filter combination.

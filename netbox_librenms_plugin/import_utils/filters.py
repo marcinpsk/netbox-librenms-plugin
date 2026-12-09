@@ -1,7 +1,6 @@
 """Device filtering and retrieval from LibreNMS."""
 
 import logging
-import re
 from typing import List, NamedTuple
 
 from django.core.cache import cache
@@ -34,18 +33,13 @@ def _rows_with_device_id(devices) -> List[dict]:
 
 
 def _safe_disabled(device: dict) -> int:
-    """Return 1 if the device is disabled, 0 otherwise."""
-    return _safe_flag(device, "disabled")
-
-
-def _safe_flag(device: dict, key: str) -> int:
     """
-    Return 1 if the LibreNMS flag *key* of the device is set, 0 otherwise.
+    Return 1 if the device is disabled, 0 otherwise.
 
     Handles None, booleans, numeric strings, and common truthy/falsy tokens
     (e.g. "true"/"yes"/"on" → 1, "false"/"no"/"off" → 0) without raising.
     """
-    val = device.get(key, 0)
+    val = device.get("disabled", 0)
     if isinstance(val, bool):
         return int(val)
     if isinstance(val, str):
@@ -133,7 +127,7 @@ def split_device_filters(filters: dict | None) -> tuple[dict, dict]:  # noqa: C9
     """
     Return ``(api_filters, client_filters)`` of the import search *filters*.
 
-    LibreNMS applies the one API filter (see :func:`_apply_api_filter`), the plugin applies the client filters.
+    LibreNMS applies the one API filter, the plugin applies the client filters.
     """
     # Build LibreNMS API filters using the type/query format
     # LibreNMS API v0 expects ?type=X&query=Y format, not direct parameters
@@ -305,55 +299,6 @@ def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, 
     except Exception:
         logger.exception("Error retrieving LibreNMS devices for import")
         raise
-
-
-# The device field of each LibreNMS API filter type; LibreNMS matches hostname with LIKE, the others exactly.
-_API_FILTER_FIELDS = {
-    "location_id": "location_id",
-    "type": "type",
-    "os": "os",
-    "hostname": "hostname",
-    "sysName": "sysName",
-}
-
-
-def _like_pattern(query: str) -> re.Pattern:
-    """Return the regex of the SQL pattern ``%query%``: "%" is any text, "_" one character, a backslash escapes."""
-    parts = []
-    chars = iter(query)
-    for char in chars:
-        if char == "\\":
-            parts.append(re.escape(next(chars, "\\")))
-        else:
-            parts.append({"%": ".*", "_": "."}.get(char) or re.escape(char))
-    return re.compile("".join(parts), re.IGNORECASE | re.DOTALL)
-
-
-def _apply_api_filter(devices: List[dict], api_filters: dict) -> List[dict]:
-    """Return the *devices* that LibreNMS returns for the one API filter *api_filters*, without a case difference."""
-    kind = api_filters.get("type")
-    if kind in ("up", "down"):
-        # LibreNMS lists an up or down device only when it is neither ignored nor disabled.
-        status = 1 if kind == "up" else 0
-        return [
-            d
-            for d in devices
-            if _safe_flag(d, "status") == status and not _safe_flag(d, "ignore") and not _safe_flag(d, "disabled")
-        ]
-    if not isinstance(kind, str) or kind not in _API_FILTER_FIELDS:
-        return devices
-    query, field = str(api_filters["query"]).casefold(), _API_FILTER_FIELDS[kind]
-    if kind == "hostname":
-        # LibreNMS sends the query unescaped in LIKE '%query%'.
-        pattern = _like_pattern(str(api_filters["query"]))
-        return [d for d in devices if pattern.search(str(d.get(field) or ""))]
-    return [d for d in devices if query == str(d.get(field) or "").casefold()]
-
-
-def apply_search_filters(devices: List[dict], filters: dict) -> List[dict]:
-    """Return the *devices* that an import search with *filters* returns, with the match rules of that search."""
-    api_filters, client_filters = split_device_filters(filters)
-    return _apply_client_filters(_apply_api_filter(devices, api_filters), client_filters)
 
 
 def _apply_client_filters(devices: List[dict], filters: dict) -> List[dict]:

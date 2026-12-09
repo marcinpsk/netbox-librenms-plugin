@@ -54,7 +54,7 @@ class FilterDevicesJob(JobRunner):
     even if the user navigates away. The key difference is cancellation ability
     and browser responsiveness.
 
-    Results are cached individually per device to avoid exceeding job data size limits.
+    The job stores its raw rows in the cache, not in the job data: a LibreNMS row holds SNMP credentials.
     """
 
     class Meta:
@@ -68,7 +68,7 @@ class FilterDevicesJob(JobRunner):
         vc_detection_enabled,
         clear_cache,
         show_disabled,
-        server_key=None,
+        server_key,
         exclude_existing=False,
         use_sysname=True,
         strip_domain=False,
@@ -85,13 +85,14 @@ class FilterDevicesJob(JobRunner):
             clear_cache: Whether to force cache refresh
             show_disabled: Whether to include disabled devices
             exclude_existing: Whether to exclude devices that already exist in NetBox
-            server_key: Exact configured LibreNMS server key, or None for a legacy queued job
+            server_key: Exact configured LibreNMS server key
             use_sysname: If True, prefer sysName over hostname for device name resolution
             strip_domain: If True, strip domain suffix from device names
             **kwargs: Additional job parameters
 
         """
         from netbox_librenms_plugin.import_utils import process_device_filters
+        from netbox_librenms_plugin.import_utils.cache import store_filter_job_rows
 
         self.logger.info("Starting LibreNMS device filter job")
         self.logger.info(f"Filters: {filters}")
@@ -100,14 +101,14 @@ class FilterDevicesJob(JobRunner):
         self.logger.info(f"Show disabled: {show_disabled}")
         if exclude_existing:
             self.logger.info("Excluding existing devices")
-        if server_key:
-            self.logger.info(f"Using LibreNMS server: {server_key}")
+        self.logger.info(f"Using LibreNMS server: {server_key}")
 
         # Initialize API client
         api = _build_job_api(server_key)
         self.logger.info(f"LibreNMS API initialized (cache timeout: {api.cache_timeout}s)")
 
         # Process filters using shared function
+        list_reads = []
         validated_devices = process_device_filters(
             api=api,
             filters=filters,
@@ -119,32 +120,30 @@ class FilterDevicesJob(JobRunner):
             job=self,
             use_sysname=use_sysname,
             strip_domain=strip_domain,
+            on_list_read=list_reads.append,
         )
 
-        # Store device IDs for result retrieval
-        # process_device_filters cached the raw row of each device; the results page validates them again.
-        device_ids = [device["device_id"] for device in validated_devices]
+        # The results page reads the rows of this job only, so a newer read of another search cannot change them.
+        if list_reads:
+            (list_read,) = list_reads
+            store_filter_job_rows(self.job.pk, validated_devices, list_read.fetched_at, list_read.timeout)
 
-        # Store only metadata in job data (not the full device list)
-        # _load_job_results reads the raw rows from the cache and validates them again
+        # The job data holds the options of the results page, not the rows.
         self.job.data = {
-            "device_ids": device_ids,
             "total_processed": len(validated_devices),
             "filters": filters,
             "server_key": api.server_key,
             "vc_detection_enabled": vc_detection_enabled,
-            "show_disabled": show_disabled,
             "exclude_existing": exclude_existing,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
-            "completed": True,
         }
 
         self.job.save(update_fields=["data"])
 
         self.logger.info(
             f"Job completed successfully. Processed {len(validated_devices)} devices. "
-            f"Results available via shared cache for {api.cache_timeout} seconds."
+            "Results stay in the cache until the LibreNMS list read of the job expires."
         )
 
 

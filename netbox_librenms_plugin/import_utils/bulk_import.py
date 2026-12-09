@@ -5,7 +5,7 @@ import logging
 import math
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import List
+from typing import Callable, List
 
 from dcim.models import Device, VirtualChassis
 from django.core.cache import cache
@@ -48,7 +48,7 @@ from .device_operations import (
     import_single_device,
     validate_device_for_import,
 )
-from .filters import _safe_disabled, read_librenms_devices_for_import
+from .filters import DeviceListRead, _safe_disabled, read_librenms_devices_for_import
 from .permissions import DEVICE_IMPORT_PERMISSIONS, check_user_permissions, require_permissions
 from .virtual_chassis import (
     VC_MASTER_UNKNOWN_WARNING,
@@ -768,13 +768,14 @@ def process_device_filters(  # noqa: C901
     strip_domain: bool = False,
     *,
     serial_rules: SerialRules | None = None,
+    on_list_read: Callable[[DeviceListRead], None] | None = None,
 ) -> List[dict] | tuple[List[dict], bool]:
     """
     Process LibreNMS device filters and return validated devices.
 
     Shared function used by both synchronous view and background job processing.
     Fetches devices, optionally pre-warms VC cache, validates each device against the
-    current NetBox state, and caches the raw rows for the dialog and the completed-job page.
+    current NetBox state, and caches the raw rows for the dialog and the import.
 
     Args:
         api: LibreNMS API client instance
@@ -788,6 +789,7 @@ def process_device_filters(  # noqa: C901
         use_sysname: If True, prefer sysName over hostname for device name resolution
         strip_domain: If True, strip domain suffix from device name
         serial_rules: The serial rule snapshot used to validate and cache the search.
+        on_list_read: Optional function that gets the LibreNMS list read of the search.
 
     Returns:
         List[dict]: Validated devices with _validation key, or tuple of (devices, from_cache)
@@ -828,6 +830,8 @@ def process_device_filters(  # noqa: C901
     # We need it to determine if metadata should be updated
     listing = read_librenms_devices_for_import(api, filters, force_refresh=clear_cache)
     libre_devices, from_cache = listing.devices, listing.from_cache
+    if on_list_read:
+        on_list_read(listing)
 
     # Filter out disabled devices if requested. LibreNMS's "disabled" field (1=disabled,
     # 0=enabled) reflects manual device disablement; "status" reflects SNMP reachability.

@@ -5,7 +5,6 @@ from copy import deepcopy
 from uuid import uuid4
 
 import pytest
-from django.core.cache import cache
 from django.http import QueryDict
 from django.test import RequestFactory
 from django.urls import reverse
@@ -116,6 +115,28 @@ def _search_params(**overrides):
     return params
 
 
+def _completed_filter_job(user, *, exclude_existing=False):
+    """Run the real filter job for the "edge" search of *user* and return the completed job."""
+    from core.choices import JobStatusChoices
+    from core.models import Job
+
+    from netbox_librenms_plugin.jobs import FilterDevicesJob
+
+    job = Job.objects.create(name="Completed import search", user=user, job_id=uuid4(), data={})
+    FilterDevicesJob.handle(
+        job=job,
+        filters={"hostname": "edge"},
+        vc_detection_enabled=False,
+        clear_cache=True,
+        show_disabled=False,
+        exclude_existing=exclude_existing,
+        server_key=SERVER_KEY,
+    )
+    job.refresh_from_db()
+    assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
+    return job
+
+
 class TestCachedSearchOption:
     """Explicit cached-search toggles override preferences without ambiguity."""
 
@@ -217,39 +238,56 @@ class TestImportListContract:
         assert view._libre_filters == {}
 
 
+def _job_data(**overrides):
+    """Return the job data that a filter job of the "edge" search writes."""
+    return {
+        "total_processed": 1,
+        "filters": {"hostname": "edge"},
+        "server_key": SERVER_KEY,
+        "vc_detection_enabled": False,
+        "exclude_existing": False,
+        "use_sysname": True,
+        "strip_domain": False,
+        **overrides,
+    }
+
+
+def _stored_job(user, device_id, *, status="completed", **data):
+    """Create a job of *user* whose entry holds the raw row of *device_id*."""
+    from core.models import Job
+
+    from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
+
+    job = Job.objects.create(name="Import search", user=user, job_id=uuid4(), status=status, data=_job_data(**data))
+    store_filter_job_rows(job.pk, [_device(device_id)], fetch_time(), 300)
+    return job
+
+
 class TestCompletedJobResults:
     """Completed jobs are resolved through the real Job model and cache."""
 
     @pytest.mark.django_db
-    def test_completed_job_loads_only_live_cached_rows_and_restores_its_options(
+    def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
         self,
         django_user_model,
         librenms_server,
     ):
         from core.models import Job
 
-        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_device_rows
+        from netbox_librenms_plugin.import_utils.cache import fetch_time, store_filter_job_rows
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
 
         user = _create_user(django_user_model, "completed-job")
-        filters = {"hostname": "edge"}
         _register_devices(librenms_server, [_device(4201)])
         job = Job.objects.create(
             name="Completed import search",
             user=user,
             job_id=uuid4(),
             status="completed",
-            data={
-                "device_ids": [4201, 4202],
-                "filters": filters,
-                "server_key": SERVER_KEY,
-                "vc_detection_enabled": True,
-                "use_sysname": False,
-                "strip_domain": True,
-            },
+            data=_job_data(vc_detection_enabled=True, use_sysname=False, strip_domain=True),
         )
-        store_device_rows([_device(4201)], fetch_time(), SERVER_KEY, 600)
-        # Mapped after the job cached the row: the loader validates the row again.
+        store_filter_job_rows(job.pk, [_device(4201)], fetch_time(), 600)
+        # Mapped after the job stored the row: the loader validates the row again.
         mapped = make_device("completed-job-mapped", librenms_cf={SERVER_KEY: {"id": 4201}})
 
         view = LibreNMSImportView()
@@ -266,53 +304,33 @@ class TestCompletedJobResults:
     @pytest.mark.django_db
     @pytest.mark.parametrize("status", ["pending", "running", "failed"])
     def test_unfinished_job_has_no_import_rows(self, django_user_model, librenms_server, status):
-        from core.models import Job
 
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
 
         user = _create_user(django_user_model, f"unfinished-job-{status}")
-        job = Job.objects.create(
-            name="Unfinished import search",
-            user=user,
-            job_id=uuid4(),
-            status=status,
-            data={"device_ids": [4301], "server_key": SERVER_KEY},
-        )
+        job = _stored_job(user, 4301, status=status)
 
         assert LibreNMSImportView()._load_job_results(job.pk, user) == []
 
     @pytest.mark.django_db
     def test_job_owned_by_another_user_is_not_visible(self, django_user_model, librenms_server):
-        from core.models import Job
 
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
 
         owner = _create_user(django_user_model, "job-owner")
         viewer = _create_user(django_user_model, "job-viewer")
-        job = Job.objects.create(
-            name="Private import search",
-            user=owner,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [4401], "server_key": SERVER_KEY},
-        )
+        job = _stored_job(owner, 4401)
 
         assert LibreNMSImportView()._load_job_results(job.pk, viewer) == []
+        assert [row["device_id"] for row in LibreNMSImportView()._load_job_results(job.pk, owner)] == [4401]
 
     @pytest.mark.django_db
     def test_job_for_removed_server_fails_closed(self, django_user_model, settings, librenms_server):
-        from core.models import Job
 
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
 
         user = _create_user(django_user_model, "removed-job-server")
-        job = Job.objects.create(
-            name="Removed server import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [4501], "server_key": "retired"},
-        )
+        job = _stored_job(user, 4501, server_key="retired")
 
         view = LibreNMSImportView()
         assert view._load_job_results(job.pk, user) == []
@@ -657,7 +675,7 @@ class TestImportListRequest:
             user=user,
             job_id=uuid4(),
             status="completed",
-            data={"device_ids": [4801, 4802], "filters": {"hostname": "edge"}, "server_key": SERVER_KEY},
+            data=_job_data(),
         )
 
         # The background search opens this URL: the form parameters and the job ID.
@@ -677,7 +695,6 @@ class TestImportListRequest:
         librenms_server,
     ):
         """The results page validates the job's rows again, so a repaired serial lookup reads the site and type."""
-        from core.models import Job
         from dcim.models import Device, DeviceType, Manufacturer, Site
 
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
@@ -692,14 +709,8 @@ class TestImportListRequest:
         client.force_login(user)
         (blocked,) = client.get(_import_url(), _search_params()).context["table"].data
         assert blocked["_validation"]["serial_unavailable"] is True
+        job = _completed_filter_job(user)
         Device.objects.filter(pk=stray.pk).update(serial="RESULTS-UNAVAILABLE-OTHER")
-        job = Job.objects.create(
-            name="Completed import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [4112], "filters": {"hostname": "edge"}, "server_key": SERVER_KEY},
-        )
 
         # Without filter parameters the page reads the job's cached rows.
         results = client.get(_import_url(), {"job_id": job.pk})
@@ -751,7 +762,6 @@ class TestImportListRequest:
         librenms_server,
     ):
         """The results page validates the job's rows again, so the row gets the site and type checks it missed."""
-        from core.models import Job
         from dcim.models import Device, DeviceType, Manufacturer, Site
 
         manufacturer = Manufacturer.objects.create(name="Test Vendor", slug="test-vendor")
@@ -763,14 +773,8 @@ class TestImportListRequest:
         client.force_login(user)
         (blocked,) = client.get(_import_url(), _search_params()).context["table"].data
         assert blocked["_validation"]["ambiguous_librenms_id"] is True
+        job = _completed_filter_job(user)
         Device.objects.filter(pk__in=[twin.pk for twin in twins]).delete()
-        job = Job.objects.create(
-            name="Completed import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [4114], "filters": {"hostname": "edge"}, "server_key": SERVER_KEY},
-        )
 
         results = client.get(_import_url(), {"job_id": job.pk})
 
@@ -819,73 +823,43 @@ class TestImportListRequest:
         librenms_server,
     ):
         """A row that matches NetBox now leaves the page; a page whose rows all left is not expired."""
-        from core.models import Job
-
-        _register_devices(librenms_server, [_device(4116), _device(4117)])
         user = _create_user(django_user_model, "results-job-exclude-existing")
         client.force_login(user)
-        client.get(_import_url(), _search_params(exclude_existing="on"))
+        _register_devices(librenms_server, [_device(4116), _device(4117)])
+        both = _completed_filter_job(user, exclude_existing=True)
+        _register_devices(librenms_server, [_device(4116)])
+        one = _completed_filter_job(user, exclude_existing=True)
         make_device("results-job-exclude-mapped", librenms_cf={SERVER_KEY: {"id": 4116}})
 
-        def job(device_ids):
-            return Job.objects.create(
-                name="Completed import search",
-                user=user,
-                job_id=uuid4(),
-                status="completed",
-                data={
-                    "device_ids": device_ids,
-                    "filters": {"hostname": "edge"},
-                    "server_key": SERVER_KEY,
-                    "exclude_existing": True,
-                },
-            )
-
-        results = client.get(_import_url(), {"job_id": job([4116, 4117]).pk})
-        all_matched = client.get(_import_url(), {"job_id": job([4116]).pk})
+        results = client.get(_import_url(), {"job_id": both.pk})
+        all_matched = client.get(_import_url(), {"job_id": one.pk})
 
         assert [row["device_id"] for row in results.context["table"].data] == [4117]
         assert list(all_matched.context["table"].data) == []
         assert b"Job results have expired" not in all_matched.content
 
     @pytest.mark.django_db
-    def test_the_background_results_page_shows_the_row_that_the_last_search_read(
+    def test_the_background_results_page_shows_the_row_that_the_job_read(
         self,
         client,
         django_user_model,
         librenms_server,
     ):
-        """LibreNMS renames the row after the job; the next search reads it, and the page matches the new name."""
-        from core.models import Job
-
-        from netbox_librenms_plugin.import_utils.cache import get_import_search_cache_key
-
+        """LibreNMS renames the row after the job and the next search reads it; the page matches the job's row."""
         user = _create_user(django_user_model, "results-renamed-row")
         client.force_login(user)
         first = make_device("edge-4118")
         renamed = make_device("results-renamed-row-new")
         _register_devices(librenms_server, [_device(4118)])
-        assert (
-            client.get(_import_url(), _search_params()).context["table"].data[0]["_validation"]["existing_device"]
-            == first
-        )
+        job = _completed_filter_job(user)
         _register_devices(librenms_server, [{**_device(4118), "sysName": renamed.name}])
-        # The device list expires before the per-device caches, so the next search is warm and reads the new name.
-        cache.delete(get_import_search_cache_key(SERVER_KEY, {"type": "hostname", "query": "edge"}, {}))
-        (shown,) = client.get(_import_url(), _search_params()).context["table"].data
+        (shown,) = client.get(_import_url(), _search_params(clear_cache="on")).context["table"].data
         assert shown["_validation"]["existing_device"] == renamed
-        job = Job.objects.create(
-            name="Completed import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={"device_ids": [4118], "filters": {"hostname": "edge"}, "server_key": SERVER_KEY},
-        )
 
         results = client.get(_import_url(), {"job_id": job.pk})
 
         (row,) = results.context["table"].data
-        assert row["_validation"]["existing_device"] == renamed
+        assert row["_validation"]["existing_device"] == first
 
     @pytest.mark.django_db
     def test_clear_cache_forces_a_fresh_http_search(
@@ -1108,6 +1082,7 @@ class TestImportListRequest:
         from core.choices import JobStatusChoices
         from core.models import Job
 
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
 
         user = _create_user(django_user_model, "job-exclude-existing-manifest")
@@ -1134,7 +1109,7 @@ class TestImportListRequest:
         matches[0].delete()
         one_match_deleted = client.get(_import_url(), {"job_id": job.pk})
 
-        assert sorted(job.data["device_ids"]) == [4131, 4132]
+        assert sorted(row["device_id"] for row in filter_job_rows(job.pk)) == [4131, 4132]
         assert list(every_row_matched.context["table"].data) == []
         assert b"Job results have expired" not in every_row_matched.content
         assert [row["device_id"] for row in one_match_deleted.context["table"].data] == [4131]
@@ -1145,6 +1120,7 @@ class TestImportListRequest:
         from core.choices import JobStatusChoices
         from core.models import Job
 
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.jobs import FilterDevicesJob
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
 
@@ -1165,7 +1141,7 @@ class TestImportListRequest:
 
         page = client.get(_import_url(), {"job_id": job.pk})
 
-        assert job.data["device_ids"] == []
+        assert filter_job_rows(job.pk) == []
         assert list(page.context["table"].data) == []
         assert message_texts(page.wsgi_request) == []
         assert b"No Results Found" in page.content
@@ -1213,81 +1189,6 @@ class TestImportListRequest:
 
         assert len(page.context["table"].rows) == count
         assert _header_count(page) == f"{count} {'device' if count == 1 else 'devices'}"
-
-    @pytest.mark.django_db
-    def test_a_job_with_a_row_gone_from_the_cache_shows_the_rest_and_a_warning(
-        self, client, django_user_model, librenms_server
-    ):
-        """The page shows the rows that it can read again and says how many it cannot."""
-        from core.choices import JobStatusChoices
-        from core.models import Job
-
-        from netbox_librenms_plugin.import_utils import get_import_device_cache_key
-        from netbox_librenms_plugin.jobs import FilterDevicesJob
-        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
-
-        user = _create_user(django_user_model, "job-row-gone")
-        client.force_login(user)
-        _register_devices(librenms_server, [_device(4151), _device(4152)])
-        job = Job.objects.create(name="Partly expired search", user=user, job_id=uuid4(), data={})
-        FilterDevicesJob.handle(
-            job=job,
-            filters={"hostname": "edge"},
-            vc_detection_enabled=False,
-            clear_cache=True,
-            show_disabled=False,
-            server_key=SERVER_KEY,
-        )
-        job.refresh_from_db()
-        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
-        cache.delete(get_import_device_cache_key(4152, SERVER_KEY))
-
-        page = client.get(_import_url(), {"job_id": job.pk})
-
-        assert [row["device_id"] for row in page.context["table"].data] == [4151]
-        assert message_texts(page.wsgi_request, "warning") == [
-            "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
-        ]
-        assert _header_count(page) is None
-
-    @pytest.mark.django_db
-    def test_a_job_whose_readable_rows_are_all_excluded_does_not_claim_an_empty_result(
-        self, client, django_user_model, librenms_server
-    ):
-        """The unread row can match, so the cache warning answers the page, not the empty result alert."""
-        from core.choices import JobStatusChoices
-        from core.models import Job
-
-        from netbox_librenms_plugin.import_utils import get_import_device_cache_key
-        from netbox_librenms_plugin.jobs import FilterDevicesJob
-        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
-
-        user = _create_user(django_user_model, "job-excluded-and-gone")
-        client.force_login(user)
-        _register_devices(librenms_server, [_device(4161), _device(4162)])
-        make_device("job-excluded-match-4161", librenms_cf={SERVER_KEY: {"id": 4161}})
-        job = Job.objects.create(name="Excluded and expired search", user=user, job_id=uuid4(), data={})
-        FilterDevicesJob.handle(
-            job=job,
-            filters={"hostname": "edge"},
-            vc_detection_enabled=False,
-            clear_cache=True,
-            show_disabled=False,
-            exclude_existing=True,
-            server_key=SERVER_KEY,
-        )
-        job.refresh_from_db()
-        assert job.status == JobStatusChoices.STATUS_COMPLETED, job.error
-        cache.delete(get_import_device_cache_key(4162, SERVER_KEY))
-
-        page = client.get(_import_url(), {"job_id": job.pk})
-
-        assert list(page.context["table"].data) == []
-        assert message_texts(page.wsgi_request, "warning") == [
-            "1 device of the job results is no longer in the cache. Re-apply your filters to see it."
-        ]
-        assert b"No Results Found" not in page.content
-        assert _header_count(page) is None
 
     @pytest.mark.django_db
     def test_job_only_results_validate_the_jobs_rows_under_current_serial_rules(
@@ -1360,7 +1261,7 @@ class TestImportListRequest:
             user=user,
             job_id=uuid4(),
             status="completed",
-            data={"device_ids": [5101], "filters": {"hostname": "edge"}, "server_key": SERVER_KEY},
+            data=_job_data(),
         )
 
         response = client.get(_import_url(), {"job_id": job.pk})

@@ -5,7 +5,6 @@ from django.contrib import messages
 from django.core.cache import cache
 from django.http import JsonResponse
 from django.shortcuts import render
-from django.utils.translation import ngettext
 from netbox.views import generic
 from utilities.rqworker import get_workers_for_queue
 
@@ -107,22 +106,20 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
     def _load_job_results(self, job_id, user):
         """
-        Load cached results from a completed background job.
+        Load the rows that a completed background job stored, and validate them again against NetBox.
 
         Args:
             job_id: ID of the completed FilterDevicesJob
             user: User who requested the result page
 
         Returns:
-            List[dict]: The job's rows, validated again, or [] if their cache expired
+            List[dict]: The job's rows that the page shows, or [] if the job's entry expired
 
         """
         from core.models import Job
 
-        # True once the job's results are read: an empty row list, or a raw row of it, so no such job is expired.
+        # True once the job's entry is read, also when it holds no row; otherwise the job results expired.
         self._job_results_read = False
-        # The rows of the job that are gone from the cache; the page shows the rest and says how many.
-        self._job_rows_unread = 0
         try:
             job = Job.objects.get(pk=job_id, user=user)
         except Job.DoesNotExist:
@@ -133,13 +130,11 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             logger.warning(f"Job {job_id} status is {job.status}, not completed")
             return []
 
-        from netbox_librenms_plugin.import_utils.cache import cached_device_rows
         from netbox_librenms_plugin.import_utils.bulk_import import search_serial_discoveries, validate_search_row
-        from netbox_librenms_plugin.import_utils.filters import _safe_disabled, apply_search_filters
+        from netbox_librenms_plugin.import_utils.cache import filter_job_rows
         from netbox_librenms_plugin.serial_identity import SerialRules
 
         job_data = job.data or {}
-        device_ids = job_data.get("device_ids", [])
         parsed_server = parse_configured_server_key(job_data)
         resolved_server_key = (
             self.rebind_api_for_server(parsed_server.server_key) if parsed_server.server_key is not None else None
@@ -153,37 +148,21 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             )
             logger.warning("Job %s references unavailable LibreNMS server %r", job_id, job_data.get("server_key"))
             return []
-        server_key = resolved_server_key
         self._active_server_key = resolved_server_key
-        vc_enabled = job_data.get("vc_detection_enabled", False)
-        use_sysname = job_data.get("use_sysname", True)
-        strip_domain = job_data.get("strip_domain", False)
-        exclude_existing = job_data.get("exclude_existing", False)
-        show_disabled = job_data.get("show_disabled", False)
 
-        # Preserve VC detection intent for follow-up actions (confirm/import)
-        self._vc_detection_enabled = vc_enabled
-
-        if "device_ids" not in job_data:
-            logger.warning(f"Job {job_id} missing device_ids")
+        devices = filter_job_rows(job.pk)
+        if devices is None:
+            logger.error(f"Job {job_id} results expired from the cache.")
             return []
-        if not device_ids:
-            self._job_results_read = True
-            return []
+        self._job_results_read = True
 
-        # The job cached the raw LibreNMS rows; each row is validated again as a search validates it.
-        cached = cached_device_rows(device_ids, server_key)
-        devices = [cached[device_id] for device_id in device_ids if device_id in cached]
-        if missing := [device_id for device_id in device_ids if device_id not in cached]:
-            logger.warning(f"Devices {missing} from job {job_id} not in cache (may have expired)")
+        # The page keeps the job's options for the follow-up actions (confirm and import).
+        vc_enabled = self._vc_detection_enabled = job_data["vc_detection_enabled"]
+        use_sysname = self._use_sysname = job_data["use_sysname"]
+        strip_domain = self._strip_domain = job_data["strip_domain"]
+        exclude_existing = job_data["exclude_existing"]
 
-        self._job_results_read = bool(devices)
-        self._job_rows_unread = len(device_ids) - len(devices)
-        # A newer raw row of another search can show a device that LibreNMS disabled after the job.
-        if not show_disabled:
-            devices = [device for device in devices if _safe_disabled(device) != 1]
-        # That row can also describe a device that no longer matches the filters of the job.
-        devices = apply_search_filters(devices, job_data.get("filters") or {})
+        # The job's own rows are validated again as a search validates them; NetBox can change after the job.
         validated_devices = []
         serial_rules = SerialRules.load()
         serial_discoveries = search_serial_discoveries(devices, serial_rules)
@@ -201,13 +180,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 continue
             device["_validation"] = validation
             validated_devices.append(device)
-
-        if not self._job_results_read:
-            logger.error(f"Job {job_id} cache expired. Processed {len(device_ids)} devices but none in cache.")
-        else:
-            # Mirror the job's naming settings so toggle state matches the cached results
-            self._use_sysname = use_sysname
-            self._strip_domain = strip_domain
 
         return validated_devices
 
@@ -238,7 +210,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         self._job_results_loaded = False
         # True once LibreNMS answered the search; an empty filter form or an outage leaves it False.
         self._search_read = False
-        self._job_rows_unread = 0
         self._from_cache = False
         self._cache_timestamp = None
         self._cache_timeout = 300
@@ -283,18 +254,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 if self._job_results_read:
                     self._import_data = validated_devices
                     self._job_results_loaded = True
-                    if unread := self._job_rows_unread:
-                        messages.warning(
-                            request,
-                            ngettext(
-                                "%(count)d device of the job results is no longer in the cache. "
-                                "Re-apply your filters to see it.",
-                                "%(count)d devices of the job results are no longer in the cache. "
-                                "Re-apply your filters to see them.",
-                                unread,
-                            )
-                            % {"count": unread},
-                        )
                     # Job results are cached data, so mark as from_cache
                     self._from_cache = True
                     # Extract filter info from first device's cache or job data
@@ -464,8 +423,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
 
         server_key = self._active_server_key
         import_columns = resolve_import_context_columns(request)
-        # Only a result read in full gives the device count; an unread job row can match.
-        result_read = (self._search_read or self._job_results_loaded) and not self._job_rows_unread
+        # Only a result that LibreNMS answered or that a job stored gives the device count.
+        result_read = self._search_read or self._job_results_loaded
         context = {
             "model": Device,
             "table": table,

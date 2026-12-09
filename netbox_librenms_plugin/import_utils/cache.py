@@ -299,6 +299,29 @@ def device_row(payload: dict, fetched_at: float) -> dict:
     return {**payload, "device_id": coerce_librenms_id(payload["device_id"]), DEVICE_ROW_FETCHED_AT: fetched_at}
 
 
+def get_filter_job_rows_cache_key(job_pk: int) -> str:
+    """Return the cache key of the raw rows that the device filter job *job_pk* found."""
+    return f"librenms_filter_job_rows_{job_pk}"
+
+
+def store_filter_job_rows(job_pk: int, rows, fetched_at: float, timeout) -> None:
+    """
+    Store the raw *rows* that the filter job *job_pk* found in a LibreNMS list read at *fetched_at*.
+
+    The entry lives for the rest of the lifetime of that read, so a read whose lifetime has elapsed stores nothing.
+    The results page validates each row again, so the entry holds no validation.
+    """
+    remaining = timeout - (fetch_time() - fetched_at)
+    if remaining > 0:
+        stored = [device_row({k: v for k, v in row.items() if k != "_validation"}, fetched_at) for row in rows]
+        cache.set(get_filter_job_rows_cache_key(job_pk), stored, timeout=math.ceil(remaining))
+
+
+def filter_job_rows(job_pk: int) -> list[dict] | None:
+    """Return the raw rows that the filter job *job_pk* stored; None when the entry has expired."""
+    return cache.get(get_filter_job_rows_cache_key(job_pk))
+
+
 def store_device_rows(rows, fetched_at: float, server_key: str, timeout, *, replace_only: bool = False) -> None:
     """
     Store each row, read at *fetched_at*, as the shared raw row of its device, unless that entry holds a later read.

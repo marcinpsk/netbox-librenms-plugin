@@ -1140,6 +1140,7 @@ class TestCompletedSearchJobResults:
         from core.models import Job
         from dcim.models import Device
 
+        from netbox_librenms_plugin.jobs import FilterDevicesJob
         from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
 
@@ -1147,18 +1148,15 @@ class TestCompletedSearchJobResults:
         holder = make_device(f"job-holder-{change}", serial="S/N JOB-SN1")
         assert _cached_search(caching_librenms, "JOB-SN1")["existing_device"] == holder
         user = make_superuser(f"job-serial-user-{change}")
-        job = Job.objects.create(
-            name="Completed import search",
-            user=user,
-            job_id=uuid4(),
-            status="completed",
-            data={
-                "device_ids": [7810],
-                "filters": {"hostname": "cache-incoming"},
-                "server_key": caching_librenms[1].server_key,
-                "vc_detection_enabled": False,
-            },
+        job = Job.objects.create(name="Completed import search", user=user, job_id=uuid4(), data={})
+        FilterDevicesJob(job).run(
+            filters={"hostname": "cache-incoming"},
+            vc_detection_enabled=False,
+            clear_cache=False,
+            show_disabled=True,
+            server_key=caching_librenms[1].server_key,
         )
+        Job.objects.filter(pk=job.pk).update(status="completed")
         if change == "equivalent-duplicate":
             make_device(f"job-twin-{change}", serial="JOB-SN1")
         else:
