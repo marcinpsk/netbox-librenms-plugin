@@ -2433,5 +2433,6 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     assert (sync_member.get_absolute_url() in banner) is shown
     assert (sync_member.name in banner) is shown
     if sync_member_state == "mapped":
+        # The table owner can differ from the sync member of the active server, so the hint names no device.
         (hint,) = re.findall(r'<span [^>]*data-mapping-owner-hint title="([^"]*)"', content)
-        assert (sync_member.name in hint) is shown
+        assert sync_member.name not in hint
