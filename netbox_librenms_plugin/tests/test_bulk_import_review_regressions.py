@@ -1418,7 +1418,7 @@ def test_the_bulk_form_leaves_out_a_vm_row_that_the_user_may_not_import(client, 
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("refusal", ["hidden-site", "unavailable-role", "unavailable-cluster"])
+@pytest.mark.parametrize("refusal", ["hidden-site", "unavailable-role", "unavailable-cluster", "incomplete-placement"])
 def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(refusal):
     """Two rows that match one NetBox VM block the batch, also when the form refuses one of them first."""
     from dcim.models import Site
@@ -1440,6 +1440,8 @@ def test_a_row_refused_for_its_selection_still_counts_for_the_collision_check(re
         "hidden-site": {"vm_placement_96431": "site"},
         "unavailable-role": {"vm_placement_96431": "cluster", "cluster_96431": str(cluster.pk), "role_96431": "999999"},
         "unavailable-cluster": {"vm_placement_96431": "cluster", "cluster_96431": "999999"},
+        # The plan parser refuses a cluster placement without a cluster.
+        "incomplete-placement": {"vm_placement_96431": "cluster"},
     }[refusal]
     request = make_request(
         data={

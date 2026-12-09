@@ -34,6 +34,7 @@ from netbox_librenms_plugin.import_plan import (
     InvalidImportIntent,
     MatchedSitePlacement,
     VMPlacementMethod,
+    compile_import_row_plan,
     import_row_hx_include,
     parse_import_row_intent,
     parse_import_row_plan,
@@ -1298,11 +1299,11 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 continue
 
             try:
-                plan = parse_import_row_plan(request.POST, device_id)
+                intent = parse_import_row_intent(request.POST, device_id)
             except InvalidImportIntent as exc:
                 errors.append(str(exc))
                 continue
-            is_vm = plan.is_vm
+            is_vm = intent.is_vm
 
             validation = validate_device_for_import(
                 libre_device,
@@ -1331,6 +1332,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 validation["virtual_chassis"] = vc_master_view(
                     validation["virtual_chassis"], libre_device.get("serial"), serial_rules.for_device_type(device_type)
                 )
+
+            # An incomplete placement refuses the row after validation, so its match still counts for collisions.
+            try:
+                plan = compile_import_row_plan(intent)
+            except InvalidImportIntent as exc:
+                refuse(device_id, device_name, validation, str(exc))
+                continue
 
             from dcim.models import DeviceRole, Rack
             from virtualization.models import Cluster
