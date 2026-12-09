@@ -1239,25 +1239,34 @@ class TestImportListRequest:
         assert message_texts(response.wsgi_request, "warning") == []
 
     @pytest.mark.django_db
+    @pytest.mark.parametrize("status", ["completed", "running", "errored"])
     @pytest.mark.parametrize("page", ["bare", "redirect"])
-    def test_expired_completed_job_renders_one_actionable_warning(
+    def test_a_job_page_without_job_rows_shows_the_search_of_its_url(
         self,
         client,
         django_user_model,
         librenms_server,
         page,
+        status,
     ):
-        """An expired job page runs no search: the search URL with Clear cache would read LibreNMS again."""
+        """
+        A job whose rows the page cannot read (expired, still running, or failed) shows no job rows.
+
+        The bare job URL says that the results expired. The URL that the job poller opens holds the search
+        filters, so the page runs that search, as without a job.
+        """
         from core.models import Job
 
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
         requests = _register_devices(librenms_server, [_device(4901)])
-        user = _create_user(django_user_model, f"expired-job-results-{page}")
+        user = _create_user(django_user_model, f"unread-job-results-{page}-{status}")
         client.force_login(user)
         job = Job.objects.create(
-            name="Expired import search",
+            name="Unread import search",
             user=user,
             job_id=uuid4(),
-            status="completed",
+            status=status,
             data=_job_data(),
         )
 
@@ -1268,9 +1277,34 @@ class TestImportListRequest:
         response = client.get(_import_url(), params)
 
         assert response.status_code == 200
-        assert b"Job results have expired. Please re-apply your filters." in response.content
+        if page == "bare":
+            assert len(message_texts(response.wsgi_request, "warning")) == 1
+            assert list(response.context["table"].data) == []
+            assert requests == []
+        else:
+            assert message_texts(response.wsgi_request, "warning") == []
+            assert [row["device_id"] for row in response.context["table"].data] == [4901]
+            assert requests
+
+    @pytest.mark.django_db
+    def test_a_job_page_of_an_unusable_server_runs_no_search(self, client, django_user_model, librenms_server):
+        """The job server is gone: the page names the problem and its filter links keep the job, not the default."""
+        requests = _register_devices(librenms_server, [_device(4905)])
+        user = _create_user(django_user_model, "job-page-unusable-server")
+        client.force_login(user)
+        job = _stored_job(user, 4905, server_key="retired")
+        params = _search_params(show_disabled="on")
+        del params["server_key"]
+
+        response = client.get(_import_url(), {**params, "job_id": job.pk})
+
+        assert response.status_code == 200
+        assert response.context["server_selection_error"]
         assert list(response.context["table"].data) == []
         assert requests == []
+        links = re.findall(r'<a href="(\?[^"]*)" class="badge rounded-pill text-bg-primary', response.content.decode())
+        assert links
+        assert all(parse_qs(unescape(link)[1:]).get("job_id") == [str(job.pk)] for link in links)
 
     @pytest.mark.django_db
     def test_a_filter_removal_link_of_a_job_page_starts_a_new_search(self, client, django_user_model, librenms_server):

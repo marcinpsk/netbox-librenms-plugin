@@ -201,7 +201,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         filters_present = any(request.GET.get(field) for field in libre_filter_fields)
         filters_requested = bool(request.GET.get("apply_filters") or filters_present)
         job_id = request.GET.get("job_id")
-        # The page that a finished job opens: the job decides the server and the rows; the URL filters fill the form.
+        # The page that a finished job opens: the job decides the server and the rows that it can read.
         job_page = bool(job_id) and request.user.is_superuser
         if job_page or (job_id and not filters_requested):
             self._active_server_key = None
@@ -263,7 +263,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                     self._from_cache = True
                     # Extract filter info from first device's cache or job data
                     # This allows the filter form to show what was searched
-                elif not self._server_selection_error:
+                elif not filters_requested and not self._server_selection_error:
+                    # With the search filters in the URL, the page runs that search instead, as without a job.
                     messages.warning(
                         request,
                         "Job results have expired. Please re-apply your filters.",
@@ -310,8 +311,10 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 if non_field_errors:
                     self._filter_warning = non_field_errors[0]
 
-        # A job page shows the rows of its job only, so it runs no search of its own.
-        self._filters_submitted = filters_submitted and not job_page
+        # A job page that shows the rows of its job runs no search; without them, the URL filters search.
+        self._filters_submitted = (
+            filters_submitted and not self._job_results_loaded and not self._server_selection_error
+        )
 
         from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -436,7 +439,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         result_read = self._search_read or self._job_results_loaded
         # A link that removes one filter starts a new search of the page server, as a link of a search page.
         applied_filter_params = request.GET.copy()
-        if job_page:
+        if self._job_results_loaded:
             # A link cannot start the job poller, so the search runs in the request.
             for job_param in ("job_id", "use_background_job"):
                 applied_filter_params.pop(job_param, None)
