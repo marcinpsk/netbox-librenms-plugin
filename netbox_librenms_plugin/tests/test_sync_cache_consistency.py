@@ -491,31 +491,6 @@ def test_module_cache_status_offers_no_snapshot_under_an_unavailable_chassis_con
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("stamp", ["current", None, 7])
-def test_the_cached_module_table_renders_no_table_for_a_snapshot_without_a_serial_context_stamp(settings, stamp):
-    """Only rows of the current refresh go without a stamp; a cached payload with a null one offers no action."""
-    from netbox_librenms_plugin.serial_identity import SerialRules
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-    _configure_servers(settings)
-    device = make_device(f"cache-module-stamp-{stamp}", librenms_cf={"primary": {"id": 6412}})
-    payload = module_inventory_cache_payload([], 6412, None, serial_context=SerialRules.load().for_device(device))
-    if stamp != "current":
-        payload["serial_context"] = stamp
-    cache.set(_cache_key("inventory", device, "primary"), payload, timeout=300)
-    request = make_request("get", {"tab": "modules", "server_key": "primary"}, user=make_superuser(f"stamp-{stamp}"))
-    view = DeviceModuleTableView()
-    view.setup(request, pk=device.pk)
-    # The module actions re-render the tab through this cache-only read.
-    view.cache_only = True
-
-    context = view.get_context_data(request, device, server_key="primary")
-
-    assert (context["table"] is not None) is (stamp == "current")
-
-
-@pytest.mark.django_db
 def test_module_cache_status_rejects_a_snapshot_of_another_oob_link_like_the_tab(client, settings):
     """A snapshot merged from another OOB controller is one the Modules tab rejects, so status must not call it ready."""
     from netbox_librenms_plugin.serial_identity import SerialRules

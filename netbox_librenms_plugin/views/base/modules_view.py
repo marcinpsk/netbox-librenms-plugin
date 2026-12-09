@@ -1683,7 +1683,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             payload["inventory"],
             server_key=scoped_server,
             sync_device=sync_device,
-            snapshot_serial_context=payload.get("serial_context", ""),
+            snapshot_serial_context=payload["serial_context"],
         )
 
     @staticmethod
@@ -1741,7 +1741,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sync_device=sync_device,
             policy=policy,
             pin_to=member,
-            snapshot_serial_context=payload.get("serial_context", ""),
+            snapshot_serial_context=payload["serial_context"],
         )
 
     def _build_context(

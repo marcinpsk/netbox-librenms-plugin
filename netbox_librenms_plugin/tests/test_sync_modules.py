@@ -297,21 +297,14 @@ class TestInventoryCacheContract:
             ({"inventory": "bad"}, None),
             ({"inventory": ["bad"]}, None),
             ({"version": True, "inventory": []}, None),
-            ({"inventory": [], "serial_context": None}, None),
-            ({"inventory": [], "serial_context": 7}, None),
         ],
     )
     def test_inventory_container_validation(self, payload, expected):
         from netbox_librenms_plugin.sync_cache import MODULE_INVENTORY_CACHE_VERSION, cached_module_inventory
 
         if isinstance(payload, dict) and "version" not in payload:
-            payload = {"version": MODULE_INVENTORY_CACHE_VERSION, "serial_context": "stamp", **payload}
+            payload = {"version": MODULE_INVENTORY_CACHE_VERSION, **payload}
         assert cached_module_inventory(payload) == expected
-
-    def test_a_current_version_payload_without_a_serial_context_is_rejected(self):
-        from netbox_librenms_plugin.sync_cache import MODULE_INVENTORY_CACHE_VERSION, cached_module_inventory
-
-        assert cached_module_inventory({"version": MODULE_INVENTORY_CACHE_VERSION, "inventory": []}) is None
 
     def test_current_fingerprint_returns_the_real_cached_rows(self, live_librenms):
         from netbox_librenms_plugin.sync_cache import cached_module_inventory

@@ -531,7 +531,7 @@ def _authorize_module_grant(view, page_device, server_key, action, token):
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy)
     # The grant signs the rows and the policy; the merge of those rows must have used the policy's context.
-    if snapshot.get("serial_context") != serial_context.fingerprint:
+    if snapshot["serial_context"] != serial_context.fingerprint:
         raise GrantRefused(GrantRefusal.SNAPSHOT)
     return _GrantedInventory(grant, inventory, _inventory_index_map(inventory), policy)
 
