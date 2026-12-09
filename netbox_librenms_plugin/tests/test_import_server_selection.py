@@ -773,6 +773,34 @@ def test_non_superuser_job_url_falls_back_to_synchronous_server_search(client, s
 
 
 @pytest.mark.django_db
+def test_an_expired_job_url_searches_the_server_that_the_url_names(client, servers):
+    """Without the job rows the job does not decide the server: the URL search runs on its own server."""
+    from core.models import Job
+
+    user = make_superuser("expired-job-url-server")
+    client.force_login(user)
+    _register_device(servers.primary, librenms_device(46108, "primary-expired-job-edge"))
+    _register_device(servers.secondary, librenms_device(46109, "secondary-expired-job-edge"))
+    job = Job.objects.create(
+        name="Expired secondary filter job",
+        user=user,
+        job_id=uuid4(),
+        status="completed",
+        data=_filter_job_data({"hostname": "expired-job-edge"}),
+    )
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:librenms_import"),
+        {"server_key": "primary", "apply_filters": "1", "librenms_hostname": "expired-job-edge", "job_id": job.pk},
+    )
+
+    assert response.status_code == 200
+    assert [row["device_id"] for row in response.context["table"].data] == [46108]
+    assert response.context["server_key"] == "primary"
+    assert {key for key, request in _requests_by_server(servers) if request["path"] == "/api/v0/devices"} == {"primary"}
+
+
+@pytest.mark.django_db
 def test_completed_filter_job_rebinds_results_and_follow_up_forms_to_its_server(client, settings, servers):
     """A completed job remains authoritative when its result URL omits server_key."""
     from core.models import Job

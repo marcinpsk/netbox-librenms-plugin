@@ -38,6 +38,8 @@ def _cached_search_option(data, key, fallback):
     return fallback
 
 
+JOB_RESULTS_EXPIRED = "Job results have expired. Please re-apply your filters."
+
 # The LibreNMS search filter of each import filter form field.
 _SEARCH_FILTER_FIELDS = {
     "librenms_location": "location",
@@ -176,6 +178,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             entry = None
         if entry is None:
             logger.error(f"Job {job_id} results expired from the cache.")
+            # Without the job rows the job does not decide the server: the URL search uses its own.
+            self._librenms_api = self._active_server_key = None
             return []
         self._job_results_read = True
         devices = entry["devices"]
@@ -279,10 +283,7 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                     # This allows the filter form to show what was searched
                 elif not filters_requested and not self._server_selection_error:
                     # With the search filters in the URL, the page runs that search instead, as without a job.
-                    messages.warning(
-                        request,
-                        "Job results have expired. Please re-apply your filters.",
-                    )
+                    messages.warning(request, JOB_RESULTS_EXPIRED)
             except (ValueError, TypeError):
                 logger.warning("Invalid job_id parameter: %r", request.GET.get("job_id"))
             if self._active_server_key is None and not self._server_selection_error:
@@ -326,8 +327,9 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                     self._filter_warning = non_field_errors[0]
 
         # A job page that shows the rows of its job runs no search; without them, the URL filters search.
+        # An invalid filter form searches nothing: its cleaned data holds no filter.
         self._filters_submitted = (
-            filters_submitted and not self._job_results_loaded and not self._server_selection_error
+            filters_submitted and form_valid and not self._job_results_loaded and not self._server_selection_error
         )
 
         from netbox_librenms_plugin.serial_identity import SerialRules

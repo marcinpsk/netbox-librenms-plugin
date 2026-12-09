@@ -1263,6 +1263,7 @@ class TestImportListRequest:
 
         from netbox_librenms_plugin.import_utils import cache as import_cache
         from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+        from netbox_librenms_plugin.views.imports.list import JOB_RESULTS_EXPIRED
 
         requests = _register_devices(librenms_server, [_device(4901)])
         user = _create_user(django_user_model, f"unread-job-results-{page}-{status}-{entry}")
@@ -1292,7 +1293,7 @@ class TestImportListRequest:
 
         assert response.status_code == 200
         if page == "bare":
-            assert len(message_texts(response.wsgi_request, "warning")) == 1
+            assert message_texts(response.wsgi_request, "warning") == [JOB_RESULTS_EXPIRED]
             assert list(response.context["table"].data) == []
             assert requests == []
         else:
@@ -1337,6 +1338,29 @@ class TestImportListRequest:
         assert queued.kwargs["filters"] == {"hostname": "edge"}
         assert requests and all(seen["query"].get("query") == ["edge"] for seen in requests)
         queued.delete()
+
+    @pytest.mark.django_db
+    @pytest.mark.parametrize("job", [False, True], ids=["search", "expired-job"])
+    def test_an_invalid_filter_form_searches_nothing(self, client, django_user_model, librenms_server, job):
+        """A location that LibreNMS no longer lists makes the form invalid; the page must not search without it."""
+        from core.models import Job
+
+        requests = _register_devices(librenms_server, [_device(4907)])
+        user = _create_user(django_user_model, f"invalid-filter-form-{job}")
+        client.force_login(user)
+        params = _search_params(librenms_location="gone-location")
+        if job:
+            expired = Job.objects.create(
+                name="Expired import search", user=user, job_id=uuid4(), status="completed", data=_job_data()
+            )
+            params["job_id"] = expired.pk
+
+        response = client.get(_import_url(), params)
+
+        assert response.status_code == 200
+        assert response.context["filter_form"].errors
+        assert list(response.context["table"].data) == []
+        assert requests == []
 
     @pytest.mark.django_db
     def test_a_job_page_of_an_unusable_server_runs_no_search(self, client, django_user_model, librenms_server):
