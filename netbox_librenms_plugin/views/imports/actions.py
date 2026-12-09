@@ -339,11 +339,6 @@ def _resolve_vc_detection_enabled(request) -> bool:
         if parsed is not None:
             return parsed
 
-        # Backward compatibility for legacy URLs that used skip_vc_detection.
-        skip_vc = _parse_boolish((query.get("skip_vc_detection") or [None])[-1])
-        if skip_vc is not None:
-            return not skip_vc
-
     return False
 
 

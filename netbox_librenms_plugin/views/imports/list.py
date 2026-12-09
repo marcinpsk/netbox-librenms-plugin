@@ -295,7 +295,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
                 self._active_server_key, self._server_selection_error = self._resolve_import_server(request)
 
         raw_enable_flag = request.GET.get("enable_vc_detection")
-        legacy_skip_flag = request.GET.get("skip_vc_detection")
         truthy_values = {"1", "true", "on", "True"}
 
         if self._job_results_loaded:
@@ -303,9 +302,6 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
             pass
         elif raw_enable_flag is not None:
             self._vc_detection_enabled = raw_enable_flag in truthy_values
-        elif legacy_skip_flag is not None:
-            legacy_skip = legacy_skip_flag in truthy_values
-            self._vc_detection_enabled = not legacy_skip
         else:
             self._vc_detection_enabled = getattr(self, "_vc_detection_enabled", False)
 

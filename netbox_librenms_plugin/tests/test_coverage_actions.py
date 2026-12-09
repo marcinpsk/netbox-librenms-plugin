@@ -383,12 +383,6 @@ class TestResolveVCDetectionEnabled:
         )
         assert _resolve_vc_detection_enabled(request) is True
 
-    def test_legacy_skip_vc_detection_in_return_url(self):
-        from netbox_librenms_plugin.views.imports.actions import _resolve_vc_detection_enabled
-
-        request = _make_request(post={"return_url": "/plugins/librenms_plugin/librenms-import/?skip_vc_detection=true"})
-        assert _resolve_vc_detection_enabled(request) is False
-
 
 @pytest.mark.django_db
 class TestBulkImportConfirmView:

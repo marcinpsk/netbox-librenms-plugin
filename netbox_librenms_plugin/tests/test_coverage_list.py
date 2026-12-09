@@ -923,11 +923,9 @@ class TestImportListRequest:
         [
             ({"enable_vc_detection": "1"}, True),
             ({"enable_vc_detection": "0"}, False),
-            ({"skip_vc_detection": "1"}, False),
-            ({"skip_vc_detection": "0"}, True),
         ],
     )
-    def test_current_and_legacy_vc_options_render_the_same_intent(
+    def test_the_vc_option_of_the_url_renders_its_intent(
         self,
         client,
         django_user_model,
