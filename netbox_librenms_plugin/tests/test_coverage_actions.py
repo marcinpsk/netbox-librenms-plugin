@@ -1820,6 +1820,94 @@ class TestDeviceValidationDetailsView:
         # Update & Link needs force on a type mismatch, and force saves the reported type first.
         assert ('name="action" value="update"' in content) is (not retyped)
         assert (stored_form_refusal(serial, Device) in content) is retyped
+        # The refusal replaces the action, so no force checkbox is left without a button.
+        assert 'id="force-primary-ip-1"' not in content
+
+    @pytest.mark.parametrize("fits", [True, False])
+    def test_a_serial_match_shows_the_force_checkbox_only_with_its_update_action(self, fits):
+        """On a type mismatch, a serial that does not fit replaces Update & Link, so no force checkbox stays."""
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        NormalizationRule.objects.get_or_create(
+            scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+        )
+        length = 50 if fits else 51
+        make_device(f"details-serial-force-{fits}", serial="N" * (length - 4))
+        reported_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name=f"Serial force {fits}", slug=f"serial-force-{fits}"),
+            model=f"Serial force {fits}",
+            slug=f"serial-force-type-{fits}",
+            part_number=f"SERIAL-FORCE-{fits}".upper(),
+        )
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=f"reported-serial-force-{fits}",
+            hardware=reported_type.part_number,
+            os="ios",
+            serial=f"S/N {'N' * (length - 4)}",
+            ip="198.18.0.10",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert "Name differs" in content
+        assert ('name="action" value="update"' in content) is fits
+        assert ('id="force-serial-1"' in content) is fits
+
+    @pytest.mark.parametrize("identity", [True, False])
+    def test_update_serial_and_link_checks_the_serial_identity_under_the_type_that_it_saves(self, client, identity):
+        """Under the reported maker's rule "TAG-AB" keeps only "AB", which has no identity, so the update has no serial."""
+        from html import unescape
+
+        from dcim.models import DeviceType, Manufacturer
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.views.imports.actions import FORCED_TYPE_SERIAL_NO_IDENTITY
+
+        existing = make_device(f"details-retype-identity-{identity}", serial="OLD-SERIAL-1")
+        maker = Manufacturer.objects.create(name=f"Retype identity {identity}", slug=f"retype-identity-{identity}")
+        reported_type = DeviceType.objects.create(
+            manufacturer=maker,
+            model=f"Retype identity {identity}",
+            slug=f"retype-identity-type-{identity}",
+            part_number=f"RETYPE-IDENTITY-{identity}".upper(),
+        )
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^TAG-(.+)$", replacement=r"\1", manufacturer=maker
+        )
+        serial = "TAG-ABC" if identity else "TAG-AB"
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=existing.name,
+            hardware=reported_type.part_number,
+            os="ios",
+            serial=serial,
+            ip="198.18.0.9",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = unescape(response.content.decode())
+        assert ('name="action" value="update_serial"' in content) is identity
+        assert ('id="force-hostname-1"' in content) is identity
+        assert (FORCED_TYPE_SERIAL_NO_IDENTITY in content) is (not identity)
+        # The forced writer agrees: it stores the serial only when the reported type gives it an identity.
+        client.force_login(make_superuser())
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[1]),
+            {"server_key": "default", "action": "update_serial", "existing_device_id": str(existing.pk), "force": "on"},
+            HTTP_HX_REQUEST="true",
+        )
+        existing.refresh_from_db()
+        assert (existing.serial, existing.device_type_id == reported_type.pk) == (
+            (serial, True) if identity else ("OLD-SERIAL-1", False)
+        )
 
     @pytest.mark.parametrize(("serial", "fits"), [("N" * 50, True), ("N" * 51, False)])
     def test_update_serial_and_link_is_offered_only_for_a_serial_that_fits(self, serial, fits):

@@ -193,6 +193,12 @@ PROPOSED_HOST_ID_CHANGED = (
     "Re-run the action."
 )
 
+# The preview of an update that forces the reported type: the serial has an identity only under the current type.
+FORCED_TYPE_SERIAL_NO_IDENTITY = (
+    "Under the device type that the update saves, the LibreNMS serial identifies no hardware, "
+    "so the update cannot store it."
+)
+
 
 def _import_page_url(server_key):
     """Return the cleared import page URL for one active server."""
@@ -2230,6 +2236,12 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
                     update_serial_fit_refusal = assignment_fit_refusal(
                         libre_device.get("serial"), type(existing_device), retyped_context
                     )
+                    # The update writers require a serial that the current type admits, and decide it under the new type.
+                    if not update_serial_fit_refusal and (
+                        is_identity(libre_device.get("serial"), serial_context)
+                        and not is_identity(libre_device.get("serial"), retyped_context)
+                    ):
+                        update_serial_fit_refusal = FORCED_TYPE_SERIAL_NO_IDENTITY
 
         # Platform comparison
         platform_assessment = assess_platform(

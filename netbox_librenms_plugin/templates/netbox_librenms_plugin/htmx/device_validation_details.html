@@ -803,7 +803,7 @@
             <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
             {% comment %}Carry the modal's server scope (mirrors the Add-as-OOB form below).{% endcomment %}
             <input type="hidden" name="server_key" value="{{ server_key }}">
-            {% if validation.device_type_mismatch %}
+            {% if validation.device_type_mismatch and not sync_info.update_serial_fit_refusal %}
               <div class="form-check mb-2">
                 <input class="form-check-input" type="checkbox" name="force" id="force-promote-{{ libre_device.device_id }}"
                        onchange="this.closest('form').querySelector('.force-action-btn')?.toggleAttribute('disabled', !this.checked)">
@@ -1103,7 +1103,7 @@
           the mapping is written under the wrong server namespace.
           {% endcomment %}
           {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
-          {% if validation.device_type_mismatch %}
+          {% if validation.device_type_mismatch and validation.serial_action == 'link' or validation.device_type_mismatch and not sync_info.update_serial_fit_refusal %}
             <div class="form-check mb-2">
               <input class="form-check-input" type="checkbox" name="force" id="force-serial-{{ libre_device.device_id }}"
                      onchange="this.closest('form').querySelector('.force-action-btn')?.toggleAttribute('disabled', !this.checked)">
@@ -1170,7 +1170,7 @@
           {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
           <input type="hidden" name="existing_device_id" value="{{ validation.existing_device.pk }}">
           <input type="hidden" name="existing_device_type" value="{{ existing_device_model_name|default:'device' }}">
-          {% if validation.device_type_mismatch %}
+          {% if validation.device_type_mismatch and not sync_info.update_serial_fit_refusal %}
             <div class="form-check mb-2">
               <input class="form-check-input" type="checkbox" name="force" id="force-primary-ip-{{ libre_device.device_id }}"
                      onchange="this.closest('form').querySelector('.force-action-btn')?.toggleAttribute('disabled', !this.checked)">
