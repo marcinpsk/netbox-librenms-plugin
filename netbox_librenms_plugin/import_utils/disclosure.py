@@ -21,6 +21,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
     reset_cluster,
     reset_device_role,
     set_missing_vm_placement,
+    shows_vm_setup,
 )
 
 # Stand-in for a conflict target the viewer may not see. Shared with :mod:`collisions` so the two
@@ -223,13 +224,14 @@ def _referenced_objects(validation: dict):
 
 
 def _scope_vm_sites(rows: list[dict], user) -> None:
-    """Drop the matched Site of each new VM row that the viewer cannot view, as the VM writer refuses it."""
+    """Drop the matched Site of each row that shows the VM setup and whose Site the viewer cannot view."""
     from dcim.models import Site
 
+    # After _scope_one: a hidden matched VM clears import_as_vm, and the row still shows the submitted VM setup.
     vm_rows = [
         validation
         for validation in rows
-        if validation.get("import_as_vm")
+        if shows_vm_setup(validation)
         and validation.get("existing_device") is None
         and (validation.get("site") or {}).get("site") is not None
     ]

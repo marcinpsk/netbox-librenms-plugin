@@ -24,6 +24,12 @@ ROLE_SELECTION_ISSUE = "Device role must be manually selected before import"
 VM_SITE_PLACEMENT_ISSUE = "VM placement requires a LibreNMS location that matches a NetBox site"
 
 
+def shows_vm_setup(validation: dict) -> bool:
+    """Return whether the row shows the VM setup: the submitted intent decides, else the validated mode."""
+    intent = validation.get("_import_intent")
+    return bool(intent.is_vm if intent is not None else validation.get("import_as_vm", False))
+
+
 def merge_candidate_pks(validation: dict) -> set:
     """
     Return the set of NetBox device pks a row's ``merge_candidates`` would touch.

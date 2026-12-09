@@ -233,6 +233,67 @@ def test_vm_row_names_a_mapped_site_only_inside_the_view_scope(client, monkeypat
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("surface", ["dialog", "row"])
+def test_vm_row_whose_matched_vm_is_hidden_names_no_hidden_site(client, monkeypatch, settings, surface):
+    """The row matches a VM that the viewer cannot see; its VM placement must not name a Site outside the view scope."""
+    from dcim.models import Site
+    from virtualization.models import VirtualMachine
+
+    from netbox_librenms_plugin.models import LocationMapping
+    from netbox_librenms_plugin.tests.conftest import make_vm
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+    source_device_id = 7311
+    hostname = f"vm-hidden-match-{surface}.example.test"
+    private_site = Site.objects.create(name=f"vm-hidden-match-site-{surface}", slug=f"vm-hidden-match-site-{surface}")
+    LocationMapping.objects.create(
+        field_type="site", librenms_value="vm-hidden-match-location", netbox_object=private_site
+    )
+    make_vm(hostname)
+    user = make_user_with_perms(f"vm-hidden-match-{surface}", [("add", VirtualMachine)])
+    user = grant(user, "view", Site, constraints={"name": "another site"})
+
+    with librenms_mock_server() as server:
+        configure_servers(
+            settings,
+            {"vm-hidden-match": {"librenms_url": server.url, "api_token": "test-token", "verify_ssl": False}},
+        )
+        server.device_info_response(
+            device_id=source_device_id,
+            hostname=hostname,
+            hardware="VM hardware",
+            serial="",
+            ip="198.18.7.41",
+            location="vm-hidden-match-location",
+        )
+        client.force_login(user)
+        row_state = {
+            "server_key": "vm-hidden-match",
+            f"object_type_{source_device_id}": "virtualmachine",
+            f"vm_placement_{source_device_id}": "site",
+        }
+        if surface == "dialog":
+            response = client.get(
+                _plugin_url("device_validation_details", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+        else:
+            response = client.post(
+                _plugin_url("device_import_plan_update", kwargs={"device_id": source_device_id}),
+                row_state,
+                HTTP_HX_REQUEST="true",
+            )
+
+    validation = response.context["validation"] if surface == "dialog" else response.context["record"]["_validation"]
+    assert response.status_code == 200
+    assert validation["existing_device"] is None
+    assert validation["site"]["site"] is None
+    assert private_site.name.encode() not in response.content
+
+
+@pytest.mark.django_db
 def test_search_row_switches_to_ready_site_placed_vm(client, monkeypatch, settings):
     """An HTMX row refresh must show a cluster-less VM as ready when its site matches."""
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
