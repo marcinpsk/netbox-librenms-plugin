@@ -11,9 +11,6 @@ import json
 from dataclasses import dataclass, field
 from functools import cached_property
 
-# Change this when the fingerprint reads other inputs or the collector reads them differently.
-INVENTORY_POLICY_VERSION = 1
-
 
 def _concrete_values(obj):
     """Return every stored column of *obj*, keyed by attribute name."""
@@ -204,7 +201,6 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
     else:
         rule_error = None
     canonical = {
-        "version": INVENTORY_POLICY_VERSION,
         "page": {"id": page.pk, "virtual_chassis_id": page.virtual_chassis_id, "master_id": master_id},
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
