@@ -674,19 +674,21 @@ def _stack_import_viewer(viewer, tag):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("viewer", ["superuser", "user", "job"])
-@pytest.mark.parametrize("case", ["ambiguous", "uncertain", "unique-uncertain", "unnamed"])
+@pytest.mark.parametrize("case", ["ambiguous", "uncertain", "unique-uncertain", "unnamed", "writer-only"])
 def test_a_member_serial_the_import_cannot_create_safely_refuses_the_stack(live_librenms, case, viewer):
     """These members refuse the stack, every viewer reads the refusal, and nothing of the stack is written."""
-    from dcim.models import Device, VirtualChassis
+    from dcim.models import Device, DeviceType, VirtualChassis
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
-    cases = ["ambiguous", "uncertain", "unique-uncertain", "unnamed"]
+    cases = ["ambiguous", "uncertain", "unique-uncertain", "unnamed", "writer-only"]
     device_id = 96320 + cases.index(case) * 3 + ["superuser", "user", "job"].index(viewer)
-    member_serial = {"ambiguous": "REFUSED-STACK-BBB", "unnamed": ""}.get(case, "REFUSED-STACK-BBB-X-X")
+    member_serial = {"ambiguous": "REFUSED-STACK-BBB", "unnamed": "", "writer-only": "REFUSED-STACK-BBB"}.get(
+        case, "REFUSED-STACK-BBB-X-X"
+    )
     members = [_chassis(100, f"REFUSED-STACK-AAA-{case}", position=1), _chassis(200, member_serial, position=2)]
     prerequisites, row = _importable_row(live_librenms, device_id, f"stack-refused-{case}-{viewer}", members=members)
     if case == "ambiguous":
@@ -699,6 +701,17 @@ def test_a_member_serial_the_import_cannot_create_safely_refuses_the_stack(live_
     elif case == "unnamed":
         _name_pattern("-{serial}")
         reason = "Stack member 2: it reports no serial, so the member name pattern '-{serial}' gives it no name."
+    elif case == "writer-only":
+        # Only the stack maker's rule gives the holder's "PREFIX-..." the member's key; its own maker has no rule.
+        maker = DeviceType.objects.get(pk=prerequisites["device_type_id"]).manufacturer
+        NormalizationRule.objects.create(
+            scope="serial", manufacturer=maker, match_pattern=r"^PREFIX-(.+)$", replacement=r"\1"
+        )
+        _device_of_new_maker("stack-refused-writer-only-holder", f"PREFIX-{member_serial}", f"writer-only-{viewer}")
+        reason = (
+            f"Stack member 2: Cannot create VC member with serial '{member_serial}': a NetBox device stores a serial "
+            "that can be the same member. Check the serials manually."
+        )
     else:
         # The rule changes its own output, so the holder's "...-X" is the import's key but no match.
         NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)-X$", replacement=r"\1")

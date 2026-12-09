@@ -86,8 +86,9 @@ class Resolution:
     unrestricted read, so a caller names one only after its own permission check. ``object`` is
     the row of a Unique outcome and None for every other outcome. ``complete`` is False when the
     read stopped before it saw every match. ``uncertain`` holds the rows of a write lookup that
-    store the writer's key of the value but do not match: a legacy row that stores rule output
-    keys again under a rule that changes its own output, so it can be the same hardware.
+    can be the same hardware but are not confirmed: a legacy row that stores the writer's key of
+    the value under a rule that changes its own output, and a matched row that only the writer's
+    key of its own text joins to the value.
     """
 
     kind: ResolutionKind
@@ -460,6 +461,11 @@ def _matches_serial(stored, incoming, context, writer):
     return bool(own_key) and own_key in (context._key(stored), writer._key(stored))
 
 
+def _writer_only_match(stored, incoming, context, writer) -> bool:
+    """Return whether only the writer's key of the row's text joins *stored* to *incoming*: a conflict, not a holder."""
+    return compare(stored, incoming, context) is not Comparison.SAME and writer._key(incoming) != context._key(stored)
+
+
 def _values_by_key(values, probes) -> dict:
     """Return ``{key: values}`` over the probe keys; a value's key under a row's own context is one of them."""
     by_key: dict = {}
@@ -557,6 +563,8 @@ def _resolve(
                     matches[value].append(row)
                     matched_pks[value].add(row.pk)
                     saturated += len(matches[value]) == _AMBIGUOUS_AT
+                    if writer is not None and _writer_only_match(stored, value, context, writer):
+                        uncertain[value].append(row)
             for value in by_own_key.get(stored, ()):
                 if len(matches[value]) < _AMBIGUOUS_AT and row.pk not in matched_pks[value]:
                     uncertain[value].append(row)
