@@ -434,9 +434,14 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         import_columns = resolve_import_context_columns(request)
         # Only a result that LibreNMS answered or that a job stored gives the device count.
         result_read = self._search_read or self._job_results_loaded
-        # A link that removes one filter starts a new search, so it does not keep the job pk.
+        # A link that removes one filter starts a new search of the page server, as a link of a search page.
         applied_filter_params = request.GET.copy()
-        applied_filter_params.pop("job_id", None)
+        if job_page:
+            # A link cannot start the job poller, so the search runs in the request.
+            for job_param in ("job_id", "use_background_job"):
+                applied_filter_params.pop(job_param, None)
+            if server_key is not None:
+                applied_filter_params["server_key"] = server_key
         context = {
             "model": Device,
             "table": table,

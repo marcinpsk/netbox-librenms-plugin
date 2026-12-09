@@ -1274,7 +1274,7 @@ class TestImportListRequest:
 
     @pytest.mark.django_db
     def test_a_filter_removal_link_of_a_job_page_starts_a_new_search(self, client, django_user_model, librenms_server):
-        """The applied-filter links of a job page drop the job pk, so removing a filter searches again."""
+        """The applied-filter links of a job page start a search of the job server in the request, not the job."""
         requests = _register_devices(librenms_server, [_device(4903)])
         user = _create_user(django_user_model, "job-page-filter-links")
         client.force_login(user)
@@ -1283,7 +1283,10 @@ class TestImportListRequest:
         # LibreNMS now lists one more device; only a new search shows it.
         _register_devices(librenms_server, [_device(4903), _device(4904)], requests)
 
-        page = client.get(_import_url(), {**_search_params(show_disabled="on", clear_cache="on"), "job_id": job.pk})
+        # A job URL without server_key: the job decides the server.
+        params = _search_params(show_disabled="on", clear_cache="on", use_background_job="on")
+        del params["server_key"]
+        page = client.get(_import_url(), {**params, "job_id": job.pk})
 
         links = [
             unescape(link)
@@ -1292,7 +1295,11 @@ class TestImportListRequest:
             )
         ]
         (removal,) = [link for link in links if "show_disabled" not in parse_qs(link[1:])]
-        assert all("job_id" not in parse_qs(link[1:]) for link in links)
+        for link in links:
+            query = parse_qs(link[1:])
+            # A link searches the server of the job in the request: no job pk, no job poller.
+            assert "job_id" not in query and "use_background_job" not in query
+            assert query["server_key"] == [SERVER_KEY]
         assert len(requests) == 1
 
         searched = client.get(_import_url() + removal)

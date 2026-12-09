@@ -373,6 +373,7 @@ class TestFilterDevicesJob:
         from django.core.cache import cache
 
         from netbox_librenms_plugin.import_utils.cache import (
+            DEVICE_ROW_FETCHED_AT,
             fetch_time,
             filter_job_rows,
             get_filter_job_rows_cache_key,
@@ -394,7 +395,10 @@ class TestFilterDevicesJob:
         )
 
         if stored:
-            assert [found["device_id"] for found in filter_job_rows(job.pk)["devices"]] == [6351]
+            entry = filter_job_rows(job.pk)
+            assert [found["device_id"] for found in entry["devices"]] == [6351]
+            # Each row keeps the time of the list read that the job used, not the time of the store.
+            assert entry["fetched_at"] == entry["devices"][0][DEVICE_ROW_FETCHED_AT] == read_at
             # The entry lives exactly as long as the rest of the list read; Redis counts whole seconds.
             remaining = 300 - (fetch_time() - read_at)
             assert remaining - 1 <= cache.ttl(get_filter_job_rows_cache_key(job.pk)) <= remaining + 1
