@@ -46,6 +46,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     retype_shape,
 )
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
+from netbox_librenms_plugin.views.imports.actions import NO_VALID_SERIAL
 
 
 def _importable_row():
@@ -4664,7 +4665,7 @@ class TestDeviceConflictActionBranches:
             DeviceConflictActionView, lambda: post_view(self._make_view(), request, device_id=42)
         )
 
-        self._assert_htmx_error(response, "No valid serial from LibreNMS")
+        self._assert_htmx_error(response, NO_VALID_SERIAL)
         reloaded = Device.objects.get(pk=target.pk)
         assert (reloaded.serial, stored_mapping_for_test(reloaded)) == ("STORED-SN-2", None)
         # Each validation reads what the control read, and the action branch adds no read.
@@ -5204,7 +5205,7 @@ class TestDeviceConflictActionBranches:
 
         response = post_view(view, request, device_id=42)
 
-        self._assert_htmx_error(response, "No valid serial from LibreNMS")
+        self._assert_htmx_error(response, NO_VALID_SERIAL)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-KEEP"
 
     def test_sync_serial_reports_when_the_row_is_deleted_before_the_lock(self):

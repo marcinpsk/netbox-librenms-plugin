@@ -611,6 +611,7 @@ def _oob_ip_is_reassignable(candidate, interface) -> bool:
 
 # A target that validation found by its serial must still hold the serial alone; the text names no device.
 _SERIAL_MATCH_LOST = "The serial no longer identifies this device alone. Refresh the validation and retry."
+NO_VALID_SERIAL = "No valid serial from LibreNMS"
 _OOB_CONTROLLER_ROW = (
     "This LibreNMS device is the OOB controller of the NetBox device. Do not write its data to the host."
 )
@@ -702,14 +703,14 @@ def _apply_conflict_checked_serial(
     serial = display(incoming_serial)
     if not serial:
         # No incoming serial: nothing to compare, so no serial rule is read.
-        return (_htmx_error_response("No valid serial from LibreNMS") if require_serial else None), False
+        return (_htmx_error_response(NO_VALID_SERIAL) if require_serial else None), False
     try:
         assignment = device_assignment(device, incoming_serial, rules=serial_rules)
     except ValidationError as exc:
         # The LibreNMS serial does not fit the field; the writer refuses rather than cut it.
         return _htmx_error_response(f"Validation error: {exception_text_for(exc, type(device), user)}"), False
     if assignment.absent and require_serial:
-        return _htmx_error_response("No valid serial from LibreNMS"), False
+        return _htmx_error_response(NO_VALID_SERIAL), False
     conflict = assignment.conflict
     if conflict is None and assignment.value is None and not assignment.absent:
         # An unchanged serial writes nothing, but another holder of it still refuses the action, as a link.
@@ -2661,7 +2662,7 @@ class DeviceConflictActionView(
                 if not display(incoming_serial) or not is_identity(
                     incoming_serial, serial_rules.for_device(locked_device)
                 ):
-                    return _htmx_error_response("No valid serial from LibreNMS")
+                    return _htmx_error_response(NO_VALID_SERIAL)
                 err, changed = _apply_conflict_checked_serial(
                     locked_device, incoming_serial, request.user, serial_rules
                 )

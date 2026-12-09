@@ -399,13 +399,14 @@ def test_a_type_and_serial_update_checks_the_serial_under_the_locked_new_type(li
 def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(librenms_server, action, concurrent):
     """The matched type's maker gives "SN-ABC123" no identity; the maker that the type moves to does."""
     from dcim.models import Device, DeviceType, Manufacturer
+    from django.utils.html import escape
 
     from netbox_librenms_plugin.librenms_api import LibreNMSAPI
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.lock_conflict_helpers import commit_row_change, second_connection
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
     from netbox_librenms_plugin.tests.view_test_helpers import post as post_view
-    from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+    from netbox_librenms_plugin.views.imports.actions import NO_VALID_SERIAL, DeviceConflictActionView
 
     tag = f"stale-admission-{action}-{concurrent}".replace("_", "-").lower()
     target = make_device(tag, serial="OLD12345", librenms_cf={SERVER_KEY: 9817})
@@ -451,6 +452,8 @@ def test_a_type_and_serial_update_admits_the_serial_under_the_locked_new_type(li
     else:
         # The rules of the old type admit the serial, so only the new type's rules refuse it.
         assert stored == (original_type_id, "OLD12345"), response.content.decode()
+        assert response.headers.get("HX-Reswap") == "none"
+        assert escape(NO_VALID_SERIAL) in response.content.decode()
 
 
 @transactional_db_with_all_apps()
