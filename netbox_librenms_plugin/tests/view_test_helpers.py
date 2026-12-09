@@ -177,6 +177,8 @@ class _ModuleTabParser(HTMLParser):
         self._open_forms = []
         # The named form <select> that is open, and the open <option> without a value attribute.
         self._select = self._text_option = None
+        # A disabled <optgroup> disables each of its options.
+        self._group_disabled = False
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
@@ -190,6 +192,8 @@ class _ModuleTabParser(HTMLParser):
             self._input(attrs)
         elif tag == "select":
             self._open_select(attrs)
+        elif tag == "optgroup" and self._select is not None:
+            self._group_disabled = "disabled" in attrs
         elif tag == "option" and self._select is not None:
             self._option(attrs)
         if attrs.get("hx-get"):
@@ -206,6 +210,8 @@ class _ModuleTabParser(HTMLParser):
             self._open_forms.pop()
         elif tag == "option":
             self._text_option = None
+        elif tag == "optgroup":
+            self._group_disabled = False
         elif tag == "select":
             if self._select is not None:
                 # Keyed by the submitted value: an option without a value attribute submits its text.
@@ -217,6 +223,7 @@ class _ModuleTabParser(HTMLParser):
                 self._select["shown"]["options"] = {option["value"]: not option["disabled"] for option in options}
                 self._submit_select(self._select)
             self._select = self._text_option = None
+            self._group_disabled = False
 
     def _input(self, attrs):
         # A browser submits a checkbox or radio only when it is checked, and "on" without a value.
@@ -238,7 +245,8 @@ class _ModuleTabParser(HTMLParser):
             }
 
     def _option(self, attrs):
-        option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": "disabled" in attrs}
+        disabled = "disabled" in attrs or self._group_disabled
+        option = {"value": attrs.get("value", ""), "selected": "selected" in attrs, "disabled": disabled}
         self._select["options"].append(option)
         if "value" not in attrs:
             option["text"] = ""

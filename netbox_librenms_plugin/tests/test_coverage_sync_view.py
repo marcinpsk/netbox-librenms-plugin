@@ -1568,8 +1568,19 @@ class TestVirtualChassisInventory:
             ('<option value="a" disabled>A</option><option value="b">B</option>', "b"),
             ('<option value="a" selected>A</option><option value="b" selected>B</option>', "b"),
             ('<option value="a" disabled>A</option>', None),
+            ('<optgroup label="G" disabled><option value="a">A</option></optgroup><option value="b">B</option>', "b"),
+            ('<optgroup label="G" disabled><option value="a" selected>A</option></optgroup>', None),
+            ('<optgroup label="G"><option value="a">A</option></optgroup><option value="b">B</option>', "a"),
         ],
-        ids=["selected-disabled", "first-enabled", "last-selected", "all-disabled"],
+        ids=[
+            "selected-disabled",
+            "first-enabled",
+            "last-selected",
+            "all-disabled",
+            "disabled-group",
+            "selected-in-disabled-group",
+            "enabled-group",
+        ],
     )
     def test_the_form_parser_submits_a_select_the_way_a_browser_does(self, options, submitted):
         """A browser never submits a disabled option; without a selected option it takes the first enabled one."""
