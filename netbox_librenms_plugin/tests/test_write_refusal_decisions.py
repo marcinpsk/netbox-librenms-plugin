@@ -346,14 +346,12 @@ def _executed_nodes(function):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 defined[node.name] = node
                 continue
-            # A lambda bound to a name is a nested function; a lambda passed as an argument is a use.
-            if (
-                isinstance(node, ast.Assign)
-                and isinstance(node.value, ast.Lambda)
-                and [type(target) for target in node.targets] == [ast.Name]
-            ):
-                defined[node.targets[0].id] = node.value
-                continue
+            # A lambda bound to a name, also with an annotation, is a nested function; a lambda argument is a use.
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Lambda):
+                targets = [node.target] if isinstance(node, ast.AnnAssign) else node.targets
+                if [type(target) for target in targets] == [ast.Name]:
+                    defined[targets[0].id] = node.value
+                    continue
             executed.append(node)
             if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
                 used.add(node.id)
@@ -673,6 +671,24 @@ DECISION_CASES = {
         """
         def serials(self, obj):
             decide = lambda: vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+            assign_refusal = decide()
+        """,
+        "vc_serials_refusal",
+        True,
+    ),
+    "a page that calls the decision only in an annotated lambda that it never uses": (
+        """
+        def serials(self, obj):
+            unused: Callable = lambda: vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
+            return True
+        """,
+        "vc_serials_refusal",
+        False,
+    ),
+    "a page that calls the annotated lambda that decides": (
+        """
+        def serials(self, obj):
+            decide: Callable = lambda: vc_serials_refusal(can_write=True, can_change=True, in_chassis=True)
             assign_refusal = decide()
         """,
         "vc_serials_refusal",
