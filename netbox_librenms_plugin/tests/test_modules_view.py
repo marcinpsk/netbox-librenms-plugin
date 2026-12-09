@@ -798,20 +798,24 @@ class TestFpcSlotMatchesOnSlashedPositions:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         name = "QSFP @ 1/0/1"
+        # With the rule only the alias finds the bay: the bay or the mapping carries the alias, not the reported name.
+        lookup = "QSFP @ 0/0/1" if rule else name
         device = make_device_with_module_bays(f"fpc-locator-alias-{path}-{rule}", [])
         parent_bay = ModuleBay.objects.create(device=device, name="FPC 1", position="1")
         module = Module.objects.create(
             device=device, module_bay=parent_bay, module_type=make_module_type("FPC-LOCATOR-ALIAS-MPC"), status="active"
         )
         bay = ModuleBay.objects.create(
-            device=device, module=module, name="Cage 1" if path == "mapping" else name, position="1"
+            device=device, module=module, name="Cage 1" if path == "mapping" else lookup, position="1"
         )
         if rule:
             NormalizationRule.objects.create(
                 scope="module_bay", match_pattern=r"^QSFP @ \d+/(\d+/\d+)$", replacement=r"QSFP @ 0/\1"
             )
         mappings = (
-            [ModuleBayMapping.objects.create(librenms_name=name, netbox_bay_name="Cage 1")] if path == "mapping" else []
+            [ModuleBayMapping.objects.create(librenms_name=lookup, netbox_bay_name="Cage 1")]
+            if path == "mapping"
+            else []
         )
         item = {"entPhysicalIndex": 7, "entPhysicalName": name, "entPhysicalClass": "port"}
 
