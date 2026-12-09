@@ -69,7 +69,7 @@ def _match_bay(item, index_map, module_bays, *, exact=(), regex=(), module_type=
         module_bays,
         exact_mappings=list(exact),
         regex_mappings=list(regex),
-        manufacturer_id=None,
+        manufacturer=None,
         norm_rules_bay={},
         foreign_indices=frozenset(),
         accepted_bay_types=module_type_bay_type_ids(module_type),
@@ -240,7 +240,6 @@ class TestInstallSingleResolutionPaths:
             "changeable_components": {model: model.objects.all() for _, _, model in _module_component_specs()},
             "changeable_interfaces": Interface.objects.all(),
             "deletable_interfaces": Interface.objects.all(),
-            "manufacturer_id": device.device_type.manufacturer_id,
         }
         scope = lock_module_write(
             observe_module_write(device_ids=[device.pk]), incoming=[item.get("entPhysicalSerialNum")]

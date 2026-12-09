@@ -95,7 +95,6 @@ class TestInstallSerialRulePreloading:
                 deletable_interfaces=Interface.objects.all(),
                 exact_mappings=[],
                 regex_mappings=[],
-                manufacturer_id=device.device_type.manufacturer_id,
                 norm_rules_bay={},
                 **kwargs,
             )
@@ -279,7 +278,6 @@ def _run_install_single(device, item, index_map, module_types):
         deletable_interfaces=Interface.objects.all(),
         exact_mappings=[],
         regex_mappings=[],
-        manufacturer_id=device.device_type.manufacturer_id,
         norm_rules_bay={},
     )
 
@@ -2736,7 +2734,7 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
     matcher = BaseModuleTableView()
-    matcher._current_manufacturer_id = device.device_type.manufacturer_id
+    matcher._current_manufacturer = device.device_type.manufacturer
     bays = {bay.name: bay for bay in device.modulebays.all()}
     for index in (0, 1):
         item = {
@@ -5714,6 +5712,94 @@ def test_a_row_that_matches_a_bay_name_of_two_cards_gets_no_placement(client, se
     assert " disabled" in _checkbox(html, 3)
     assert not [form for form in module_tab_forms(row).forms if "install-module" in form["action"]]
     assert not Module.objects.filter(module_type=optic).exists()
+
+
+def _power_supply_bay_rule(manufacturer):
+    """Store a module bay rule of *manufacturer* that turns "Power Supply 2" into the bay name "PSU2"."""
+    from netbox_librenms_plugin.models import NormalizationRule
+
+    return NormalizationRule.objects.create(
+        scope="module_bay", manufacturer=manufacturer, match_pattern=r"^Power Supply (\d+)$", replacement=r"PSU\1"
+    )
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("rule_owner", ["device", "other"])
+def test_a_module_bay_rule_of_the_device_manufacturer_places_the_install(client, settings, rule_owner):
+    """The table matches the bay with the rules of the device's manufacturer; the Install writer uses that bay."""
+    from dcim.models import Manufacturer, Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"mfr-bay-rule-{rule_owner}"
+    device = make_device_with_module_bays(tag, ["PSU1", "PSU2"])
+    manufacturer = device.device_type.manufacturer
+    psu = make_module_type_with_bays(f"{tag.upper()}-PSU", manufacturer=manufacturer)
+    other = Manufacturer.objects.create(name=f"{tag}-other", slug=f"{tag}-other")
+    _power_supply_bay_rule(manufacturer if rule_owner == "device" else other)
+    rows = [_placement_row(1, 0, "Power Supply 2", psu.model, f"{tag.upper()}-SN")]
+    user = make_superuser(f"{tag}-user")
+    key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+    cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+    client.force_login(user)
+    try:
+        html = render_module_tab(device, user=user)
+        installs = [form for form in module_tab_forms(html).forms if "install-module" in form["action"]]
+        if rule_owner == "device":
+            (form,) = installs
+            client.post(form["action"], form["fields"])
+    finally:
+        cache.delete(key)
+
+    if rule_owner == "device":
+        assert Module.objects.get(device=device, module_type=psu).module_bay.name == "PSU2"
+    else:
+        assert installs == []
+        assert not Module.objects.filter(device=device).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("action", ["install-branch", "install-selected"])
+def test_a_module_bay_rule_of_the_device_manufacturer_places_a_row_in_its_parent_rows_module(client, settings, action):
+    """The power supply's bay comes with the card; the table and the batch writer find it with the vendor rule."""
+    from dcim.models import Module
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    tag = f"mfr-bay-rule-{action}"
+    device = make_device_with_module_bays(tag, ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = make_module_type_with_bays(f"{tag.upper()}-CARD", manufacturer=manufacturer, bay_names=["PSU2"])
+    psu = make_module_type_with_bays(f"{tag.upper()}-PSU", manufacturer=manufacturer)
+    _power_supply_bay_rule(manufacturer)
+    rows = [
+        _placement_row(1, 0, "Slot 1", card.model, f"{tag.upper()}-CARD-SN"),
+        _placement_row(2, 1, "Power Supply 2", psu.model, f"{tag.upper()}-PSU-SN"),
+    ]
+    user = make_superuser(f"{tag}-user")
+
+    if action == "install-selected":
+        _post_selected(client, device, rows, user, (1, 2))
+    else:
+        key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default")
+        cache.set(key, trusted_module_inventory_payload(device, rows), 300)
+        client.force_login(user)
+        try:
+            client.post(*rendered_module_form(render_module_tab(device, user=user), "install-branch", 1))
+        finally:
+            cache.delete(key)
+
+    new_card = Module.objects.get(device=device, module_bay__name="Slot 1")
+    assert Module.objects.get(module_type=psu).module_bay.module_id == new_card.pk
 
 
 @pytest.mark.django_db

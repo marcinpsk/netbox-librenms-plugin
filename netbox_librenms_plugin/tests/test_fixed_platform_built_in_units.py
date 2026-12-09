@@ -492,6 +492,33 @@ class TestMarkBuiltIn:
         assert written(device) == before
         assert tab_rows(device)[SLOT_1]["module_bay"] == "System Board"
 
+    def test_a_bay_that_a_vendor_bay_rule_names_after_render_refuses_the_mark(self):
+        """The mark reads the module bay rules of the device's manufacturer, as the table does, so the new bay holds it."""
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.module_grants import GrantRefusal
+        from netbox_librenms_plugin.tests.conftest import make_module_bay
+        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
+
+        device = ixr_device("ixr-vendor-bay-rule-later", part_number="")
+        NormalizationRule.objects.create(
+            scope="module_bay",
+            manufacturer=device.device_type.manufacturer,
+            match_pattern="^Slot 1$",
+            replacement="System Board",
+        )
+        seed_snapshot(device, ixr_inventory())
+        fields = modal_form(device, SLOT_1)
+        make_module_bay(device, "System Board")
+        # The new bay drops the cached snapshot, so cache the same inventory again.
+        seed_snapshot(device, ixr_inventory())
+        before = written(device)
+
+        refused = mark(device, fields)
+
+        assert message_texts(refused, "error") == [GrantRefusal.STALE.message]
+        assert written(device) == before
+        assert tab_rows(device)[SLOT_1]["module_bay"] == "System Board"
+
     def test_a_bay_that_two_modules_add_after_render_refuses_the_mark(self):
         """A name that two modules define places no install, but the table and the mark still count it as a bay."""
         from netbox_librenms_plugin.module_grants import GrantRefusal

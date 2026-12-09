@@ -636,7 +636,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
             {bay.name: bay},
             exact_mappings=[],
             regex_mappings=[mapping],
-            manufacturer_id=manufacturer.pk,
+            manufacturer=manufacturer,
             norm_rules_bay={},
             foreign_indices=frozenset(),
         )
@@ -692,7 +692,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
             ChainMap(*({bay.name: bay} for bay in bays.values())),
             exact_mappings=mappings,
             regex_mappings=[],
-            manufacturer_id=None,
+            manufacturer=None,
             norm_rules_bay={},
             foreign_indices=frozenset(),
         )
@@ -733,7 +733,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
             ChainMap(*({bay.name: bay} for bay in bays)),
             exact_mappings=mappings,
             regex_mappings=[],
-            manufacturer_id=None,
+            manufacturer=None,
             norm_rules_bay={},
             foreign_indices=frozenset(),
         )
@@ -780,7 +780,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
             {bay.name: bay},
             exact_mappings=[],
             regex_mappings=[],
-            manufacturer_id=None,
+            manufacturer=None,
             norm_rules_bay={},
             foreign_indices=frozenset(),
         )
@@ -825,7 +825,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
             {bay.name: bay},
             exact_mappings=mappings,
             regex_mappings=[],
-            manufacturer_id=None,
+            manufacturer=None,
             norm_rules_bay=None,
             foreign_indices=frozenset(),
         )

@@ -1473,8 +1473,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         exact_mappings, regex_mappings = load_bay_mappings()
         manufacturer_contexts = self._build_manufacturer_contexts(targets.values(), exact_mappings, regex_mappings)
 
-        # Preload module_bay normalization rules once so decide_bay considers the
-        # same normalized candidate names as the table/UI matcher.
+        # Preload the global module_bay rules once; decide_bay adds the rules of each target's manufacturer.
         from netbox_librenms_plugin.utils import preload_normalization_rules
 
         norm_rules_bay = preload_normalization_rules("module_bay")
@@ -1514,7 +1513,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         ancestry_map=member_index_maps[target_device.pk],
                         exact_mappings=policy["exact_mappings"],
                         regex_mappings=policy["regex_mappings"],
-                        manufacturer_id=mfr_id,
                         norm_rules_bay=norm_rules_bay,
                         serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
@@ -1617,7 +1615,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         deletable_interfaces,
         exact_mappings=None,
         regex_mappings=None,
-        manufacturer_id=None,
         norm_rules_bay=None,
         serial_rules=None,
         holder_of=None,
@@ -1644,7 +1641,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             deletable_interfaces (QuerySet): The interfaces the caller can delete.
             exact_mappings (list | None): The optional exact module bay mappings.
             regex_mappings (list | None): The optional regular expression module bay mappings.
-            manufacturer_id (int | None): The optional device manufacturer ID.
             norm_rules_bay (dict | None): The optional module bay normalization rules.
             serial_rules (SerialRules): The serial rules that the caller's transaction locked the serials with.
             holder_of (dict | None): Mutable module ancestry reused during a bulk install.
@@ -1692,7 +1688,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                 ancestry_map=ancestry_map,
                 exact_mappings=exact_mappings,
                 regex_mappings=regex_mappings,
-                manufacturer_id=manufacturer_id,
                 norm_rules_bay=norm_rules_bay,
                 holder_of=holder_of,
                 accepted_bay_types=module_type_bay_type_ids(matched_type, type_bay_types),
@@ -1795,7 +1790,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         ancestry_map,
         exact_mappings,
         regex_mappings,
-        manufacturer_id,
         norm_rules_bay,
         holder_of,
         accepted_bay_types,
@@ -1819,7 +1813,6 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             ancestry_map (dict): The items keyed by index that the render attributes to the device.
             exact_mappings (list): The exact module bay mappings.
             regex_mappings (list): The regular expression module bay mappings.
-            manufacturer_id (int | None): The device manufacturer ID.
             norm_rules_bay (dict | None): The module bay normalization rules.
             holder_of (dict | None): The module ancestry of the device, updated as modules are installed.
             accepted_bay_types (frozenset): The module bay types the module type fits.
@@ -1852,7 +1845,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             ChainMap(*({bay.name: bay} for bay in module_bays)),
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
-            manufacturer_id=manufacturer_id,
+            manufacturer=device.device_type.manufacturer,
             norm_rules_bay=norm_rules_bay,
             foreign_indices=naming_map.keys() - ancestry_map.keys(),
             accepted_bay_types=accepted_bay_types,
@@ -1945,8 +1938,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         allowed_module_type_ids = set(self.restricted_queryset(ModuleType).values_list("pk", flat=True))
         all_exact, all_regex = load_bay_mappings()
 
-        # Preload module_bay normalization rules once so decide_bay considers the
-        # same normalized candidate names as the table/UI matcher.
+        # Preload the global module_bay rules once; decide_bay adds the rules of each target's manufacturer.
         from netbox_librenms_plugin.utils import preload_normalization_rules
 
         norm_rules_bay = preload_normalization_rules("module_bay")
@@ -2013,7 +2005,6 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         ancestry_map=(pinned_maps if row.pinned else manifest_maps)[target_device.pk],
                         exact_mappings=exact_mappings,
                         regex_mappings=regex_mappings,
-                        manufacturer_id=mfr_id,
                         norm_rules_bay=norm_rules_bay,
                         serial_rules=granted.policy.serial_identity_rules,
                         type_bay_types=type_bay_types,
@@ -4341,8 +4332,8 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             BaseModuleTableView._all_bays_scope(*BaseModuleTableView._partition_bays(bays)),
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
-            manufacturer_id=manufacturer.pk,
-            norm_rules_bay=preload_normalization_rules("module_bay"),
+            manufacturer=manufacturer,
+            norm_rules_bay=preload_normalization_rules("module_bay", manufacturer=manufacturer),
             foreign_indices=foreign_indices,
             accepted_bay_types=module_type_bay_type_ids(matched_type, load_module_type_bay_types()),
         )

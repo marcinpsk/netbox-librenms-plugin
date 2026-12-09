@@ -1876,7 +1876,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Preload NormalizationRule rows once to avoid N+1 queries inside the
         # _match_module_bay and resolve_module_type loops.
-        self._norm_rules_bay = preload_normalization_rules("module_bay")
+        self._norm_rules_bay = preload_normalization_rules("module_bay", manufacturer=manufacturer)
         self._norm_rules_type = preload_normalization_rules("module_type", manufacturer=manufacturer)
         self._serial_rules = policy.serial_identity_rules
         # Pre-compute ignore rule results once to avoid calling _check_ignore_rules
@@ -3822,13 +3822,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         return candidate_names
 
     @staticmethod
-    def _normalized_bay_aliases(names, norm_rules_bay):
+    def _normalized_bay_aliases(names, norm_rules_bay, manufacturer):
         """Return the module bay normalization of each of *names* that is new, in order: lookup aliases only."""
         from netbox_librenms_plugin.utils import apply_normalization_rules
 
         aliases = []
         for name in names:
-            normalized = apply_normalization_rules(name, "module_bay", preloaded_rules=norm_rules_bay)
+            normalized = apply_normalization_rules(
+                name, "module_bay", manufacturer=manufacturer, preloaded_rules=norm_rules_bay
+            )
             if normalized != name and normalized not in names and normalized not in aliases:
                 aliases.append(normalized)
         return aliases
@@ -3841,7 +3843,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         *,
         exact_mappings,
         regex_mappings,
-        manufacturer_id,
+        manufacturer,
         norm_rules_bay,
         foreign_indices,
         accepted_bay_types=frozenset(),
@@ -3863,7 +3865,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             scope (dict | ChainMap): The bays in scope keyed by name; a ChainMap keeps two bays of one name.
             exact_mappings (list): The exact ModuleBayMapping entries.
             regex_mappings (list): The regex ModuleBayMapping entries.
-            manufacturer_id (int | None): The selected device manufacturer ID.
+            manufacturer (Manufacturer | None): The manufacturer of the device whose bays are matched; its bay
+                mappings and module bay rules apply before the global ones.
             norm_rules_bay (dict | None): Preloaded module bay normalization rules; None reads them per name.
             foreign_indices (Container[int]): The indices that a device other than the row's target owns.
             accepted_bay_types (frozenset): The module bay types the matched module type fits.
@@ -3874,7 +3877,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         phys_class = _normalize_librenms_text(item.get("entPhysicalClass"))
         reported = BaseModuleTableView._build_bay_candidate_names(item, index_map, foreign_indices)
-        candidates = reported + BaseModuleTableView._normalized_bay_aliases(reported, norm_rules_bay)
+        candidates = reported + BaseModuleTableView._normalized_bay_aliases(reported, norm_rules_bay, manufacturer)
+        manufacturer_id = getattr(manufacturer, "pk", None)
         mapped = False
 
         def on_row_fpc(bay):
@@ -3932,7 +3936,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             module_bays,
             exact_mappings=exact_mappings,
             regex_mappings=regex_mappings,
-            manufacturer_id=getattr(self, "_current_manufacturer_id", None),
+            manufacturer=getattr(self, "_current_manufacturer", None),
             norm_rules_bay=getattr(self, "_norm_rules_bay", None),
             foreign_indices=getattr(self, "_current_foreign_indices", frozenset()),
             accepted_bay_types=accepted_bay_types,
