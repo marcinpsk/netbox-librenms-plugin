@@ -825,6 +825,8 @@ def test_a_direct_save_refreshes_an_already_frozen_event_in_the_same_queue():
             _write_site(site, "first")
             with row_savepoint():
                 pass
+            # The savepoint froze the first payload, so the second save must refresh a frozen payload.
+            assert ("data" in _the_one_event(site)) is _lazy_payloads_are_refreshed()
             _write_site(site, "second")
 
         event = _the_one_event(site)
