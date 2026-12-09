@@ -124,7 +124,7 @@ The available scopes are:
 
 - `module_type` normalizes `entPhysicalModelName` before Module Type Mapping lookup.
 - `device_type` normalizes the LibreNMS hardware string before Device Type Mapping, part-number, or model lookup.
-- `module_bay` normalizes `entPhysicalName` before Module Bay Mapping lookup. A manufacturer rule applies only to the bays of a device of that manufacturer.
+- `module_bay` adds the normalized `entPhysicalName` to the module bay lookup. Each step of the lookup (exact Module Bay Mappings, then regex Module Bay Mappings, then a bay with that name) tries the reported names first and the normalized names after them. So when the reported name and the normalized name each have a mapping to a bay that can take the module, the mapping of the reported name places the row. A manufacturer rule applies only to the bays of a device of that manufacturer.
 - `serial` extracts the part of a serial number that identifies the hardware, for each comparison. See [Serials](#serials).
 - `vlan_name` changes the VLAN name that the VLANs tab compares with NetBox and saves.
 

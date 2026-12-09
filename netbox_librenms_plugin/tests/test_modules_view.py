@@ -832,6 +832,40 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         assert (decision.bay, decision.ambiguous) == (bay, False)
 
+    def test_the_mapping_of_the_reported_name_comes_before_the_mapping_of_its_alias(self):
+        """A bay rule makes "PSU2" an alias of "Power Supply 2"; each name maps to a bay, and the reported name wins."""
+        from dcim.models import ModuleBay
+
+        from netbox_librenms_plugin.models import ModuleBayMapping, NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        device = make_device_with_module_bays("bay-alias-precedence", [])
+        reported_bay = ModuleBay.objects.create(device=device, name="Bay A", position="1")
+        alias_bay = ModuleBay.objects.create(device=device, name="Bay B", position="2")
+        NormalizationRule.objects.create(
+            scope="module_bay", match_pattern=r"^Power Supply (\d+)$", replacement=r"PSU\1"
+        )
+        # The alias mapping is first in the list, so only the name order decides.
+        mappings = [
+            ModuleBayMapping.objects.create(librenms_name="PSU2", netbox_bay_name="Bay B"),
+            ModuleBayMapping.objects.create(librenms_name="Power Supply 2", netbox_bay_name="Bay A"),
+        ]
+        item = {"entPhysicalIndex": 7, "entPhysicalName": "Power Supply 2", "entPhysicalClass": "module"}
+
+        decision = BaseModuleTableView.decide_bay(
+            item,
+            {7: item},
+            {bay.name: bay for bay in (reported_bay, alias_bay)},
+            exact_mappings=mappings,
+            regex_mappings=[],
+            manufacturer=None,
+            norm_rules_bay=None,
+            foreign_indices=frozenset(),
+        )
+
+        assert (decision.bay, decision.ambiguous) == (reported_bay, False)
+
 
 @pytest.mark.django_db
 class TestMergeTransceiverDataPortIdentity:
