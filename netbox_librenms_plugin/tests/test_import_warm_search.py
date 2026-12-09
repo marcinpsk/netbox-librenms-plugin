@@ -1580,3 +1580,32 @@ class TestSearchMetadata:
         cached_at = datetime.fromisoformat(cache.get(get_cache_metadata_key("default", {}, True))["cached_at"])
         assert refreshed
         assert cached_at.timestamp() == pytest.approx(newer_read, abs=1)
+
+    def test_a_list_read_that_ends_after_a_later_read_keeps_the_later_list(self, librenms, monkeypatch):
+        """Search A reads LibreNMS, search B reads later and ends first; the cached list and metadata stay those of B."""
+        from netbox_librenms_plugin.import_utils import filters
+        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key, get_import_search_cache_key
+
+        older, newer = _row(5557, "search-list-older-read", ip=""), _row(5558, "search-list-later-read", ip="")
+        _serve(librenms, older)
+        store = filters.store_device_rows
+        later_search = []
+
+        def store_after_a_later_search(*args, **kwargs):
+            if not later_search:
+                later_search.append(True)
+                # LibreNMS gains a device, and search B reads and publishes its list before search A publishes.
+                _serve(librenms, older, newer)
+                _search(librenms, clear_cache=True)
+            return store(*args, **kwargs)
+
+        monkeypatch.setattr(f"{filters.__name__}.store_device_rows", store_after_a_later_search)
+        shown = _search(librenms, clear_cache=True)
+
+        assert later_search
+        assert list(shown) == [5557]
+        assert [row["device_id"] for row in cache.get(get_import_search_cache_key("default", {}, {}))["devices"]] == [
+            5557,
+            5558,
+        ]
+        assert cache.get(get_cache_metadata_key("default", {}, True))["device_count"] == 2

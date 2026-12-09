@@ -7,7 +7,13 @@ from django.core.cache import cache
 
 from ..librenms_api import LibreNMSAPI, LibreNMSUnreachable
 from ..librenms_ids import coerce_librenms_id
-from .cache import fetch_time, get_import_search_cache_key, store_device_rows
+from .cache import (
+    DEVICE_ROW_LOCK_TIMEOUT,
+    DEVICE_ROW_LOCK_WAIT,
+    fetch_time,
+    get_import_search_cache_key,
+    store_device_rows,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -284,11 +290,17 @@ def read_librenms_devices_for_import(api: LibreNMSAPI, filters: dict | None, *, 
         # Cache using configured timeout (default 300s)
         # No need to deepcopy - Django's cache backend handles serialization
         try:
-            cache.set(
-                cache_key,
-                {"devices": devices, "fetched_at": fetched_at, "timeout": api.cache_timeout},
-                timeout=api.cache_timeout,
-            )
+            # A list of a later read stays, so the cached list and its search metadata describe one read.
+            with cache.lock(
+                f"{cache_key}_lock", timeout=DEVICE_ROW_LOCK_TIMEOUT, blocking_timeout=DEVICE_ROW_LOCK_WAIT
+            ):
+                published = cache.get(cache_key)
+                if published is None or published["fetched_at"] <= fetched_at:
+                    cache.set(
+                        cache_key,
+                        {"devices": devices, "fetched_at": fetched_at, "timeout": api.cache_timeout},
+                        timeout=api.cache_timeout,
+                    )
         except Exception:
             logger.warning("Import device cache write failed; returning uncached devices", exc_info=True)
 
