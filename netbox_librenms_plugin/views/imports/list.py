@@ -585,8 +585,8 @@ class LibreNMSImportView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gener
         )
         cache_metadata = cache.get(cache_metadata_key)
         if search_metadata_is_current(cache_metadata, self._serial_rules):
-            self._cache_timestamp = cache_metadata.get("cached_at")
-            self._cache_timeout = cache_metadata.get("cache_timeout", 300)
+            self._cache_timestamp = cache_metadata["cached_at"]
+            self._cache_timeout = cache_metadata["cache_timeout"]
             self._cache_metadata_missing = False
             logger.info(
                 f"Retrieved cache metadata: timestamp={self._cache_timestamp}, "

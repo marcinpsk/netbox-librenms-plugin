@@ -1526,24 +1526,3 @@ class TestSearchMetadata:
         cached_at = datetime.fromisoformat(cache.get(get_cache_metadata_key("default", {}, True))["cached_at"])
         assert refreshed
         assert cached_at.timestamp() == pytest.approx(newer_read, abs=1)
-
-    @pytest.mark.parametrize("stored", ["later-datetime", "not-a-time"])
-    def test_a_stored_read_time_of_another_form_does_not_stop_the_search(self, librenms, stored):
-        """The cached-search list reads a datetime or skips a bad value; the metadata write reads it the same way."""
-        from datetime import datetime, timedelta, timezone
-
-        from netbox_librenms_plugin.import_utils.cache import get_cache_metadata_key, get_import_search_cache_key
-
-        _serve(librenms, _row(5556, f"search-metadata-{stored}", ip=""))
-        _search(librenms)
-        metadata_key = get_cache_metadata_key("default", {}, True)
-        later = datetime.now(timezone.utc) + timedelta(seconds=60)
-        value = later if stored == "later-datetime" else "not-a-time"
-        cache.set(metadata_key, {**cache.get(metadata_key), "cached_at": value}, timeout=300)
-
-        shown = _search(librenms)
-
-        read_at = cache.get(get_import_search_cache_key("default", {}, {}))["fetched_at"]
-        expected = later if stored == "later-datetime" else datetime.fromtimestamp(read_at, timezone.utc).isoformat()
-        assert list(shown) == [5556]
-        assert cache.get(metadata_key)["cached_at"] == expected

@@ -745,9 +745,7 @@ def _metadata_of_a_later_list(metadata, rules_version: str, fetched_at: float) -
     """Return whether *metadata* describes a list of *rules_version* that LibreNMS returned after *fetched_at*."""
     if not isinstance(metadata, dict) or metadata.get("serial_rules") != rules_version:
         return False
-    # A read time that is no time is not later, so the search writes its own metadata.
-    read_time = search_metadata_read_time(metadata)
-    return read_time is not None and read_time.timestamp() > fetched_at
+    return search_metadata_read_time(metadata).timestamp() > fetched_at
 
 
 def _empty_return(return_cache_status: bool):
