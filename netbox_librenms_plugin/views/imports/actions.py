@@ -1383,9 +1383,18 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                         .first()
                     )
 
-                if isinstance(target.placement, MatchedSitePlacement) and not validation.get("site", {}).get("found"):
-                    errors.append(f"Device ID {device_id} has no matching NetBox site for VM placement")
-                    continue
+                if isinstance(target.placement, MatchedSitePlacement):
+                    from dcim.models import Site
+
+                    site_match = validation.get("site", {})
+                    matched_site = site_match.get("site") if site_match.get("found") else None
+                    # The writer places the VM only on a Site that the user can view, so a hidden Site matches nothing.
+                    if (
+                        matched_site is None
+                        or not Site.objects.restrict(request.user, "view").filter(pk=matched_site.pk).exists()
+                    ):
+                        errors.append(f"Device ID {device_id} has no matching NetBox site for VM placement")
+                        continue
                 if isinstance(target.placement, ClusterPlacement) and cluster is None:
                     errors.append(f"Device ID {device_id} has an unavailable cluster selection")
                     continue
