@@ -60,7 +60,6 @@ from ..platform_versions import (
     reason_text,
 )
 from ..utils import (
-    cached_row_matches,
     exception_text_for,
     find_matching_location,
     find_matching_site,
@@ -2456,11 +2455,9 @@ def fetch_device_with_cache(
         >>> libre_device = fetch_device_with_cache(123, api, libre_devices_cache=cache_dict)
 
     """
-    # Check pre-fetched cache dict first (fastest) — but only when the cached row's OWN device_id
-    # doesn't contradict the requested id (cached_row_matches), so a mis-keyed/stale entry isn't
-    # served AS this device. A contradiction falls through to the Django cache / API fetch below.
+    # A pre-fetched row serves only the device that it names; any other row falls through to the reads below.
     cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
-    if cached_row_matches(cached_row, device_id):
+    if row_identity_matches(cached_row, device_id):
         return cached_row
 
     # Check Django cache
