@@ -2391,3 +2391,23 @@ def test_a_raw_hostname_links_a_host_row_but_never_a_controller_row(client, live
     host.refresh_from_db()
     expected = ("edge-raw-controller", 5547) if linked else ("edge-raw.example", None)
     assert (host.name, read_mapping(host).own_id("default")) == expected
+
+
+@pytest.mark.django_db
+def test_a_serial_with_a_nul_byte_has_no_identity_and_leaves_the_other_rows_matched(live_librenms):
+    """PostgreSQL text cannot hold a NUL byte; the batch serial lookup of the search must not send one."""
+    from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+    from netbox_librenms_plugin.tests.test_import_warm_search import _row, _search, _serve
+
+    holder = make_device("nul-batch-holder", serial="NULBATCH1")
+    _serve(
+        live_librenms,
+        _row(5548, "nul-batch-row", serial="NUL\x00BATCH2", ip=""),
+        _row(5549, "nul-batch-match", serial="NULBATCH1", ip=""),
+    )
+
+    validations = _search(live_librenms, clear_cache=True)
+
+    assert (validations[5549]["existing_device"], validations[5549]["existing_match_type"]) == (holder, "serial")
+    assert validations[5548]["existing_device"] is None
+    assert not [issue for issue in validations[5548]["issues"] if issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX)]

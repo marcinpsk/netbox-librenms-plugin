@@ -168,7 +168,8 @@ class SerialContext:
         return key
 
     def _extract(self, text: str) -> str:
-        if is_librenms_placeholder(text):
+        # No stored serial holds a NUL byte, and PostgreSQL refuses one in a query parameter.
+        if is_librenms_placeholder(text) or "\x00" in text:
             return ""
         for rule in self._rules:
             # The rule's pattern and group reference raise RuleConfigurationError when they do not work.
