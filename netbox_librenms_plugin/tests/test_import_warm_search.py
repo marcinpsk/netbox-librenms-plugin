@@ -1557,6 +1557,59 @@ class TestCachedLibreNMSInputs:
         assert detection["detection_failed"] is True
         assert detection["members"] == []
 
+    @pytest.mark.parametrize("other_server", ["lab_42", "lab\\west"], ids=["underscore", "backslash"])
+    def test_forgetting_the_detections_of_one_device_keeps_other_servers_and_removes_its_own(self, other_server):
+        """The removal matches exactly one device on one server, whatever characters the server key holds."""
+        from types import SimpleNamespace
+
+        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        rules = SerialRules(())
+        target, other = (
+            SimpleNamespace(server_key=other_server.replace("_42", "")),
+            SimpleNamespace(server_key=other_server),
+        )
+        if other_server == "lab_42":
+            # Device 42 on server "lab" and device 7 on server "lab_42" must not share a key prefix.
+            keys = {
+                "target": vc_module._vc_cache_key(target, 42, rules),
+                "other": vc_module._vc_cache_key(other, 7, rules),
+            }
+            forget = (target, 42)
+        else:
+            keys = {"target": vc_module._vc_cache_key(other, 42, rules)}
+            forget = (other, 42)
+        for key in keys.values():
+            cache.set(key, {"is_stack": True}, timeout=300)
+
+        vc_module._forget_detections(*forget)
+
+        assert cache.get(keys["target"]) is None
+        if "other" in keys:
+            assert cache.get(keys["other"]) == {"is_stack": True}
+
+    def test_a_failed_rule_read_leaves_no_older_detection(self, librenms, monkeypatch):
+        """A database error while the detection reads its serial rules removes the cached detections of the device."""
+        from django.db import DatabaseError
+
+        from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
+        from netbox_librenms_plugin.serial_identity import SerialRules
+
+        rules = SerialRules(())
+        key = vc_module._vc_cache_key(librenms.api, 398, rules)
+        cache.set(key, {"is_stack": True, "members": []}, timeout=300)
+
+        def refuse(*_args, **_kwargs):
+            raise DatabaseError("the serial rules could not be read")
+
+        # The database is the boundary that fails here.
+        monkeypatch.setattr(vc_module, "_vc_cache_key", refuse)
+        detection = vc_module.get_virtual_chassis_data(librenms.api, 398, force_refresh=True, serial_rules=rules)
+
+        assert detection["detection_failed"] is True
+        assert cache.get(key) is None
+
     def test_a_rule_edit_after_the_clear_cache_prefetch_gives_validation_the_fresh_detection(
         self, librenms, monkeypatch
     ):

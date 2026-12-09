@@ -1,6 +1,5 @@
 """Virtual chassis detection, creation, and management."""
 
-import glob
 import logging
 import re
 from contextlib import nullcontext
@@ -86,7 +85,9 @@ def _failed_virtual_chassis_data(error: str, *, netbox_failed: bool = False) -> 
 
 def _vc_cache_key_prefix(api: LibreNMSAPI, device_id: int | str) -> str:
     """Return the start of the cache keys of every detection of *device_id* on the server of *api*."""
-    return f"librenms_vc_detection_{getattr(api, 'server_key', 'default')}_{device_id}_"
+    # The server key holds no "_" here, so the prefix of one device never starts the key of another server.
+    server = str(getattr(api, "server_key", "default")).replace("%", "%25").replace("_", "%5F")
+    return f"librenms_vc_detection_{server}_{device_id}_"
 
 
 def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRules | None = None) -> str:
@@ -96,7 +97,8 @@ def _vc_cache_key(api: LibreNMSAPI, device_id: int | str, serial_rules: SerialRu
 
 def _forget_detections(api: LibreNMSAPI, device_id: int | str) -> None:
     """Delete the cached detections of *device_id* under every serial rule set; a rule revert must not find one."""
-    cache.delete_pattern(f"{glob.escape(_vc_cache_key_prefix(api, device_id))}*")
+    # Escape every Redis pattern character of the prefix, the backslash too.
+    cache.delete_pattern(re.sub(r"([*?\[\]\\^])", r"\\\1", _vc_cache_key_prefix(api, device_id)) + "*")
 
 
 def _publish_detection(api: LibreNMSAPI, device_id, cache_key: str, value: dict, timeout: int) -> None:
@@ -134,6 +136,8 @@ def _cached_virtual_chassis_data(api: LibreNMSAPI, device_id, force_refresh: boo
             cache_key = _vc_cache_key(api, device_id, serial_rules)
     except DatabaseError as e:
         logger.exception("Could not read serial rules for virtual chassis detection on device %s", device_id)
+        # Without the rule digest no key is known, so no detection of the device may stay readable.
+        _forget_detections(api, device_id)
         return _failed_virtual_chassis_data(exception_text_for(e, VirtualChassis, None), netbox_failed=True)
     _cache_timeout = getattr(api, "cache_timeout", None)
     cache_timeout = 300 if _cache_timeout is None else _cache_timeout
