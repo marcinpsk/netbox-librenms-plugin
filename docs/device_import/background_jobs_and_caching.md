@@ -33,7 +33,7 @@ The page matches each row against NetBox again, as a search does. When the job u
 
 The page of a job runs no search of its own, also when **Clear Cache** was selected. The page that the finished job opens keeps the search filters in its address, so the filter form shows them. When you open a job page with only the job number, the filter form is empty. The cache countdown shows when the rows of the job expire.
 
-The rows stay in the cache only as long as the LibreNMS device list that the job read. After that time, or while the job is not completed, the page runs the search of its filters, as a search without a job. A job page with only the job number then shows that the job results have expired. Apply your filters again to run a new search.
+The rows stay in the cache only as long as the LibreNMS device list that the job read. After that time, or while the job is not completed, the page runs the search of its filters, as a search without a job. A job page with only the job number then shows that the job results have expired. Apply your filters again to run a new search. When the LibreNMS server of the job is no longer configured, the page runs no search and shows a server error: select a configured server, then apply your filters again.
 
 ## Caching
 

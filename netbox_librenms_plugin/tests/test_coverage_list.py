@@ -305,7 +305,7 @@ class TestCompletedJobResults:
         assert view._strip_domain is True
 
     @pytest.mark.django_db
-    @pytest.mark.parametrize("status", ["pending", "running", "failed"])
+    @pytest.mark.parametrize("status", ["pending", "running", "failed", "errored"])
     def test_unfinished_job_has_no_import_rows(self, django_user_model, librenms_server, status):
 
         from netbox_librenms_plugin.views.imports.list import LibreNMSImportView
