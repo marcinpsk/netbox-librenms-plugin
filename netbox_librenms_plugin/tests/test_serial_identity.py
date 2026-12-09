@@ -1221,7 +1221,7 @@ def _serial_bypasses(source):
                 found.append((node.lineno, name))
         if isinstance(node, ast.Call):
             callee = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if callee in {"filter", "exclude", "get", "Q"}:
+            if callee in {"filter", "exclude", "get", "get_or_create", "update_or_create", "Q"}:
                 for keyword in node.keywords:
                     names = _lookup_names(keyword, local_keys)
                     found += [(node.lineno, name) for name in names if "serial" in name.split("__")]
@@ -1246,9 +1246,12 @@ def test_the_guard_scan_finds_each_bypass_form():
         "other = dict(name=value)\n"
         "Device.objects.filter(**other)\n"
         "Q(**dict(device__serial=value))\n"
+        "Device.objects.get_or_create(serial=value, defaults={'name': value})\n"
+        "Module.objects.update_or_create(device=device, serial__iexact=value)\n"
+        "Device.objects.update_or_create(name=value, defaults={'serial': value})\n"
     )
 
-    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15]
+    assert sorted(line for line, _form in _serial_bypasses(source)) == [1, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17]
 
 
 # The Modules tab keeps its develop serial keys until it moves to the owner: its files, and the definitions of its keys.

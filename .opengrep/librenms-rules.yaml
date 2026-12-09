@@ -1577,6 +1577,8 @@ rules:
               - pattern: $Q.filter(..., $KW=$V, ...)
               - pattern: $Q.exclude(..., $KW=$V, ...)
               - pattern: $Q.get(..., $KW=$V, ...)
+              - pattern: $Q.get_or_create(..., $KW=$V, ...)
+              - pattern: $Q.update_or_create(..., $KW=$V, ...)
               - pattern: Q(..., $KW=$V, ...)
           - metavariable-regex:
               metavariable: $KW
@@ -1587,6 +1589,8 @@ rules:
               - pattern: '$Q.filter(..., **{..., $KEY: $V, ...}, ...)'
               - pattern: '$Q.exclude(..., **{..., $KEY: $V, ...}, ...)'
               - pattern: '$Q.get(..., **{..., $KEY: $V, ...}, ...)'
+              - pattern: '$Q.get_or_create(..., **{..., $KEY: $V, ...}, ...)'
+              - pattern: '$Q.update_or_create(..., **{..., $KEY: $V, ...}, ...)'
               - pattern: 'Q(..., **{..., $KEY: $V, ...}, ...)'
           - metavariable-regex:
               metavariable: $KEY

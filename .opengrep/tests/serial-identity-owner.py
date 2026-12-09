@@ -80,6 +80,14 @@ def orm_lookups(serial, serials):
     # ok: serial-identity-through-owner
     Device.objects.filter(serial_number=serial, **{"name": serial})
     # ruleid: serial-identity-through-owner
+    Device.objects.get_or_create(serial=serial, defaults={"name": serial})
+    # ruleid: serial-identity-through-owner
+    Module.objects.update_or_create(device_id=1, serial__iexact=serial)
+    # ruleid: serial-identity-through-owner
+    Device.objects.get_or_create(**{"serial": serial})
+    # ok: serial-identity-through-owner
+    Device.objects.update_or_create(name=serial, defaults={"serial": serial})
+    # ruleid: serial-identity-through-owner
     return Device.objects.filter(Q(serial=serial) | Q(name="x"))
 
 
