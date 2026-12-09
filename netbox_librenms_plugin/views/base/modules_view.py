@@ -599,7 +599,8 @@ MOVE_NO_IDENTITY = "The module serial has no identity at the destination."
 # A row whose matched bay name, or bay position, more than one bay carries gets one of these warnings and no bay.
 AMBIGUOUS_BAY_NAME_WARNING = (
     "More than one module bay carries the bay name that this row matches, and nothing in the row tells them "
-    "apart, so no install places it. Add a Module Bay Mapping, or rename one of the bays."
+    "apart, so no install places it. When a Module Bay Mapping already gives the row this name, edit that mapping "
+    "to name one bay that fits. Otherwise add a Module Bay Mapping, or rename one of the bays."
 )
 AMBIGUOUS_BAY_POSITION_WARNING = (
     "More than one module bay has the position that this row matches, and nothing in the row tells them apart, "
