@@ -610,6 +610,22 @@ class TestHostSlotWrites:
         assert not Platform.objects.filter(name="a3-vm-idrac-os").exists()
         assert _OOB_CONTROLLER_ROW in response.content.decode()
 
+    @pytest.mark.parametrize("refused", [True, False])
+    def test_the_stored_oob_id_alone_refuses_a_row_that_matched_as_the_host(self, refused):
+        """A validation that names no OOB match still refuses the LibreNMS ID that the VM stores as its OOB."""
+        from netbox_librenms_plugin.server_mappings import read_mapping
+        from netbox_librenms_plugin.views.imports.actions import _controller_row_refusal
+
+        vm = make_vm(f"a3-vm-stored-oob-{refused}")
+        # An ID that is never the VM pk, so the check cannot pass on a pk.
+        librenms_id = vm.pk + 100000
+        seed_mapping(vm, oob=librenms_id if refused else librenms_id + 1, oob_type="idrac")
+        validation = {"existing_match_type": "librenms_id", "serial_action": None}
+
+        response = _controller_row_refusal(validation, read_mapping(vm), "default", librenms_id)
+
+        assert (response is not None) is refused
+
     @pytest.mark.parametrize("action", ["link", "update", "sync_name", "sync_platform", "migrate_librenms_id"])
     def test_an_action_never_writes_the_controller_id_as_the_vm(self, librenms, client, action):
         """A VM found through its OOB mapping matches as its OOB link; the stored OOB ID refuses the row."""
