@@ -314,7 +314,7 @@ class TestInstallBranchView:
         rows = _with_installable_child([_item(10, module_type.model, "Slot 1")], 10, "branch-mapping-edit")
         view = InstallBranchView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, rows, librenms_id=93)
+        seed_inventory(device, rows, librenms_id=93)
         request = make_request("post", _branch_post(device, 10), user=make_superuser(), path="/modules/")
         load_bay_mappings = utils.load_bay_mappings
 
