@@ -518,7 +518,7 @@ def test_a_type_change_holds_the_new_type_row_until_the_device_saves(librenms_se
     from netbox_librenms_plugin.tests.view_test_helpers import post as post_view
     from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
-    target = make_device(f"type-hold-{surface}-target", serial="XABC", librenms_cf={SERVER_KEY: 9817})
+    target = seed_mapping(make_device(f"type-hold-{surface}-target", serial="XABC"), SERVER_KEY, own=9817)
     plain_maker = Manufacturer.objects.create(name=f"Type hold plain {surface}", slug=f"type-hold-plain-{surface}")
     strip_maker = Manufacturer.objects.create(name=f"Type hold strip {surface}", slug=f"type-hold-strip-{surface}")
     NormalizationRule.objects.create(
