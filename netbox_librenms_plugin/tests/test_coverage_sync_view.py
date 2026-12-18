@@ -16,7 +16,12 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_summary,
+    seed_mapping,
+    seed_stored_mapping,
+    stored_mapping_for_test,
+)
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, with_shown
 
@@ -319,7 +324,7 @@ class TestSyncPageRouting:
         """A list, an object or a bool is no serial; the same text as a JSON string is one, and confirms the device."""
         _configure_servers(settings, librenms_server, SERVER_KEY)
         # The device stores the text of the value, so a coercion of the value matches it.
-        device = make_device("sync-legacy-malformed", serial=str(librenms_serial), librenms_cf=6616)
+        device = seed_stored_mapping(make_device("sync-legacy-malformed", serial=str(librenms_serial)), 6616, save=True)
         _register_device(
             librenms_server, 6616, device.name, serial=librenms_serial if malformed else str(librenms_serial)
         )
@@ -550,7 +555,9 @@ class TestSyncPageRouting:
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
         _configure_servers(settings, librenms_server, SERVER_KEY)
-        device = make_device(f"sync-legacy-broken-{may_view_rule}", serial="LEGACY-BROKEN-SN", librenms_cf=6742)
+        device = seed_stored_mapping(
+            make_device(f"sync-legacy-broken-{may_view_rule}", serial="LEGACY-BROKEN-SN"), 6742, save=True
+        )
         _register_device(librenms_server, 6742, device.name, serial="LEGACY-BROKEN-SN")
         rule = _broken_serial_rule(f"legacy-{may_view_rule}")
         other_maker = Manufacturer.objects.create(
@@ -591,7 +598,7 @@ class TestSyncPageRouting:
         from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 
         _configure_servers(settings, librenms_server, SERVER_KEY)
-        device = make_device("sync-legacy-unavailable", serial="LEGACY-UNAV-SN", librenms_cf=6743)
+        device = seed_stored_mapping(make_device("sync-legacy-unavailable", serial="LEGACY-UNAV-SN"), 6743, save=True)
         _register_device(librenms_server, 6743, device.name, serial="LEGACY-UNAV-SN")
         chassis, (candidate,) = make_virtual_chassis_members("sync-legacy-unav-chassis", count=1)
         Device.objects.filter(pk=candidate.pk).update(serial="LEGACY-UNAV-SN")
@@ -708,9 +715,10 @@ class TestServerMappingContext:
         assert mappings[0]["is_oob_only"] is True
 
     def test_invalid_mapping_entries_are_omitted(self, librenms_server):
-        device = make_device(
-            "mapping-invalid-entries",
-            librenms_cf={SERVER_KEY: True, SECONDARY_KEY: "not-an-id", "retired": None},
+        device = seed_stored_mapping(
+            make_device("mapping-invalid-entries"),
+            {SERVER_KEY: True, SECONDARY_KEY: "not-an-id", "retired": None},
+            save=True,
         )
 
         assert self._mappings(device) is None
@@ -767,7 +775,7 @@ class TestServerMappingForms:
     def test_remove_deletes_only_the_mapping_of_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
         owner, member = _split_owner_chassis("table-remove")
         _register_device(librenms_server, 6804, member.name)
-        owner_mapping, member_mapping = stored_mapping_for_test(owner), stored_mapping_for_test(member)
+        owner_mapping, member_mapping = mapping_summary(owner), mapping_summary(member)
 
         page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
         (action, fields), *others = _mapping_forms(page.content.decode(), "/remove-server-mapping/", "retired")
@@ -782,11 +790,10 @@ class TestServerMappingForms:
         owner.refresh_from_db()
         member.refresh_from_db()
         owner_mapping.pop("retired")
-        assert stored_mapping_for_test(owner) == owner_mapping
-        assert stored_mapping_for_test(member) == member_mapping
+        assert mapping_summary(owner) == owner_mapping
+        assert mapping_summary(member) == member_mapping
 
     def test_the_preferred_server_is_stored_on_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
-        from netbox_librenms_plugin.server_mappings import PREFERRED_SERVER_FIELD
 
         owner, member = _split_owner_chassis("table-preference")
         _register_device(librenms_server, 6804, member.name)
@@ -799,8 +806,8 @@ class TestServerMappingForms:
         assert response.status_code == 302
         owner.refresh_from_db()
         member.refresh_from_db()
-        assert stored_mapping_for_test(owner)[PREFERRED_SERVER_FIELD] == SERVER_KEY
-        assert PREFERRED_SERVER_FIELD not in stored_mapping_for_test(member)
+        assert mapping_summary(owner)["preferred"] == SERVER_KEY
+        assert "preferred" not in mapping_summary(member)
 
     def test_convert_id_changes_no_member_of_a_chassis_with_split_links(self, logged_in_client, librenms_server):
         """The form posts the member with the legacy ID; the owner holds another link of the server, so it is refused."""
@@ -810,7 +817,7 @@ class TestServerMappingForms:
         member.serial = "SPLIT-OWNER-LEGACY"
         member.save()
         _register_device(librenms_server, 6806, member.name, serial="SPLIT-OWNER-LEGACY")
-        owner_mapping = stored_mapping_for_test(owner)
+        owner_mapping = mapping_summary(owner)
 
         page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
         (action, fields), *others = _mapping_forms(page.content.decode(), "/convert-legacy-id/")
@@ -822,7 +829,7 @@ class TestServerMappingForms:
         owner.refresh_from_db()
         member.refresh_from_db()
         assert stored_mapping_for_test(member) == 6806
-        assert stored_mapping_for_test(owner) == owner_mapping
+        assert mapping_summary(owner) == owner_mapping
         assert REFUSALS[Reason.CHASSIS_SPLIT] in " ".join(message_texts(response.wsgi_request))
 
     def test_the_forms_carry_no_pk_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
@@ -905,7 +912,7 @@ class TestServerMappingForms:
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
-        device = make_device(f"recovery-remove-{may_change}", librenms_cf={"retired": 6812 + may_change})
+        device = seed_mapping(make_device(f"recovery-remove-{may_change}"), "retired", own=6812 + may_change)
         grants = [("view", Device), ("change", Device)] if may_change else [("view", Device)]
         client.force_login(make_user_with_perms(f"recovery-remove-{may_change}", grants))
 
@@ -2540,7 +2547,7 @@ def test_the_device_type_row_names_the_broken_serial_rule_that_the_writer_stops_
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
-    device = make_device("sync-retype-broken-rule", serial="RETYPE-BROKEN-SN", librenms_cf={SERVER_KEY: 6688})
+    device = seed_mapping(make_device("sync-retype-broken-rule", serial="RETYPE-BROKEN-SN"), SERVER_KEY, own=6688)
     new_type = DeviceType.objects.create(
         manufacturer=Manufacturer.objects.create(name="Sync retype broken maker", slug="sync-retype-broken-maker"),
         model="Sync retype broken model",
@@ -2591,7 +2598,7 @@ def test_a_type_change_of_a_device_without_a_serial_reads_no_serial_rule(logged_
 
     from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
 
-    device = make_device("sync-retype-no-serial", serial="", librenms_cf={SERVER_KEY: 6740})
+    device = seed_mapping(make_device("sync-retype-no-serial", serial=""), SERVER_KEY, own=6740)
     new_type = DeviceType.objects.create(
         manufacturer=Manufacturer.objects.create(name="Sync retype blank maker", slug="sync-retype-blank-maker"),
         model="Sync retype blank model",
@@ -2622,7 +2629,7 @@ def test_a_type_change_keeps_a_serial_that_two_devices_share_when_the_rules_stay
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import RETYPE_HELD
 
-    device = make_device(f"sync-retype-shared-{saved}", serial="ABC123", librenms_cf={SERVER_KEY: 6741})
+    device = seed_mapping(make_device(f"sync-retype-shared-{saved}", serial="ABC123"), SERVER_KEY, own=6741)
     make_device(f"sync-retype-shared-peer-{saved}", serial="ABC123")
     new_maker = Manufacturer.objects.create(name=f"Sync retype shared {saved}", slug=f"sync-retype-shared-{saved}")
     if new_maker_rule:

@@ -1587,7 +1587,7 @@ class TestRemoveServerMappingView:
         seed_mapping(owner, SERVER_KEY, own=6547, save=False)
         seed_mapping(owner, "retired", own=9005)
         seed_mapping(member, "retired", own=9006)
-        owner_before = stored_mapping_for_test(owner)
+        owner_before = mapping_summary(owner)
 
         response = _post(
             logged_in_client, "remove_server_mapping", member, {"object_type": "device", "server_key": "retired"}
@@ -1595,8 +1595,8 @@ class TestRemoveServerMappingView:
 
         owner.refresh_from_db()
         member.refresh_from_db()
-        assert stored_mapping_for_test(owner) == owner_before
-        assert stored_mapping_for_test(member) is None
+        assert mapping_summary(owner) == owner_before
+        assert mapping_summary(member) == {}
         assert [level for level, _text in messages_on(response.wsgi_request)] == ["success"]
 
     def test_configured_mapping_cannot_be_removed(self, logged_in_client, librenms_server):
@@ -1789,7 +1789,7 @@ class TestSetPreferredServerView:
         seed_mapping(owner, SERVER_KEY, own=6558)
         seed_mapping(member, SERVER_KEY, own=6559, save=False)
         seed_mapping(member, SECONDARY_KEY, own=6560)
-        before = stored_mapping_for_test(owner), stored_mapping_for_test(member)
+        before = mapping_summary(owner), mapping_summary(member)
 
         response = _post(
             logged_in_client, "set_preferred_server", member, {"object_type": "device", "server_key": SECONDARY_KEY}
@@ -1797,7 +1797,7 @@ class TestSetPreferredServerView:
 
         owner.refresh_from_db()
         member.refresh_from_db()
-        assert (stored_mapping_for_test(owner), stored_mapping_for_test(member)) == before
+        assert (mapping_summary(owner), mapping_summary(member)) == before
         assert messages_on(response.wsgi_request) == [("error", NOT_MAPPING_OWNER)]
 
     def test_unknown_preference_key_is_rejected(self, logged_in_client, librenms_server):
