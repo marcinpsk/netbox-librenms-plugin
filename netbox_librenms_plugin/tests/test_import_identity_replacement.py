@@ -364,28 +364,25 @@ def test_an_expired_confirmation_is_refused(client, secondary_server, monkeypatc
 
 @pytest.mark.django_db
 def test_a_confirmation_is_refused_when_the_proposed_host_id_changed(client, secondary_server):
-    """LibreNMS reporting a different host ID blocks the confirmed replacement."""
-    from django.core.cache import cache
+    """A valid read of the requested host ID that is not the signed proposed host ID blocks the replacement."""
+    from dataclasses import replace
+    from html import unescape
 
-    from netbox_librenms_plugin.import_utils import get_import_device_cache_key
+    from netbox_librenms_plugin.views.imports.actions import PROPOSED_HOST_ID_CHANGED
 
     device = make_device("replace-drifted-device", librenms_cf={"secondary": 53701})
     client.force_login(make_superuser("identity-replacement-drift"))
+    server = _serve_secondary(secondary_server, 53801, device.name)
+    offered = load_identity_replacement_intent(
+        _offered_token(_post_action(client, 53801, device, "link", server=server))
+    )
+    token = sign_identity_replacement_intent(replace(offered, proposed_host_id=53802))
 
-    token = _offered_token(
-        _post_action(client, 53801, device, "link", server=_serve_secondary(secondary_server, 53801, device.name))
-    )
-    # Expire only this device's cached payload, so LibreNMS is re-queried on the confirmation.
-    cache.delete(get_import_device_cache_key(53801, "secondary"))
-    response = _post_confirmation(
-        client,
-        53801,
-        token,
-        server=_serve_secondary(secondary_server, 53801, device.name, reported_device_id=53802),
-    )
+    response = _post_confirmation(client, 53801, token, server=server)
 
     assert response.status_code == 200
-    assert b"proposed LibreNMS host ID changed" in response.content
+    assert response.headers.get("HX-Reswap") == "none"
+    assert PROPOSED_HOST_ID_CHANGED.format(proposed=53802, reported=53801) in unescape(response.content.decode())
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 53701}
 
@@ -438,22 +435,27 @@ def test_a_blocked_serial_leaves_the_confirmed_replacement_unwritten(client, sec
 
 
 @pytest.mark.django_db
-def test_a_database_failure_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
-    """A statement PostgreSQL rejects persists neither the mapping nor the serial."""
+def test_an_overlong_serial_leaves_the_confirmed_replacement_unwritten(client, secondary_server):
+    """The writer refuses a serial longer than the field, so neither the mapping nor the serial is written."""
+    from html import unescape
+
     from dcim.models import Device
+
+    from netbox_librenms_plugin.serial_identity import stored_form_refusal
 
     device = make_device("replace-dberror-device", serial="SN-ORIGINAL", librenms_cf={"secondary": 54101})
     client.force_login(make_superuser("identity-replacement-dberror"))
-    # update writes custom_field_data, name, and serial in one statement, and save(update_fields=...)
-    # skips full_clean(), so an overlong LibreNMS serial reaches PostgreSQL and the statement fails.
     overlong_serial = "S" * (Device._meta.get_field("serial").max_length + 1)
     server = _serve_secondary(secondary_server, 54201, device.name, serial=overlong_serial)
 
     token = _offered_token(_post_action(client, 54201, device, "update", server=server))
     response = _post_confirmation(client, 54201, token, server=server)
 
+    refusal = stored_form_refusal(overlong_serial, Device)
     assert response.status_code == 200
-    assert b"too long" in response.content
+    # The serial pre-check names the length; a save-time error of another field does not.
+    assert refusal
+    assert refusal in unescape(response.content.decode())
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == {"secondary": 54101}
     assert device.serial == "SN-ORIGINAL"
