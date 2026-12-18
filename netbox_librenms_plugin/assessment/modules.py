@@ -14,7 +14,15 @@ from netbox_librenms_plugin.inventory_tree import (
     repair_dangling_parents,
 )
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
-from netbox_librenms_plugin.serial_identity import Comparison, SerialContext, compare, display, group, is_identity
+from netbox_librenms_plugin.serial_identity import (
+    Comparison,
+    SerialContext,
+    compare,
+    display,
+    group,
+    is_identity,
+    is_serial_value,
+)
 from netbox_librenms_plugin.server_mappings import MappingRole
 from netbox_librenms_plugin.utils import librenms_text
 
@@ -94,14 +102,15 @@ def clean_librenms_value(value) -> str:
     return "" if is_librenms_placeholder(text) else text
 
 
-def _names_another_part(item: dict, transceiver: dict, context: SerialContext) -> bool:
-    """Return whether an entity and a transceiver both report a serial and the serials name two parts."""
+def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext) -> bool:
+    """Return whether an entity and a transceiver both report a serial and the serials do not prove one part."""
     entity_serial, optic_serial = item.get("entPhysicalSerialNum"), transceiver.get("serial")
-    if is_identity(entity_serial, context) and is_identity(optic_serial, context):
-        return compare(entity_serial, optic_serial, context) is Comparison.DIFFERENT
-    entity_text, optic_text = display(entity_serial), display(optic_serial)
-    # A reported serial without an identity still names a part: only the same text names the same part.
-    return bool(entity_text) and bool(optic_text) and entity_text != optic_text
+    # Equal text of a serial without an identity proves no part, so only the SAME identity keeps the merge.
+    return (
+        bool(display(entity_serial))
+        and bool(display(optic_serial))
+        and compare(entity_serial, optic_serial, context) is not Comparison.SAME
+    )
 
 
 # ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
@@ -109,13 +118,16 @@ _NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupp
 
 
 def _never_an_optic(item: dict) -> bool:
-    """Return whether an entity's class names hardware that is never a transceiver, whatever its serial."""
-    return librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES
+    """Return whether an entity is never a transceiver: its class names other hardware, or its serial is a bool."""
+    # A serial field that holds no serial (a JSON bool) proves no part, so the entity takes no optic data.
+    return librenms_text(item.get("entPhysicalClass")) in _NON_OPTIC_CLASSES or not is_serial_value(
+        item.get("entPhysicalSerialNum")
+    )
 
 
 def _ifindex_entity_is_the_optic(item: dict, transceiver: dict, context: SerialContext) -> bool:
     """Return whether an entity matched only by port ifIndex has the optic serial identity, or no model or serial."""
-    if _never_an_optic(item) or _names_another_part(item, transceiver, context):
+    if _never_an_optic(item) or _serials_not_one_part(item, transceiver, context):
         return False
     serial = item.get("entPhysicalSerialNum")
     if is_identity(serial, context):
@@ -140,12 +152,7 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
     inv_by_index = {
         idx: item for item in inventory_data if (idx := entity_index(item.get("entPhysicalIndex"))) is not None
     }
-    # A fan, power supply or chassis that shares an optic's serial must not hide the optic.
-    inv_serials = group(
-        (item for item in inventory_data if not _never_an_optic(item)),
-        serial_context,
-        serial=lambda item: item.get("entPhysicalSerialNum"),
-    )
+    inv_serials = group(inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum"))
     inv_by_ifindex = {}
     for item in inventory_data:
         if (if_index := entity_index(item.get("ifIndex"))) is not None:
@@ -167,7 +174,7 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
         index_taken = existing is not None
         if existing is not None and (
             _never_an_optic(existing)
-            or _names_another_part(existing, txr, serial_context)
+            or _serials_not_one_part(existing, txr, serial_context)
             # Only a null or absent ifIndex on either side skips the check; an unreadable value matches no ifIndex.
             or (
                 port_meta.get("ifIndex") is not None
@@ -184,7 +191,7 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
             continue
 
         model = clean_librenms_value(txr.get("model"))
-        serial = clean_librenms_value(txr.get("serial"))
+        serial = display(txr.get("serial"))
         txr_type = clean_librenms_value(txr.get("type"))
 
         if txr_type in _SKIP_TRANSCEIVER_TYPES and not model and not serial:
@@ -197,7 +204,7 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
             existing_model = clean_librenms_value(existing.get("entPhysicalModelName"))
             if not existing_model and display_model:
                 existing["entPhysicalModelName"] = display_model
-            existing_serial = clean_librenms_value(existing.get("entPhysicalSerialNum"))
+            existing_serial = display(existing.get("entPhysicalSerialNum"))
             if not existing_serial and serial:
                 existing["entPhysicalSerialNum"] = serial
                 inv_serials.add(serial, existing)
