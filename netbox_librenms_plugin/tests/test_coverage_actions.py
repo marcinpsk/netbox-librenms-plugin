@@ -4572,7 +4572,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
         )
         view = self._make_view()
-        device = make_device("migrate-late-twin-target", serial="LATE-TWIN-MIGRATE", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-late-twin-target", serial="LATE-TWIN-MIGRATE"), 42, save=True)
         self._register_device(42, "migrate-late-twin-target", serial="LATE-TWIN-MIGRATE")
         request = make_view_request(
             "post",
@@ -6032,7 +6032,7 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, DEVICE_TYPE_GONE)
         reloaded = Device.objects.get(pk=target.pk)
         assert (reloaded.serial, reloaded.device_type_id) == ("GONE-SERIAL", old_type_id)
-        assert stored_mapping_for_test(reloaded) is None
+        assert mapping_summary(reloaded) == {}
 
     def test_a_forced_type_change_decides_the_serial_under_the_new_manufacturer(self):
         """Under the old manufacturer's rule "OLD-0" has no identity; under the new type it does, so it is written."""
@@ -9178,7 +9178,7 @@ class TestPromoteToHostViewPost:
         from netbox_librenms_plugin.serial_identity import DEVICE_TYPE_GONE
 
         tag = "promote-type-gone"
-        existing_device = make_device(tag, serial="ABC123", librenms_cf={self.server_key: {"id": 10}})
+        existing_device = seed_mapping(make_device(tag, serial="ABC123"), self.server_key, own=10)
         new_type = DeviceType.objects.create(
             manufacturer=existing_device.device_type.manufacturer,
             model=f"{tag} type",
@@ -9207,7 +9207,7 @@ class TestPromoteToHostViewPost:
         assert DEVICE_TYPE_GONE.encode() in response.content
         reloaded = Device.objects.get(pk=existing_device.pk)
         assert reloaded.device_type_id == old_type_id
-        assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+        assert mapping_summary(reloaded) == {self.server_key: {"own": 10}}
 
     def test_override_platform_manufacturer_mismatch_rejected(self):
         """An override platform whose manufacturer differs from the device type's is rejected (update_fields skips full_clean, so the cross-field invariant is enforced explicitly), and nothing is committed."""

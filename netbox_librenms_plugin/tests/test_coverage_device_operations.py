@@ -1593,7 +1593,9 @@ class TestValidateDeviceForImport:
         settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
         settings_row.vc_member_name_pattern = "-{serial}"
         settings_row.save()
-        device = make_device("validation-broken-rule-member", serial="SERIAL-VC-BROKEN", librenms_cf={SERVER_KEY: 5433})
+        device = seed_mapping(
+            make_device("validation-broken-rule-member", serial="SERIAL-VC-BROKEN"), SERVER_KEY, own=5433
+        )
         make_virtual_chassis("validation-member-broken-rule-vc", device)
         rule = NormalizationRule.objects.create(scope="serial", match_pattern=r"^(.+)$", replacement=r"\1")
         NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"X\1")
