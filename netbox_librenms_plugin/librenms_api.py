@@ -983,7 +983,7 @@ class LibreNMSAPI:
         from netbox_librenms_plugin.acquisition import responses
         from netbox_librenms_plugin.acquisition.snapshot import Outcome
 
-        endpoint = responses.inventory(device_id, missing_is_empty=missing_is_empty, validate_serials=False)
+        endpoint = responses.inventory(device_id, missing_is_empty=missing_is_empty)
         status, body = self.get_response(endpoint.request.path, dict(endpoint.request.params))
         decoded = endpoint.decode(status, body)
         return (True, decoded.value) if decoded.outcome is Outcome.OBTAINED else (False, decoded.reason)

@@ -151,6 +151,11 @@ def _optional_scalar(row, fields):
     return all(row.get(field) is None or type(row[field]) in (str, int, float) for field in fields)
 
 
+def _optional_serial(value):
+    # LibreNMS can report a JSON bool serial, which proves no part; a list or an object is malformed.
+    return value is None or type(value) in (str, int, float, bool)
+
+
 def _is_usable_port_row(port):
     return (
         coerce_librenms_id(port.get("port_id")) is not None
@@ -278,7 +283,7 @@ def _is_non_negative_inventory_index(value):
     return isinstance(value, str) and value.isascii() and value.isdigit() and entity_number(value) is not None
 
 
-def _inventory_contract(status, body, *, missing_is_empty=False, validate_serials=True):
+def _inventory_contract(status, body, *, missing_is_empty=False):
     if status == HTTP_NOT_FOUND and missing_is_empty:
         return Decoded(Outcome.OBTAINED, value=[])
     decoded = _rows_contract("inventory")(status, body)
@@ -291,10 +296,11 @@ def _inventory_contract(status, body, *, missing_is_empty=False, validate_serial
             Outcome.FAILED, reason="Inventory indices must be non-negative integers, ASCII digit strings, or absent."
         )
     text_fields = ("entPhysicalName", "entPhysicalModelName", "entPhysicalDescr", "entPhysicalClass")
-    if validate_serials:
-        text_fields += ("entPhysicalSerialNum",)
     if decoded.outcome is Outcome.OBTAINED and not all(
-        _optional_index(row.get("ifIndex")) and _optional_scalar(row, text_fields) for row in decoded.value
+        _optional_index(row.get("ifIndex"))
+        and _optional_scalar(row, text_fields)
+        and _optional_serial(row.get("entPhysicalSerialNum"))
+        for row in decoded.value
     ):
         return Decoded(Outcome.FAILED, reason="Inventory rows contain an invalid index or text field.")
     if decoded.outcome is Outcome.OBTAINED:
@@ -314,11 +320,11 @@ def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
     return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
 
 
-def inventory(device_id, *, missing_is_empty=False, validate_serials=True):
+def inventory(device_id, *, missing_is_empty=False):
     """Return physical inventory; a known device can opt into an empty 404 answer."""
     return Endpoint(
         SourceRequest(f"inventory/{device_id}/all"),
-        partial(_inventory_contract, missing_is_empty=missing_is_empty, validate_serials=validate_serials),
+        partial(_inventory_contract, missing_is_empty=missing_is_empty),
     )
 
 
@@ -438,7 +444,8 @@ def transceivers(device_id):
         if decoded.outcome is Outcome.OBTAINED and not all(
             coerce_librenms_id(row.get("entity_physical_index")) is not None
             and _optional_index(row.get("port_id"))
-            and _optional_scalar(row, ("model", "serial", "type"))
+            and _optional_scalar(row, ("model", "type"))
+            and _optional_serial(row.get("serial"))
             for row in decoded.value
         ):
             return Decoded(Outcome.FAILED, reason="Transceiver rows contain an invalid identity or text field.")
