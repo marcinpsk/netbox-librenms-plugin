@@ -264,9 +264,8 @@ class TestTransceiverMergeReadsSerialsAsSerials:
 
     @staticmethod
     def _merge(settings, server, transceivers, inventory):
-        """Merge *transceivers* (port 90 + position) into ENTITY-MIB rows, through the real HTTP client."""
-        from netbox_librenms_plugin.serial_identity import SerialRules
-        from netbox_librenms_plugin.tests.test_modules_view import _real_api_view
+        """Merge *transceivers* (port 90 + position) into ENTITY-MIB rows, through acquisition and assessment."""
+        from netbox_librenms_plugin.tests.test_modules_view import _assess_inventory, _real_api_view
 
         view = _real_api_view(settings, server, librenms_id=102)
         ports = [{"port_id": 90 + position, "ifName": f"Eth3/{position}"} for position in range(len(transceivers))]
@@ -281,9 +280,9 @@ class TestTransceiverMergeReadsSerialsAsSerials:
             method="GET",
         )
         server.register("/api/v0/devices/102/ports", {"status": "ok", "ports": ports}, method="GET")
-        merged, error = view._merge_transceiver_data(inventory, serial_context=SerialRules.load().context(None))
+        merged, error = _assess_inventory(view, inventory)
         assert error is None
-        return merged
+        return [{field: value for field, value in row.items() if field != "_source"} for row in merged]
 
     def test_two_optics_with_a_bool_serial_keep_their_rows(self, settings, librenms_server):
         """A bool is no serial, so it gives no identity, and the second optic is not a duplicate of the first."""

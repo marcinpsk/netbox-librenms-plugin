@@ -1028,6 +1028,106 @@ class TestMergeTransceiverDataPortIdentity:
         assert item["_librenms_port_id"] == 99
         assert item["_librenms_ifname"] == "Eth2/1"
 
+    @staticmethod
+    def _serve_optics(server, device_id, transceivers, ports):
+        server.register(
+            f"/api/v0/devices/{device_id}/transceivers", {"status": "ok", "transceivers": transceivers}, method="GET"
+        )
+        server.register(f"/api/v0/devices/{device_id}/ports", {"status": "ok", "ports": ports}, method="GET")
+
+    def test_an_entity_with_a_bool_serial_takes_no_optic_data(self, settings, librenms_server):
+        """Junos names the port ifIndex as the optic index; a control card there with a JSON false serial is no optic."""
+        view = _real_api_view(settings, librenms_server, librenms_id=9601)
+        self._serve_optics(
+            librenms_server,
+            9601,
+            [
+                {"entity_physical_index": index, "port_id": port_id, "model": "SFP-10G-SR", "serial": f"OPTIC-{index}"}
+                for index, port_id in ((50, 42), (60, 43))
+            ],
+            [
+                {"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"},
+                {"port_id": 43, "ifIndex": 60, "ifName": "xe-0/0/1"},
+            ],
+        )
+        card = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Routing Engine 0",
+            "entPhysicalModelName": "RE-S-1800X4",
+            "entPhysicalSerialNum": False,
+            "entPhysicalContainedIn": 0,
+        }
+        # A port entity that reports no serial at all still takes the optic data.
+        port = {"entPhysicalIndex": 60, "entPhysicalClass": "port", "entPhysicalName": "xe-0/0/1"}
+
+        inventory, error = _assess_inventory(view, [card, port])
+
+        assert error is None
+        rows = {item["entPhysicalIndex"]: item for item in inventory}
+        assert sorted(rows) == [50, 60]
+        assert (rows[50]["entPhysicalSerialNum"], rows[50].get("_librenms_port_id")) == (False, None)
+        assert (rows[60]["entPhysicalSerialNum"], rows[60]["_librenms_port_id"]) == ("OPTIC-60", 43)
+
+    def test_the_optic_entity_at_its_index_takes_the_optic_data_when_its_child_port_names_the_port(
+        self, settings, librenms_server
+    ):
+        """A module entity at the transceiver index with its port below it (IOS XE) takes the optic serial and port."""
+        view = _real_api_view(settings, librenms_server, librenms_id=9602)
+        self._serve_optics(
+            librenms_server,
+            9602,
+            [{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
+            [{"port_id": 42, "ifIndex": 5, "ifName": "Te0/0/4"}],
+        )
+        optic = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "subslot 0/0 transceiver 4",
+            "entPhysicalModelName": "SFP-10G-SR",
+            "entPhysicalContainedIn": 0,
+        }
+        port = {
+            "entPhysicalIndex": 51,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Te0/0/4",
+            "ifIndex": 5,
+            "entPhysicalContainedIn": 50,
+        }
+
+        inventory, error = _assess_inventory(view, [optic, port])
+
+        assert error is None
+        rows = {item["entPhysicalIndex"]: item for item in inventory}
+        assert (rows[50]["entPhysicalSerialNum"], rows[50]["_librenms_port_id"]) == ("OPTIC-50", 42)
+        assert rows[51].get("entPhysicalSerialNum") is None
+
+    def test_an_optic_keeps_its_own_row_when_the_port_entity_has_a_bool_serial(self, settings, librenms_server):
+        """A port entity that the port ifIndex names but that has a JSON false serial leaves the optic its own row."""
+        view = _real_api_view(settings, librenms_server, librenms_id=9603)
+        self._serve_optics(
+            librenms_server,
+            9603,
+            [{"entity_physical_index": 90, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-90"}],
+            [{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
+        )
+        port = {
+            "entPhysicalIndex": 77,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "xe-0/0/0",
+            "entPhysicalSerialNum": False,
+            "ifIndex": 50,
+        }
+
+        inventory, error = _assess_inventory(view, [port])
+
+        assert error is None
+        assert [
+            (item["entPhysicalIndex"], item["_librenms_port_id"])
+            for item in inventory
+            if item.get("entPhysicalSerialNum") == "OPTIC-90"
+        ] == [(90, 42)]
+
     def test_numeric_transceiver_serial_is_coerced_to_a_string(self, settings, librenms_server):
         """An all-digit transceiver serial arrives as an int; the merge must coerce it before stripping instead of raising."""
 
@@ -1320,8 +1420,6 @@ class TestMergeTransceiverDataPortIdentity:
         self, settings, librenms_server, entity_serial, transceiver_serial, merged
     ):
         """A port at the transceiver's index and ifIndex is the optic only when the two serials name one part."""
-        from netbox_librenms_plugin.serial_identity import SerialRules
-
         view = _real_api_view(settings, librenms_server, librenms_id=115)
         librenms_server.register(
             "/api/v0/devices/115/transceivers",
@@ -1346,14 +1444,15 @@ class TestMergeTransceiverDataPortIdentity:
             "ifIndex": 50,
         }
 
-        inventory, error = view._merge_transceiver_data([dict(port)], serial_context=SerialRules.load().context(None))
+        inventory, error = _assess_inventory(view, [dict(port)])
 
         assert error is None
-        # Serials that do not prove one part keep the port's data and add no row; the same part takes the port metadata.
+        # Serials that do not prove one part keep the port's serial and add no row; the same part takes the optic data.
         assert len(inventory) == 1
-        assert inventory[0].get("_librenms_port_id") == (9 if merged else None)
-        if not merged:
-            assert inventory == [port]
+        assert bool(inventory[0].get("_transceiver_api_match")) is merged
+        assert inventory[0]["entPhysicalSerialNum"] == (
+            (entity_serial or transceiver_serial) if merged else entity_serial
+        )
 
     @pytest.mark.parametrize(("entity_index", "added"), [(77, [(77, "TX-77", 9)]), (12, [])])
     def test_port_ifindex_alone_does_not_merge_another_serial(self, settings, librenms_server, entity_index, added):
@@ -1477,7 +1576,6 @@ class TestMergeTransceiverDataPortIdentity:
 
     def test_an_entity_index_match_takes_no_optic_when_both_report_one_short_serial(self, settings, librenms_server):
         """Both APIs report AB-12 at one entity index; a serial without an identity proves no part, so nothing merges."""
-        from netbox_librenms_plugin.serial_identity import SerialRules
 
         view = _real_api_view(settings, librenms_server, librenms_id=111)
         librenms_server.register(
@@ -1503,7 +1601,7 @@ class TestMergeTransceiverDataPortIdentity:
 
         assert error is None
         # The entity keeps its data, and a synthetic row would duplicate its index.
-        assert inventory == inventory_seed
+        assert inventory == [{**row, "_source": "main"} for row in inventory_seed]
 
     @pytest.mark.parametrize("port_serial", ["AB-12", "CD-34"], ids=["same-short-serial", "other-short-serial"])
     def test_a_port_ifindex_match_takes_no_optic_by_a_short_serial(self, settings, librenms_server, port_serial):
