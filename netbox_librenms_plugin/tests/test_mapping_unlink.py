@@ -728,7 +728,7 @@ def test_the_page_of_each_chassis_member_offers_the_unlink_of_the_master(writer,
 
     assert domain_state() == before
     for page in (master_page, member_page):
-        assert (page.context["server_key"], page.context["lookup_device_pk"]) == ("default", master.pk)
+        assert (page.context["server_key"], page.context["mapping_owner_pk"]) == ("default", master.pk)
         card = _connections_card(page)
         assert f"{lifecycle_url(master)}?action=unlink&amp;server_key=retired" in card
         assert lifecycle_url(member) not in card

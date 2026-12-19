@@ -829,60 +829,6 @@ class TestServerMappingContext:
         assert mappings[0]["device_url"] is None
 
 
-_MAPPING_FORM_URLS = ("remove_server_mapping", "set_preferred_server", "convert_legacy_librenms_id")
-
-
-@pytest.mark.django_db
-class TestServerMappingForms:
-    """The forms of the server mapping table change the owner that the table shows, from every member page."""
-
-    @pytest.mark.parametrize("may_view_owner", [True, False], ids=["viewable-owner", "hidden-owner"])
-    def test_a_blocked_member_page_links_the_owner_only_to_its_viewer(self, client, librenms_server, may_view_owner):
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        _chassis, (owner, member) = make_virtual_chassis_members(f"table-blocked-{may_view_owner}", count=2)
-        seed_mapping(owner, "retired", own=6811)
-        viewable = [owner.pk, member.pk] if may_view_owner else [member.pk]
-        client.force_login(
-            make_user_with_perms(
-                f"table-blocked-{may_view_owner}", [("view", Device)], constraints={"pk__in": viewable}
-            )
-        )
-
-        page = client.get(_sync_url(member))
-
-        html = page.content.decode()
-        assert page.context["server_selection_blocked"] is True
-        assert (_sync_url(owner) in html) is may_view_owner
-        assert page.context["mapping_owner_pk"] == (owner.pk if may_view_owner else None)
-        for name in _MAPPING_FORM_URLS:
-            assert reverse(f"plugins:netbox_librenms_plugin:{name}", args=[owner.pk]) not in html
-
-    @pytest.mark.parametrize("may_change", [True, False], ids=["changer", "viewer"])
-    def test_the_recovery_alert_points_at_a_remove_button_only_when_the_page_shows_one(
-        self, client, librenms_server, may_change
-    ):
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        device = seed_mapping(make_device(f"recovery-remove-{may_change}"), "retired", own=6812 + may_change)
-        grants = [("view", Device), ("change", Device)] if may_change else [("view", Device)]
-        client.force_login(make_user_with_perms(f"recovery-remove-{may_change}", grants))
-
-        page = client.get(_sync_url(device))
-
-        html = page.content.decode()
-        alert = html[html.index('id="librenms-server-selection-recovery"') :]
-        alert = alert[: alert.index("</div>\n</div>")]
-        assert page.context["server_selection_blocked"] is True
-        assert (reverse("plugins:netbox_librenms_plugin:remove_server_mapping", args=[device.pk]) in html) is may_change
-        assert ("data-recovery-remove-button" in alert) is may_change
-        assert ("data-recovery-ask-for-removal" in alert) is (not may_change)
-
-
 @pytest.mark.django_db
 class TestLibreNMSDeviceInfo:
     def test_absent_id_returns_the_default_not_found_contract(self, librenms_server):
@@ -2806,7 +2752,7 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     _chassis, (sync_member, member) = make_virtual_chassis_members(tag)
     if sync_member_state == "mapped":
         seed_mapping(sync_member, SERVER_KEY, own=6696)
-        # A mapping for a server that is gone renders its row with a Remove form for the owner.
+        # A mapping for a server that is gone renders its row with an Unlink link for the owner.
         seed_mapping(sync_member, "retired-server", own=6697)
         _register_device(librenms_server, 6696, "banner-scope-librenms")
     elif sync_member_state == "primary_ip":
@@ -2829,35 +2775,11 @@ def test_the_chassis_banner_names_the_sync_member_only_to_its_viewer(
     assert (sync_member.get_absolute_url() in banner) is shown
     assert (sync_member.name in banner) is shown
     if sync_member_state == "mapped":
-        # The Remove form carries the pk of the owner, so it shows only to a viewer who may change the owner.
-        remove_url = reverse("plugins:netbox_librenms_plugin:remove_server_mapping", args=[sync_member.pk])
-        assert (remove_url in content) is (grant_on_sync_member == "change")
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize("grant_on_owner", ["view", "change", None], ids=["view", "change", "hidden"])
-def test_the_recovery_link_names_the_mapping_owner_only_to_its_viewer(client, librenms_server, grant_on_owner):
-    """With no usable mapping, a member page links the sync page of the mapping owner only for a viewer of the owner."""
-    from dcim.models import Device
-
-    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-
-    tag = f"recovery-scope-{grant_on_owner}"
-    _chassis, (owner, member) = make_virtual_chassis_members(tag)
-    seed_mapping(owner, "retired-server", own=6698)
-    user = make_user_with_perms(tag, [("view", Device)], constraints={"pk": member.pk})
-    if grant_on_owner:
-        user = grant(user, grant_on_owner, Device, constraints={"pk": owner.pk})
-    client.force_login(user)
-
-    page = client.get(_sync_url(member))
-
-    content = page.content.decode()
-    shown = grant_on_owner is not None
-    assert page.context["server_selection_blocked"] is True
-    assert 'id="librenms-server-selection-recovery"' in content
-    assert (_sync_url(owner) in content) is shown
-    assert (owner.name in content) is False
+        # The Unlink link carries the pk of the owner, so it shows only to a viewer who may change the owner.
+        unlink_url = reverse(
+            "plugins:netbox_librenms_plugin:mapping_lifecycle", kwargs={"object_type": "device", "pk": sync_member.pk}
+        )
+        assert (f"{unlink_url}?action=unlink" in content) is (grant_on_sync_member == "change")
 
 
 @pytest.mark.django_db
