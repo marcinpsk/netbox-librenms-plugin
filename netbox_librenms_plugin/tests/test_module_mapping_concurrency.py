@@ -14,6 +14,7 @@ from django.test import Client
 from django.urls import reverse
 
 from netbox_librenms_plugin import confirmation_intent
+from netbox_librenms_plugin.module_grants import GrantRefusal
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
@@ -102,9 +103,10 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
     user = make_superuser("module-mapping-writer")
     update_url, update_fields = rendered_module_form(render_module_tab(higher, user=user), "update-module-serial", 2)
     # This installed module appears after the update form was rendered. The form is still genuine.
+    source = lower.modulebays.get(name="Source")
     moving = Module.objects.create(
         device=lower,
-        module_bay=lower.modulebays.get(name="Source"),
+        module_bay=source,
         module_type=updated.module_type,
         serial="SHARED-SERIAL",
         status="active",
@@ -184,14 +186,10 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
             move = executor.submit(post, "move", move_url, move_fields)
             assert owns_claim.wait(5), "the real move did not acquire the shared serial claim"
             unlink = executor.submit(post, "unlink", lifecycle_url(higher), unlink_fields)
-            unlink_waits = observe("unlink", "update", unlink)
+            # Each writer claims its serials before it locks a Device row, so the unlink waits for neither.
+            assert not observe("unlink", "update", unlink), edges
             release_move.set()
-            if unlink_waits:
-                # The unlink owns the lower Device row and waits for the update's higher row.
-                assert observe("move", "unlink", move), edges
             release_update.set()
-            if unlink_waits:
-                observe("update", "move", update)
             outcomes = {
                 "update": update.result(timeout=15),
                 "move": move.result(timeout=15),
@@ -208,30 +206,25 @@ def test_a_serial_update_a_module_move_and_a_chassis_unlink_do_not_deadlock(
         port.refresh_from_db()
     module_type = updated.module_type
     module_type.refresh_from_db()
-    assert Module.objects.filter(module_type=module_type).count() == module_type.module_count == 2
-    # The move holds the serial claim first and relocates the module, so the locked update sees a changed topology.
-    assert (moving.device_id, moving.module_bay_id, moving.serial) == (higher.pk, destination.pk, "SHARED-SERIAL")
-    assert updated.serial == "OLD-SERIAL"
-    assert [level for level, _text in outcomes["move"][1]] == [messages.SUCCESS], outcomes
-    assert [level for level, _text in outcomes["update"][1]] == [messages.ERROR], outcomes
-    assert module_writes._CHANGED in outcomes["update"][1][0][1], outcomes
-    # Both module writers were paused when the unlink started, so its confirmation is still current.
-    assert [level for level, _text in outcomes["unlink"][1]] == [messages.SUCCESS], outcomes
-    assert read_mapping(higher).own_id("default") is None
-    assert [read_mapping(port).own_id("default") for port in ports] == [None, None]
-    changed = set(flushed_events)
-    assert ("module", updated.pk) not in changed
-    assert ("module", moving.pk) in changed
-    assert ("device", higher.pk) in changed
-    assert all(("interface", port.pk) in changed for port in ports)
-    assert all(status == 302 for status, _messages in outcomes.values()), outcomes
     diagnostic = {
         "backends": pids,
         "sqlstates": [(role, state, sql.split(" WHERE ")[-1], params) for role, state, sql, params in sqlstates],
         "wait_edges": [(waiter, holder, sql.split(" WHERE ")[-1], params) for waiter, holder, (sql, params) in edges],
         "responses": outcomes,
         "events": flushed_events,
-        "modules": [(updated.pk, updated.device_id, updated.serial), (moving.pk, moving.device_id, moving.serial)],
-        "module_type_count": module_type.module_count,
     }
     assert not sqlstates, json.dumps(diagnostic, indent=2)
+    assert all(status == 302 for status, _messages in outcomes.values()), outcomes
+    assert [level for level, _text in outcomes["unlink"][1]] == [messages.SUCCESS], outcomes
+    assert read_mapping(higher).own_id("default") is None
+    assert [read_mapping(port).own_id("default") for port in ports] == [None, None]
+    # The unlink unbound the inventory snapshot, so each writer refuses when it reads its grant again under its locks.
+    refused = (messages.ERROR, GrantRefusal.CACHE_MISSING.message)
+    assert (outcomes["move"][1], outcomes["update"][1]) == ([refused], [refused]), outcomes
+    assert (moving.device_id, moving.module_bay_id, moving.serial) == (lower.pk, source.pk, "SHARED-SERIAL")
+    assert updated.serial == "OLD-SERIAL"
+    assert Module.objects.filter(module_type=module_type).count() == module_type.module_count == 2
+    changed = set(flushed_events)
+    assert not {("module", updated.pk), ("module", moving.pk)} & changed, flushed_events
+    assert ("device", higher.pk) in changed
+    assert all(("interface", port.pk) in changed for port in ports)
