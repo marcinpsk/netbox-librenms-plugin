@@ -23,7 +23,7 @@ from netbox_librenms_plugin.assessment.mapping_lifecycle import (
     read_host_change_assessment,
     scope_permitted,
 )
-from netbox_librenms_plugin.import_utils.disclosure import visible_object_label
+from netbox_librenms_plugin.import_utils.disclosure import visible_object_label, visible_pks
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.mapping_owner import ensure_mapping_owner, mapping_ownership
 from netbox_librenms_plugin.server_mappings import (
@@ -208,8 +208,9 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         return rebuilt
 
     def _label(self, identity):
-        """Return the name of the object that a token names, for an outcome line, when the user may view it."""
-        obj = self.restricted_queryset(apps.get_model(identity.model)).filter(pk=identity.pk).first()
+        """Return the name of the object that a token names, for an outcome line, when the user may see it."""
+        model = apps.get_model(identity.model)
+        obj = model.objects.filter(pk__in=visible_pks(model, [identity.pk], self.request.user)).first()
         return f"'{obj.name}'" if obj is not None else "An object outside your view scope"
 
     def _stale_lines(self, result):
@@ -356,7 +357,7 @@ class MappingLifecycleView(_LifecycleWriter):
             model=model,
             server_key=server_key,
         )
-        row = self.restricted_queryset(model).filter(pk=obj.pk).first()
+        row = model.objects.filter(pk__in=visible_pks(model, [obj.pk], request.user)).first()
         mapped = row is not None and host_entry(row, server_key).display_id is not None
         configured = server_key in LibreNMSAPI.get_available_servers()
         return redirect(sync_page_url(obj, server_key=server_key if configured and mapped else None, tab=tab))
