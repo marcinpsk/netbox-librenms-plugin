@@ -28,6 +28,7 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.link_intent_helpers import (
+    edit_mapping,
     give_primary_ip,
     lifecycle_url,
     link,
@@ -1418,9 +1419,23 @@ class TestLinkOfAChassisMember:
         response = sync_page(client, _fresh(member), **query)
 
         html = response.content.decode()
+        routes = {
+            route: reverse(f"plugins:netbox_librenms_plugin:{route}", kwargs={"pk": master.pk})
+            for route in ("set_preferred_server", "edit_server_mapping")
+        }
         assert response.context["can_unlink"] is True
         assert response.context["mapping_editor"]["owner_pk"] == master.pk
-        assert lifecycle_url(master) in html
+        assert response.context["can_manage_server_preference"] is True
+        assert all(url in html for url in (*routes.values(), lifecycle_url(master))), html
+        # The preference and editor handlers accept the change grant that showed their controls.
+        client.post(routes["set_preferred_server"], {"object_type": "device", "server_key": "other"})
+        edit_mapping(client, master, "default", oob_id="9718", oob_type="idrac")
+        assert mapping_summary(_fresh(master)) == {
+            "default": {"own": 9715, "oob": 9718, "oob_type": "idrac"},
+            "other": {"own": 9716},
+            "gone": {"own": 9717},
+            "preferred": "other",
+        }
 
     @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
