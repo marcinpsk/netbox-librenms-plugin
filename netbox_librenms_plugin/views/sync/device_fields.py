@@ -136,7 +136,6 @@ VC_MEMBER_NOT_FOUND = "Device with ID {member_id} not found"
 VC_SYNC_DEVICE_GONE = "The sync device of this virtual chassis no longer exists."
 VC_MEMBER_LEFT = "{member} is not part of the same virtual chassis"
 VC_MEMBER_SERIAL_CHANGED = "{member}: the serial changed while the dialog was open. Reload the page and try again."
-NOT_MAPPING_OWNER = "The server mappings of this virtual chassis are on another member. Reload the page and try again."
 
 
 # The Sync page shows the field rows only on the page of the chassis master, which holds the mappings.
@@ -148,11 +147,6 @@ CHASSIS_MEMBER_FIELDS_REFUSAL = (
 def chassis_member_refusal(*, is_sync_device) -> str:
     """Return why the Sync page and the name, type, serial and legacy ID writers change no member but the master."""
     return "" if is_sync_device else CHASSIS_MEMBER_FIELDS_REFUSAL
-
-
-def mapping_owner_refusal(obj) -> str:
-    """Return why the preferred server writer stores no preference on *obj*, a chassis member that is not the owner."""
-    return "" if mapping_owner(obj).pk == obj.pk else NOT_MAPPING_OWNER
 
 
 def device_field_permissions():
@@ -1409,9 +1403,6 @@ class SetPreferredServerView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixi
                 get_object_or_404(self.restricted_queryset(model, "change").select_for_update(of=("self",)), pk=pk),
                 chassis_id,
             )
-            if refusal := mapping_owner_refusal(owner):
-                messages.error(request, refusal)
-                return self._redirect(object_type, pk, _validated_active_server_key(request), active_sync_tab)
             mappings = build_server_mappings(owner)
             selectable_keys = {mapping.server_key for mapping in mappings if mapping.is_selectable}
             active_server_key = submitted_active_key if submitted_active_key in selectable_keys else None
