@@ -790,37 +790,6 @@ class TestServerMappingContext:
         assert mappings[0]["device_url"] is None
 
 
-def _split_owner_chassis(tag, *, member_mapping=None):
-    """
-    Return ``(owner, member)`` of a chassis whose mapping owner is not the sync member of the secondary server.
-
-    The owner holds a host ID on the default server, only an OOB ID on the secondary server, and a
-    mapping on the unconfigured ``retired`` server. The member holds the secondary host ID and its
-    own ``retired`` mapping, or *member_mapping* as stored.
-    """
-    _chassis, (owner, member) = make_virtual_chassis_members(tag, count=2)
-    seed_mapping(owner, SERVER_KEY, own=6801, save=False)
-    seed_mapping(owner, SECONDARY_KEY, oob=6802, save=False)
-    seed_mapping(owner, "retired", own=6803)
-    if member_mapping is None:
-        seed_mapping(member, SECONDARY_KEY, own=6804, save=False)
-        seed_mapping(member, "retired", own=6805)
-    else:
-        seed_stored_mapping(member, member_mapping, save=True)
-    return owner, member
-
-
-def _mapping_forms(html, path_part, server_key=None):
-    """Return ``(action, fields)`` of each rendered form whose action holds *path_part*, for *server_key* if given."""
-    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
-
-    return [
-        (form["action"], form["fields"])
-        for form in module_tab_forms(html).forms
-        if path_part in form["action"] and (server_key is None or form["fields"].get("server_key") == server_key)
-    ]
-
-
 _MAPPING_FORM_URLS = ("remove_server_mapping", "set_preferred_server", "convert_legacy_librenms_id")
 
 
@@ -3008,56 +2977,6 @@ def test_the_device_cards_show_only_on_the_page_of_the_sync_member(
     assert page.context["is_vc_member"] is True
     # With no LibreNMS mapping, the status card offers the add dialog.
     assert ('data-bs-target="#add-device-modal"' in page.content.decode()) is cards_shown
-
-
-@pytest.mark.django_db
-def test_the_preference_form_posts_to_the_mapping_owner_not_a_hidden_lookup_member(client, librenms_server):
-    """The preference form of a member posts to the table owner, not to a sync member that the viewer may not see."""
-    from dcim.models import Device
-
-    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-
-    _chassis, (owner, hidden_member) = make_virtual_chassis_members("preference-owner")
-    # The owner holds the table: an OOB link on the preferred server and a host on the other server.
-    seed_mapping(owner, SERVER_KEY, oob=6694, preferred=True)
-    seed_mapping(owner, SECONDARY_KEY, own=6695)
-    # The host of the preferred server is on another member, so that member is the lookup device.
-    seed_mapping(hidden_member, SERVER_KEY, own=6693)
-    _register_device(librenms_server, 6693, "preference-owner-librenms")
-    user = make_user_with_perms("preference-owner", [("view", Device)], constraints={"pk": owner.pk})
-    user = grant(user, "change", Device, constraints={"pk": owner.pk})
-    client.force_login(user)
-
-    page = client.get(_sync_url(owner))
-
-    content = page.content.decode()
-    preference_url = "plugins:netbox_librenms_plugin:set_preferred_server"
-    assert page.context["mapping_owner_pk"] == owner.pk
-    assert page.context["can_manage_server_preference"] is True
-    assert f'action="{reverse(preference_url, args=[owner.pk])}"' in content
-    assert reverse(preference_url, args=[hidden_member.pk]) not in content
-
-
-@pytest.mark.django_db
-def test_the_remove_form_posts_only_to_the_owner_of_the_mapping_table(logged_in_client, librenms_server):
-    """Each member page posts Remove of a stale mapping to the owner of the mapping table."""
-    _chassis, (owner, lookup_member) = make_virtual_chassis_members("remove-owner")
-    seed_mapping(owner, SERVER_KEY, oob=6690, preferred=True)
-    seed_mapping(owner, SECONDARY_KEY, own=6691)
-    seed_mapping(owner, "retired-server", own=6692)
-    # The host of the preferred server is on the other member, which also holds a stale mapping of its own.
-    seed_mapping(lookup_member, SERVER_KEY, own=6689)
-    seed_mapping(lookup_member, "retired-server", own=6688)
-    _register_device(librenms_server, 6689, "remove-owner-librenms")
-    remove_url = "plugins:netbox_librenms_plugin:remove_server_mapping"
-
-    lookup_page = logged_in_client.get(_sync_url(lookup_member)).content.decode()
-    owner_page = logged_in_client.get(_sync_url(owner)).content.decode()
-
-    # The table of each page shows the mappings of the owner, so Remove must not post to the other member.
-    assert reverse(remove_url, args=[lookup_member.pk]) not in lookup_page
-    assert f'action="{reverse(remove_url, args=[owner.pk])}"' in owner_page
-    assert f'action="{reverse(remove_url, args=[owner.pk])}"' in lookup_page
 
 
 def _dual_stack_device(name, librenms_id, *, dns_names=("", "")):

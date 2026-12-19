@@ -1621,26 +1621,6 @@ class TestRemoveServerMappingView:
         assert messages_on(response.wsgi_request) == [("error", TRY_AGAIN_MESSAGE)]
         assert [record.getMessage() for record in caplog.records if record.levelname == "ERROR"] == []
 
-    def test_a_chassis_member_that_is_not_the_mapping_owner_removes_its_own_orphan_mapping(
-        self, logged_in_client, librenms_server
-    ):
-        """The owner does not store the member's entry, so only a post for the member can remove it."""
-        _chassis, (owner, member) = make_virtual_chassis_members("mapping-remove-member", count=2)
-        seed_mapping(owner, SERVER_KEY, own=6547, save=False)
-        seed_mapping(owner, "retired", own=9005)
-        seed_mapping(member, "retired", own=9006)
-        owner_before = mapping_summary(owner)
-
-        response = _post(
-            logged_in_client, "remove_server_mapping", member, {"object_type": "device", "server_key": "retired"}
-        )
-
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        assert mapping_summary(owner) == owner_before
-        assert mapping_summary(member) == {}
-        assert [level for level, _text in messages_on(response.wsgi_request)] == ["success"]
-
     def test_configured_mapping_cannot_be_removed(self, logged_in_client, librenms_server):
         device = _linked_device("mapping-configured", 6542)
 
@@ -1824,13 +1804,12 @@ class TestSetPreferredServerView:
     def test_a_chassis_member_that_is_not_the_mapping_owner_stores_no_preference(
         self, logged_in_client, librenms_server
     ):
-        """The selection reads the preference of the owner, so a preference on another member is never read."""
-        from netbox_librenms_plugin.views.sync.device_fields import NOT_MAPPING_OWNER
+        """The selection reads the preference of the master, so a member page stores no preference."""
+        from netbox_librenms_plugin.mapping_owner import NOT_OWNER_MESSAGE
 
         _chassis, (owner, member) = make_virtual_chassis_members("preferred-member", count=2)
-        seed_mapping(owner, SERVER_KEY, own=6558)
-        seed_mapping(member, SERVER_KEY, own=6559, save=False)
-        seed_mapping(member, SECONDARY_KEY, own=6560)
+        seed_mapping(owner, SERVER_KEY, own=6558, save=False)
+        seed_mapping(owner, SECONDARY_KEY, own=6560)
         before = mapping_summary(owner), mapping_summary(member)
 
         response = _post(
@@ -1840,7 +1819,7 @@ class TestSetPreferredServerView:
         owner.refresh_from_db()
         member.refresh_from_db()
         assert (mapping_summary(owner), mapping_summary(member)) == before
-        assert messages_on(response.wsgi_request) == [("error", NOT_MAPPING_OWNER)]
+        assert messages_on(response.wsgi_request) == [("error", NOT_OWNER_MESSAGE)]
 
     def test_unknown_preference_key_is_rejected(self, logged_in_client, librenms_server):
         device = make_device("preferred-unknown")
@@ -2020,8 +1999,8 @@ class TestConvertLegacyLibreNMSIdView:
         assert mapping_from_change_record(change, before=False) == {SERVER_KEY: 6561}
 
     def test_a_chassis_member_that_is_not_the_sync_member_keeps_its_legacy_id(self, logged_in_client, librenms_server):
-        """The Sync page offers the conversion only on the page of the sync member of the posted server."""
-        from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+        """A member that is not the master holds mapping data, so the conversion refuses and keeps the legacy ID."""
+        from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
 
         _chassis, (master, member) = make_virtual_chassis_members("legacy-convert-member", count=2)
         seed_mapping(master, SERVER_KEY, own=6563)
@@ -2034,7 +2013,7 @@ class TestConvertLegacyLibreNMSIdView:
 
         member.refresh_from_db()
         assert stored_mapping_for_test(member) == 6564
-        assert messages_on(response.wsgi_request) == [("error", CHASSIS_MEMBER_FIELDS_REFUSAL)]
+        assert messages_on(response.wsgi_request) == [("error", MISPLACED_MESSAGE)]
 
     def test_serial_mismatch_preserves_the_legacy_id(self, logged_in_client, librenms_server):
         from netbox_librenms_plugin.views.sync.device_fields import _SERIAL_MISMATCH_MESSAGE
