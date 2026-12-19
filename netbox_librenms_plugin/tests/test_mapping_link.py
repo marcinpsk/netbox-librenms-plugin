@@ -1138,6 +1138,18 @@ class TestLinkOfAChassisMember:
         assert rendered_link_form(linker, _fresh(member)) is not None
         assert "data-chassis-member-refusal" in html
 
+    def test_a_member_page_links_the_master_for_a_writer_who_may_only_change_the_master(self, client, server):
+        """A change grant on the master lets the writer see it ("may see" is view or change)."""
+        master, member = _chassis_master("vc-link-change-only", server, "198.18.10.29", 9729)
+        user = grant(make_user_with_perms("vc-link-change-only", []), "view", Device, constraints={"pk": member.pk})
+        client.force_login(grant(user, "change", Device, constraints={"pk": master.pk}))
+
+        form = rendered_link_form(client, _fresh(member))
+        assert form is not None, "the page renders no Link form"
+        client.post(*form)
+
+        assert mapping_summary(_fresh(master)) == {"default": {"own": 9729}}
+
     def test_a_member_page_proposes_the_master_match_only_to_a_viewer_of_the_master(self, client, server):
         """The match carries the master's LibreNMS hostname, so a viewer of the member alone gets no proposal."""
         master, member = _chassis_master("vc-hidden-master", server, "198.18.10.18", 9706)
