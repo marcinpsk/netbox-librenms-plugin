@@ -9136,7 +9136,7 @@ class TestPromoteToHostViewPost:
 
         tag = "promote-retype-moved-maker"
         view = self._make_view()
-        existing_device = make_device(tag, serial="X-ABC123", librenms_cf={self.server_key: {"id": 10}})
+        existing_device = seed_mapping(make_device(tag, serial="X-ABC123"), self.server_key, own=10)
         maker = existing_device.device_type.manufacturer
         NormalizationRule.objects.create(
             scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=maker
@@ -9169,7 +9169,7 @@ class TestPromoteToHostViewPost:
         assert response["HX-Reswap"] == "none"
         assert SERIAL_MATCH_LOST.encode() in response.content
         assert reloaded.device_type_id == old_type_id
-        assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+        assert mapping_summary(reloaded) == {self.server_key: {"own": 10}}
 
     def test_a_type_override_deleted_before_the_locked_type_read_refuses_with_no_write(self, client):
         """Another request deletes the override type after its lookup; the promotion refuses and writes nothing."""
