@@ -511,20 +511,28 @@ class TestRefusals:
         assert len(message_texts(response)) == 1
 
     @pytest.mark.parametrize("stored", ["unmapped", "migrated"])
-    def test_a_subject_that_the_actor_may_change_but_not_view_is_not_named(self, client, server, stored):
-        """An early refusal names the subject, so the view of the subject comes before any refusal."""
-        owner = make_device(f"refuse-unviewed-{stored}")
+    @pytest.mark.parametrize("changeable", [True, False], ids=["change-only", "hidden"])
+    def test_an_early_refusal_names_the_subject_only_to_an_actor_who_may_see_it(
+        self, client, server, stored, changeable
+    ):
+        """A change grant lets the actor see the subject ("may see" is view or change), so the refusal names it."""
+        tag = f"refuse-unviewed-{stored}-{changeable}"
+        owner = make_device(tag)
         if stored == "migrated":
-            seed_mapping(owner, "default", migrated_to=make_device(f"refuse-unviewed-{stored}-winner").pk)
-        client.force_login(make_user_with_perms(f"refuse-unviewed-{stored}", [("change", Device)]))
+            seed_mapping(owner, "default", migrated_to=make_device(f"{tag}-winner").pk)
+        granted = owner if changeable else make_device(f"{tag}-other")
+        client.force_login(
+            make_user_with_perms(f"actor-{stored}-{changeable}", [("change", Device)], constraints={"pk": granted.pk})
+        )
         before = domain_state()
 
         response = unlink_page(client, owner)
 
-        assert response.status_code == 302
         assert domain_state() == before
-        assert len(message_texts(response)) == 1
-        assert all(owner.name not in text for text in message_texts(response))
+        texts = message_texts(response)
+        assert (response.status_code, len(texts)) == ((302, 1) if changeable else (404, 0))
+        assert any(owner.name in text for text in texts) is changeable
+        assert owner.name not in response.content.decode()
 
     def test_a_refused_interface_is_named_to_a_writer_who_may_only_change_it(self, client, server):
         owner, interfaces = _linked("chassis", "refuse-change-only")
@@ -884,9 +892,11 @@ def test_the_token_holds_only_the_subject_and_bound_values(client, server):
     assert {key for key in assumptions} == {"scoped", "migrated", "entry", "membership", "refused_interfaces"}
     from users.models import ObjectPermission
 
-    ObjectPermission.objects.filter(users=user, actions=["view"], object_types__model="device").delete()
-    # The second chassis member is outside the view scope now.
-    client.force_login(grant(user, "view", Device, constraints={"pk": owner.pk}))
+    ObjectPermission.objects.filter(users=user, object_types__model="device").delete()
+    # The second chassis member is outside the view and the change scope now.
+    for action in ("view", "change"):
+        user = grant(user, action, Device, constraints={"pk": owner.pk})
+    client.force_login(user)
 
     hidden = unlink_page(client, owner)
 
