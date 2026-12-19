@@ -24,6 +24,8 @@ EXEMPT = {
     ("import_utils/virtual_chassis.py", "_cached_virtual_chassis_data"): 1,
     # The collision pre-check reads serial rules in a savepoint. The read writes no rows.
     ("import_utils/bulk_import.py", "_serial_rules_unreadable"): 1,
+    # The search cache stamp reads serial rules in a savepoint. The read writes no rows.
+    ("import_utils/cache.py", "serial_rules_version"): 1,
     # The OOB controller decision reads IP addresses in a savepoint. The read writes no rows.
     ("import_utils/device_operations.py", "validate_device_for_import"): 1,
 }
