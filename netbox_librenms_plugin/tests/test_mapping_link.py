@@ -34,6 +34,7 @@ from netbox_librenms_plugin.tests.link_intent_helpers import (
     link,
     link_selected,
     message_texts,
+    offered_token,
     page_link,
     page_token,
     register_match,
@@ -41,6 +42,7 @@ from netbox_librenms_plugin.tests.link_intent_helpers import (
     stale_paths,
     status_list,
     sync_page,
+    unlink_page,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
@@ -1407,7 +1409,7 @@ class TestLinkOfAChassisMember:
     def test_a_member_page_renders_the_master_controls_to_a_writer_who_may_change_the_master(
         self, client, server, query
     ):
-        """A change grant on the master lets the writer see it ("may see" is view or change), so its controls show."""
+        """A change grant on the master lets the writer see it ("may see" is view or change), so its controls work."""
         master, member = _chassis_master(f"vc-change-only-{bool(query)}", server, "198.18.10.25", 9715)
         seed_mapping(master, "default", own=9715)
         seed_mapping(master, "other", own=9716)
@@ -1436,6 +1438,9 @@ class TestLinkOfAChassisMember:
             "gone": {"own": 9717},
             "preferred": "other",
         }
+        token = offered_token(unlink_page(client, master))
+        client.post(lifecycle_url(master), {"server_key": "default", FIELD: [token]})
+        assert mapping_summary(_fresh(master)) == {"other": {"own": 9716}, "gone": {"own": 9717}, "preferred": "other"}
 
     @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
