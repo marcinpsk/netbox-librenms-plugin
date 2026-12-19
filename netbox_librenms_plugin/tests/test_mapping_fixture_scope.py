@@ -37,7 +37,7 @@ PINNED = {
     "test_coverage_base_views2.py": (1, SHAPE),
     "test_coverage_bulk_import.py": (1, LEGACY),
     "test_coverage_cables_view_paths.py": (1, SHAPE),
-    "test_coverage_device_fields.py": (32, f"{LEGACY}; {SHAPE}"),
+    "test_coverage_device_fields.py": (31, f"{LEGACY}; {SHAPE}"),
     "test_coverage_device_operations.py": (3, LEGACY),
     "test_coverage_interfaces_view_refresh.py": (1, SHAPE),
     "test_coverage_list.py": (2, LEGACY),
