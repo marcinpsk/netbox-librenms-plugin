@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
@@ -227,16 +228,18 @@ def _permitted(required, user):
     )
 
 
-def _members_visible(scope, user):
-    """Return whether *user* may view each object whose interfaces are the scope."""
-    return _permitted([(type(member), member.pk, ("view",)) for member in scope.members], user)
+def _may_see(objects, user):
+    """Return whether *user* may see (view or change) each of the devices and VMs *objects*."""
+    by_model = defaultdict(set)
+    for obj in objects:
+        by_model[type(obj)].add(obj.pk)
+    return all(visible_pks(model, pks, user) == pks for model, pks in by_model.items())
 
 
 def scope_permitted(scope, user):
-    """Return whether *user* may view each object of the scope, and view and change each interface that it clears."""
-    required = [(type(member), member.pk, ("view",)) for member in scope.members]
-    required += [(type(row.interface), row.interface.pk, ("view", "change")) for row in scope.interfaces]
-    return _permitted(required, user)
+    """Return whether *user* may see each object of the scope, and change each interface that it clears."""
+    required = [(type(row.interface), row.interface.pk, ("change",)) for row in scope.interfaces]
+    return _may_see(scope.members, user) and _permitted(required, user)
 
 
 class HostChangeState(StrEnum):
@@ -293,8 +296,8 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
 
     It writes nothing and locks nothing. The offer needs the stored value to be absent or
     server-scoped, a readable entry and no migration marker on the server, no legacy or invalid
-    interface value in the scope, a free ID to store, and the view of every scope object and the
-    view and change of every interface that the change clears.
+    interface value in the scope, a free ID to store, the view or change of every scope object, and
+    the change of every interface that the change clears.
 
     Args:
         obj (Device | VirtualMachine): The object.
@@ -317,7 +320,7 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
         return HostChangeAssessment(state, action, server_key, entry, choices, **extra)
 
     # Every other refusal names the object, so an object outside the view scope refuses first.
-    if not _permitted([(type(obj), obj.pk, ("view",))], user):
+    if not _may_see([obj], user):
         return answer(HostChangeState.SCOPE)
     if mapping.container not in _LINKABLE or (stored is not None and stored.malformed):
         return answer(HostChangeState.REFUSED)
@@ -334,7 +337,7 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
     if not scope.changes_host:
         return answer(HostChangeState.UNCHANGED)
     # The refusal names the parent of each refused interface, so a hidden member refuses first.
-    if not _members_visible(scope, user):
+    if not _may_see(scope.members, user):
         return answer(HostChangeState.SCOPE)
     if scope.refused:
         return answer(HostChangeState.INTERFACES, scope=scope)

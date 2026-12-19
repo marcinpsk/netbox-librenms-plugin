@@ -38,6 +38,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     seed_quarantined,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import domain_state, grant, make_user_with_perms
+from netbox_librenms_plugin.views.sync.mapping_lifecycle import sync_page_url
 
 PERMISSIONS = [
     (action, model) for model in (Device, VirtualMachine, Interface, VMInterface) for action in ("view", "change")
@@ -159,6 +160,16 @@ class TestHostChanges:
         assert mapping_summary(_fresh(owner)) == {"default": expected, "other": {"own": 4102}, "preferred": "default"}
         assert _ports(interfaces) == {"both": {"other": {"own": 5200}}, "default": {}, "none": {}}
 
+    def test_a_writer_who_may_change_but_not_view_the_scope_confirms_and_applies_the_change(self, client, server, kind):
+        owner, interfaces = _linked(kind, f"change-only-{kind}")
+        client.force_login(make_user_with_perms(f"change-only-{kind}", [p for p in PERMISSIONS if p[0] == "change"]))
+
+        response = _confirm(client, owner, offered_token(edit_mapping(client, owner, own_id="4110")))
+
+        assert mapping_summary(_fresh(owner))["default"] == {"own": 4110, "oob": 4101, "oob_type": "idrac"}
+        assert response.url == sync_page_url(owner, server_key="default")
+        assert _ports(interfaces) == {"both": {"other": {"own": 5200}}, "default": {}, "none": {}}
+
 
 @pytest.mark.django_db
 class TestStale:
@@ -233,6 +244,16 @@ class TestStale:
 
         assert domain_state() == before
         assert "assumptions.entry.digest" in stale_paths(response, owner.name)
+
+    def test_a_stale_change_names_the_object_to_a_writer_who_may_only_change_it(self, client, server):
+        owner, _interfaces = _linked("chassis", "stale-change-only")
+        client.force_login(make_user_with_perms("stale-change-only", [p for p in PERMISSIONS if p[0] == "change"]))
+        token = offered_token(edit_mapping(client, owner, own_id="4110"))
+        seed_mapping(_fresh(owner), "default", own=4199)
+
+        response = _confirm(client, owner, token)
+
+        assert "assumptions.entry.own_id" in stale_paths(response, owner.name)
 
 
 @pytest.mark.django_db
