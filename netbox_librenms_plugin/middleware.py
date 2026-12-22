@@ -130,4 +130,8 @@ class MappingOwnerMiddleware:
         if not isinstance(exception, MappingOwnerError) or is_api_request(request) or not _is_plugin_view(request):
             return None
         logger.info("Refused %s: %s", request.path, exception)
+        if request.method == "GET" and not request.htmx and not getattr(_resolved_view(request), "answers_json", False):
+            # A redirect of a plain GET goes back to the same refused URL, so the page shows the refusal.
+            messages.error(request, str(exception))
+            return render(request, "base/layout.html", status=409)
         return _answer(request, str(exception))

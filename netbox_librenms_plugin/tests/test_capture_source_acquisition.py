@@ -117,6 +117,10 @@ def test_capture_modal_captures_the_chassis_on_the_master_and_refuses_another_me
     )
     assert refused.status_code == 200
     assert escape(NOT_OWNER_MESSAGE) in refused.content.decode()
+    # A plain GET without a referrer shows the refusal; a redirect would go to the same refused URL.
+    plain = client.get(reverse(url, kwargs={"device_id": member.pk}), {"server_key": "default"})
+    assert plain.status_code == 409
+    assert escape(NOT_OWNER_MESSAGE) in plain.content.decode()
     assert live_librenms.server.requests == []
 
     response = client.get(reverse(url, kwargs={"device_id": master.pk}), {"server_key": "default"})
