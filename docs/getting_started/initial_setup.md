@@ -85,7 +85,7 @@ For best results, align chassis member positions with interface naming patterns.
 
 1. Preparation
     - Ensure devices are properly identified in both systems
-    - Link every device to its LibreNMS device: confirm **Link** on its LibreNMS Sync page, or select the devices on the status list and click **Link selected**. Opening the sync page only proposes a match; it does not set the `librenms_id` custom field
+    - Link each unlinked standalone device and each unlinked virtual chassis master to its LibreNMS device: confirm **Link** on its LibreNMS Sync page, or select the devices on the status list and click **Link selected**. A chassis member has no Link of its own: its sync page links the master. Opening the sync page only proposes a match; it does not set the `librenms_id` custom field. A device that is already linked keeps its mapping
     - Remote Device and Remote interface need to be found in NetBox for cable creation to work
     - Check Device and Interface naming
 

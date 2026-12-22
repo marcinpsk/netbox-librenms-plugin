@@ -178,7 +178,10 @@ reached, and nothing is proposed.
 The **Device LibreNMS Status** and **Virtual Machine LibreNMS Status** lists show the stored link of
 every listed object. For the unlinked objects on the visible page, they also show the match. Click
 **Link** on a row, or select rows and click **Link selected**. Matching on one page stops after 15
-seconds, and the rows that were not checked show **Not checked**. Reload the page to check them.
+seconds, and the rows that were not checked show **Not checked**. A reload checks the rows again in the
+same order, so a slow row earlier on the page can stop the same rows again. To check a row that stays
+**Not checked**, filter the list down to that object, or open its sync page. A reload helps when
+LibreNMS was slow only for a short time.
 
 The plugin refuses a link when:
 
