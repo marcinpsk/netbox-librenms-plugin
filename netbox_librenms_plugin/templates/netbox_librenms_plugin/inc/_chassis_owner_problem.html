@@ -19,6 +19,17 @@
             Members that hold mapping data:
             {% for holder in problem.holders %}<a href="{{ holder.url }}" class="alert-link">{{ holder.name }}</a>{% if not forloop.last %}, {% endif %}{% endfor %}{% if problem.hidden_holders %}{% if problem.holders %}, {% endif %}{{ problem.hidden_holders }} outside your view scope{% endif %}.
         </div>
+        {% if problem.convert_url %}
+        <form method="post" action="{{ problem.convert_url }}" id="librenms-convert-master-legacy-id" class="mt-2">
+            {% csrf_token %}
+            {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+            <input type="hidden" name="object_type" value="device">
+            <span class="small">The master stores a legacy LibreNMS ID. Convert it before you move the data.</span>
+            <button type="submit" class="btn btn-sm btn-outline-warning ms-1">
+                <i class="mdi mdi-database-sync" aria-hidden="true"></i> Convert ID
+            </button>
+        </form>
+        {% endif %}
         {% if problem.can_move %}
         <form method="post" action="{{ problem.move_url }}" id="librenms-move-to-master" class="mt-2">
             {% csrf_token %}

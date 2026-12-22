@@ -429,10 +429,11 @@ class BaseLibreNMSSyncView(
         user = self.request.user
 
         def shown(device):
-            if visible_object_label(device, user) is None:
+            label = visible_object_label(device, user)
+            if label is None:
                 return None
             url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": device.pk})
-            return {"name": device.name, "url": url}
+            return {"name": label[1], "url": url}
 
         holders = [shown(holder) for holder in ownership.holders]
         master = shown(ownership.master) if ownership.master is not None else None
@@ -445,6 +446,14 @@ class BaseLibreNMSSyncView(
             and self.restricted_queryset(Device, "change").filter(pk__in=involved).count() == len(involved)
         )
         chassis_visible = VirtualChassis.objects.restrict(user, "view").filter(pk=obj.virtual_chassis_id).exists()
+        # A legacy value on the master combines with no member value, so the master page offers its conversion first.
+        can_convert = (
+            ownership.problem is OwnerProblem.MISPLACED
+            and ownership.master.pk == obj.pk
+            and read_mapping(ownership.master).legacy.is_legacy
+            and self.has_write_permission()
+            and self.restricted_queryset(Device, "change").filter(pk=obj.pk).exists()
+        )
         return {
             "problem": ownership.problem.value,
             "master": master,
@@ -452,6 +461,11 @@ class BaseLibreNMSSyncView(
             "hidden_holders": holders.count(None),
             "can_move": can_move,
             "move_url": reverse("plugins:netbox_librenms_plugin:move_chassis_mappings", kwargs={"pk": obj.pk}),
+            "convert_url": (
+                reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": obj.pk})
+                if can_convert
+                else None
+            ),
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
 
