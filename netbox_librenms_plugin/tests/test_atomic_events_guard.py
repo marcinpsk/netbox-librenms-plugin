@@ -28,6 +28,8 @@ EXEMPT = {
     ("import_utils/cache.py", "serial_rules_version"): 1,
     # The OOB controller decision reads IP addresses in a savepoint. The read writes no rows.
     ("import_utils/device_operations.py", "validate_device_for_import"): 1,
+    # The import preload resolves serials in a savepoint. The read writes no rows.
+    ("import_utils/device_operations.py", "preload_import_objects"): 1,
 }
 
 
