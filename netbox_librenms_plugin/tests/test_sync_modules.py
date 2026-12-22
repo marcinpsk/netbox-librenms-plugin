@@ -220,6 +220,17 @@ def _rendered_post(view_class, device, rows, librenms_id, live_librenms, path_pa
     return view, request
 
 
+def _assessed_oob_indices(device):
+    """Return the entPhysicalIndex of each OOB row that the module assessment of *device* reports."""
+    from netbox_librenms_plugin.assessment.modules import assess
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
+
+    snapshot = source_cache.read(device, Resource.MODULES, "default")
+    assessed = assess(snapshot, subject=device, serial_context=module_serial_context(device))["inventory"]
+    return {row["entPhysicalIndex"] for row in assessed if row["_source"] == OOB_INVENTORY_SOURCE}
+
+
 def _without_grants(user, *names):
     """Delete the object permissions *names* of *user* and return the user with a fresh permission cache."""
     from django.contrib.auth import get_user_model
@@ -1244,10 +1255,12 @@ class TestInstallAndUpdateViews:
             live_librenms,
             "update-module-serial",
             571,
-            extra={"ent_index": "570"},
+            # The assessment offsets the OOB row 570 past host index 571.
+            extra={"ent_index": "1570"},
             oob_inventory=[oob],
             oob_id=10001,
         )
+        assert _assessed_oob_indices(device) == {1570}
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1448,12 +1461,14 @@ class TestInstallAndUpdateViews:
             "update-module-interface",
             591,
             user=user,
-            extra={"ent_index": "590"},
+            # The assessment offsets the OOB row 590 past host index 591.
+            extra={"ent_index": "1590"},
             ports=[{"port_id": 5591, "ifName": interface.name}],
             transceivers=[transceiver_row(591, port_id=5591, model=module.module_type.model, serial="")],
             oob_inventory=[oob],
             oob_id=10001,
         )
+        assert _assessed_oob_indices(device) == {1590}
 
         response = view_post(view, request, pk=device.pk)
 
@@ -3449,7 +3464,7 @@ def test_integrated_module_badge_tracks_the_active_theme():
 @pytest.mark.django_db
 @pytest.mark.parametrize("oob_index,oob_parent", [(-500, 0), (1, -500)])
 def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_parent):
-    """Negative OOB index fields prevent the refresh from caching an inventory snapshot."""
+    """Negative OOB index fields block only the OOB scope: the host snapshot is cached and its row renders."""
 
     from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
@@ -3493,6 +3508,8 @@ def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_p
     assert snapshot is not None
     assert set(blocked_scopes(snapshot, Resource.MODULES)) == {"oob"}
     assert b"inventory/999/all" in response.content
+    assert b"Main card" in response.content
+    assert b"OOB card" not in response.content
 
 
 @pytest.mark.django_db
