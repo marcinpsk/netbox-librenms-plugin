@@ -837,6 +837,34 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
 
 
 @pytest.mark.django_db
+def test_a_member_platform_sync_stores_no_id_on_a_master_that_the_writer_may_not_see(client, servers):
+    """The platform reads the facts of the master; for a writer who may not see the master it reads and writes nothing."""
+    from netbox_librenms_plugin.platform_versions import CHASSIS_MEMBER_DENIED_MESSAGE
+    from netbox_librenms_plugin.tests.test_platform_version_tracking_views import _platform, _tracking
+
+    _tracking(False)
+    _platform("junos")
+    _vc, (master, member) = _chassis("owner-platform-member-writer")
+    master.primary_ip4 = ip_on(master, "198.18.73.1/24", "mgmt0")
+    master.save()
+    servers.primary.register("/api/v0/devices/198.18.73.1", {"status": "ok", "devices": [{"device_id": 7310}]})
+    user = make_user_with_perms(
+        "owner-platform-member-writer", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
+    )
+    client.force_login(user)
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:update_device_platform", kwargs={"pk": member.pk}),
+        {"server_key": PRIMARY},
+    )
+
+    assert message_texts(response) == [CHASSIS_MEMBER_DENIED_MESSAGE]
+    assert mapping_summary(_fresh(master)) == {}
+    assert _requests(servers) == []
+    assert [_fresh(device).platform for device in (master, member)] == [None, None]
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("view_name", ["update_device_platform", "create_and_assign_platform"])
 def test_a_chassis_platform_write_is_stale_when_the_master_changes_during_the_lookup(
     client, servers, monkeypatch, view_name

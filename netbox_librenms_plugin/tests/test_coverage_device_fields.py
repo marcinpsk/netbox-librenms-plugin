@@ -195,7 +195,8 @@ class TestUpdateDeviceNameView:
         assert device.name == "name-without-mapping"
         assert any("not found in LibreNMS" in text for text in _messages(response, "error"))
 
-    def test_merged_donor_ignores_an_id_cached_before_the_merge(self, logged_in_client, librenms_server):
+    @pytest.mark.parametrize("cached", [6508, 6511], ids=["winner-id", "unclaimed-id"])
+    def test_merged_donor_ignores_an_id_cached_before_the_merge(self, logged_in_client, librenms_server, cached):
         from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
 
         winner = _linked_device(f"merge-winner-{cached}", 6508)
