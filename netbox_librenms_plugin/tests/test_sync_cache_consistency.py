@@ -709,6 +709,26 @@ def test_committed_interface_sync_invalidates_only_mapped_page_and_shared_snapsh
 
 
 @pytest.mark.django_db
+def test_a_write_on_a_chassis_without_a_master_clears_the_snapshot_of_the_earlier_master(settings):
+    """The master is unset, a sibling changes, and the master comes back: its cable snapshot is not reused."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, sync_snapshot_key
+
+    _configure_servers(settings)
+    chassis, (owner, sibling) = make_virtual_chassis_members("cache-no-master-write")
+    seed_mapping(owner, "primary", own=61)
+    _seed_snapshot("links", owner, "primary")
+    assert cache.get(sync_snapshot_key(owner, "links", "primary")) is not None
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=None)
+
+    SyncCacheConsistency(Device.objects.get(pk=sibling.pk)).invalidate_every_tab()
+
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=owner)
+    assert cache.get(sync_snapshot_key(owner, "links", "primary")) is None
+
+
+@pytest.mark.django_db
 def test_a_sibling_refresh_clears_the_shared_tab_block_on_every_member(
     client,
     settings,
