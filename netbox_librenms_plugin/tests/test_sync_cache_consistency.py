@@ -3006,7 +3006,9 @@ def test_cache_mutation_resolves_the_shared_owner_once_per_server(
     """The post-commit cleanup must not re-resolve the chassis owner for every tab or server."""
     _configure_servers(settings)
     _chassis, (page_device, _sibling) = make_virtual_chassis_members("cache-owner-resolution", count=2)
-    seed_mapping(page_device, "primary", own=61)
+    # Two mapped servers: a lookup per server would resolve the owner twice in one coordinator.
+    seed_mapping(page_device, "primary", own=61, save=False)
+    seed_mapping(page_device, "secondary", own=62)
     interface = make_interface(page_device, "Ethernet1", iface_type="1000base-t")
     seed_mapping(interface, "primary", own=7101)
     # ifAlias: only a real field change makes the sync a mutation, and only a mutation
@@ -3021,9 +3023,10 @@ def test_cache_mutation_resolves_the_shared_owner_once_per_server(
         }
     ]
     seed_interfaces_snapshot(page_device, ports, server_key="primary")
-    for data_type in ("links", "inventory", "vlans"):
-        _seed_snapshot(data_type, page_device, "primary")
-    seed_ip_snapshot(page_device, [], server_key="primary")
+    for server_key in ("primary", "secondary"):
+        for data_type in ("links", "inventory", "vlans"):
+            _seed_snapshot(data_type, page_device, server_key)
+        seed_ip_snapshot(page_device, [], server_key=server_key)
 
     client.force_login(make_superuser("cache-owner-resolution-user"))
     sync_url = reverse(

@@ -418,6 +418,7 @@ class TestRebind:
 
     def test_rebind_is_refused_for_a_migrated_chassis_member(self, client, settings):
         """A migration marker on a member that is not the master is misplaced mapping data, so the chassis refuses."""
+        from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
         from netbox_librenms_plugin.server_mappings import mark_migrated
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
@@ -441,7 +442,7 @@ class TestRebind:
         )
 
         assert _binding(interface) == STALE_PORT
-        assert len(_messages(response, "danger")) == 1
+        assert _messages(response, "danger") == [MISPLACED_MESSAGE]
         assert _messages(response, "success") == []
 
     def test_rebind_needs_change_permission_on_the_holding_interface(self, client, settings):
