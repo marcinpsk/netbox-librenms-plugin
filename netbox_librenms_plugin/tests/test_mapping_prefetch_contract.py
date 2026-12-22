@@ -1270,27 +1270,28 @@ def test_a_failed_preload_serial_lookup_leaves_each_serial_to_its_row(monkeypatc
 
 @pytest.mark.django_db
 def test_the_import_preload_builds_each_predicate_list_once(monkeypatch):
-    """The preload ORs the names and the hosts of the rows in one node each, so its ``|`` count does not grow."""
+    """The preload ORs all its predicates in one node per model, so no ``|`` copies a node that grows with the rows."""
     from django.db.models import Q
 
-    from netbox_librenms_plugin.import_utils.device_operations import preload_import_objects
+    from netbox_librenms_plugin.import_utils.device_operations import PRELOAD_IDENTITY_CHUNK, preload_import_objects
 
-    combined = []
+    sizes = []
     real_or = Q.__or__
 
-    def counting_or(self, other):
-        combined.append(other)
+    def measuring_or(self, other):
+        sizes.append(len(self) + len(other))
         return real_or(self, other)
 
-    monkeypatch.setattr(Q, "__or__", counting_or)
-    counts = []
-    for tag, size in (("imp-or-one", 1), ("imp-or-many", 30)):
+    monkeypatch.setattr(Q, "__or__", measuring_or)
+    largest = []
+    # The second batch spans three identity chunks.
+    for tag, size in (("imp-or-one", 1), ("imp-or-many", 2 * PRELOAD_IDENTITY_CHUNK + 6)):
         rows = [_import_row(7400 + index, f"{tag}-{index}", serial=f"{tag}-SN-{index}") for index in range(size)]
-        combined.clear()
+        sizes.clear()
         preload_import_objects(rows, SERVER_KEY)
-        counts.append(len(combined))
+        largest.append(max(sizes, default=0))
 
-    assert counts[0] == counts[1], counts
+    assert largest[0] == largest[1], largest
 
 
 @pytest.mark.django_db
