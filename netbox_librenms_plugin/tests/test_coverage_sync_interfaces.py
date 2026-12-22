@@ -4081,6 +4081,30 @@ class TestSyncLagAndParentRelationships:
         _assert_snapshot_read(response.wsgi_request)
         assert oob_iface.lag_id is None  # OOB row skipped → no link persisted on the controller iface
 
+    def test_relationship_selector_drops_a_selected_oob_port_with_its_own_edge(self, db):
+        """A selected OOB port with an edge reaches the OOB filters, and only the host rows remain in both outputs."""
+        from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+        from netbox_librenms_plugin.utils import get_interface_port_identity_sets, normalize_relationship_maps
+        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+
+        device = self._make_device()
+        ports_data = [
+            {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10},
+            {**_PORT_KEYS_UNSET, "ifName": "Po1", "port_id": 100, "ifType": "ieee8023adLag"},
+            {**_PORT_KEYS_UNSET, "ifName": "idrac0", "port_id": 999, "_source": OOB_INVENTORY_SOURCE},
+        ]
+        relationship_maps = normalize_relationship_maps({"lag_members": {"10": "100", "999": "100"}})
+        unique_port_ids, _names = get_interface_port_identity_sets(ports_data, "ifName")
+        view = make_view(SyncInterfacesView, librenms_api=False, _selected_port_ids={"10", "999"})
+
+        selected, port_by_id = view._relationship_source_rows(
+            device, ports_data, relationship_maps, unique_port_ids, "ifName"
+        )
+
+        assert 999 in unique_port_ids
+        assert selected == {"10"}
+        assert set(port_by_id) == {"10", "100"}
+
 
 # A POSTed valid non-default server_key must scope the sync to that server without 500ing on a
 # misconfigured default client. Under the stack that behavior comes from rebind_api_for_server, so
