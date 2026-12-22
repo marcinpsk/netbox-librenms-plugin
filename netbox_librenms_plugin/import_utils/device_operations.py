@@ -1123,23 +1123,26 @@ def preload_import_objects(
         (Device, Interface, "device_id"),
         (VirtualMachine, VMInterface, "virtual_machine_id"),
     ):
-        match = Q(Q(pk__in=[]), *(Q(name__iexact=name) for name in sorted(names)), _connector=Q.OR)
+        # One OR node: each ``|=`` copies every earlier predicate. The empty pk set keeps the node a match of nothing.
+        predicates = [Q(pk__in=[]), *(Q(name__iexact=name) for name in sorted(names))]
         assigned = ips.filter(assigned_object_type=ContentType.objects.get_for_model(interface_model))
-        match |= Q(
-            pk__in=interface_model.objects.filter(pk__in=assigned.values("assigned_object_id")).values(owner_field)
+        predicates.append(
+            Q(pk__in=interface_model.objects.filter(pk__in=assigned.values("assigned_object_id")).values(owner_field))
         )
         queryset = model.objects.all()
         if model is Device:
             queryset = queryset.select_related("device_type", "virtual_chassis__master__device_type")
-            match |= Q(oob_ip__in=ips) | Q(pk__in=serial_pks)
-        for offset in range(0, len(identities), PRELOAD_IDENTITY_CHUNK):
-            match |= identity_q(
+            predicates += [Q(oob_ip__in=ips), Q(pk__in=serial_pks)]
+        predicates.extend(
+            identity_q(
                 model,
                 server=server_key,
                 identities=identities[offset : offset + PRELOAD_IDENTITY_CHUNK],
                 roles=(MappingRole.OWN, MappingRole.OOB),
             )
-        objects.extend(queryset.filter(match))
+            for offset in range(0, len(identities), PRELOAD_IDENTITY_CHUNK)
+        )
+        objects.extend(queryset.filter(Q(*predicates, _connector=Q.OR)))
     return _index_import_objects(objects, server_key, serial_resolutions)
 
 
