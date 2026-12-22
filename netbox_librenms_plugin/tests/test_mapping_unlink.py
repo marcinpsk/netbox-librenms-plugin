@@ -281,8 +281,10 @@ class TestRefusals:
             ("not-a-port", "text"),
             ({"id": 0}, "zero-id"),
             ({"id": 5110, "oob": {"id": "abc"}}, "port-with-unreadable-oob"),
+            ({"id": 5110, "oob": {"id": 5111}}, "port-with-oob"),
+            ({"id": 5110, "note": "hand edit"}, "port-with-unknown-key"),
         ],
-        ids=["bool", "text", "zero-id", "port-with-unreadable-oob"],
+        ids=["bool", "text", "zero-id", "port-with-unreadable-oob", "port-with-oob", "port-with-unknown-key"],
     )
     def test_a_malformed_interface_entry_in_the_scope_refuses_and_names_it(
         self, writer, server, flushed_events, entry, tag
