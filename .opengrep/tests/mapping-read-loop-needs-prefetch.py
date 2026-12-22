@@ -48,6 +48,27 @@ def prefetch_in_a_nested_statement(interfaces, related):
     return {interface.pk: read_mapping(interface) for interface in interfaces}
 
 
+def prefetch_of_another_collection(devices, interfaces, server):
+    for device in prefetch_mappings(devices):
+        # ok: mapping-read-loop-needs-prefetch
+        read_mapping(device).own_id(server)
+    for interface in interfaces:
+        # ruleid: mapping-read-loop-needs-prefetch
+        read_mapping(interface).own_id(server)
+
+
+def prefetch_assigned_to_another_name(devices, members):
+    devices = prefetch_mappings(devices)
+    # ruleid: mapping-read-loop-needs-prefetch
+    return [read_mapping(member) for member in members]
+
+
+def loop_over_a_tuple_display(owner, source_owner):
+    for candidate in (owner, source_owner):
+        # ok: mapping-read-loop-needs-prefetch
+        read_mapping(candidate)
+
+
 def single_object_read(device, server):
     # ok: mapping-read-loop-needs-prefetch
     return read_mapping(device).own_id(server)

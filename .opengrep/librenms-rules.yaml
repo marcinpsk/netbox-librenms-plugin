@@ -2793,12 +2793,13 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      This loop reads the mapping of each object it iterates, and its function never calls
-      prefetch_mappings(). After the mappings move to their own tables, each cold read costs three
-      queries. Call prefetch_mappings() once on the collection before the first read, and iterate
-      the list it returns. Limits: any prefetch_mappings() call in the function, also an unrelated
-      or a late one, hides this finding, and a read through a per-item helper or on a variable
-      derived from the loop variable is not seen.
+      This loop reads the mapping of each object it iterates, and it does not iterate a
+      prefetch_mappings() result. After the mappings move to their own tables, each cold read costs
+      three queries. Call prefetch_mappings() once on the collection before the first read, and
+      iterate the list it returns. Limits: a prefetch_mappings() call anywhere in the function whose
+      argument holds the loop's iterable, also a late one, hides this finding; a loop over a tuple
+      or list display, a loop with a tuple target in a comprehension, a read through a per-item
+      helper and a read on a variable derived from the loop variable are not seen.
     metadata:
       category: performance
       references:
@@ -2827,8 +2828,20 @@ rules:
           - pattern-inside: "($E for $X in $ITER if $COND)"
           - pattern-inside: "{$K: $V for $X in $ITER}"
           - pattern-inside: "{$K: $V for $X in $ITER if $COND}"
+      # The exemptions bind the loop's own iterable, so a prefetch of another collection exempts nothing.
       - pattern-not-inside: |
           def $FUNC(...):
               ...
-              <... prefetch_mappings(...) ...>
+              <... prefetch_mappings(<... $ITER ...>) ...>
               ...
+      - pattern-not-inside: |
+          def $FUNC(...):
+              ...
+              $ITER = prefetch_mappings(...)
+              ...
+      - metavariable-pattern:
+          metavariable: $ITER
+          patterns:
+            - pattern-not: <... prefetch_mappings(...) ...>
+            - pattern-not: ($A, ...)
+            - pattern-not: "[$A, ...]"
