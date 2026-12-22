@@ -124,7 +124,9 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
                 messages.error(self.request, MALFORMED_CHASSIS_MESSAGE)
             # A hidden sync member is not named; one query decides every listed member.
             self.shown_sync_pks = visible_pks(
-                Device, {sync_device.pk for sync_device in self.sync_by_chassis.values()}, request.user
+                Device,
+                {sync_device.pk for sync_device in self.sync_by_chassis.values() if sync_device is not None},
+                request.user,
             )
             queryset = queryset.annotate(
                 librenms_status=Case(*case_when, default=Value(None), output_field=BooleanField())
