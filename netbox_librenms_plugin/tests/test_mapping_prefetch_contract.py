@@ -872,6 +872,25 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_a_sync_m
 
 
 @pytest.mark.django_db
+def test_a_chassis_without_a_decidable_sync_member_shows_the_status_of_its_rows(client, settings, librenms_server):
+    """No member holds an ID or an IP, and one has no position, so no sync member is chosen; the list still renders."""
+    from dcim.models import Device, DeviceRole
+
+    bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
+    client.force_login(make_superuser("mapping-prefetch-status-undecided-user"))
+    role = DeviceRole.objects.create(name="prefetch-status-undecided", slug="prefetch-status-undecided", color="00ff00")
+    _vc, members = make_virtual_chassis_members("prefetch-status-undecided", count=2)
+    Device.objects.filter(pk__in=[member.pk for member in members]).update(role=role)
+    Device.objects.filter(pk=members[1].pk).update(vc_position=None)
+
+    response = _status_list(client, "device_status_list", {"role": role.pk})
+
+    content = response.content.decode()
+    assert "data-delegated-sync" not in content
+    assert "data-sync-member-unknown" not in content
+
+
+@pytest.mark.django_db
 def test_the_device_status_list_sql_names_each_listed_device_once(client, settings, librenms_server):
     """The chassis links come from the loaded members, so the list SQL grows only by the status of each device."""
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
