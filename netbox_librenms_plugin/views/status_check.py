@@ -13,8 +13,8 @@ from netbox_librenms_plugin.forms import (
 )
 from netbox_librenms_plugin.identity_rule import storable_pks
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.server_mappings import merged_pks, prefetch_mappings
-from netbox_librenms_plugin.server_selection import chassis_sync_devices
+from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, merged_pks, prefetch_mappings
+from netbox_librenms_plugin.server_selection import chassis_members_by_id, select_sync_member
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -25,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 # A row whose discovery meets another operation's claim is Unknown (None), never "not found".
 BUSY_CLAIM_MESSAGE = "Another operation is linking some of these objects. Refresh to see their status."
+# A malformed member is not named: it can be a device that the viewer may not see.
+MALFORMED_CHASSIS_MESSAGE = (
+    "A virtual chassis member has malformed custom field data, so the sync member of its chassis is unknown."
+)
 
 
 class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
@@ -52,6 +56,7 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
         """Override get_queryset to return filtered devices and check LibreNMS status."""
         self.sync_by_chassis = {}
         self.shown_sync_pks = frozenset()
+        self.unknown_sync_chassis = set()
         # Only get devices if filters are applied
         if self.request.GET:
             queryset = (
@@ -109,7 +114,14 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
                 case_when.append(When(pk=device_id, then=Value(status)))
 
             # A chassis row links to its sync member; one member query serves every listed chassis.
-            self.sync_by_chassis = chassis_sync_devices(devices)
+            for chassis_id, members in chassis_members_by_id(devices).items():
+                try:
+                    self.sync_by_chassis[chassis_id] = select_sync_member(members)
+                except MalformedCustomFieldData:
+                    # A malformed member leaves only its own chassis without a sync member.
+                    self.unknown_sync_chassis.add(chassis_id)
+            if self.unknown_sync_chassis:
+                messages.error(self.request, MALFORMED_CHASSIS_MESSAGE)
             # A hidden sync member is not named; one query decides every listed member.
             self.shown_sync_pks = visible_pks(
                 Device, {sync_device.pk for sync_device in self.sync_by_chassis.values()}, request.user
@@ -127,6 +139,7 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
         table = super().get_table(data, request, bulk_actions)
         table.sync_by_chassis = self.sync_by_chassis
         table.shown_sync_pks = self.shown_sync_pks
+        table.unknown_sync_chassis = self.unknown_sync_chassis
         return table
 
 

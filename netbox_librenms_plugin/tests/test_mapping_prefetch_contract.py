@@ -845,6 +845,33 @@ def test_the_device_status_list_loads_the_chassis_members_once(client, settings,
 
 
 @pytest.mark.django_db
+def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_a_sync_member(
+    client, settings, librenms_server
+):
+    """An unlisted member with malformed custom fields marks the rows of its chassis; the other chassis keeps its links."""
+    from dcim.models import Device
+    from django.contrib.messages import get_messages
+
+    from netbox_librenms_plugin.views.status_check import MALFORMED_CHASSIS_MESSAGE
+
+    bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
+    client.force_login(make_superuser("mapping-prefetch-status-malformed-user"))
+    filters = _status_chassis("prefetch-status-malformed", 2)
+    unlisted = make_device("prefetch-status-malformed-unlisted")
+    unlisted.virtual_chassis = Device.objects.get(name="prefetch-status-malformed-1-m1").virtual_chassis
+    unlisted.vc_position = 9
+    unlisted.save()
+    Device.objects.filter(pk=unlisted.pk).update(custom_field_data=[])
+
+    response = _status_list(client, "device_status_list", filters)
+
+    content = response.content.decode()
+    assert content.count("data-delegated-sync") == 2
+    assert content.count("data-sync-member-unknown") == 3
+    assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
+
+
+@pytest.mark.django_db
 def test_the_device_status_list_sql_names_each_listed_device_once(client, settings, librenms_server):
     """The chassis links come from the loaded members, so the list SQL grows only by the status of each device."""
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
