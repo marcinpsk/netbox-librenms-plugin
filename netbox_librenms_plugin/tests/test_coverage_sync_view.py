@@ -19,8 +19,9 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
     seed_mapping,
-    seed_stored_mapping,
+    seed_unmapped,
     stored_mapping_for_test,
+    seed_unmapped,
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, with_shown
@@ -2764,7 +2765,7 @@ def test_the_chassis_member_refusal_and_its_link_read_the_sync_member_once(
         found = field_sync_device(device, server_key=server_key)
         if not moved:
             # A fresh read now selects the page member: only it has a scoped ID.
-            seed_stored_mapping(master, {}, save=True)
+            seed_unmapped(master, SERVER_KEY)
             moved.append(seed_mapping(member, SERVER_KEY, own=6753))
         return found
 

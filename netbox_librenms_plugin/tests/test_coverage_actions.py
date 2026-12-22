@@ -7458,7 +7458,7 @@ class TestCreatePlatformAssignmentIndependence:
 
         target = self._mapped_device("platform-pk-device")
         fields = self._modal_form()
-        seed_stored_mapping_row(target, None)
+        seed_mapping_row(target, type(target)())
         cluster_type, _ = ClusterType.objects.get_or_create(name="Platform pk type", slug="platform-pk-type")
         cluster = Cluster.objects.create(name="Platform pk cluster", type=cluster_type)
         vm = VirtualMachine.objects.create(pk=target.pk, name="platform-pk-vm", cluster=cluster, status="active")
@@ -9403,11 +9403,9 @@ class TestMergeKeepsTheReviewedPair(_MergeViewHarness):
     """The merge writes only the pair that the dialog showed, also when the live serial names another donor."""
 
     def test_a_live_serial_of_another_holder_merges_nothing(self):
-        winner = make_device("merge-pair-winner", librenms_cf={self.server_key: {"id": 20}})
-        reviewed = make_device(
-            "merge-pair-reviewed", serial="MERGE-PAIR-SHOWN", librenms_cf={self.server_key: {"id": 10}}
-        )
-        other = make_device("merge-pair-other", serial="MERGE-PAIR-LIVE", librenms_cf={self.server_key: {"id": 30}})
+        winner = seed_mapping(make_device("merge-pair-winner"), self.server_key, own=20)
+        reviewed = seed_mapping(make_device("merge-pair-reviewed", serial="MERGE-PAIR-SHOWN"), self.server_key, own=10)
+        other = seed_mapping(make_device("merge-pair-other", serial="MERGE-PAIR-LIVE"), self.server_key, own=30)
 
         from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
 
@@ -9415,17 +9413,17 @@ class TestMergeKeepsTheReviewedPair(_MergeViewHarness):
 
         assert response.headers.get("HX-Reswap") == "none"
         assert SHOWN_CHANGED in unescape(response.content.decode())
-        for device, mapping in ((winner, {"id": 20}), (reviewed, {"id": 10}), (other, {"id": 30})):
-            assert stored_mapping_for_test(type(device).objects.get(pk=device.pk)) == {self.server_key: mapping}
+        for device, own in ((winner, 20), (reviewed, 10), (other, 30)):
+            assert mapping_summary(type(device).objects.get(pk=device.pk)) == {self.server_key: {"own": own}}
 
     def test_the_reviewed_pair_merges(self):
-        winner = make_device("merge-pair-kept-winner", librenms_cf={self.server_key: {"id": 20}})
-        donor = make_device("merge-pair-kept-donor", librenms_cf={self.server_key: {"id": 10}})
+        winner = seed_mapping(make_device("merge-pair-kept-winner"), self.server_key, own=20)
+        donor = seed_mapping(make_device("merge-pair-kept-donor"), self.server_key, own=10)
 
         response = self._post_merge(winner, donor)
 
         assert response.status_code == 200
-        assert stored_mapping_for_test(type(donor).objects.get(pk=donor.pk)) != {self.server_key: {"id": 10}}
+        assert mapping_summary(type(donor).objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
 
 class TestMergeNetBoxDevicesViewOOBTransfer(_MergeViewHarness):
