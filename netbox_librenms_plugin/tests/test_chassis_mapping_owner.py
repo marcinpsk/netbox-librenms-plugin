@@ -110,6 +110,24 @@ def _assert_no_tabs(response):
 
 
 @pytest.mark.django_db
+def test_a_chassis_deleted_after_its_members_were_read_has_no_owner():
+    """A cable or acquisition read loads the devices first; the chassis then goes away before the member load."""
+    from dcim.models import VirtualChassis
+
+    from netbox_librenms_plugin.mapping_owner import OwnerProblem, chassis_ownerships
+
+    chassis, (master, member) = _chassis("owner-deleted-chassis")
+    seed_mapping(master, PRIMARY, own=7002)
+    read_before = [_fresh(master), _fresh(member)]
+    VirtualChassis.objects.filter(pk=chassis.pk).delete()
+
+    ownerships = chassis_ownerships(read_before)
+
+    assert ownerships[chassis.pk].owner is None
+    assert ownerships[chassis.pk].problem is OwnerProblem.NO_MASTER
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("viewed", [0, 1], ids=["holder", "other-member"])
 def test_a_chassis_without_a_master_blocks_the_sync_page_of_every_member(client, servers, viewed):
     _vc, members = _chassis("owner-no-master-page", master=False)
@@ -764,7 +782,8 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
     status, sqlstates, _posted = _write_during_a_chassis_change(
         make_superuser("owner-merge-user"),
         url,
-        {"server_key": PRIMARY, "winner_pk": str(winner.pk)},
+        # The dialog posts the candidate pair that its validation showed.
+        {"server_key": PRIMARY, "winner_pk": str(winner.pk), "candidate_pk": [str(winner.pk), str(donor.pk)]},
         [_set_master(chassis, member)],
     )
 
