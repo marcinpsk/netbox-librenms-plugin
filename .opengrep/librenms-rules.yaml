@@ -2038,7 +2038,9 @@ rules:
           - pattern: blocker_notice(...)
     pattern-sinks:
       - patterns:
-          - pattern: messages.warning($REQUEST, $NOTICE)
+          - pattern-either:
+              - pattern: messages.warning($REQUEST, $NOTICE, ...)
+              - pattern: messages.warning($REQUEST, ..., message=$NOTICE, ...)
           - focus-metavariable: $NOTICE
           - pattern-not-inside: |
               if not $REQUEST.htmx:

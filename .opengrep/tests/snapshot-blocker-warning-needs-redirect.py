@@ -15,3 +15,14 @@ def sync(request, assessed):
         messages.warning(request, blocker_notice(assessed["blockers"]))
     # ok: snapshot-blocker-warning-needs-redirect
     messages.success(request, "Refreshed")
+
+
+def keyword(request, assessed):
+    notice = blocker_notice(assessed["blockers"])
+    # ruleid: snapshot-blocker-warning-needs-redirect
+    messages.warning(request, message=notice)
+    # ruleid: snapshot-blocker-warning-needs-redirect
+    messages.warning(request, notice, extra_tags="sync")
+    if not request.htmx:
+        # ok: snapshot-blocker-warning-needs-redirect
+        messages.warning(request, message=notice, extra_tags="sync")
