@@ -272,7 +272,7 @@ class TestSyncPageRouting:
         assert response.context["sync_device_has_primary_ip"] is (banner == "configure" and sync_device_visible)
         assert response.context["sync_device_migrated"] is False
         html = response.content.decode()
-        assert ("data-sync-device-hidden" in html) is not sync_device_visible
+        assert ("data-sync-device-hidden" in html) is (not sync_device_visible)
         assert (f'href="{sync_device.get_absolute_url()}"' in html) is sync_device_visible
         assert (sync_device.get_absolute_url() in html) is sync_device_visible
         assert (sync_device.name in html) is sync_device_visible
