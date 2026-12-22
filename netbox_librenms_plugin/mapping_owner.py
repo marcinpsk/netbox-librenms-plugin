@@ -108,7 +108,7 @@ def chassis_members(devices) -> dict:
     Return the master pk and the prefetched members in pk order of each virtual chassis that *devices* belong to.
 
     The result is keyed by chassis ID. One query loads the members of every chassis. A device outside a chassis
-    is skipped.
+    is skipped. A chassis deleted after *devices* were read has no master and no members.
     """
     from dcim.models import Device, VirtualChassis
 
@@ -116,11 +116,11 @@ def chassis_members(devices) -> dict:
     if not chassis_ids:
         return {}
     masters = dict(VirtualChassis.objects.filter(pk__in=chassis_ids).values_list("pk", "master_id"))
-    members_by_chassis = {chassis_id: [] for chassis_id in masters}
-    members = Device.objects.filter(virtual_chassis_id__in=masters).select_related("primary_ip4", "primary_ip6")
+    members_by_chassis = {chassis_id: [] for chassis_id in chassis_ids}
+    members = Device.objects.filter(virtual_chassis_id__in=chassis_ids).select_related("primary_ip4", "primary_ip6")
     for member in prefetch_mappings(members.order_by("pk")):
         members_by_chassis[member.virtual_chassis_id].append(member)
-    return {chassis_id: (masters[chassis_id], members) for chassis_id, members in members_by_chassis.items()}
+    return {chassis_id: (masters.get(chassis_id), members) for chassis_id, members in members_by_chassis.items()}
 
 
 def chassis_ownerships(devices) -> dict:
