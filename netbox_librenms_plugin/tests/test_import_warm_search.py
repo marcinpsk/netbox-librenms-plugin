@@ -1828,7 +1828,6 @@ class TestCachedLibreNMSInputs:
         from django.urls import reverse
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
         from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
 
         row = _row(396, "warm-failed-write-stack", serial="SN-FAILED-WRITE-1")
@@ -1860,7 +1859,7 @@ class TestCachedLibreNMSInputs:
         assert Device.objects.filter(serial="SN-FAILED-WRITE-3").exists() is now_a_stack
         # A refusal redirects too, so the import itself must show: the device and its mapping, in a chassis or not.
         imported = Device.objects.get(serial="SN-FAILED-WRITE-1")
-        assert stored_mapping_for_test(imported) == {"default": 396}
+        assert mapping_summary(imported) == {"default": {"own": 396}}
         assert (imported.virtual_chassis_id is not None) is now_a_stack
 
     def test_a_detection_that_can_be_neither_written_nor_deleted_fails_the_device(self, librenms, monkeypatch):
