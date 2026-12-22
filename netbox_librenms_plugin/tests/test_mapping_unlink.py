@@ -130,6 +130,8 @@ class TestHostChanges:
 
     def test_relink_replaces_the_own_id_and_clears_the_scope_ports(self, writer, server, kind):
         owner, interfaces = _linked(kind, f"relink-{kind}")
+        # A port binding on the same server outside the scope stays as it is.
+        bystander = _interface(make_device(f"relink-{kind}-bystander"), "eth9", default=5300)
 
         confirmation = edit_mapping(writer, owner, own_id="4110")
         assert mapping_summary(_fresh(owner))["default"]["own"] == 4100
@@ -141,6 +143,7 @@ class TestHostChanges:
             "preferred": "default",
         }
         assert _ports(interfaces) == {"both": {"other": {"own": 5200}}, "default": {}, "none": {}}
+        assert mapping_summary(_fresh(bystander)) == {"default": {"own": 5300}}
 
     @pytest.mark.parametrize(
         ("typed", "expected"),
@@ -520,6 +523,7 @@ class TestTheHostChangeRoute:
     @pytest.mark.parametrize("failure", ["validation", "unexpected"])
     def test_a_save_failure_rolls_back_the_whole_host_change(self, writer, server, failure):
         """A validation error is reported; any other error propagates; both leave every row as it was."""
+        from dcim.models import Interface
         from django.core.exceptions import ValidationError
         from django.db.models.signals import pre_save
 
@@ -528,12 +532,13 @@ class TestTheHostChangeRoute:
         before = domain_state()
 
         def reject_save(sender, instance, **kwargs):
-            if instance.pk == owner.pk:
+            # The owner and the first scope interface (pk order) are written before this one fails.
+            if instance.pk == interfaces["default"].pk:
                 if failure == "validation":
                     raise ValidationError({"custom_field_data": ["mapping rejected"]})
                 raise RuntimeError("database write failed")
 
-        pre_save.connect(reject_save, sender=Device, weak=False)
+        pre_save.connect(reject_save, sender=Interface, weak=False)
         try:
             if failure == "validation":
                 response = _confirm(writer, owner, token)
@@ -542,7 +547,7 @@ class TestTheHostChangeRoute:
                 with pytest.raises(RuntimeError, match="database write failed"):
                     _confirm(writer, owner, token)
         finally:
-            pre_save.disconnect(reject_save, sender=Device)
+            pre_save.disconnect(reject_save, sender=Interface)
 
         assert domain_state() == before
 
