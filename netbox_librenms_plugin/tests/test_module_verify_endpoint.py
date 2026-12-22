@@ -601,3 +601,64 @@ def test_a_member_that_leaves_its_chassis_after_the_table_read_gets_no_rows_of_t
     state = cache.get(SyncCacheConsistency(owner).state_key(SyncTab.MODULES, SERVER_KEY))
     assert state["state"] == SyncTabState.REFRESH_FAILED.value
     assert cache.get(SyncCacheConsistency(standalone).state_key(SyncTab.MODULES, SERVER_KEY)) is None
+
+
+@pytest.mark.django_db
+def test_a_cached_render_whose_page_joins_another_chassis_after_the_policy_read_shows_no_table(
+    client, librenms_server, monkeypatch
+):
+    """The policy names chassis A; the source read then resolves chassis B, so the page shows no table of B."""
+    from types import SimpleNamespace
+
+    from dcim.models import Device
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.inventory_policy import load_inventory_policy
+    from netbox_librenms_plugin.tests.conftest import (
+        make_device_with_module_bays,
+        make_module_type,
+        make_superuser,
+        make_virtual_chassis,
+    )
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    other_id = LIBRENMS_ID + 1
+    owner_a = make_device_with_module_bays("module-policy-scope-a", ["Bay 1"], serial="CHASSIS-A")
+    seed_mapping(owner_a, SERVER_KEY, own=LIBRENMS_ID, save=False)
+    owner_a.save()
+    page = make_device_with_module_bays("module-policy-scope-page", ["Bay 1"])
+    make_virtual_chassis("module-policy-scope-vc-a", owner_a, page)
+    owner_b = make_device_with_module_bays("module-policy-scope-b", ["Bay 1"], serial="CHASSIS-B")
+    seed_mapping(owner_b, SERVER_KEY, own=other_id, save=False)
+    owner_b.save()
+    chassis_b = make_virtual_chassis("module-policy-scope-vc-b", owner_b)
+    make_module_type("LC-24")
+    _register_inventory(librenms_server, INVENTORY)
+    other_members = [SimpleNamespace(serial="", vc_position=position) for position in (1, 2)]
+    other_inventory = [{**INVENTORY[0], "entPhysicalSerialNum": "CHASSIS-B-CARD"}]
+    librenms_server.inventory_response(other_id, [*other_inventory, *stack_inventory([], other_members)])
+    librenms_server.register(f"/api/v0/devices/{other_id}/transceivers", {"status": "ok", "transceivers": []})
+    librenms_server.register(f"/api/v0/devices/{other_id}/ports", {"status": "ok", "ports": []})
+    client.force_login(make_superuser("module-policy-scope-user"))
+    assert _refresh_modules(client, page).status_code == 200
+    assert _refresh_modules(client, owner_b).status_code == 200
+    moved = []
+
+    def read_then_join_b(page_device_id):
+        policy = load_inventory_policy(page_device_id)
+        if not moved:
+            # Another transaction moves the page to chassis B after its policy read.
+            moved.append(Device.objects.filter(pk=page.pk).update(virtual_chassis=chassis_b, vc_position=2))
+        return policy
+
+    monkeypatch.setattr("netbox_librenms_plugin.views.base.modules_view.load_inventory_policy", read_then_join_b)
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[page.pk]),
+        {"tab": "modules", "server_key": SERVER_KEY},
+    )
+
+    assert moved == [1]
+    assert response.status_code == 200
+    assert response.context["module_sync"]["table"] is None
+    assert "CHASSIS-B-CARD" not in response.content.decode()
