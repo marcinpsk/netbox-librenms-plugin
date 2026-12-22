@@ -1381,7 +1381,7 @@ class TestLinkOfAChassisMember:
     def test_a_member_page_shows_the_master_mappings_only_to_a_viewer_of_the_master(
         self, client, server, sees_master, query
     ):
-        """The Connections card holds the stored IDs of the master and the pk that its forms post to."""
+        """The Connections card holds the stored IDs of the master and the pk that its Unlink action opens."""
         master, member = _chassis_master(f"vc-cards-{sees_master}-{bool(query)}", server, "198.18.10.23", 9711)
         seed_mapping(master, "default", own=9711)
         seed_mapping(master, "other", own=9712)
@@ -1400,8 +1400,9 @@ class TestLinkOfAChassisMember:
             assert (f"ID {librenms_id}" in html) is sees_master
         for librenms_id in (9711, 9712):
             assert (f"/device/device={librenms_id}/" in html) is sees_master
-        remove_url = reverse("plugins:netbox_librenms_plugin:remove_server_mapping", kwargs={"pk": master.pk})
-        assert (remove_url in html) is sees_master
+        assert ("data-unlink-server=" in html) is sees_master
+        assert (lifecycle_url(master) in html) is sees_master
+        assert ('data-mapping-owner="restricted"' in html) is not sees_master
 
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
     def test_a_member_page_links_the_master_without_a_usable_mapping_only_for_a_viewer_of_the_master(
@@ -1412,11 +1413,15 @@ class TestLinkOfAChassisMember:
         constraints = None if sees_master else {"pk": member.pk}
         client.force_login(make_user_with_perms(f"vc-recovery-{sees_master}", PERMISSIONS, constraints=constraints))
 
-        html = sync_page(client, _fresh(member)).content.decode()
+        html = sync_page(client, _fresh(member), server_key="gone").content.decode()
 
-        assert "librenms-server-selection-recovery" in html
+        recovery = html[html.index('id="librenms-server-selection-recovery"') :]
+        owner = "visible" if sees_master else "restricted"
+        assert f'data-mapping-owner="{owner}"' in recovery
         master_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": master.pk})
         assert (master_page in html) is sees_master
+        assert (lifecycle_url(master) in html) is sees_master
+        assert ("ID 9714" in html) is sees_master
 
     @pytest.mark.parametrize("page", ["blocked-member", "resolved-master"])
     @pytest.mark.parametrize("sees_winner", [True, False], ids=["winner-viewer", "hidden-winner"])
