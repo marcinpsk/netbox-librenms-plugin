@@ -902,6 +902,8 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner
     content = response.content.decode()
     assert content.count("data-delegated-sync") == 2
     assert content.count("data-owner-unknown") == 3
+    # The master of the other chassis holds its link, so its own status is still read.
+    assert content.count("mdi-check-circle") == 1
     assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
     status = {row.record.name: row.record.librenms_status for row in response.context["table"].rows}
     linked = {
