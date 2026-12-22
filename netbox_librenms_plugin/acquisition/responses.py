@@ -277,10 +277,17 @@ def links(device_id):
     return Endpoint(SourceRequest(f"devices/{device_id}/links"), decode)
 
 
+# RFC 2737 PhysicalIndex is Integer32 1..2147483647, so the assessed OOB offset keeps every index small.
+_ENTITY_INDEX_MAX = 2**31 - 1
+
+
 def _is_non_negative_inventory_index(value):
     if type(value) is int:
-        return value >= 0
-    return isinstance(value, str) and value.isascii() and value.isdigit() and entity_number(value) is not None
+        return 0 <= value <= _ENTITY_INDEX_MAX
+    if not (isinstance(value, str) and value.isascii() and value.isdigit()):
+        return False
+    number = entity_number(value)
+    return number is not None and number <= _ENTITY_INDEX_MAX
 
 
 def _inventory_contract(status, body, *, missing_is_empty=False):
@@ -293,7 +300,8 @@ def _inventory_contract(status, body, *, missing_is_empty=False):
         for value in (row.get("entPhysicalIndex"), row.get("entPhysicalContainedIn"))
     ):
         return Decoded(
-            Outcome.FAILED, reason="Inventory indices must be non-negative integers, ASCII digit strings, or absent."
+            Outcome.FAILED,
+            reason="Inventory indices must be integers or ASCII digit strings from 0 to 2147483647, or absent.",
         )
     text_fields = ("entPhysicalName", "entPhysicalModelName", "entPhysicalDescr", "entPhysicalClass")
     if decoded.outcome is Outcome.OBTAINED and not all(

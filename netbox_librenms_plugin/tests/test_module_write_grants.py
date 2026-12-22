@@ -4016,12 +4016,12 @@ def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_libre
 
 
 def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
-    """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
+    """Two cards under two members report the largest index; the duplicate check reads indexes as the map does."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     def card(parent):
         return {
-            "entPhysicalIndex": 2**63,
+            "entPhysicalIndex": 2**31 - 1,
             "entPhysicalContainedIn": parent,
             "entPhysicalClass": "module",
             "entPhysicalName": "Card Slot",

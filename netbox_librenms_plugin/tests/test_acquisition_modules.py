@@ -167,6 +167,10 @@ def test_vc_modules_use_the_sync_owner(live_librenms):
         ("entPhysicalIndex", "1.0"),
         ("entPhysicalIndex", ""),
         pytest.param("entPhysicalIndex", "1" * 5000, id="oversized-digit-string"),
+        # RFC 2737 PhysicalIndex is 1..2147483647; a larger index can grow past the int text limit with the OOB offset.
+        pytest.param("entPhysicalIndex", "9" * 4300, id="digit-string-at-the-int-text-limit"),
+        pytest.param("entPhysicalIndex", 2**31, id="int-above-the-entity-range"),
+        pytest.param("entPhysicalContainedIn", str(2**31), id="parent-above-the-entity-range"),
         ("entPhysicalIndex", -1),
         ("entPhysicalIndex", True),
         ("entPhysicalContainedIn", "+0"),
