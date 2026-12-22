@@ -706,6 +706,18 @@ class TestSyncPageAnswers:
         assert (proposal["state"], proposal["owner_label"]) == ("owned", None)
         assert (rows[device.pk].state, rows[device.pk].owner_label) == ("owned", None)
 
+    @pytest.mark.parametrize("can_link", [True, False], ids=["writer", "reader"])
+    def test_the_not_linked_notice_tells_only_a_writer_to_click_link(self, client, server, can_link):
+        device = _matched("device", f"link-notice-{can_link}", server, f"203.0.113.{71 + can_link}", 8710 + can_link)
+        client.force_login(
+            make_user_with_perms(f"link-notice-{can_link}", PERMISSIONS if can_link else PERMISSIONS[:1])
+        )
+
+        html = sync_page(client, device).content.decode()
+
+        assert ("data-link-instruction" in html) is can_link
+        assert ("data-link-ask" in html) is not can_link
+
     def test_a_viewer_without_change_permission_sees_the_match_without_a_token(self, client, server):
         device = _matched("device", "link-read-only", server, "203.0.113.70", 8700)
         client.force_login(make_user_with_perms("link-reader", [("view", Device)]))

@@ -9,7 +9,7 @@ _LINK_STATE_TEXT = {
     "linked": ("text-success", "mdi-check-circle", "Linked"),
     "refused": ("text-warning", "mdi-alert-circle-outline", "Stored mapping needs repair"),
     "merged": ("text-secondary", "mdi-call-merge", "Merged into another device"),
-    "conflict": ("text-warning", "mdi-alert-circle-outline", "Primary addresses match different LibreNMS devices"),
+    "conflict": ("text-warning", "mdi-alert-circle-outline", "IPv4 and IPv6 lookups match different LibreNMS devices"),
     "no_match": ("text-danger", "mdi-close-circle", "Not found"),
     "unreachable": ("text-secondary", "mdi-help-circle", "Not checked: LibreNMS could not be reached"),
     "not_checked": ("text-secondary", "mdi-help-circle", "Not checked"),
