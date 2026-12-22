@@ -178,8 +178,12 @@ def test_one_unusable_address_row_makes_the_whole_answer_malformed(live_librenms
         lambda server: server.register(DEVICE_PATH, {"status": "error", "message": "boom"}, status=500),
         lambda server: server.register(DEVICE_PATH, {"status": "ok", "devices": []}),
         lambda server: server.register_disconnect(DEVICE_PATH),
+        lambda server: server.register(
+            DEVICE_PATH, {"status": "ok", "devices": [{"device_id": 999, "ip": "198.18.81.1"}]}
+        ),
+        lambda server: server.register(DEVICE_PATH, {"status": "ok", "devices": [{"ip": "198.18.81.1"}]}),
     ],
-    ids=["endpoint-failure", "malformed", "disconnect"],
+    ids=["endpoint-failure", "malformed", "disconnect", "another-device", "no-device-id"],
 )
 def test_an_unusable_device_record_blocks_the_resource(live_librenms, serve_device):
     from netbox_librenms_plugin.acquisition.snapshot import Outcome
