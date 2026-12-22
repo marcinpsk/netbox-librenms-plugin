@@ -8998,7 +8998,7 @@ class TestAddAsOOBViewPost:
         }
 
     @transactional_db_with_all_apps()
-    def test_a_conflict_at_the_commit_sends_no_event_of_the_attach(self, client, flushed_events):
+    def test_a_conflict_at_the_commit_sends_no_event_of_the_attach(self, client, flushed_events, queued_events):
         """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
         from dcim.models import Device
         from django.contrib.auth import get_user_model
@@ -9019,6 +9019,7 @@ class TestAddAsOOBViewPost:
                 )
 
         assert TRY_AGAIN_MESSAGE.encode() in response.content
+        assert ("device", existing_device.pk) in queued_events
         assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
         assert flushed_events == []
 
@@ -9537,7 +9538,7 @@ class TestPromoteToHostViewPost:
         assert mapping_summary(Device.objects.get(pk=conflicting_device.pk))[self.server_key] == {"own": 17}
 
     @transactional_db_with_all_apps()
-    def test_a_conflict_at_the_commit_sends_no_event_of_the_promotion(self, client, flushed_events):
+    def test_a_conflict_at_the_commit_sends_no_event_of_the_promotion(self, client, flushed_events, queued_events):
         """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
         from dcim.models import Device
         from django.contrib.auth import get_user_model
@@ -9560,6 +9561,7 @@ class TestPromoteToHostViewPost:
                 )
 
         assert TRY_AGAIN_MESSAGE.encode() in response.content
+        assert ("device", existing_device.pk) in queued_events
         assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
         assert flushed_events == []
 

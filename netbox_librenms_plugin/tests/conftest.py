@@ -859,6 +859,23 @@ def flushed_events(monkeypatch):
     return flushed
 
 
+@pytest.fixture
+def queued_events(monkeypatch):
+    """Record the model name and pk of each event that reaches a NetBox event queue; NetBox still queues it."""
+    from core import signals
+
+    real_enqueue = signals.enqueue_event
+    queued = []
+
+    def recording_enqueue(queue, instance, request, event_type):
+        real_enqueue(queue, instance, request, event_type)
+        if f"{instance._meta.label_lower}:{instance.pk}" in queue:
+            queued.append((instance._meta.model_name, instance.pk))
+
+    monkeypatch.setattr(signals, "enqueue_event", recording_enqueue)
+    return queued
+
+
 def make_module_type(model, *, manufacturer=None):
     """Create a real ModuleType (on the shared TestMfr unless one is supplied)."""
     from dcim.models import ModuleType

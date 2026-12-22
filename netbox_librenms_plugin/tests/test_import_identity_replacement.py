@@ -831,7 +831,9 @@ def test_a_device_that_joins_the_locked_chassis_waits_for_the_replacement(client
 
 
 @transactional_db_with_all_apps()
-def test_a_conflict_at_the_commit_sends_no_event_of_the_replacement(client, secondary_server, flushed_events):
+def test_a_conflict_at_the_commit_sends_no_event_of_the_replacement(
+    client, secondary_server, flushed_events, queued_events
+):
     """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
     from django.contrib.auth import get_user_model
 
@@ -851,6 +853,7 @@ def test_a_conflict_at_the_commit_sends_no_event_of_the_replacement(client, seco
             response = _post_confirmation(client, 52451, token, server=server)
 
     assert TRY_AGAIN_MESSAGE.encode() in response.content
+    assert ("device", device.pk) in queued_events
     device.refresh_from_db()
     assert mapping_summary(device) == {"secondary": {"own": 52351}}
     assert flushed_events == []
