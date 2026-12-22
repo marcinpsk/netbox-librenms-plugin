@@ -323,7 +323,8 @@ class TestLinkWritesOnTheStoredMapping:
         """The page without a server_key opens the preferred server, which stays the one linked first."""
         device = _matched("device", "link-keeps-preferred", server, "203.0.113.123", 9810)
         seed_mapping(_fresh(device), "other", own=9811)
-        token = page_link(linker, device, server_key="default")["token"]
+        # The sync page opens the only mapped server, so the status list of the default server offers the Link.
+        token = _status_rows(status_list(linker, "device", q=device.name))[device.pk].token
 
         link(linker, device, [token])
 
@@ -952,7 +953,8 @@ class TestStatusLists:
         pages = [sync_page(linker, _fresh(device)) for device in (master, member)]
 
         assert [record.pk for record in response.context["table"].data.data] == [master.pk]
-        assert 'data-owner-problem="malformed"' in response.content.decode()
+        # The list cannot decide the owner of the chassis, so each of its rows says that the owner is unknown.
+        assert "data-owner-unknown" in response.content.decode()
         assert _status_rows(response) == {}
         assert [page.context["chassis_owner_problem"]["problem"] for page in pages] == ["malformed", "malformed"]
         assert 'id="librenms-move-to-master"' not in pages[0].content.decode()
@@ -1405,8 +1407,8 @@ def test_a_member_linked_while_the_page_probes_gets_no_link_offer_and_the_page_r
 
     assert (assessment.state.value, assessment.match.librenms_id, assessment.offer) == ("match", 9740, None)
     # The page load makes the member a holder again, so the chassis has no owner and the page refuses.
-    assert response.status_code == 302
-    assert MISPLACED_MESSAGE in message_texts(response)
+    assert response.status_code == 409
+    assert MISPLACED_MESSAGE in unescape(response.content.decode())
     assert mapping_summary(_fresh(master)) == {}
     assert mapping_summary(_fresh(member)) == {"default": {"own": 9741}}
 
