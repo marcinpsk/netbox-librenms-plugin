@@ -198,8 +198,10 @@ def _probe_response(session, url, headers, timeout, verify, ends_at):
         if location is None:
             return response
         try:
-            target = urllib.parse.urljoin(url, location)
-            permitted = not session.should_strip_auth(url, target)
+            # The scope check reads the URL that requests sends, so two URL parsers cannot disagree on the host.
+            sent = response.request.url
+            target = requests.Request("GET", urllib.parse.urljoin(sent, location)).prepare().url
+            permitted = not session.should_strip_auth(sent, target)
         except ValueError:
             response.close()
             return None
@@ -247,7 +249,8 @@ def _match_probe(answer, slots, url, headers, timeout, verify, ends_at):
                 else:
                     try:
                         answer.value = response.status_code, json.loads(body)
-                    except ValueError:
+                    except (ValueError, RecursionError):
+                        # A body nested deeper than the decoder allows is no usable answer either.
                         answer.value = response.status_code, None
             finally:
                 response.close()
@@ -258,8 +261,9 @@ def _match_probe(answer, slots, url, headers, timeout, verify, ends_at):
         # nosemgrep: caught-error-text  # noqa: ERA001
         answer.error = exc
     finally:
-        answer.ready.set()
+        # The caller can start its next probe as soon as it wakes, so the slot is free first.
         slots.release()
+        answer.ready.set()
 
 
 class LibreNMSAPI:

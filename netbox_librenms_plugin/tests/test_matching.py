@@ -587,6 +587,41 @@ class TestTheDeadlineBoundsTheWholeRequest:
 
         assert isinstance(matching.find_librenms_match(_device(), api, deadline=matching.Deadline(1)), Unreachable)
 
+    def test_a_body_nested_deeper_than_the_decoder_allows_is_unreachable(self, api, librenms_server):
+        """The body fits the size cap, but its nesting overflows the JSON decoder; the lookup goes on without it."""
+        librenms_server.register_raw(IP_PATH, "[" * 200_000 + "]" * 200_000, content_type="application/json")
+
+        result = matching.find_librenms_match(_device(), api, deadline=matching.Deadline(5))
+
+        assert isinstance(result, Unreachable)
+        assert _paths(librenms_server) == [IP_PATH]
+
+    def test_a_finished_probe_frees_its_slot_before_its_caller_wakes(self, api, librenms_server, monkeypatch):
+        """The caller starts its next probe at once; with every other slot taken, the slot of the last one must be free."""
+        import threading
+
+        from netbox_librenms_plugin import librenms_api
+
+        class _SlowRelease(threading.BoundedSemaphore):
+            def release(self, n=1):
+                # A worker that frees its slot after it wakes its caller loses this race every time.
+                time.sleep(0.3)
+                super().release(n)
+
+        monkeypatch.setitem(
+            librenms_api._match_probe_slots, api.librenms_url, _SlowRelease(librenms_api.MATCH_PROBE_WORKERS)
+        )
+        librenms_server.register(IP_PATH, _found(55))
+        held = _take_all_probe_slots(0, api.librenms_url) - 1
+        _give_back_probe_slots(1, api.librenms_url)
+        try:
+            first = api.get_response_before(IP_PATH.removeprefix("/api/v0/"), lambda: 5.0)
+            second = api.get_response_before(IP_PATH.removeprefix("/api/v0/"), lambda: 5.0)
+        finally:
+            _give_back_probe_slots(held, api.librenms_url)
+
+        assert first == second == (200, _found(55))
+
 
 _EXIT_CHILD = """
 import socket
@@ -662,13 +697,37 @@ def test_a_probe_that_never_ends_does_not_hold_the_process_open(monkeypatch):
 
 @pytest.mark.django_db
 def test_a_cross_origin_redirect_is_unreachable_and_is_not_followed(api, librenms_server):
-    device = _device()
-    librenms_server.register_redirect(IP_PATH, "https://other.example.invalid/api/v0/devices/redirected")
+    from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 
-    result = matching.find_librenms_match(device, api)
+    device = _device()
+    with librenms_mock_server() as other:
+        other.register("/api/v0/devices/redirected", _found(56))
+        librenms_server.register_redirect(IP_PATH, f"{other.url}/api/v0/devices/redirected")
+
+        result = matching.find_librenms_match(device, api)
 
     assert isinstance(result, Unreachable)
     assert _paths(librenms_server) == [IP_PATH]
+    assert other.requests == []
+
+
+@pytest.mark.django_db
+def test_a_redirect_that_two_url_parsers_read_as_two_hosts_is_not_followed(api, librenms_server):
+    """The standard URL parser reads the LibreNMS host after the backslash; requests sends to the other server."""
+    from urllib.parse import urlsplit
+
+    from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
+
+    device = _device()
+    with librenms_mock_server() as other:
+        location = f"{other.url}\\@{urlsplit(librenms_server.url).netloc}/api/v0/devices/redirected"
+        librenms_server.register_redirect(IP_PATH, location)
+
+        result = matching.find_librenms_match(device, api)
+
+    assert isinstance(result, Unreachable)
+    assert _paths(librenms_server) == [IP_PATH]
+    assert other.requests == []
 
 
 @pytest.mark.django_db
