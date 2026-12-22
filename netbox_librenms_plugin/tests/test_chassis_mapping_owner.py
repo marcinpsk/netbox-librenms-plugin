@@ -243,11 +243,63 @@ def test_move_refuses_a_legacy_value_on_the_master_and_writes_nothing(client, se
     before = domain_state()
 
     response = _move(client, master)
+    # Convert ID needs a chassis with one owner, so the master cannot convert while the member holds data.
+    converted = client.post(
+        reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", args=[master.pk]),
+        {"object_type": "device", "server_key": PRIMARY},
+    )
 
     assert response.status_code == 302
     [error] = _errors(response)
     assert error.startswith(LEGACY_MOVE_REFUSAL)
+    assert MISPLACED_MESSAGE in _errors(converted)
+    assert _requests(servers) == []
     assert domain_state() == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("winner_kind", ["master", "outside"])
+def test_move_refuses_a_merge_marker_on_a_member_and_writes_nothing(client, servers, winner_kind):
+    """A marker names its own donor: on the master it would retire the master, or point the master at itself."""
+    from netbox_librenms_plugin.server_mappings import MARKER_MOVE_REFUSAL
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    _vc, (master, holder) = _chassis(f"owner-marker-move-{winner_kind}")
+    winner = master if winner_kind == "master" else make_device(f"owner-marker-move-{winner_kind}-winner")
+    seed_mapping(holder, PRIMARY, migrated_to=winner.pk)
+    client.force_login(make_superuser(f"owner-marker-move-{winner_kind}"))
+    before = domain_state()
+
+    response = _move(client, master)
+
+    assert response.status_code == 302
+    [error] = _errors(response)
+    assert error.startswith(MARKER_MOVE_REFUSAL)
+    assert domain_state() == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("server_key", [PRIMARY, RETIRED], ids=["resolved-page", "blocked-page"])
+def test_a_donor_page_names_no_winner_that_the_viewer_may_not_see(client, servers, server_key):
+    """The donor is visible and its winner is not; the merge banner keeps the merged state without the winner."""
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    donor = make_device(f"owner-hidden-winner-donor-{server_key}")
+    winner = make_device(f"owner-hidden-winner-{server_key}")
+    seed_mapping(donor, server_key, migrated_to=winner.pk)
+    client.force_login(
+        make_user_with_perms(f"donor-viewer-{server_key}", [("view", Device)], constraints={"pk": donor.pk})
+    )
+
+    response = client.get(_sync_url(donor, server_key=server_key))
+
+    assert bool(response.context.get("server_selection_blocked")) is (server_key == RETIRED)
+    assert response.context["migrated_to_marker"] is not None
+    assert response.context["migrated_to_winner_hidden"] is True
+    html = response.content.decode()
+    assert winner.name not in html
+    assert winner.get_absolute_url() not in html
+    assert f"id={winner.pk}" not in html
 
 
 @pytest.mark.django_db

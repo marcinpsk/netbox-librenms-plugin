@@ -1794,11 +1794,14 @@ def require_merge_verdicts(change: MergeChange, winner, verdicts: Iterable) -> N
         _require_verdict(verdicts, winner, change.server, move.device_id, move.to_role, change.winner.after, transfer)
 
 
-# Convert ID needs a chassis with an owner, so only an administrator can repair this chassis.
+# The sync page changes no data of a chassis without an owner, so an administrator repairs these two cases.
 LEGACY_MOVE_REFUSAL = (
-    "A legacy LibreNMS ID combines with no other mapping, and Convert ID needs a chassis with one owner. "
-    "Ask a NetBox administrator to remove the mapping data of the member that is not the master. "
-    "Then convert the ID on the master, and enter the IDs of that member again in the editor of the master."
+    "A legacy LibreNMS ID combines with no other mapping. Ask a NetBox administrator to repair the "
+    "librenms_id custom field so that only the master holds the mappings of the chassis."
+)
+MARKER_MOVE_REFUSAL = (
+    "A member that is not the master holds a merge marker, which only the merge workflow may move. Ask a "
+    "NetBox administrator to repair the librenms_id custom field so that only the master holds the mappings."
 )
 
 
@@ -1830,14 +1833,21 @@ def move_to_master(master, members) -> ChassisMove:
 
     Raises:
         MappingMoveConflict: Two values differ for one key.
-        MappingMoveRefused: A value has an invalid format, or a legacy value meets another value.
+        MappingMoveRefused: A value has an invalid format, a legacy value meets another value, or a member holds a
+            merge marker.
 
     """
     merged = copy.deepcopy(_stored_value(master))
     if _decode_stored_mapping(merged).container is ContainerStatus.INVALID:
         raise MappingMoveRefused("The master stores a LibreNMS mapping with an invalid format. Repair it first.")
     for member in members:
-        merged = _with_member_mapping(merged, _stored_value(member))
+        stored = _stored_value(member)
+        if isinstance(stored, dict) and any(
+            isinstance(entry, dict) and entry.get(MIGRATED_TO_FIELD) is not None for entry in stored.values()
+        ):
+            # A marker names its own donor; on the master it would retire the master or point the master at itself.
+            raise MappingMoveRefused(MARKER_MOVE_REFUSAL)
+        merged = _with_member_mapping(merged, stored)
     group = object()
     return ChassisMove(
         master=_change(master, merged, group=group),
