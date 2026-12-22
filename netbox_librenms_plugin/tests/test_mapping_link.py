@@ -1468,7 +1468,8 @@ class TestLinkOfAChassisMember:
             assert (f"/device/device={librenms_id}/" in html) is sees_master
         assert ("data-unlink-server=" in html) is sees_master
         assert (lifecycle_url(master) in html) is sees_master
-        assert ('data-mapping-owner="restricted"' in html) is (not sees_master)
+        # The card lists the IDs of the mapping owner, so a viewer of the member alone gets no card.
+        assert ('id="librenms-connections"' in html) is sees_master
 
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
     def test_a_member_page_links_the_master_without_a_usable_mapping_only_for_a_viewer_of_the_master(
