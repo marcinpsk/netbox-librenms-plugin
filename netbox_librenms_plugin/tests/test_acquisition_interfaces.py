@@ -205,8 +205,10 @@ def test_an_unusable_ports_or_port_stack_answer_blocks_the_host_scope(live_libre
         {"status": "ok", "devices": [{"device_id": HOST_ID}]},
         {"status": "ok", "devices": [{"device_id": HOST_ID, "os": 7}]},
         {"status": "ok", "devices": []},
+        {"status": "ok", "devices": [{"device_id": HOST_ID + 1, "os": "junos"}]},
+        {"status": "ok", "devices": [{"os": "junos"}]},
     ],
-    ids=["blank-os", "no-os", "non-string-os", "no-device-record"],
+    ids=["blank-os", "no-os", "non-string-os", "no-device-record", "another-device", "no-device-id"],
 )
 def test_port_stack_pairs_without_a_device_os_block_the_host_scope(live_librenms, device_record):
     from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
