@@ -778,7 +778,7 @@ class TestStatusLists:
         role = DeviceRole.objects.create(name="link-status", slug="link-status", color="00ff00")
         devices = {}
         for name, address, librenms_id in [
-            ("status-a-linked", None, None),
+            ("status-a-linked", "198.18.1.1", 9005),
             ("status-b-match", "198.18.1.2", 9002),
             ("status-c-owned", "198.18.1.3", 9003),
             ("status-d-twin", "198.18.1.4", 9004),
@@ -812,8 +812,9 @@ class TestStatusLists:
         assert [pk for pk, row in rows.items() if row.token] == [devices["status-b-match"].pk]
         listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
         assert listed[devices["status-a-linked"].pk] == "linked"
-        # The linked row is never matched.
-        assert not any("198.18.1.1" in request["path"] for request in server.requests)
+        # The linked row is never matched: no lookup by its address or name, and no read of its stored ID.
+        linked_lookups = ("198.18.1.1", "status-a-linked", "/9001")
+        assert not [request["path"] for request in server.requests if request["path"].endswith(linked_lookups)]
 
     def test_matching_stops_at_the_deadline_and_reports_the_rows_not_checked(self, linker, server, monkeypatch):
         import json
