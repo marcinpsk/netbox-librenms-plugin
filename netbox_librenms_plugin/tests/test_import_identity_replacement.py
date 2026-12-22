@@ -652,8 +652,11 @@ def test_replacement_is_scoped_by_a_constrained_change_grant(client, secondary_s
 @pytest.mark.parametrize("value", ["port", "legacy"])
 def test_a_replacement_with_an_interface_cascade_is_sent_to_the_sync_page(client, secondary_server, value):
     """The interfaces hold ports of the replaced host, which only the sync page confirmation clears."""
+    from django.utils.html import escape
+
     from netbox_librenms_plugin.tests.conftest import make_interface
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+    from netbox_librenms_plugin.views.sync.mapping_lifecycle import refused_interfaces_message
 
     device = seed_mapping(make_device(f"replace-cascade-{value}"), "secondary", own=52301)
     interface = make_interface(device, "eth0")
@@ -661,16 +664,18 @@ def test_a_replacement_with_an_interface_cascade_is_sent_to_the_sync_page(client
         seed_mapping(interface, "secondary", own=52302)
     else:
         seed_legacy(interface, 52302)
-    client.force_login(make_superuser("identity-replacement-cascade"))
+    user = make_superuser("identity-replacement-cascade")
+    client.force_login(user)
 
     response = _post_action(
         client, 52401, device, "link", server=_serve_secondary(secondary_server, 52401, device.name)
     )
 
     assert response.status_code == 200
-    # The sync page refuses a legacy port value too, so that refusal asks for the repair and names the interface.
+    # The sync page refuses a legacy port value too, so the import gives the sync page's repair refusal.
+    repair = escape(refused_interfaces_message([interface], user)).encode()
     assert (b"Change it on the sync page" in response.content) is (value == "port")
-    assert (f"{device.name} eth0".encode() in response.content) is (value == "legacy")
+    assert (repair in response.content) is (value == "legacy")
     assert _INTENT_PATTERN.search(response.content.decode()) is None
     device.refresh_from_db()
     assert mapping_summary(device) == {"secondary": {"own": 52301}}
