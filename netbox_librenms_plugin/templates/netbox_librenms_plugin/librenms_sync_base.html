@@ -984,7 +984,7 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
             <span class="text-muted">
                 <strong>Options to resolve:</strong>
                 <ul class="mb-2">
-                    {% if mapping_editor and not mapping_editor.blocked %}
+                    {% if mapping_editor and not mapping_editor.blocked and server_key in mapping_editor.editable_keys %}
                     <li data-recovery-edit-mapping><strong>Correct the LibreNMS ID of this server</strong> in <strong>Edit server mappings</strong>.</li>
                     {% else %}
                     <li data-recovery-ask-for-mapping-edit>Ask a user who has the plugin write permission and can change this object to <strong>correct the LibreNMS ID of this server</strong>.</li>
@@ -1031,7 +1031,11 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
         {% else %}
         <span data-link-branch="no_match">
             No LibreNMS device matches the primary IP address, its DNS name or the name of this object.
-            Add the device to LibreNMS, or enter its LibreNMS ID in the mapping editor.
+            {% if mapping_editor and not mapping_editor.blocked and link.server_key in mapping_editor.editable_keys %}
+            <span data-no-match-edit-mapping>Add the device to LibreNMS, or enter its LibreNMS ID in <strong>Edit server mappings</strong>.</span>
+            {% else %}
+            <span data-no-match-ask-for-mapping-edit>Add the device to LibreNMS, or ask a user who has the plugin write permission and can change this object to enter its LibreNMS ID.</span>
+            {% endif %}
         </span>
         {% endif %}
     </div>

@@ -117,11 +117,16 @@ def test_the_sync_page_does_not_tell_the_user_to_clear_a_correct_custom_field(cl
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("editor", [True, False], ids=["writer", "reader"])
-def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms_server, settings, editor):
-    """The 404 path keeps its message and points to the mapping editor only for a user who has it."""
+@pytest.mark.parametrize(
+    ("user_kind", "editor"),
+    [("writer", True), ("reader", False), ("legacy-writer", False), ("merged-row-writer", False)],
+    ids=lambda value: value,
+)
+def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms_server, settings, user_kind, editor):
+    """The 404 path keeps its message and points to the mapping editor only for a user who can edit the row."""
     from dcim.models import Device
 
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy, seed_malformed_entry
     from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
     server_key = _point_plugin_at(settings, librenms_server.url)
@@ -130,12 +135,19 @@ def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms
         {"status": "error", "message": "Device does not exist"},
         status=404,
     )
-    device = seed_mapping(make_device("librenms-404-device"), server_key, own=ABSENT_DEVICE_ID)
-    user = (
-        make_superuser(f"librenms-404-{editor}")
-        if editor
-        else make_user_with_perms("librenms-404-reader", [("view", Device)])
-    )
+    device = make_device("librenms-404-device")
+    if user_kind == "legacy-writer":
+        # The editor cannot edit a legacy value, so it renders blocked.
+        seed_legacy(device, ABSENT_DEVICE_ID)
+    elif user_kind == "merged-row-writer":
+        # A live own ID overrides the marker, so the page looks the ID up; the editor row of a marker has no inputs.
+        winner = make_device("librenms-404-winner")
+        marker = {"device_id": winner.pk, "server_key": server_key, "at": "2026-11-01T00:00:00Z"}
+        seed_malformed_entry(device, server_key, {"id": ABSENT_DEVICE_ID, "_migrated_to": marker})
+    else:
+        seed_mapping(device, server_key, own=ABSENT_DEVICE_ID)
+    reader = user_kind == "reader"
+    user = make_user_with_perms("librenms-404-reader", [("view", Device)]) if reader else make_superuser(user_kind)
     client.force_login(user)
 
     response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))

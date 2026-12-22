@@ -326,6 +326,10 @@ class TestRefusals:
             ({"id": 5110, "oob": {"id": 5111, "type": "ilo"}}, "port-with-oob"),
             ({"id": 5110, "note": "hand edit"}, "port-with-unknown-key"),
             (None, "no-json-object"),
+            (
+                {"id": 5110, "_migrated_to": {"device_id": 1, "server_key": "default", "at": "2026-11-01T00:00:00Z"}},
+                "port-with-marker",
+            ),
         ],
         ids=[
             "bool",
@@ -334,6 +338,7 @@ class TestRefusals:
             "port-with-unreadable-oob",
             "port-with-oob",
             "port-with-unknown-key",
+            "port-with-marker",
             "no-json-object",
         ],
     )

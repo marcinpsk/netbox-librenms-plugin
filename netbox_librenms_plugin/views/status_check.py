@@ -139,7 +139,7 @@ class _StatusListMixin(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin):
             messages.warning(
                 request,
                 f"{unchecked} of {len(rows)} unlinked objects on this page were not checked against LibreNMS. "
-                "Filter the list down to fewer objects to check them.",
+                "Reload the page to try again. If the same rows stay unchecked, filter the list down to fewer objects.",
             )
         return rows
 
