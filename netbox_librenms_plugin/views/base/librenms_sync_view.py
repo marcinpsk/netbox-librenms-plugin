@@ -460,6 +460,8 @@ class BaseLibreNMSSyncView(
         return {
             "blocked": False,
             "rows": rows,
+            # A merged row shows no inputs, so recovery advice points only to the other rows.
+            "editable_keys": frozenset(row["server_key"] for row in rows if not row["merged"]),
             "oob_types": OOB_TYPES,
             "owner_pk": owner.pk,
             "object_type": owner._meta.model_name,

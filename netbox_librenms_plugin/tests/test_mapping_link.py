@@ -493,6 +493,17 @@ class TestSyncPageAnswers:
         assert proposal["state"] == "no_match"
         assert proposal["token"] is None
 
+    @pytest.mark.parametrize("editor", [True, False], ids=["writer", "reader"])
+    def test_the_no_match_notice_points_to_the_mapping_editor_only_for_its_user(self, client, server, editor):
+        device = make_device(f"link-no-match-notice-{editor}")
+        give_primary_ip(device, f"203.0.113.{51 + editor}/24")
+        client.force_login(make_user_with_perms(f"link-no-match-{editor}", PERMISSIONS if editor else PERMISSIONS[:1]))
+
+        html = sync_page(client, device).content.decode()
+
+        assert ("data-no-match-edit-mapping" in html) is editor
+        assert ("data-no-match-ask-for-mapping-edit" in html) is (not editor)
+
     @pytest.mark.parametrize(("ipv6_id", "state"), [(8701, "conflict"), (None, "no_match")], ids=["disagree", "none"])
     def test_add_is_offered_only_when_no_probe_matched(self, linker, server, ipv6_id, state):
         device = make_device(f"link-dual-{state}")

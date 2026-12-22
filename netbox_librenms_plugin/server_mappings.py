@@ -2048,7 +2048,9 @@ def host_change_scope(obj, server: str, new_entry: ServerState | None, *, lock: 
             refused.append(interface)
         elif mapping.container is ContainerStatus.SCOPED and server in stored:
             # An entry that holds no port ID, or that the shared entry definition refuses, is hand-edited or corrupt.
-            if mapping.own_id(server) is None or mapping.server(server).malformed:
+            # The merge workflow owns a recorded marker, so a host change must not delete it with the entry.
+            entry = mapping.server(server)
+            if mapping.own_id(server) is None or entry.malformed or entry.migration.recorded:
                 refused.append(interface)
             else:
                 cascade.append(CascadeInterface(interface, copy.deepcopy(stored[server])))
