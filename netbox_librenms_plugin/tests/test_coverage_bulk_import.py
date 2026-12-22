@@ -1619,8 +1619,6 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
     """PostgreSQL text holds no NUL byte and no lone surrogate, so the form omits the row and the writer refuses it."""
     from dcim.models import Device, VirtualChassis
 
-    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
     from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
@@ -1661,7 +1659,7 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
     assert not Device.objects.filter(serial__contains=str(refused)).exists()
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{refused}").exists()
     imported = Device.objects.get(pk=result["success"][0]["device"].pk)
-    assert (imported.serial, stored_mapping_for_test(imported)) == (f"ELIGIBLE-{eligible}", {"default": eligible})
+    assert (imported.serial, mapping_summary(imported)) == (f"ELIGIBLE-{eligible}", {"default": {"own": eligible}})
 
 
 @pytest.mark.django_db
