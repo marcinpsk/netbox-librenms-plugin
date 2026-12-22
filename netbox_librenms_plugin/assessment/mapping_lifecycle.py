@@ -106,7 +106,7 @@ class LinkChassis:
 
 @dataclass(frozen=True)
 class LinkAssumptions:
-    """The stored mapping and ownership the link writes over, the chassis, and the inputs that made the match."""
+    """The stored mapping and ownership the link writes over, the chassis, the inputs and the instance of the match."""
 
     linkable: bool
     own_id: int | None
@@ -114,6 +114,8 @@ class LinkAssumptions:
     owned: bool
     chassis: LinkChassis | None
     inputs: LinkInputs
+    # The URL of the LibreNMS instance that matched: the same server key can name another instance later.
+    instance: str
 
 
 @dataclass(frozen=True)
@@ -172,7 +174,7 @@ def _chassis(obj):
     return LinkChassis(chassis_id, owner is not None and owner.pk == obj.pk)
 
 
-def build_link(obj, server_key, *, choices, inputs, owned):
+def build_link(obj, server, *, choices, inputs, owned):
     """
     Return the link operation of *obj* for the confirmed *choices*, from the state that the caller read.
 
@@ -181,12 +183,13 @@ def build_link(obj, server_key, *, choices, inputs, owned):
 
     Args:
         obj (Device | VirtualMachine): The object, as the caller read it.
-        server_key (str): The server.
+        server (LibreNMSAPI): A client bound to the server.
         choices (LinkChoices): The matched LibreNMS ID and its candidate.
         inputs (LookupInputs): The lookup inputs of *obj*.
         owned (bool): Whether another object owns the ID on the server.
 
     """
+    server_key = server.server_key
     mapping = read_mapping(obj)
     return Link(
         identity=LinkIdentity(obj._meta.label_lower, obj.pk, server_key),
@@ -198,6 +201,7 @@ def build_link(obj, server_key, *, choices, inputs, owned):
             owned=owned,
             chassis=_chassis(obj),
             inputs=bound_inputs(inputs, choices.matched_by),
+            instance=server.librenms_url,
         ),
         effects=LinkEffects(choices.librenms_id),
     )
@@ -284,7 +288,7 @@ def read_link_assessment(obj, server, context, *, deadline=None):
         return LinkAssessment(LinkState.OWNED, server_key, match=result, owner=owner)
     operation = build_link(
         obj,
-        server_key,
+        server,
         choices=LinkChoices(result.librenms_id, result.candidate.value),
         inputs=result.inputs,
         owned=False,

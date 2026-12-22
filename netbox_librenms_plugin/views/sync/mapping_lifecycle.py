@@ -29,16 +29,16 @@ from netbox_librenms_plugin.assessment.mapping_lifecycle import (
 )
 from netbox_librenms_plugin.import_utils.disclosure import visible_object_label, visible_pks
 from netbox_librenms_plugin.ip_addressing import primary_ips
-from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.mapping_owner import ensure_mapping_owner, mapping_ownership
 from netbox_librenms_plugin.matching import LookupInputs
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ChassisChanged,
     IdentityOwned,
-    assign_own,
     edit_server,
     host_entry,
+    link_import,
     lock_host_change_owner,
     lock_librenms_id_assignment,
     persist_mapping,
@@ -204,7 +204,8 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
     def _rebuild_link(self, operation, changeable, model, server_key, locked):
         """Claim the approved ID, lock the object and its primary IPs, and rebuild the link from that state."""
         identity = operation.identity
-        if server_key not in LibreNMSAPI.get_available_servers():
+        server = build_librenms_api(server_key) if server_key in LibreNMSAPI.get_available_servers() else None
+        if server is None:
             return intent.Unavailable("server.configured")
         owned = False
         # The chassis and its members first, so the mapping owner that the link binds cannot change meanwhile.
@@ -229,7 +230,7 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         relocked = (self.relock_scoped_row(IPAddress, pk=ip.pk) for ip in primary_ips(row))
         locked[identity.pk] = row
         inputs = LookupInputs.of(row, tuple(ip for ip in relocked if ip is not None))
-        return build_link(row, server_key, choices=operation.choices, inputs=inputs, owned=owned)
+        return build_link(row, server, choices=operation.choices, inputs=inputs, owned=owned)
 
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
@@ -318,7 +319,11 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         try:
             with row_savepoint():
                 row.snapshot()
-                persist_mapping(row, assign_own(row, operation.identity.server, own_id), write=save_mapping_fields)
+                # A second usable mapping keeps the first server preferred, as the import Link does.
+                change = link_import(
+                    row, operation.identity.server, own_id, configured_servers=LibreNMSAPI.get_available_servers()
+                )
+                persist_mapping(row, change, write=save_mapping_fields)
                 # A change constraint can read the mapping, so the stored link can move the row out of the scope.
                 if not saved_in_scope(row, request.user, "change"):
                     raise PermissionsViolation()
