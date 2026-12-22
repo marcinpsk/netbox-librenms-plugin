@@ -6,6 +6,7 @@ from typing import Callable
 from netbox_librenms_plugin.acquisition.snapshot import Outcome, SourceRequest
 from netbox_librenms_plugin.constants import LIBRENMS_NO_IPS_MESSAGE, LIBRENMS_NO_VRFS_MESSAGE, LIBRENMS_PORTS_COLUMNS
 from netbox_librenms_plugin.ip_addressing import parse_librenms_ip_entry
+from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.utils import is_list_of_dicts
 
 HTTP_NOT_FOUND = 404
@@ -77,6 +78,8 @@ def device(device_id):
         devices = body.get("devices") if isinstance(body, dict) else None
         if not isinstance(devices, list) or not devices or not isinstance(devices[0], dict):
             return _failed_status(status, body)
+        if not row_identity_matches(devices[0], device_id):
+            return Decoded(Outcome.FAILED, reason="LibreNMS answered with another device for this device ID.")
         kept = {key: devices[0][key] for key in _DEVICE_FIELDS if key in devices[0]}
         envelope = {"devices": [kept]}
         if "status" in body:
