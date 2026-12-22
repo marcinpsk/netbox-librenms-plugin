@@ -113,8 +113,10 @@ def _serials_not_one_part(item: dict, transceiver: dict, context: SerialContext)
     )
 
 
+# ENTITY-MIB classes of hardware that never holds a port or an optic.
+_NO_PORT_HOLDER_CLASSES = frozenset({"cpu", "fan", "powerSupply", "sensor"})
 # ENTITY-MIB classes of hardware that is never an optic; a port, module, container or other entity can be.
-_NON_OPTIC_CLASSES = frozenset({"backplane", "chassis", "cpu", "fan", "powerSupply", "sensor", "stack"})
+_NON_OPTIC_CLASSES = _NO_PORT_HOLDER_CLASSES | {"backplane", "chassis", "stack"}
 
 
 def _never_an_optic(item: dict) -> bool:
@@ -249,9 +251,15 @@ def _merge_transceiver_data(inventory_data, transceivers, ports, *, serial_conte
 
 
 def _nest_synthetic_transceivers(inventory_data):
-    """Set synthetic transceiver parents from their interface path."""
-    # Every named row counts toward a match, so a row without an index can still make a name shared.
-    named_rows = [(name, row) for row in inventory_data if (name := librenms_text(row.get("entPhysicalName")))]
+    """Set synthetic transceiver parents from their interface path; a fan, power supply, sensor or CPU is no parent."""
+    # Every named row that can hold an optic counts toward a match, so a row without an index can still make a
+    # name shared.
+    named_rows = [
+        (name, row)
+        for row in inventory_data
+        if librenms_text(row.get("entPhysicalClass")) not in _NO_PORT_HOLDER_CLASSES
+        and (name := librenms_text(row.get("entPhysicalName")))
+    ]
     # Only an ENTITY-MIB row with a valid index can hold a row, so another transceiver API row is never a parent.
     parents = {id(row): index for index, row in inventory_parents(inventory_data).items()}
 
