@@ -53,6 +53,7 @@ class DeviceStatusTable(DeviceTable):
         super().__init__(*args, **kwargs)
         self.sync_by_chassis = {}
         self.shown_sync_pks = frozenset()
+        self.unknown_sync_chassis = frozenset()
 
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
@@ -61,6 +62,12 @@ class DeviceStatusTable(DeviceTable):
             kwargs={"pk": record.pk},
         )
 
+        if record.virtual_chassis_id in self.unknown_sync_chassis:
+            # No sync member is decided, so the row cannot show the status of the chassis.
+            return mark_safe(
+                '<span class="text-danger" data-sync-member-unknown>'
+                '<i class="mdi mdi-alert-circle"></i> Chassis sync member unknown</span>'
+            )
         # A chassis row whose sync member is another device links to that member.
         sync_device = self.sync_by_chassis.get(record.virtual_chassis_id)
         if sync_device is not None and sync_device.pk != record.pk:
