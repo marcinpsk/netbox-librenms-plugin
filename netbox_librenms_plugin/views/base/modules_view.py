@@ -1433,6 +1433,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 owner = source_cache.receipt_owner(obj, Resource.MODULES, scoped_server, snapshot, user=request.user)
                 if owner is None:
                     return None, None, None, None, empty
+            # A page that changed chassis after the policy read names the source of another chassis.
+            if policy.member(owner.pk) is None:
+                return None, None, None, None, empty
             assessed = read_module_assessment(
                 obj, scoped_server, snapshot, serial_context=policy.chassis_serial_context()
             )
