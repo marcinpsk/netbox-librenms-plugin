@@ -112,6 +112,8 @@
             <a href="{{ migrated_to_winner.get_absolute_url }}">
                 <strong>{{ migrated_to_winner.name }}</strong>
             </a>.
+        {% elif migrated_to_winner_hidden %}
+            Standard LibreNMS sync actions are disabled here. The winner is a NetBox device that you cannot view.
         {% else %}
             The winner device (<code>id={{ migrated_to_marker.device_id }}</code>)
             no longer exists. The marker is stale &mdash; remove it manually
