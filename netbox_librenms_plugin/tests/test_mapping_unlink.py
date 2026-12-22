@@ -287,6 +287,18 @@ class TestTheConfirmationNamesItsEffects:
         assert refused.status_code == 302
         assert refused.url == sync_page_url(owner, server_key="default")
 
+    def test_the_cancel_of_an_unlink_returns_to_the_tab_of_a_later_tab_switch(self, writer, server):
+        """The Connections card stays outside the swapped tab region, so its Unlink action names no tab."""
+        owner, _interfaces = _linked("device", "unlink-tab-switch")
+        body = sync_page(writer, owner, server_key="default", tab="interfaces").content.decode()
+        # The htmx tab switch requests the same page with the new tab.
+        sync_page(writer, owner, server_key="default", tab="cables")
+        [href] = re.findall(r'href="([^"]*action=unlink[^"]*)"[^>]*data-unlink-server="other"', body)
+
+        cancel_url = writer.get(html.unescape(href)).context["cancel_url"]
+
+        assert writer.get(cancel_url).context["active_sync_tab"] == "cables"
+
     def test_a_viewer_without_change_permission_gets_no_unlink(self, client, server):
         owner = seed_mapping(make_device("unlink-viewer"), "default", own=4220)
         client.force_login(make_user_with_perms("unlink-viewer", [("view", Device)]))
