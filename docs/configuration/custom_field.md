@@ -120,8 +120,8 @@ JSON value of the custom field by hand.
     - When another user changed the mapping after the page loaded, the plugin refuses the save.
       Reload the page and enter the values again.
 
-You need the plugin write permission and change permission on the object. A host change also needs view permission on every scope
-object, and view and change permission on each interface that it clears. Use **Convert ID** to convert a legacy value (a bare integer)
+You need the plugin write permission and change permission on the object. A host change also needs view or change permission on every
+scope object, and change permission on each interface that it clears. Use **Convert ID** to convert a legacy value (a bare integer)
 before you edit it. The editor does not repair a value with an invalid format.
 
 ### Virtual chassis

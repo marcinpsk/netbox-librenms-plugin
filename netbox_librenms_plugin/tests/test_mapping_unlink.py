@@ -130,8 +130,9 @@ class TestHostChanges:
 
     def test_relink_replaces_the_own_id_and_clears_the_scope_ports(self, writer, server, kind):
         owner, interfaces = _linked(kind, f"relink-{kind}")
-        # A port binding on the same server outside the scope stays as it is.
-        bystander = _interface(make_device(f"relink-{kind}-bystander"), "eth9", default=5300)
+        # A port binding on the same server outside the scope, on an object of the same kind, stays as it is.
+        _other, other_parents = _scope(kind, f"relink-{kind}-bystander")
+        bystander = _interface(other_parents[-1], "eth9", default=5300)
 
         confirmation = edit_mapping(writer, owner, own_id="4110")
         assert mapping_summary(_fresh(owner))["default"]["own"] == 4100
