@@ -354,6 +354,7 @@ class _LinkScenario:
         "another_object_took_the_id": "assumptions.owned",
         "linked_meanwhile": "assumptions.own_id",
         "stored_value_invalid": "assumptions.linkable",
+        "server_url_changed": "assumptions.instance",
     }
     unrelated = ("name_changed", "description_changed", "another_id_taken", "other_server_linked")
     target_gone_path = "assumptions.inputs.primary_ip4"
@@ -363,6 +364,7 @@ class _LinkScenario:
         self.tag = tag
         self.client = client
         self.server = librenms_server
+        self.settings = settings
         url = librenms_server.url
         configure_librenms_servers(
             settings, {key: {"librenms_url": url, "api_token": "test-token"} for key in ("default", "other")}
@@ -397,6 +399,12 @@ class _LinkScenario:
             seed_mapping(Device.objects.get(pk=self.device.pk), "default", own=self.librenms_id + 1)
         elif name == "stored_value_invalid":
             seed_quarantined(Device.objects.get(pk=self.device.pk))
+        elif name == "server_url_changed":
+            # The same server key now names another LibreNMS instance, which never matched the device.
+            servers = {"default": "https://librenms-replaced.example.test", "other": self.server.url}
+            configure_librenms_servers(
+                self.settings, {key: {"librenms_url": url, "api_token": "test-token"} for key, url in servers.items()}
+            )
         elif name == "name_changed":
             Device.objects.filter(pk=self.device.pk).update(name=f"renamed-{self.tag}")
             self.device.name = f"renamed-{self.tag}"

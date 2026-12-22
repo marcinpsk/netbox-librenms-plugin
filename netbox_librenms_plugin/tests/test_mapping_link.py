@@ -319,6 +319,20 @@ class TestLinkWritesOnTheStoredMapping:
             "other": {"own": 9802},
         }
 
+    def test_a_link_that_adds_a_second_mapping_keeps_the_first_server_preferred(self, linker, server):
+        """The page without a server_key opens the preferred server, which stays the one linked first."""
+        device = _matched("device", "link-keeps-preferred", server, "203.0.113.123", 9810)
+        seed_mapping(_fresh(device), "other", own=9811)
+        token = page_link(linker, device, server_key="default")["token"]
+
+        link(linker, device, [token])
+
+        assert mapping_summary(_fresh(device)) == {
+            "default": {"own": 9810},
+            "other": {"own": 9811},
+            "preferred": "other",
+        }
+
     def test_a_merge_marker_beside_an_oob_id_refuses_the_link(self, linker, server):
         """An OOB link after a merge makes the marker not effective, but a Link would still drop it."""
         winner = make_device("link-merged-oob-winner")
