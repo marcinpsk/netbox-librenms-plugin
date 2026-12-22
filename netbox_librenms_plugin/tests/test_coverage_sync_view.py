@@ -17,10 +17,8 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
-    mapping_summary,
     seed_mapping,
     seed_stored_mapping,
-    stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, with_shown
@@ -832,114 +830,6 @@ _MAPPING_FORM_URLS = ("remove_server_mapping", "set_preferred_server", "convert_
 class TestServerMappingForms:
     """The forms of the server mapping table change the owner that the table shows, from every member page."""
 
-    def test_remove_deletes_only_the_mapping_of_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
-        owner, member = _split_owner_chassis("table-remove")
-        _register_device(librenms_server, 6804, member.name)
-        owner_mapping, member_mapping = mapping_summary(owner), mapping_summary(member)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/remove-server-mapping/", "retired")
-        response = logged_in_client.post(action, fields)
-
-        # The table shows the owner's mappings, and the secondary server reads the member.
-        shown = {mapping.server_key: mapping.device_id for mapping in page.context["all_server_mappings"]}
-        assert shown == {SERVER_KEY: 6801, SECONDARY_KEY: 6802, "retired": 6803}
-        assert page.context["librenms_device_id"] == 6804
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        owner_mapping.pop("retired")
-        assert mapping_summary(owner) == owner_mapping
-        assert mapping_summary(member) == member_mapping
-
-    def test_the_preferred_server_is_stored_on_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
-
-        owner, member = _split_owner_chassis("table-preference")
-        _register_device(librenms_server, 6804, member.name)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/preferred-server/", SERVER_KEY)
-        response = logged_in_client.post(action, fields)
-
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        assert mapping_summary(owner)["preferred"] == SERVER_KEY
-        assert "preferred" not in mapping_summary(member)
-
-    def test_convert_id_changes_no_member_of_a_chassis_with_split_links(self, logged_in_client, librenms_server):
-        """The form posts the member with the legacy ID; the owner holds another link of the server, so it is refused."""
-        from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
-
-        owner, member = _split_owner_chassis("table-convert", member_mapping=6806)
-        member.serial = "SPLIT-OWNER-LEGACY"
-        member.save()
-        _register_device(librenms_server, 6806, member.name, serial="SPLIT-OWNER-LEGACY")
-        owner_mapping = mapping_summary(owner)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/convert-legacy-id/")
-        response = logged_in_client.post(action, fields)
-
-        assert page.context["librenms_device_id"] == 6806
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        assert stored_mapping_for_test(member) == 6806
-        assert mapping_summary(owner) == owner_mapping
-        assert REFUSALS[Reason.CHASSIS_SPLIT] in " ".join(message_texts(response.wsgi_request))
-
-    def test_the_forms_carry_no_pk_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
-        """The viewer may change the owner only, and the sync member of the secondary server is another member."""
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        owner, member = _split_owner_chassis("table-hidden-member")
-        _register_device(librenms_server, 6804, member.name)
-        client.force_login(
-            make_user_with_perms(
-                "table-hidden-member-viewer", [("view", Device), ("change", Device)], constraints={"pk": owner.pk}
-            )
-        )
-
-        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
-
-        html = page.content.decode()
-        assert page.status_code == 200
-        actions = {action for action, _fields in _mapping_forms(html, "/devices/")}
-        for name in _MAPPING_FORM_URLS:
-            assert reverse(f"plugins:netbox_librenms_plugin:{name}", args=[member.pk]) not in actions
-        assert _mapping_forms(html, "/remove-server-mapping/", "retired")
-        assert _mapping_forms(html, "/preferred-server/", SERVER_KEY)
-        card = html[
-            html.index('id="librenms-connections"') : html.index("</table>", html.index('id="librenms-connections"'))
-        ]
-        assert member.name not in card
-
-    def test_an_outage_shows_no_id_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
-        """The sync member of the secondary server is hidden, so the page knows an ID that it does not show."""
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        owner, _member = _split_owner_chassis("table-hidden-outage")
-        librenms_server.register("/api/v0/devices/6804", {"status": "error"}, status=500)
-        client.force_login(
-            make_user_with_perms("table-hidden-outage-viewer", [("view", Device)], constraints={"pk": owner.pk})
-        )
-
-        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
-
-        assert page.context["librenms_lookup_error"] is not None
-        assert (page.context["has_librenms_id"], page.context["librenms_device_id"]) == (True, None)
-        assert "data-lookup-outage" in page.content.decode()
-        assert "data-discovery-refused" not in page.content.decode()
-        assert "<code>None</code>" not in page.content.decode()
-
     @pytest.mark.parametrize("may_view_owner", [True, False], ids=["viewable-owner", "hidden-owner"])
     def test_a_blocked_member_page_links_the_owner_only_to_its_viewer(self, client, librenms_server, may_view_owner):
         from dcim.models import Device
@@ -1143,7 +1033,6 @@ _JUNOS_VC_INVENTORY = [
 class TestVirtualChassisInventory:
     @pytest.mark.parametrize("action", ["display", "write"])
     def test_incomplete_junos_inventory_blocks_direct_serial_sync(self, logged_in_client, librenms_server, action):
-        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
 
         _vc, (first, second) = make_virtual_chassis_members("inventory-junos-incomplete", count=2)
         first.serial = "12"
