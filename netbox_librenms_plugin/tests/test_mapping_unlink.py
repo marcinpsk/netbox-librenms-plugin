@@ -758,8 +758,8 @@ def test_a_chassis_with_misplaced_mappings_offers_only_the_move_to_the_master(wr
         assert "data-unlink-server" not in body
         assert 'id="librenms-move-to-master"' in body
     for confirmation in confirmations:
-        assert confirmation.status_code == 302
-        assert MISPLACED_MESSAGE in message_texts(confirmation)
+        assert confirmation.status_code == 409
+        assert html.escape(MISPLACED_MESSAGE) in confirmation.content.decode()
 
 
 @pytest.mark.django_db
@@ -770,8 +770,8 @@ def test_the_unlink_of_a_member_that_is_not_the_master_refuses(writer, server):
     confirmation = unlink_page(writer, member, server_key="retired")
 
     assert domain_state() == before
-    assert confirmation.status_code == 302
-    assert NOT_OWNER_MESSAGE in message_texts(confirmation)
+    assert confirmation.status_code == 409
+    assert html.escape(NOT_OWNER_MESSAGE) in confirmation.content.decode()
     assert mapping_summary(_fresh(master)) == {"retired": {"own": 4531}}
 
 
@@ -782,12 +782,14 @@ def test_an_unlink_on_a_chassis_without_a_master_refuses(writer, server):
     VirtualChassis.objects.filter(pk=owner.virtual_chassis_id).update(master=None)
     before = domain_state()
 
-    responses = [unlink_page(writer, owner), _confirm(writer, owner, token)]
+    page, confirmed = unlink_page(writer, owner), _confirm(writer, owner, token)
 
     assert domain_state() == before
-    for response in responses:
-        assert response.status_code == 302
-        assert NO_MASTER_MESSAGE in message_texts(response)
+    # A plain GET shows the refusal on the page; a redirect would return to the same refused URL.
+    assert page.status_code == 409
+    assert html.escape(NO_MASTER_MESSAGE) in page.content.decode()
+    assert confirmed.status_code == 302
+    assert NO_MASTER_MESSAGE in message_texts(confirmed)
     assert _ports(interfaces)["both"] == {"default": {"own": 5100}, "other": {"own": 5200}}
 
 
@@ -844,8 +846,11 @@ def test_the_owner_guidance_does_not_name_a_master_outside_the_view_scope(
     assert master.name not in body
     assert sync_page_url(master) not in body
     assert lifecycle_url(master) not in body
-    start = body.index(f'id="{guidance}"')
-    assert 'data-mapping-owner="restricted"' in body[start:]
+    if guidance == "librenms-connections":
+        # The card lists the IDs of the mapping owner, so a hidden master shows no card.
+        assert f'id="{guidance}"' not in body
+    else:
+        assert 'data-mapping-owner="restricted"' in body[body.index(f'id="{guidance}"') :]
 
 
 @pytest.mark.django_db
