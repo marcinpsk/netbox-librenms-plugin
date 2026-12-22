@@ -49,7 +49,7 @@ from netbox_librenms_plugin.serial_identity import (
     stored_form_differs,
     stored_form_refusal,
 )
-from netbox_librenms_plugin.mapping_owner import OwnerProblem, mapping_owner
+from netbox_librenms_plugin.mapping_owner import HIDDEN_MAPPING_OWNER_MESSAGE, OwnerProblem, mapping_owner
 from netbox_librenms_plugin.server_mappings import ContainerStatus, mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
@@ -124,6 +124,8 @@ class BaseLibreNMSSyncView(
     _host_row = None
     # The checked LibreNMS row of the controller that the lookup device stores, or None as above.
     _oob_row = None
+    # Whether the chassis master holds the mappings and the viewer may not see it.
+    _lookup_owner_hidden = False
 
     @cached_property
     def serial_rules(self):
@@ -276,6 +278,9 @@ class BaseLibreNMSSyncView(
 
         # Store for use in get_context_data (badge generation needs the same object)
         self._librenms_lookup_device = librenms_lookup_device
+        self._lookup_owner_hidden = librenms_lookup_device.pk != obj.pk and not visible_pks(
+            type(librenms_lookup_device), [librenms_lookup_device.pk], request.user
+        )
         # Store the unresolved flag so get_context_data's VC-status block can fail closed the
         # same way this method does. Without it that block would recompute the sync-device
         # linkage against the default-bound client (the rebind declined) and leak the default
@@ -290,6 +295,9 @@ class BaseLibreNMSSyncView(
             # default/session client bound. Fail closed — render the header with no mapping rather
             # than attributing the default server's librenms_id to the requested (gone) server. The
             # embedded tabs each rebind and render empty for the same unresolved key.
+            self.librenms_id = None
+        elif self._lookup_owner_hidden:
+            # The page shows nothing of a master that the viewer may not see, and runs no discovery that writes on it.
             self.librenms_id = None
         else:
             self._host_row = self._read_host_row(librenms_lookup_device)
@@ -559,17 +567,21 @@ class BaseLibreNMSSyncView(
         if not getattr(self, "_server_key_unresolved", False) and getattr(obj, "virtual_chassis_id", None):
             # The chassis master that get() resolved: it holds every mapping of the chassis.
             librenms_sync_device = self._librenms_lookup_device
+            # The banner states no fact of a master that the viewer may not see.
+            owner_hidden = self._lookup_owner_hidden
             context.update(
                 {
                     "is_vc_member": True,
                     "librenms_sync_device": librenms_sync_device,
+                    "sync_device_hidden": owner_hidden,
                     # The page object's own mapping, not the owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
-                    "sync_device_has_primary_ip": bool(primary_ips(librenms_sync_device)),
+                    "sync_device_has_primary_ip": not owner_hidden and bool(primary_ips(librenms_sync_device)),
                     # The header resolved the ID of the master, stored or cached, so the banner says the same.
                     "sync_device_has_librenms_id": self.librenms_id is not None,
                     # A merge marks the master, so the member banner reads the marker of the master.
-                    "sync_device_migrated": bool(
+                    "sync_device_migrated": not owner_hidden
+                    and bool(
                         self._build_migrated_context(
                             librenms_sync_device, self._scoped_render_server_key or self.active_server_key
                         )["migrated_to_marker"]
@@ -612,7 +624,9 @@ class BaseLibreNMSSyncView(
 
         # Detect legacy bare-int librenms_id format for conversion badge
         _lookup_device = getattr(self, "_librenms_lookup_device", obj)
-        librenms_id_is_legacy = bool(_lookup_device) and read_mapping(_lookup_device).legacy.is_legacy
+        librenms_id_is_legacy = (
+            bool(_lookup_device) and not self._lookup_owner_hidden and read_mapping(_lookup_device).legacy.is_legacy
+        )
 
         # The legacy ID gate compares the serial of the mapping owner, which can differ from the page device.
         # VMs have no serial field in NetBox; skip the gate so the Convert ID button is enabled.
@@ -790,6 +804,8 @@ class BaseLibreNMSSyncView(
 
     def _read_device_info(self):
         """Return ``(row, lookup_error)`` of the host device, from the read of this page when there is one."""
+        if self._lookup_owner_hidden:
+            return None, LibreNMSLookupError(HIDDEN_MAPPING_OWNER_MESSAGE)
         checked = self._host_row
         if checked is not None:
             # The identity banner shows a refusal; only another failure is a failed lookup.

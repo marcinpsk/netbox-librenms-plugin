@@ -1083,3 +1083,31 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
     assert str(ipv4_id) not in shown
     assert str(ipv6_id) not in shown
     assert not Interface.objects.filter(device=member).exists()
+
+
+@pytest.mark.django_db
+def test_a_member_only_viewer_runs_no_discovery_for_the_hidden_master(client, librenms_server, settings):
+    """The member page reads the master; a viewer who may not see the master runs no discovery, so nothing is stored."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
+    from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+    _point_plugin_at(settings, librenms_server.url)
+    master = make_device("hidden-master-page.example.com")
+    master.primary_ip4 = ip_on(master, "198.18.36.10/24", "mgmt0")
+    master.save()
+    member = make_device("visible-member-page.example.com")
+    make_virtual_chassis("hidden-master-page-vc", master, member)
+    librenms_server.register(
+        "/api/v0/devices/198.18.36.10", {"status": "ok", "devices": [{"device_id": 1360}]}, method="GET"
+    )
+    client.force_login(make_user_with_perms("member-only-page", [("view", Device)], constraints={"pk": member.pk}))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[member.pk]))
+
+    assert response.status_code == 200
+    assert not [request for request in librenms_server.requests if request["path"].startswith("/api/v0/devices/")]
+    assert mapping_summary(Device.objects.get(pk=master.pk)) == {}
+    assert "1360" not in response.content.decode()
