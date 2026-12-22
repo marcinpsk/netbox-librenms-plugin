@@ -770,6 +770,13 @@ class TestMappingSummaryHelper:
 
         assert mapping_summary(device) == {"orphaned-server": {}}
 
+    def test_a_marker_that_a_live_link_overrides_still_shows(self):
+        device = seed_stored_mapping(
+            _dev(), {"default": {"id": 10, "_migrated_to": {"device_id": 20, "server_key": "default"}}}
+        )
+
+        assert mapping_summary(device) == {"default": {"own": 10, "migration_recorded": True}}
+
 
 def _locked(obj):
     return type(obj).objects.select_for_update().get(pk=obj.pk)
