@@ -401,8 +401,9 @@ def test_a_member_refresh_never_looks_up_or_stores_an_id_on_the_member(client, s
 
     assert mapping_summary(_fresh(member)) == {}
     assert response.status_code == 200
-    # The refresh reads the stored link of the master; it never matches the member's own address.
-    assert "/api/v0/devices/198.18.71.2" not in [request["path"] for request in _requests(servers)]
+    # IP addresses belong to the member itself, which has no stored link: the refresh refuses and asks nothing.
+    assert _requests(servers) == []
+    assert "Not linked to " in response.content.decode()
 
 
 @pytest.mark.django_db
