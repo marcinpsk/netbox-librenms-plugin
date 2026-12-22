@@ -14,7 +14,12 @@ from netbox_librenms_plugin.forms import (
 from netbox_librenms_plugin.identity_rule import storable_pks
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.mapping_owner import chassis_members, chassis_ownership
-from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, merged_pks, prefetch_mappings
+from netbox_librenms_plugin.server_mappings import (
+    MalformedCustomFieldData,
+    merged_pks,
+    prefetch_mappings,
+    read_mapping,
+)
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -138,6 +143,10 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
         # One member query serves every listed chassis.
         for chassis_id, (master_id, members) in chassis_members(devices).items():
             try:
+                # The merge read of the list reads every member, so each one is read here first.
+                for member in members:
+                    # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # chassis_members prefetches them
+                    read_mapping(member)
                 self.ownerships[chassis_id] = chassis_ownership(master_id, members)
             except MalformedCustomFieldData:
                 # A malformed member leaves only its own chassis without an owner.

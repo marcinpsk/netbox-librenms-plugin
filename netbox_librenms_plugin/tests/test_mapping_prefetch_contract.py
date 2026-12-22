@@ -881,21 +881,28 @@ def test_the_device_status_list_loads_the_chassis_members_once(client, settings,
 
 
 @pytest.mark.django_db
-def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner(client, settings, librenms_server):
-    """An unlisted member with malformed custom fields marks the rows of its chassis; the other chassis keeps its links."""
+@pytest.mark.parametrize("malformed", ["unlisted-member", "master"])
+def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner(
+    client, settings, librenms_server, malformed
+):
+    """A member with malformed custom fields marks the rows of its chassis; the other chassis keeps its links."""
     from dcim.models import Device
     from django.contrib.messages import get_messages
 
     from netbox_librenms_plugin.views.status_check import MALFORMED_CHASSIS_MESSAGE
 
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
-    client.force_login(make_superuser("mapping-prefetch-status-malformed-user"))
-    filters = _status_chassis("prefetch-status-malformed", 2)
-    unlisted = make_device("prefetch-status-malformed-unlisted")
-    unlisted.virtual_chassis = Device.objects.get(name="prefetch-status-malformed-1-m1").virtual_chassis
-    unlisted.vc_position = 9
-    unlisted.save()
-    Device.objects.filter(pk=unlisted.pk).update(custom_field_data=[])
+    client.force_login(make_superuser(f"mapping-prefetch-status-malformed-{malformed}-user"))
+    filters = _status_chassis(f"prefetch-status-malformed-{malformed}", 2)
+    master = Device.objects.get(name=f"prefetch-status-malformed-{malformed}-1-m1")
+    if malformed == "master":
+        broken = master
+    else:
+        broken = make_device(f"prefetch-status-malformed-{malformed}-unlisted")
+        broken.virtual_chassis = master.virtual_chassis
+        broken.vc_position = 9
+        broken.save()
+    Device.objects.filter(pk=broken.pk).update(custom_field_data=[])
 
     response = _status_list(client, "device_status_list", filters)
 
