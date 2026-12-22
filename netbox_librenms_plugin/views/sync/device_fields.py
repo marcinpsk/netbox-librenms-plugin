@@ -81,6 +81,7 @@ from netbox_librenms_plugin.server_mappings import (
 from netbox_librenms_plugin.server_selection import build_server_mappings
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.transactions import (
+    TRY_AGAIN_MESSAGE,
     atomic_with_events,
     classify_conflict,
     outside_change_scope,
@@ -1529,11 +1530,15 @@ class EditServerMappingView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         if server_key is None:
             messages.error(request, "Select a configured LibreNMS server.")
             return _server_mapping_redirect(object_type, pk, active_server_key, active_sync_tab)
-        # A malformed shown value matches no stored entry, so the builder reports a changed mapping.
+        shown_ids = {field: _posted_value(request, field) for field in ("shown_own_id", "shown_oob_id")}
+        if any(value is not None and coerce_librenms_id(value) is None for value in shown_ids.values()):
+            # A shown value that is not an ID collapses to an empty slot, so it would match an empty server.
+            messages.error(request, TRY_AGAIN_MESSAGE)
+            return _server_mapping_redirect(object_type, pk, active_server_key, active_sync_tab)
         shown = ServerState(
             server=server_key,
-            own_id=coerce_librenms_id(_posted_value(request, "shown_own_id")),
-            oob_id=coerce_librenms_id(_posted_value(request, "shown_oob_id")),
+            own_id=coerce_librenms_id(shown_ids["shown_own_id"]),
+            oob_id=coerce_librenms_id(shown_ids["shown_oob_id"]),
             oob_type=_posted_value(request, "shown_oob_type"),
         )
         try:

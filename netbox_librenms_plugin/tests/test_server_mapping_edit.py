@@ -270,6 +270,21 @@ def test_a_save_keeps_an_oob_entry_without_an_id(client, servers, typed, own, oo
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("shown_field", ["shown_own_id", "shown_oob_id"])
+def test_a_malformed_shown_id_writes_nothing_on_an_empty_server(client, servers, shown_field):
+    """An empty slot collapses to the same state as a shown value that is not an ID, so the post must refuse."""
+    target = make_device(f"edit-malformed-{shown_field}")
+    client.force_login(make_superuser(f"edit-malformed-{shown_field}-writer"))
+
+    response = _post(client, target, **{shown_field: "abc", "own_id": "14001"})
+
+    assert response.status_code == 302
+    assert _messages(response) == [TRY_AGAIN_MESSAGE]
+    target.refresh_from_db()
+    assert mapping_summary(target) == {}
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("field", ["own_id", "oob_id"])
 @pytest.mark.parametrize("owner_visible", [True, False], ids=["owner-visible", "owner-hidden"])
 def test_an_id_that_another_object_owns_is_refused(client, servers, field, owner_visible):
