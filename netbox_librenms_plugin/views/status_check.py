@@ -92,7 +92,11 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
                 try:
                     # The client is built here, so a configuration error gets the answer of a failed lookup.
                     if merged is None:
-                        merged = merged_pks(devices, self.librenms_api.server_key)
+                        # A chassis with a malformed member has no status, so its members stay out of this read.
+                        readable = [
+                            device for device in devices if device.virtual_chassis_id not in self.unknown_chassis
+                        ]
+                        merged = merged_pks(readable, self.librenms_api.server_key)
                     librenms_id, lookup_error = self.resolve_librenms_id(
                         device, store=device.pk in storable, merged=device.pk in merged
                     )
