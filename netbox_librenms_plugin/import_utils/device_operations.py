@@ -1098,9 +1098,15 @@ def preload_import_objects(
         row["serial"] for row in libre_devices if row.get("serial") is not None and not lookup_refusal(row["serial"])
     ]
     try:
-        serial_resolutions = resolve_devices(serials, rules=serial_rules) if serials else {}
+        # A savepoint, as for a row: a failed lookup must not abort the later reads of the caller's transaction.
+        with transaction.atomic() if connection.in_atomic_block else nullcontext():
+            serial_resolutions = resolve_devices(serials, rules=serial_rules) if serials else {}
     except RuleConfigurationError:
         # The validator reports the broken rule on each row; the preload only leaves the serial matches out.
+        serial_resolutions = {}
+    except DatabaseError:
+        # A row that needs its serial reads it again, and its own savepoint records a failure of that read.
+        logger.warning("The import preload could not resolve the serials; each row resolves its own", exc_info=True)
         serial_resolutions = {}
     serial_pks = {device.pk for resolution in serial_resolutions.values() for device in resolution.matches}
     hosts = set()
