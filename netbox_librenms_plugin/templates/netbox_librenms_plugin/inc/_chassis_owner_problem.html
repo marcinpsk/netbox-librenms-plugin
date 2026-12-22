@@ -22,7 +22,7 @@
         {% if problem.convert_url %}
         <form method="post" action="{{ problem.convert_url }}" id="librenms-convert-master-legacy-id" class="mt-2">
             {% csrf_token %}
-            {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
+            {% if problem.convert_server_key %}<input type="hidden" name="server_key" value="{{ problem.convert_server_key }}">{% endif %}
             <input type="hidden" name="object_type" value="device">
             <span class="small">The master stores a legacy LibreNMS ID. Convert it before you move the data.</span>
             <button type="submit" class="btn btn-sm btn-outline-warning ms-1">

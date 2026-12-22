@@ -301,6 +301,8 @@ class TestSyncPageRouting:
         mappings_before = read_mappings(Device.objects.order_by("pk"), fields=("pk",))
 
         response = client.get(_sync_url(viewed))
+        # A server key that no longer resolves renders the blocked page, which lists the mappings of the owner.
+        blocked = client.get(_sync_url(viewed), {"server_key": "gone-server"})
 
         assert response.status_code == 200
         html = response.content.decode()
@@ -308,6 +310,9 @@ class TestSyncPageRouting:
             assert shown not in html, shown
         assert master.name not in html
         assert "data-sync-device-hidden" in html
+        assert blocked.context["server_selection_blocked"] is True
+        assert "6613" not in blocked.content.decode()
+        assert master.name not in blocked.content.decode()
         assert librenms_server.requests == []
         assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
 

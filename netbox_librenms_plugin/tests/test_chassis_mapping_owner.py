@@ -233,27 +233,33 @@ def test_the_move_card_labels_a_holder_without_a_name(client, servers):
 @pytest.mark.django_db
 def test_a_legacy_value_on_the_master_converts_and_then_the_member_data_moves(client, servers):
     """Move to master refuses a legacy value, so the master page offers its conversion while a member holds data."""
+    import re
+
+    from netbox_librenms_plugin.tests._html_helpers import open_tags
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
 
     _vc, (master, holder) = _chassis("owner-legacy-master")
     master.serial = "OWNER-LEGACY-MASTER"
     master.save()
     seed_legacy(master, 7140)
-    seed_mapping(holder, SECONDARY, own=7141)
-    servers.primary.device_info_response(device_id=7140, hostname=master.name, serial=master.serial)
+    seed_mapping(holder, PRIMARY, own=7141)
+    # The page asks for the secondary server, which is not the default one; the conversion must use it.
+    servers.secondary.device_info_response(device_id=7140, hostname=master.name, serial=master.serial)
     client.force_login(make_superuser("owner-legacy-master"))
 
-    master_page = client.get(_sync_url(master, server_key=PRIMARY))
-    holder_page = client.get(_sync_url(holder, server_key=PRIMARY))
-    converted = client.post(
-        master_page.context["chassis_owner_problem"]["convert_url"], {"object_type": "device", "server_key": PRIMARY}
-    )
+    master_page = client.get(_sync_url(master, server_key=SECONDARY))
+    holder_page = client.get(_sync_url(holder, server_key=SECONDARY))
+    form = re.search(
+        r'<form[^>]*id="librenms-convert-master-legacy-id".*?</form>', master_page.content.decode(), flags=re.S
+    ).group(0)
+    fields = {tag["name"]: tag["value"] for tag in open_tags(form, "input") if tag.get("name")}
+    converted = client.post(open_tags(form, "form")[0]["action"], fields)
     moved = _move(client, master)
 
-    assert 'id="librenms-convert-master-legacy-id"' in master_page.content.decode()
+    assert fields["server_key"] == SECONDARY
     assert holder_page.context["chassis_owner_problem"]["convert_url"] is None
     assert (converted.status_code, moved.status_code) == (302, 302)
-    assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7140}, SECONDARY: {"own": 7141}}
+    assert mapping_summary(_fresh(master)) == {SECONDARY: {"own": 7140}, PRIMARY: {"own": 7141}}
     assert mapping_summary(_fresh(holder)) == {}
 
 
@@ -757,6 +763,31 @@ def test_an_oob_link_refuses_a_hostname_match_whose_serial_peer_is_in_a_chassis_
 
 
 @pytest.mark.django_db
+def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(servers):
+    """The member holds its own ID, so the chassis has no owner: neither the OOB nor the host role has a target."""
+    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+    _vc, (master, member) = _chassis("owner-misplaced-serial-role")
+    member.serial = "OWNER-MISPLACED-ROLE"
+    member.save()
+    seed_mapping(member, PRIMARY, own=7161)
+    servers.primary.device_info_response(
+        device_id=7162, hostname="owner-misplaced-role-row", os="linux", serial=member.serial, ip=""
+    )
+    servers.primary.vc_inventory_callable(7162, [], {})
+    api = LibreNMSAPI(server_key=PRIMARY)
+
+    validation = validate_device_for_import(api.get_device_info(7162)[1], api=api, server_key=PRIMARY)
+
+    assert validation["existing_device"] == member
+    assert validation["existing_match_type"] == "serial"
+    assert validation["oob_candidate"] is None
+    assert validation.get("promote_to_host") is None
+    assert validation["serial_role_choice_available"] is False
+
+
+@pytest.mark.django_db
 def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_owner(client, servers):
     from dcim.models import DeviceType
 
@@ -887,20 +918,25 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
 
 
 @pytest.mark.django_db
-def test_a_member_platform_sync_stores_no_id_on_a_master_that_the_writer_may_not_see(client, servers):
-    """The platform reads the facts of the master; for a writer who may not see the master it reads and writes nothing."""
+@pytest.mark.parametrize("master_grant", [None, "view"], ids=["hidden", "view-only"])
+def test_a_member_platform_sync_stores_no_id_on_a_master_that_the_writer_may_not_change(client, servers, master_grant):
+    """The platform reads the facts of the master; a writer who may not change the master reads and writes nothing."""
     from netbox_librenms_plugin.platform_versions import CHASSIS_MEMBER_DENIED_MESSAGE
     from netbox_librenms_plugin.tests.test_platform_version_tracking_views import _platform, _tracking
 
     _tracking(False)
     _platform("junos")
-    _vc, (master, member) = _chassis("owner-platform-member-writer")
+    _vc, (master, member) = _chassis(f"owner-platform-member-writer-{master_grant}")
     master.primary_ip4 = ip_on(master, "198.18.73.1/24", "mgmt0")
     master.save()
     servers.primary.register("/api/v0/devices/198.18.73.1", {"status": "ok", "devices": [{"device_id": 7310}]})
     user = make_user_with_perms(
-        "owner-platform-member-writer", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
+        f"owner-platform-member-writer-{master_grant}",
+        [("view", Device), ("change", Device)],
+        constraints={"pk": member.pk},
     )
+    if master_grant:
+        user = grant(user, master_grant, Device, constraints={"pk": master.pk})
     client.force_login(user)
 
     response = client.post(
