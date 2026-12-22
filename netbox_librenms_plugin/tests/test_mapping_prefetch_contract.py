@@ -1193,6 +1193,36 @@ def test_a_merge_peer_outside_the_preload_is_prefetched_before_its_mapping_is_re
 
 
 @pytest.mark.django_db
+def test_a_failed_preload_serial_lookup_leaves_each_serial_to_its_row(monkeypatch):
+    """A database error in the batch serial lookup rolls back to its savepoint; a row that needs its serial reads it."""
+    from django.db import connection
+
+    from netbox_librenms_plugin.import_utils import device_operations
+
+    def failing_lookup(*args, **kwargs):
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1 / 0")
+
+    linked = seed_mapping(make_device("imp-preload-failed-linked"), SERVER_KEY, own=7297)
+    by_serial = make_device("imp-preload-failed-serial", serial="IMP-FAILED-7298")
+    rows = [
+        _import_row(7297, "imp-preload-failed-linked-row"),
+        _import_row(7298, "imp-preload-failed-row", serial="IMP-FAILED-7298"),
+    ]
+    monkeypatch.setattr(device_operations, "resolve_devices", failing_lookup)
+
+    loaded = device_operations.preload_import_objects(rows, SERVER_KEY)
+    matches = [
+        device_operations.validate_device_for_import(
+            row, server_key=SERVER_KEY, known_objects=loaded, use_sysname=False
+        )["existing_device"]
+        for row in rows
+    ]
+
+    assert matches == [linked, by_serial]
+
+
+@pytest.mark.django_db
 def test_the_import_preload_builds_each_predicate_list_once(monkeypatch):
     """The preload ORs the names and the hosts of the rows in one node each, so its ``|`` count does not grow."""
     from django.db.models import Q
