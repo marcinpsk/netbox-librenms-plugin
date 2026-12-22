@@ -217,6 +217,47 @@ def test_the_move_card_names_only_the_members_that_the_user_may_view(client, ser
 
 
 @pytest.mark.django_db
+def test_the_move_card_labels_a_holder_without_a_name(client, servers):
+    from netbox_librenms_plugin.import_utils.disclosure import UNNAMED_OBJECT_LABEL
+
+    _vc, (master, holder) = _chassis("owner-misplaced-unnamed")
+    seed_mapping(holder, PRIMARY, own=7012)
+    Device.objects.filter(pk=holder.pk).update(name=None)
+    client.force_login(make_superuser("owner-misplaced-unnamed"))
+
+    problem = client.get(_sync_url(master)).context["chassis_owner_problem"]
+
+    assert [holder_link["name"] for holder_link in problem["holders"]] == [UNNAMED_OBJECT_LABEL]
+
+
+@pytest.mark.django_db
+def test_a_legacy_value_on_the_master_converts_and_then_the_member_data_moves(client, servers):
+    """Move to master refuses a legacy value, so the master page offers its conversion while a member holds data."""
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+
+    _vc, (master, holder) = _chassis("owner-legacy-master")
+    master.serial = "OWNER-LEGACY-MASTER"
+    master.save()
+    seed_legacy(master, 7140)
+    seed_mapping(holder, SECONDARY, own=7141)
+    servers.primary.device_info_response(device_id=7140, hostname=master.name, serial=master.serial)
+    client.force_login(make_superuser("owner-legacy-master"))
+
+    master_page = client.get(_sync_url(master, server_key=PRIMARY))
+    holder_page = client.get(_sync_url(holder, server_key=PRIMARY))
+    converted = client.post(
+        master_page.context["chassis_owner_problem"]["convert_url"], {"object_type": "device", "server_key": PRIMARY}
+    )
+    moved = _move(client, master)
+
+    assert 'id="librenms-convert-master-legacy-id"' in master_page.content.decode()
+    assert holder_page.context["chassis_owner_problem"]["convert_url"] is None
+    assert (converted.status_code, moved.status_code) == (302, 302)
+    assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7140}, SECONDARY: {"own": 7141}}
+    assert mapping_summary(_fresh(holder)) == {}
+
+
+@pytest.mark.django_db
 def test_misplaced_ids_block_discovery_on_the_master(client, servers):
     _vc, (master, holder) = _chassis("owner-misplaced-discovery")
     master.primary_ip4 = ip_on(master, "198.18.71.1/24", "mgmt0")
