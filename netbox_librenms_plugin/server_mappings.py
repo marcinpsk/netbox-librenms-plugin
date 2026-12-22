@@ -2047,7 +2047,7 @@ def host_change_scope(obj, server: str, new_entry: ServerState | None, *, lock: 
         if mapping.container in (ContainerStatus.LEGACY, ContainerStatus.INVALID):
             refused.append(interface)
         elif mapping.container is ContainerStatus.SCOPED and server in stored:
-            # An entry that holds no port ID, or that the classifier refuses, is hand-edited or corrupt.
+            # An entry that holds no port ID, or that the shared entry definition refuses, is hand-edited or corrupt.
             if mapping.own_id(server) is None or mapping.server(server).malformed:
                 refused.append(interface)
             else:
