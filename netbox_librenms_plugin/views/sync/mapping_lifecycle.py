@@ -99,10 +99,15 @@ def sync_page_url(obj, *, server_key=None, tab=None):
 
 def refused_interfaces_message(refused, user):
     """Return the refusal of a host change whose scope holds *refused* interface values; it names those *user* may see."""
-    rows = type(refused[0]).objects.filter(pk__in=[row.pk for row in refused])
-    # A user who may only change an interface may see its name too.
-    visible = {pk for action in ("view", "change") for pk in rows.restrict(user, action).values_list("pk", flat=True)}
-    names = [f"{row.parent_object.name} {row.name}" for row in refused if row.pk in visible]
+    visible = visible_pks(type(refused[0]), [row.pk for row in refused], user)
+    # The name holds the name of the parent too, so a parent outside the view scope hides the interface.
+    parent_model = type(refused[0].parent_object)
+    visible_parents = visible_pks(parent_model, [row.parent_object.pk for row in refused], user)
+    names = [
+        f"{row.parent_object.name} {row.name}"
+        for row in refused
+        if row.pk in visible and row.parent_object.pk in visible_parents
+    ]
     if hidden := len(refused) - len(names):
         names.append(f"{hidden} outside your view scope")
     return (
