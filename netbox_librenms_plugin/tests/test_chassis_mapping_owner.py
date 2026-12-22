@@ -231,40 +231,40 @@ def test_the_move_card_labels_a_holder_without_a_name(client, servers):
 
 
 @pytest.mark.django_db
-def test_a_legacy_value_on_the_master_converts_and_then_the_member_data_moves(client, servers):
-    """Move to master refuses a legacy value, so the master page offers its conversion while a member holds data."""
-    import re
-
-    from netbox_librenms_plugin.tests._html_helpers import open_tags
+def test_move_refuses_a_legacy_value_on_the_master_and_writes_nothing(client, servers):
+    """A legacy value combines with no member value; the refusal names the repair, and the page converts nothing."""
+    from netbox_librenms_plugin.server_mappings import LEGACY_MOVE_REFUSAL
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
 
     _vc, (master, holder) = _chassis("owner-legacy-master")
-    master.serial = "OWNER-LEGACY-MASTER"
-    master.save()
     seed_legacy(master, 7140)
     seed_mapping(holder, PRIMARY, own=7141)
-    # The page asks for the secondary server, which is not the default one; the conversion must use it.
-    servers.secondary.device_info_response(device_id=7140, hostname=master.name, serial=master.serial)
     client.force_login(make_superuser("owner-legacy-master"))
+    before = domain_state()
 
-    holder_page = client.get(_sync_url(holder, server_key=SECONDARY))
-    # The operator follows the master link of the member card, so the master page keeps the asked server.
-    master_page = client.get(holder_page.context["chassis_owner_problem"]["master"]["url"])
-    gone_server_page = client.get(_sync_url(master, server_key="gone-server"))
-    form = re.search(
-        r'<form[^>]*id="librenms-convert-master-legacy-id".*?</form>', master_page.content.decode(), flags=re.S
-    ).group(0)
-    fields = {tag["name"]: tag["value"] for tag in open_tags(form, "input") if tag.get("name")}
-    converted = client.post(open_tags(form, "form")[0]["action"], fields)
-    moved = _move(client, master)
+    response = _move(client, master)
 
-    assert fields["server_key"] == SECONDARY
-    assert holder_page.context["chassis_owner_problem"]["convert_url"] is None
-    # A server that no longer resolves would fall back to the default server, so that page offers no conversion.
-    assert gone_server_page.context["chassis_owner_problem"]["convert_url"] is None
-    assert (converted.status_code, moved.status_code) == (302, 302)
-    assert mapping_summary(_fresh(master)) == {SECONDARY: {"own": 7140}, PRIMARY: {"own": 7141}}
-    assert mapping_summary(_fresh(holder)) == {}
+    assert response.status_code == 302
+    [error] = _errors(response)
+    assert error.startswith(LEGACY_MOVE_REFUSAL)
+    assert domain_state() == before
+
+
+@pytest.mark.django_db
+def test_the_blocked_page_names_no_hidden_master_through_a_migration_marker(client, servers):
+    """A member's marker names its hidden master; the card withholds the master, and so does the page around it."""
+    _vc, (master, member) = _chassis("owner-misplaced-marker")
+    seed_mapping(member, "default", migrated_to=master.pk)
+    client.force_login(
+        make_user_with_perms("owner-misplaced-marker", [("view", Device)], constraints={"pk": member.pk})
+    )
+
+    response = client.get(_sync_url(member))
+
+    assert response.context["chassis_owner_problem"]["problem"] == "misplaced"
+    html = response.content.decode()
+    assert master.name not in html
+    assert master.get_absolute_url() not in html
 
 
 @pytest.mark.django_db

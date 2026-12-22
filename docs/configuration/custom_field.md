@@ -140,6 +140,10 @@ the other members. The sync page of each member shows and edits the mappings of 
   that is not the master. Ask a NetBox administrator to remove the wrong value from the
   `librenms_id` custom field of that member and to keep the correct value on the master. Then click
   **Move to master** again.
+- When the master holds a legacy value (a bare integer) and another member holds mapping data,
+  **Move to master** moves nothing, and **Convert ID** works only on a chassis with one owner. Ask a
+  NetBox administrator to remove the mapping data of the member. Then convert the ID on the master,
+  and enter the IDs of that member again in the editor.
 - When the master has no primary IP and no LibreNMS ID, the plugin looks up the chassis in
   LibreNMS only by the name of the master. It does not use the primary IP of another member.
 

@@ -165,24 +165,6 @@ def ensure_mapping_owner(obj):
     return obj
 
 
-def ensure_mapping_master(obj):
-    """
-    Return *obj* when it holds its own mappings, or when it is the master of a chassis whose members hold mapping data.
-
-    A legacy value on the master combines with no member value, so the master converts it before Move to master.
-
-    Raises:
-        MappingOwnerError: The virtual chassis has no master, or *obj* is a member that is not the master.
-
-    """
-    ownership = mapping_ownership(obj)
-    if ownership.problem is OwnerProblem.MISPLACED and ownership.master.pk == obj.pk:
-        return obj
-    if ownership.require().pk != obj.pk:
-        raise MappingOwnerError(ownership, NOT_OWNER_MESSAGE)
-    return obj
-
-
 def lock_owner_chassis(model, pk):
     """
     Lock the virtual chassis of Device *pk* for share before the caller locks the row; return the chassis id.
@@ -206,27 +188,9 @@ def ensure_locked_mapping_owner(row, chassis_id):
         MappingOwnerError: The virtual chassis has no owner, or another member is the owner.
 
     """
-    _require_locked_chassis(row, chassis_id)
-    return ensure_mapping_owner(row)
-
-
-def ensure_locked_mapping_master(row, chassis_id):
-    """
-    Return the locked *row* when :func:`ensure_mapping_master` accepts it; *chassis_id* is as for the owner check.
-
-    Raises:
-        ChassisChanged: The row moved to another chassis before its lock, so the chassis lock does not cover it.
-        MappingOwnerError: The virtual chassis has no master, or the row is a member that is not the master.
-
-    """
-    _require_locked_chassis(row, chassis_id)
-    return ensure_mapping_master(row)
-
-
-def _require_locked_chassis(row, chassis_id):
-    """Raise ChassisChanged when the locked *row* is no longer in the chassis that the caller locked."""
     from netbox_librenms_plugin.server_mappings import CHASSIS_CHANGED_MESSAGE, ChassisChanged
     from netbox_librenms_plugin.transactions import recorded_conflict
 
     if getattr(row, "virtual_chassis_id", None) != chassis_id:
         raise recorded_conflict(ChassisChanged(CHASSIS_CHANGED_MESSAGE))
+    return ensure_mapping_owner(row)
