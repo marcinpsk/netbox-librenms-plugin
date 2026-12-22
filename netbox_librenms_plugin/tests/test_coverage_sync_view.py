@@ -19,9 +19,9 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
     seed_mapping,
+    seed_stored_mapping,
     seed_unmapped,
     stored_mapping_for_test,
-    seed_unmapped,
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, with_shown

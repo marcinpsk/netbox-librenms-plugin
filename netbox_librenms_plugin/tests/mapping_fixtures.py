@@ -312,10 +312,11 @@ def mapping_summary(obj) -> dict:
     Return the mapping of *obj* in terms that do not depend on the storage, to compare in an assertion.
 
     Each stored server entry maps to its set fields: ``own``, ``oob``, ``oob_type``,
-    ``oob_recorded`` (an OOB entry with no ID) and ``migrated_to`` (the winner pk of an effective
-    marker), or to ``{}`` when it has no readable field. A named preference is
-    ``"preferred": server``, a malformed one ``PreferenceStatus.MALFORMED``. An unusable mapping is
-    ``{"quarantined": True}``, and no mapping is ``{}``.
+    ``oob_recorded`` (an OOB entry with no ID), ``migrated_to`` (the winner pk of an effective
+    marker) and ``migration_recorded`` (a stored marker that is not effective), or to ``{}`` when it
+    has no readable field. A named preference is ``"preferred": server``, a malformed one
+    ``PreferenceStatus.MALFORMED``. An unusable mapping is ``{"quarantined": True}``, and no mapping
+    is ``{}``.
 
     Raises:
         ValueError: *obj* holds a legacy value; only a legacy runtime test reads one, with
@@ -337,6 +338,7 @@ def mapping_summary(obj) -> dict:
             "oob_type": entry.oob_type if entry.oob_recorded else None,
             "oob_recorded": entry.oob_recorded and entry.oob_id is None or None,
             "migrated_to": entry.migration.effective.device_id if entry.migration.effective else None,
+            "migration_recorded": entry.migration.recorded and entry.migration.effective is None or None,
         }
         summary[entry.server] = {key: value for key, value in fields.items() if value is not None}
     if mapping.preference.status is PreferenceStatus.NAMED:

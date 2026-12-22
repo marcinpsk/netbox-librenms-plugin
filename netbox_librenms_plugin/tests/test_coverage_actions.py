@@ -11782,8 +11782,8 @@ class TestPromoteAndMergeObjectScope:
         # The disclosure gate withdraws the whole suggestion when either candidate is out of
         # scope, so the refusal now happens before the winner/donor pks are resolved.
         assert NOT_OFFERED in response.content.decode()
-        assert read_mapping(Device.objects.get(pk=donor.pk)).migrated_to("default") is None
-        assert read_mapping(Device.objects.get(pk=winner.pk)).oob_id("default") is None
+        assert mapping_summary(Device.objects.get(pk=donor.pk)) == {"default": {"own": 10}}
+        assert mapping_summary(Device.objects.get(pk=winner.pk)) == {"default": {"own": 20}}
 
     def test_merge_succeeds_when_both_sides_are_in_scope(self):
         """A superuser (unrestricted queryset) still merges both candidates."""
@@ -11812,7 +11812,7 @@ class TestPromoteAndMergeObjectScope:
 
         assert NOT_CHANGEABLE in response.content.decode()
         assert mapping_summary(Device.objects.get(pk=m1.pk))["default"] == {"own": 30}  # link not cleared, not stamped
-        assert read_mapping(Device.objects.get(pk=winner.pk)).oob_id("default") is None
+        assert mapping_summary(Device.objects.get(pk=winner.pk)) == {"default": {"own": 50}}
 
     def test_merge_runs_when_the_vc_sync_device_is_also_in_scope(self):
         """Widening the grant to the sync sibling lets the same merge through (no over-block)."""
