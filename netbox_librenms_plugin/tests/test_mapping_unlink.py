@@ -742,6 +742,23 @@ def test_the_cancel_of_an_unlink_on_an_unconfigured_server_returns_to_the_usable
     )
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("device_action", ["view", "change"])
+def test_the_refusal_of_refused_port_values_names_no_interface_of_a_hidden_device(device_action):
+    from netbox_librenms_plugin.views.sync.mapping_lifecycle import refused_interfaces_message
+
+    shown, hidden = make_device(f"refused-shown-{device_action}"), make_device(f"refused-hidden-{device_action}")
+    refused = [seed_legacy(make_interface(device, "eth0"), 71) for device in (shown, hidden)]
+    user = make_user_with_perms(f"refused-scope-{device_action}", [("view", Interface)], plugin_write=False)
+    user = grant(user, device_action, Device, constraints={"pk": shown.pk})
+
+    message = refused_interfaces_message(refused, user)
+
+    assert f"{shown.name} eth0" in message
+    assert hidden.name not in message
+    assert "1 outside your view scope" in message
+
+
 def _connections_card(response):
     body = response.content.decode()
     start = body.index('id="librenms-connections"')
