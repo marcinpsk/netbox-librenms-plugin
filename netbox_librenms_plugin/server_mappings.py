@@ -2013,8 +2013,12 @@ def host_change_scope(obj, server: str, new_entry: ServerState | None, *, lock: 
         if mapping.container in (ContainerStatus.LEGACY, ContainerStatus.INVALID):
             refused.append(interface)
         elif mapping.container is ContainerStatus.SCOPED and server in stored:
-            # An entry that holds no port ID, or a value the decoder cannot read, is hand-edited or corrupt.
-            if mapping.own_id(server) is None or mapping.server(server).malformed:
+            # An entry that holds no port ID, or that the decoder or the classifier refuses, is hand-edited or corrupt.
+            if (
+                mapping.own_id(server) is None
+                or mapping.server(server).malformed
+                or _entry_is_malformed(interface, server, stored[server])
+            ):
                 refused.append(interface)
             else:
                 cascade.append(CascadeInterface(interface, copy.deepcopy(stored[server])))
