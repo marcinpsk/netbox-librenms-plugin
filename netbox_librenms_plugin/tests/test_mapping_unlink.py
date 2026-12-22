@@ -712,6 +712,24 @@ def test_an_object_mapped_only_on_an_unconfigured_server_resolves_like_an_unmapp
     assert owner_state == unmapped_state
 
 
+@pytest.mark.django_db
+def test_the_cancel_of_an_unlink_on_an_unconfigured_server_returns_to_the_usable_default_page(writer, server):
+    owner = seed_mapping(make_device("cancel-only-retired"), "retired", own=4541)
+    body = sync_page(writer, owner).content.decode()
+    [href] = re.findall(r'href="([^"]*action=unlink[^"]*)"[^>]*data-unlink-server="retired"', body)
+    before = domain_state()
+
+    cancel_url = writer.get(html.unescape(href)).context["cancel_url"]
+    response = writer.get(cancel_url)
+
+    assert domain_state() == before
+    assert cancel_url == sync_page_url(owner, server_key="default")
+    assert (response.context["server_selection_state"], response.context["server_selection_error"]) == (
+        "resolved",
+        None,
+    )
+
+
 def _connections_card(response):
     body = response.content.decode()
     start = body.index('id="librenms-connections"')
