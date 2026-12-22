@@ -1386,7 +1386,8 @@ def validate_device_for_import(  # noqa: C901
         if preloaded is None or any(
             getattr(preloaded, field.attname) != getattr(obj, field.attname) for field in obj._meta.concrete_fields
         ):
-            return obj
+            # A live match outside the preload, or changed after it, loads its own mapping before a read.
+            return prefetch_mappings([obj])[0]
         return preloaded
 
     with _recorded_errors(result, libre_device):
