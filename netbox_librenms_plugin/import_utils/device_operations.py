@@ -361,10 +361,10 @@ def host_address_ips(canonical_hosts):
     """Return the ``IPAddress`` rows whose host address is one of *canonical_hosts*, in any prefix length."""
     from ipam.models import IPAddress
 
-    match = Q(pk__in=[])
-    for host in canonical_hosts:
-        match |= Q(address__net_host=host)
-    return IPAddress.objects.filter(match)
+    # One OR node: each ``|=`` copies every earlier predicate. The empty pk set keeps an empty list a match of nothing.
+    return IPAddress.objects.filter(
+        Q(Q(pk__in=[]), *(Q(address__net_host=host) for host in canonical_hosts), _connector=Q.OR)
+    )
 
 
 def resolve_device_by_host_ip(primary_ip):
@@ -1117,9 +1117,7 @@ def preload_import_objects(
         (Device, Interface, "device_id"),
         (VirtualMachine, VMInterface, "virtual_machine_id"),
     ):
-        match = Q(pk__in=[])
-        for name in sorted(names):
-            match |= Q(name__iexact=name)
+        match = Q(Q(pk__in=[]), *(Q(name__iexact=name) for name in sorted(names)), _connector=Q.OR)
         assigned = ips.filter(assigned_object_type=ContentType.objects.get_for_model(interface_model))
         match |= Q(
             pk__in=interface_model.objects.filter(pk__in=assigned.values("assigned_object_id")).values(owner_field)
