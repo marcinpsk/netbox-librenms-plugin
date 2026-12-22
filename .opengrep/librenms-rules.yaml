@@ -1990,36 +1990,47 @@ rules:
       exclude:
         - "**/tests/**"
         - "**/migrations/**"
-    patterns:
-      - pattern-either:
-          - pattern: |
-              $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
-              ...
-              $ROW.save(...)
-          - pattern: |
-              $ROW = <... $MANAGER.restrict($USER, "change") ...>
-              ...
-              $ROW.save(...)
-          - pattern: |
-              $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+                  ...
+                  $ROW.save(...)
+              - pattern: |
+                  $ROW = <... $MANAGER.restrict($USER, "change") ...>
+                  ...
+                  $ROW.save(...)
+          - pattern-not-inside: |
+              def $F(...):
+                ...
+                if <... saved_in_scope(...) ...>:
+                  ...
+                ...
+          - pattern-not-inside: |
+              def $F(...):
+                ...
+                if <... $SELF._refuse_rows_outside_change_scope(...) ...>:
+                  ...
+                ...
+      # A mapping write needs the read-back of the same row after it: a check before the write proves nothing.
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+                  ...
+                  persist_mapping($ROW, ...)
+              - pattern: |
+                  $ROW = <... $MANAGER.restrict($USER, "change") ...>
+                  ...
+                  persist_mapping($ROW, ...)
+          - pattern-not-inside: |
+              $ROW = $INIT
               ...
               persist_mapping($ROW, ...)
-          - pattern: |
-              $ROW = <... $MANAGER.restrict($USER, "change") ...>
               ...
-              persist_mapping($ROW, ...)
-      - pattern-not-inside: |
-          def $F(...):
-            ...
-            if <... saved_in_scope(...) ...>:
-              ...
-            ...
-      - pattern-not-inside: |
-          def $F(...):
-            ...
-            if <... $SELF._refuse_rows_outside_change_scope(...) ...>:
-              ...
-            ...
+              if <... saved_in_scope($ROW, ...) ...>:
+                ...
   - id: sync-script-reads-page-server-key
     languages: [javascript]
     severity: ERROR
