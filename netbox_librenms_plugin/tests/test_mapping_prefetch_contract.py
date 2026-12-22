@@ -154,7 +154,10 @@ def _ignore_rule():
 
 
 def _assert_prefetched(spy, *single, models=None):
-    assert spy.saved_reads(), "the request read no saved mapping, so the check proves nothing"
+    allowed = {(type(obj), obj.pk) for obj in single}
+    assert [obj for obj in spy.saved_reads() if (type(obj), obj.pk) not in allowed], (
+        "the request read no saved mapping beyond the single objects, so the check proves nothing"
+    )
     violations = spy.unprefetched(single=single, models=models)
     assert not violations, "\n".join(violations)
 
@@ -178,6 +181,20 @@ def test_a_violation_names_the_function_that_read_the_mapping():
 
     (violation,) = spy.unprefetched()
     assert violation.split(" at ", 1)[1].startswith("name_match_may_be_port (server_mappings.py:"), violation
+
+
+@pytest.mark.django_db
+def test_a_read_of_only_the_page_object_proves_nothing():
+    """The check needs a read of the collection under test, not only of the page object that it exempts."""
+    from netbox_librenms_plugin import server_mappings
+
+    device = make_device("prefetch-spy-page-only")
+
+    with spy_mapping_reads() as spy:
+        server_mappings.read_mapping(device)
+
+    with pytest.raises(AssertionError, match="proves nothing"):
+        _assert_prefetched(spy, device)
 
 
 @pytest.mark.django_db
