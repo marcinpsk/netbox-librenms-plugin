@@ -269,13 +269,48 @@ class TestSyncPageRouting:
         response = client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["sync_device_has_librenms_id"] is (banner == "managed")
-        assert response.context["sync_device_has_primary_ip"] is (banner == "configure")
+        # A hidden master gets the hidden banner: the page states no fact of it.
+        assert response.context["sync_device_has_librenms_id"] is (banner == "managed" and sync_device_visible)
+        assert response.context["sync_device_has_primary_ip"] is (banner == "configure" and sync_device_visible)
         assert response.context["sync_device_migrated"] is False
         html = response.content.decode()
+        assert ("data-sync-device-hidden" in html) is not sync_device_visible
         assert (f'href="{sync_device.get_absolute_url()}"' in html) is sync_device_visible
         assert (sync_device.get_absolute_url() in html) is sync_device_visible
         assert (sync_device.name in html) is sync_device_visible
+        assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
+
+    def test_a_member_viewer_sees_no_librenms_data_of_a_hidden_master(self, client, librenms_server):
+        """The master stores the chassis ID; a viewer of the member only gets no ID, name or device value of it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.server_mappings import read_mappings
+
+        _vc, (master, viewed) = make_virtual_chassis_members("sync-vc-hidden-data", count=2)
+        seed_mapping(master, SERVER_KEY, own=6613)
+        _register_device(
+            librenms_server,
+            6613,
+            "hidden-master-librenms-host",
+            serial="HIDDEN-MASTER-SN",
+            ip="198.18.50.13",
+            hardware="Hidden Master HW",
+            location="Hidden Master Site",
+        )
+        client.force_login(
+            make_user_with_perms("sync-vc-hidden-data", [("view", Device)], constraints={"pk": viewed.pk})
+        )
+        mappings_before = read_mappings(Device.objects.order_by("pk"), fields=("pk",))
+
+        response = client.get(_sync_url(viewed))
+
+        assert response.status_code == 200
+        html = response.content.decode()
+        for shown in ("6613", "hidden-master-librenms-host", "HIDDEN-MASTER-SN", "198.18.50.13", "Hidden Master"):
+            assert shown not in html, shown
+        assert master.name not in html
+        assert "data-sync-device-hidden" in html
+        assert librenms_server.requests == []
         assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
 
     @pytest.mark.parametrize("oob_link", [True, False], ids=["oob-link", "marker-only"])

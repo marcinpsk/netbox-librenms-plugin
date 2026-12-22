@@ -30,6 +30,10 @@ MISPLACED_MESSAGE = (
     "A member of this virtual chassis that is not the master holds LibreNMS mapping data. "
     "Move the data to the master on the LibreNMS sync page first."
 )
+# The text names no object: the viewer may not see the chassis master.
+HIDDEN_MAPPING_OWNER_MESSAGE = (
+    "The master of this virtual chassis holds its LibreNMS mappings, and you cannot view the master."
+)
 NOT_OWNER_MESSAGE = "The master of this virtual chassis holds the LibreNMS mappings of the chassis. Use the master."
 _PROBLEM_MESSAGES = {OwnerProblem.NO_MASTER: NO_MASTER_MESSAGE, OwnerProblem.MISPLACED: MISPLACED_MESSAGE}
 

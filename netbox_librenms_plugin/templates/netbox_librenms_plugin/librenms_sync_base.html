@@ -809,7 +809,14 @@ that may well be correct.
 {% endif %}
 {% if is_vc_member and object.pk != librenms_sync_device.pk %}
 <!-- VC Member Message - A member that is not the master points to the master, which holds the mappings -->
-    {% if sync_device_migrated %}
+    {% if sync_device_hidden %}
+    <div class="alert alert-warning" data-sync-device-hidden data-vc-sync-banner>
+        <div>
+            <i class="mdi mdi-eye-off-outline"></i>
+            The master of this virtual chassis holds its LibreNMS mappings, and you cannot view the master.
+        </div>
+    </div>
+    {% elif sync_device_migrated %}
     <div class="alert alert-warning" data-sync-device-migrated>
         <div>
             <i class="mdi mdi-alert-octagon"></i>
