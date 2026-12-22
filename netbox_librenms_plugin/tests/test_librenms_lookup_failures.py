@@ -117,8 +117,13 @@ def test_the_sync_page_does_not_tell_the_user_to_clear_a_correct_custom_field(cl
 
 
 @pytest.mark.django_db
-def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms_server, settings):
-    """The 404 path must keep its message, including the advice to clear the custom field."""
+@pytest.mark.parametrize("editor", [True, False], ids=["writer", "reader"])
+def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms_server, settings, editor):
+    """The 404 path keeps its message and points to the mapping editor only for a user who has it."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
     server_key = _point_plugin_at(settings, librenms_server.url)
     librenms_server.register(
         f"/api/v0/devices/{ABSENT_DEVICE_ID}",
@@ -126,14 +131,20 @@ def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms
         status=404,
     )
     device = seed_mapping(make_device("librenms-404-device"), server_key, own=ABSENT_DEVICE_ID)
-    client.force_login(make_superuser("librenms-404-user"))
+    user = (
+        make_superuser(f"librenms-404-{editor}")
+        if editor
+        else make_user_with_perms("librenms-404-reader", [("view", Device)])
+    )
+    client.force_login(user)
 
     response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
     body = response.content.decode()
 
     assert response.status_code == 200
     assert "Device not found" in body
-    assert "Remove the custom field value" in body
+    assert ("data-recovery-edit-mapping" in body) is editor
+    assert ("data-recovery-ask-for-mapping-edit" in body) is (not editor)
 
 
 def _match_by_name(server, target, librenms_id):
