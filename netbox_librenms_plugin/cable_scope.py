@@ -119,11 +119,11 @@ def cable_port_owner_ids(*terminations, server_key):
     # One member load serves every chassis of the owners.
     ownerships = chassis_ownerships(owners)
     for owner in owners:
-        candidates = [owner]
         # A chassis with no mapping owner adds only the identities of the device itself.
-        if owner.virtual_chassis_id is not None and ownerships[owner.virtual_chassis_id].owner is not None:
-            candidates.append(ownerships[owner.virtual_chassis_id].owner)
-        for candidate in candidates:
+        chassis_owner = ownerships[owner.virtual_chassis_id].owner if owner.virtual_chassis_id is not None else None
+        for candidate in (owner, chassis_owner):
+            if candidate is None:
+                continue
             mapping = read_mapping(candidate)
             identities.update(
                 device_id
