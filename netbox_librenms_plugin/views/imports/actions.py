@@ -3460,7 +3460,8 @@ class MergeNetBoxDevicesView(
             assignment_lock([libre_device.get("serial")], model=Device, rules=serial_rules)
             try:
                 # The chassis rows decide the mapping owners: share-lock them before the member rows.
-                chassis_ids = {lock_owner_chassis(Device, pk) for pk in sorted({winner.pk, donor.pk})} - {None}
+                locked_chassis = {pk: lock_owner_chassis(Device, pk) for pk in sorted({winner.pk, donor.pk})}
+                chassis_ids = set(locked_chassis.values()) - {None}
                 lock_pks = {winner.pk, donor.pk}
                 lock_pks.update(Device.objects.filter(virtual_chassis_id__in=chassis_ids).values_list("pk", flat=True))
                 lock_pks = sorted(lock_pks)
@@ -3474,8 +3475,8 @@ class MergeNetBoxDevicesView(
             locked_by_pk = {d.pk: d for d in locked}
             winner = locked_by_pk[winner.pk]
             donor = locked_by_pk[donor.pk]
-            # A device that changed chassis before its row lock is outside the locked chassis rows.
-            if {winner.virtual_chassis_id, donor.virtual_chassis_id} - {None} != chassis_ids:
+            # A device that changed chassis before its row lock is outside the chassis row locked for it.
+            if any(locked_by_pk[pk].virtual_chassis_id != chassis_id for pk, chassis_id in locked_chassis.items()):
                 return _htmx_error_response("Virtual chassis membership changed during the merge; please retry.")
             hostname_match_pk = winner.pk if serial_peer_pk == donor.pk else donor.pk
             if serial_peer_pk not in (winner.pk, donor.pk) or not is_sole_holder(

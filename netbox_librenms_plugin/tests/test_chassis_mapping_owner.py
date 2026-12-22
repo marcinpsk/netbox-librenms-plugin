@@ -801,6 +801,56 @@ def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_own
 
 
 @transactional_db_with_all_apps()
+def test_a_merge_refuses_a_winner_that_left_the_donor_chassis_before_its_row_lock(servers, monkeypatch):
+    """Both devices are in one chassis; the winner leaves it after the chassis lock, so the pair is not the one shown."""
+    from django.test import Client
+
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection
+    from netbox_librenms_plugin.views.imports import actions
+
+    chassis, (donor, winner) = _chassis("owner-merge-leave")
+    donor.serial = "OWNER-MERGE-LEAVE"
+    donor.save()
+    seed_mapping(donor, PRIMARY, own=7210)
+    servers.primary.device_info_response(
+        device_id=7211, hostname=winner.name, hardware=winner.device_type.model, os="ios", serial=donor.serial, ip=""
+    )
+    servers.primary.vc_inventory_callable(7211, [], {})
+    lock = actions.lock_owner_chassis
+    locked = []
+
+    def lock_then_leave(model, pk):
+        chassis_id = lock(model, pk)
+        locked.append(pk)
+        if len(locked) == 2:
+            # Another request takes the winner out of the chassis after both chassis locks, before the row locks.
+            with second_connection() as other:
+                with other.cursor() as cursor:
+                    cursor.execute(
+                        f'UPDATE "{Device._meta.db_table}" SET virtual_chassis_id = NULL, vc_position = NULL '
+                        "WHERE id = %s",
+                        [winner.pk],
+                    )
+                other.commit()
+        return chassis_id
+
+    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_leave)
+    client = Client()
+    client.force_login(make_superuser("owner-merge-leave-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", kwargs={"device_id": 7211}),
+        {"server_key": PRIMARY, "winner_pk": str(winner.pk), "candidate_pk": [str(winner.pk), str(donor.pk)]},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert len(locked) == 2
+    assert response["HX-Reswap"] == "none"
+    assert mapping_summary(_fresh(donor)) == {PRIMARY: {"own": 7210}}
+    assert mapping_summary(_fresh(winner)) == {}
+
+
+@transactional_db_with_all_apps()
 def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothing(servers):
     """The merge share-locks the donor's chassis, so a promotion waits, and the merge then sees a misplaced mapping."""
     from netbox_librenms_plugin.tests.conftest import make_device
