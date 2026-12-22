@@ -65,6 +65,28 @@ def test_the_ip_addresses_of_a_virtual_chassis_come_from_the_master_alone(live_l
 
 
 @pytest.mark.django_db
+def test_a_plan_resolves_the_chassis_owner_once_for_all_its_resources():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.acquisition.coordinator import ACQUIRERS
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+    _vc, (master, member) = make_virtual_chassis_members("coord-plan-owner")
+    seed_mapping(master, SERVER_KEY, own=602)
+    resources = tuple(ACQUIRERS)
+    counts = []
+    for selected in (resources[:1], resources):
+        with CaptureQueriesContext(connection) as queries:
+            plan = plan_acquisition(member, server_key=SERVER_KEY, resources=selected)
+        counts.append(len(queries))
+
+    assert len(resources) > 1
+    assert counts[0] == counts[1], counts
+    assert {owner.pk for _resource, owner in plan.owners} <= {master.pk, member.pk}
+
+
+@pytest.mark.django_db
 def test_acquisition_changes_no_netbox_row(live_librenms):
     from core.models import ObjectChange
     from dcim.models import Device

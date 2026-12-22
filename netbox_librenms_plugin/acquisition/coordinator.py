@@ -176,10 +176,12 @@ def resource_owner(subject, resource):
             of any member is acquired.
 
     """
-    owner = mapping_owner(subject)
-    if RESOURCE_SPECS[resource].owner_policy is OwnerPolicy.SUBJECT:
-        return subject
-    return owner
+    return _policy_owner(subject, mapping_owner(subject), resource)
+
+
+def _policy_owner(subject, owner, resource):
+    """Return the owner of *resource* by its policy: the *subject*, or its mapping *owner*."""
+    return subject if RESOURCE_SPECS[resource].owner_policy is OwnerPolicy.SUBJECT else owner
 
 
 def _server_api(server_key):
@@ -229,8 +231,10 @@ def plan_acquisition(subject, *, server_key, resources):
             raise ValueError(f"No acquisition exists for the {resource} resource.")
         if isinstance(subject, VirtualMachine) and not RESOURCE_SPECS[resource].supports_virtual_machine:
             raise ValueError(f"A virtual machine has no {resource} resource.")
+    # One owner read serves every resource; an empty plan reads none.
+    owner = mapping_owner(subject) if resources else None
     return AcquisitionPlan(
-        subject, server_key, tuple((resource, resource_owner(subject, resource)) for resource in resources)
+        subject, server_key, tuple((resource, _policy_owner(subject, owner, resource)) for resource in resources)
     )
 
 
