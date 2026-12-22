@@ -464,16 +464,6 @@ class BaseLibreNMSSyncView(
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
 
-    def _blocked_migrated_context(self, obj, server_key):
-        """Return the merge banner context of the blocked page: none without an active server or with a hidden winner."""
-        from netbox_librenms_plugin.utils import build_migrated_context
-
-        context = build_migrated_context(obj, server_key) if server_key else {}
-        marker = context.get("migrated_to_marker")
-        if marker is None or not visible_pks(Device, [marker.device_id], self.request.user):
-            return {"migrated_to_marker": None, "migrated_to_winner": None}
-        return context
-
     def _render_server_selection_blocked(self, request, obj, selection):
         """Render the object page shell without constructing or querying an API client."""
         applicable_tabs = SyncCacheConsistency(obj).applicable_tabs()
@@ -516,7 +506,12 @@ class BaseLibreNMSSyncView(
                 "platform_info": {},
                 "has_write_permission": self.has_write_permission(),
                 "object_model_name": obj._meta.model_name,
-                **self._blocked_migrated_context(obj, selection.active_key),
+                # Without an active server the page has no marker scope, so it shows no merge banner.
+                **(
+                    self._build_migrated_context(obj, selection.active_key)
+                    if selection.active_key
+                    else {"migrated_to_marker": None, "migrated_to_winner": None}
+                ),
             },
         )
 
@@ -736,29 +731,24 @@ class BaseLibreNMSSyncView(
 
         return context
 
-    @staticmethod
-    def _build_migrated_context(obj, server_key):
+    def _build_migrated_context(self, obj, server_key):
         """
-        Build Stage 2b "donor migrated mode" context.
+        Build Stage 2b "donor migrated mode" context; a winner that the viewer may not see is withheld.
 
-        When ``migrated_to_marker`` is set, all sync action buttons should be hidden
-        and per-row "Move to winner" actions should be shown instead. Delegates to
-        :func:`utils.build_migrated_context` so the full page and the HTMX tab partials
-        share one implementation.
-
-        Args:
-            obj: The donor device to build migrated-mode context for.
-            server_key: The LibreNMS server key the marker is namespaced under.
-
-        Returns:
-            dict: ``{migrated_to_marker, migrated_to_winner}`` — the marker dict
-                ``{device_id, server_key, at}`` (or None), and the winner
-                :class:`Device` (or None if deleted since the marker was written).
-
+        When ``migrated_to_marker`` is set, all sync action buttons should be hidden and per-row
+        "Move to winner" actions should be shown instead. :func:`utils.build_migrated_context` gives the
+        marker and the winner. A winner that exists and that the viewer may not view or change is replaced
+        by ``migrated_to_winner_hidden``, so the page names it nowhere.
         """
         from netbox_librenms_plugin.utils import build_migrated_context
 
-        return build_migrated_context(obj, server_key)
+        context = build_migrated_context(obj, server_key)
+        marker = context["migrated_to_marker"]
+        if marker is None or not Device.objects.filter(pk=marker.device_id).exists():
+            return context
+        if visible_pks(Device, [marker.device_id], self.request.user):
+            return context
+        return {**context, "migrated_to_winner": None, "migrated_to_winner_hidden": True}
 
     @staticmethod
     def _build_all_server_mappings(obj, active_server_key):
