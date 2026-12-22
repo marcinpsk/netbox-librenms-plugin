@@ -102,9 +102,10 @@ JSON value of the custom field by hand.
     - **OOB controller ID** and **OOB type:** the LibreNMS device ID of its out-of-band controller
       (iDRAC, iLO, IPMI and others), and the controller type. See
       [Out-of-Band Management](../device_import/oob_management.md).
-    - Clear the OOB controller ID to remove the OOB controller. You can replace a LibreNMS ID, but
-      you cannot remove it here: the next load of the sync page finds the device in LibreNMS and
-      stores its ID again.
+    - Clear the OOB controller ID to remove the OOB controller. A row keeps a LibreNMS ID or an OOB
+      controller ID, so you cannot clear the OOB controller ID of a row that has no LibreNMS ID.
+    - You can replace a LibreNMS ID, but you cannot remove it here: the next load of the sync page
+      finds the device in LibreNMS and stores its ID again.
 
 4. **Save the row:**
 
@@ -119,7 +120,7 @@ JSON value of the custom field by hand.
     - When another user changed the mapping after the page loaded, the plugin refuses the save.
       Reload the page and enter the values again.
 
-You need change permission on the object. A host change also needs view permission on every scope
+You need the plugin write permission and change permission on the object. A host change also needs view permission on every scope
 object, and view and change permission on each interface that it clears. Use **Convert ID** to convert a legacy value (a bare integer)
 before you edit it. The editor does not repair a value with an invalid format.
 
@@ -133,9 +134,12 @@ the other members. The sync page of each member shows and edits the mappings of 
   discovery runs. Set the master of the virtual chassis.
 - When a member that is not the master holds mapping data, the sync page of each member names that
   member and the master, and no sync or discovery runs. Click **Move to master** to move the data.
-  The move needs change permission on the master and on each member that holds data. It moves
-  nothing when the master and a member hold different values for the same server or different
-  preferred servers: correct one of the two values first.
+  The move needs the plugin write permission, and change permission on the master and on each
+  member that holds data. It moves nothing when the master and a member hold different values for
+  the same server or different preferred servers. The sync page cannot change the data of a member
+  that is not the master. Ask a NetBox administrator to remove the wrong value from the
+  `librenms_id` custom field of that member and to keep the correct value on the master. Then click
+  **Move to master** again.
 - When the master has no primary IP and no LibreNMS ID, the plugin looks up the chassis in
   LibreNMS only by the name of the master. It does not use the primary IP of another member.
 
