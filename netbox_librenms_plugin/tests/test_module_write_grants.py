@@ -2776,9 +2776,12 @@ def test_a_broken_optic_serial_rule_keeps_the_source_and_blocks_the_table(ui, c8
     assert rule.get_absolute_url() in content and f"<code>{field}</code>" in content
     assert "inventory_binding" not in content
     assert "Inventory data refreshed successfully." not in content
-    assert cache.get(cache_key(device)) is not None
     # The refresh stores new source facts, so the state takes a new ready mark for them.
-    assert cache.get(state_key)["state"] == SyncTabState.READY.value
+    stored = cache.get(cache_key(device))
+    assert stored is not None and stored != earlier
+    state = cache.get(state_key)
+    assert state["state"] == SyncTabState.READY.value
+    assert state["revision"] != earlier_state["revision"]
 
 
 @pytest.mark.parametrize("breakage", list(BREAKAGES))
