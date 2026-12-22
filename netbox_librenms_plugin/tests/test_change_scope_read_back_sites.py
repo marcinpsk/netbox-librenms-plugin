@@ -753,7 +753,7 @@ class TestUpdateModuleInterface:
         request, queued, interface, mapping = self._update("rb-bind", live_librenms, port_id=8201)
 
         assert interface.module_id is None
-        assert "default" not in mapping
+        assert mapping == {}
         assert not _updates(interface).exists()
         assert ("interface", interface.pk) not in queued
         assert messages.WARNING in _levels(request)
@@ -812,7 +812,7 @@ class TestUpdateModuleInterface:
         lag.refresh_from_db()
         port.refresh_from_db()
         assert lag.module_id is None
-        assert "default" not in mapping_summary(port)
+        assert mapping_summary(port) == {}
         assert not _updates(port).exists()
         assert not _updates(lag).exists()
         assert not {("interface", port.pk), ("interface", lag.pk)} & queued
