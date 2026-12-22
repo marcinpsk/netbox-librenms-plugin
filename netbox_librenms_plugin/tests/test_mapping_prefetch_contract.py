@@ -903,6 +903,9 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner
         broken.vc_position = 9
         broken.save()
     Device.objects.filter(pk=broken.pk).update(custom_field_data=[])
+    # A malformed listed device outside any chassis fails only its own row.
+    standalone = make_device(f"prefetch-status-malformed-{malformed}-standalone")
+    Device.objects.filter(pk=standalone.pk).update(role_id=filters["role"], custom_field_data=[])
 
     response = _status_list(client, "device_status_list", filters)
 
