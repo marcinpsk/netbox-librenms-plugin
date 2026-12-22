@@ -12,9 +12,11 @@ catch it after the storage moves to its own tables.
 import json
 
 import pytest
+from dcim.models import Interface
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
+from virtualization.models import VMInterface
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -153,11 +155,14 @@ def _ignore_rule():
     InterfaceTypeMapping.objects.create(action=InterfaceTypeMapping.ACTION_IGNORE, name_pattern="^no-such-port$")
 
 
-def _assert_prefetched(spy, *single, models=None):
+def _assert_prefetched(spy, *single, models=None, read=None):
+    # *read* names the model of the collection under test; a read of another object then proves nothing.
     allowed = {(type(obj), obj.pk) for obj in single}
-    assert [obj for obj in spy.saved_reads() if (type(obj), obj.pk) not in allowed], (
-        "the request read no saved mapping beyond the single objects, so the check proves nothing"
-    )
+    assert [
+        obj
+        for obj in spy.saved_reads()
+        if (type(obj), obj.pk) not in allowed and (read is None or isinstance(obj, read))
+    ], "the request read no saved mapping of the collection under test, so the check proves nothing"
     violations = spy.unprefetched(single=single, models=models)
     assert not violations, "\n".join(violations)
 
@@ -189,12 +194,16 @@ def test_a_read_of_only_the_page_object_proves_nothing():
     from netbox_librenms_plugin import server_mappings
 
     device = make_device("prefetch-spy-page-only")
+    sibling = make_device("prefetch-spy-page-only-sibling")
 
     with spy_mapping_reads() as spy:
-        server_mappings.read_mapping(device)
+        for obj in server_mappings.prefetch_mappings([device, sibling]):
+            server_mappings.read_mapping(obj)
 
     with pytest.raises(AssertionError, match="proves nothing"):
-        _assert_prefetched(spy, device)
+        _assert_prefetched(spy, device, sibling)
+    with pytest.raises(AssertionError, match="proves nothing"):
+        _assert_prefetched(spy, device, read=Interface)
 
 
 @pytest.mark.django_db
@@ -205,7 +214,7 @@ class TestInterfacesTab:
         with spy_mapping_reads() as spy:
             _interfaces_tab(superuser_client, device)
 
-        _assert_prefetched(spy, device)
+        _assert_prefetched(spy, device, read=Interface)
 
     def test_the_query_count_does_not_grow_with_the_interfaces(self, superuser_client):
         one = _interfaces_device("prefetch-interfaces-one", 1)
@@ -305,7 +314,7 @@ class TestIPAddressesTab:
         with spy_mapping_reads() as spy:
             _tab(superuser_client, device, "ipaddresses")
 
-        _assert_prefetched(spy, device)
+        _assert_prefetched(spy, device, read=Interface)
 
     def test_the_query_count_does_not_grow_with_the_addresses(self, superuser_client):
         _ignore_rule()
@@ -352,7 +361,7 @@ class TestModulesTab:
         with spy_mapping_reads() as spy:
             _tab(superuser_client, device, "modules")
 
-        _assert_prefetched(spy, device)
+        _assert_prefetched(spy, device, read=Interface)
 
     def test_the_query_count_does_not_grow_with_the_items(self, superuser_client):
         one = _modules_device("prefetch-modules-one", 1)
@@ -383,7 +392,7 @@ class TestVirtualChassisInterfacesTab:
         with spy_mapping_reads() as spy:
             _tab(superuser_client, members[0], "interfaces", interface_name_field="ifName")
 
-        _assert_prefetched(spy, members[0])
+        _assert_prefetched(spy, members[0], read=Interface)
 
 
 def _status_devices(tag, count):
@@ -765,7 +774,6 @@ def test_the_cables_tab_of_a_chassis_member_prefetches_the_local_owners(superuse
 
 @pytest.mark.django_db
 def test_the_interfaces_tab_of_a_virtual_machine_prefetches_its_interfaces(superuser_client):
-    from virtualization.models import VMInterface
 
     vm = make_vm("prefetch-vm-interfaces")
     seed_mapping(vm, SERVER_KEY, own=HOST_ID)
@@ -786,7 +794,7 @@ def test_the_interfaces_tab_of_a_virtual_machine_prefetches_its_interfaces(super
         response = superuser_client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"})
 
     assert response.status_code == 200
-    _assert_prefetched(spy, vm)
+    _assert_prefetched(spy, vm, read=VMInterface)
 
 
 @pytest.mark.django_db
@@ -805,7 +813,7 @@ def test_an_interface_verify_prefetches_the_relationship_index(superuser_client)
 
     assert response.status_code == 200
     assert "ae0" in response.json()["formatted_row"]["parent"]
-    _assert_prefetched(spy, device)
+    _assert_prefetched(spy, device, read=Interface)
 
 
 def _status_chassis(tag, chassis_count, members_per_chassis=3):
@@ -960,7 +968,6 @@ def _import_row(device_id, hostname, *, serial="", ip=None):
 def _ip_only_rows(tag, base):
     """Return import rows that match a Device and a VM only by management IP, a generated name and a padded serial."""
     from dcim.models import Device
-    from virtualization.models import VMInterface
 
     host = make_device(f"{tag}-ip-device")
     make_ip(f"198.18.{base % 250}.1/24", assigned_object=make_interface(host, "mgmt0"))
@@ -1360,7 +1367,8 @@ def test_a_chassis_tab_loads_the_member_interfaces_once(superuser_client, tab):
     (_page, few_spy, _few_count), (_page, many_spy, _many_count) = results
     assert few_spy.prefetch_calls == many_spy.prefetch_calls, (few_spy.prefetch_calls, many_spy.prefetch_calls)
     for page, spy, _count in results:
-        _assert_prefetched(spy, page)
+        # The modules tab reads no interface mapping of a chassis here; its batch count above is the check.
+        _assert_prefetched(spy, page, read=Interface if tab == "interfaces" else None)
 
 
 @pytest.mark.django_db
