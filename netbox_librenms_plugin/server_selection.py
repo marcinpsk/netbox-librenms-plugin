@@ -245,10 +245,18 @@ def chassis_sync_devices(devices, server_key: str | None = None) -> dict:
         dict[int, Device | None]: The sync member of each chassis, chosen by the same rules.
 
     """
-    from dcim.models import Device
-
     if server_key is not None:
         server_key = require_server_key(server_key)
+    return {
+        chassis_id: select_sync_member(chassis_members, server_key)
+        for chassis_id, chassis_members in chassis_members_by_id(devices).items()
+    }
+
+
+def chassis_members_by_id(devices) -> dict:
+    """Return the members of each virtual chassis that *devices* belong to, keyed by chassis ID: one query, prefetched."""
+    from dcim.models import Device
+
     chassis_ids = {device.virtual_chassis_id for device in devices if device.virtual_chassis_id is not None}
     if not chassis_ids:
         return {}
@@ -258,10 +266,12 @@ def chassis_sync_devices(devices, server_key: str | None = None) -> dict:
     )
     for member in prefetch_mappings(members):
         members_by_chassis.setdefault(member.virtual_chassis_id, []).append(member)
-    return {
-        chassis_id: _select_sync_member(chassis_members[0].virtual_chassis.master_id, chassis_members, server_key)
-        for chassis_id, chassis_members in members_by_chassis.items()
-    }
+    return members_by_chassis
+
+
+def select_sync_member(members, server_key: str | None = None):
+    """Return the sync member of one chassis from its prefetched *members*, by the rules of :func:`get_librenms_sync_device`."""
+    return _select_sync_member(members[0].virtual_chassis.master_id, members, server_key)
 
 
 def _select_sync_member(master_id, all_members, server_key):  # noqa: C901
