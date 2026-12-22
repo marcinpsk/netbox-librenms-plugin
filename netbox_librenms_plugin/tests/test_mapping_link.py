@@ -717,7 +717,7 @@ class TestSyncPageAnswers:
         html = sync_page(client, device).content.decode()
 
         assert ("data-link-instruction" in html) is can_link
-        assert ("data-link-ask" in html) is not can_link
+        assert ("data-link-ask" in html) is (not can_link)
 
     def test_a_viewer_without_change_permission_sees_the_match_without_a_token(self, client, server):
         device = _matched("device", "link-read-only", server, "203.0.113.70", 8700)
@@ -1272,6 +1272,19 @@ class TestLinkOfAChassisMember:
         assert (winner.name in html) is sees_winner
         assert (winner.get_absolute_url() in html) is sees_winner
         assert f"id={winner.pk}" not in html
+
+    def test_a_merge_banner_names_a_winner_that_the_viewer_may_only_change(self, client, server):
+        """A viewer sees an object through view or change, so change alone on the winner names it."""
+        master, member = _chassis_master("vc-merged-change-only", server, "198.18.10.26", 9716)
+        winner = make_device("merge-winner-change-only")
+        seed_mapping(master, "default", migrated_to=winner.pk)
+        user = make_user_with_perms("vc-merged-change-only", PERMISSIONS, constraints={"pk": master.pk})
+        client.force_login(grant(user, "change", Device, constraints={"pk": winner.pk}))
+
+        html = sync_page(client, _fresh(master)).content.decode()
+
+        assert winner.name in html
+        assert winner.get_absolute_url() in html
 
     def test_a_member_page_offers_no_add_device_for_a_master_without_a_match(self, linker, server):
         master, member = make_device("vc-no-match-master"), make_device("vc-no-match-member")

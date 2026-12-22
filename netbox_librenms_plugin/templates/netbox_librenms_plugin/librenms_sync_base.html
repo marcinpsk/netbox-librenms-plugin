@@ -984,7 +984,12 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
             <span class="text-muted">
                 <strong>Options to resolve:</strong>
                 <ul class="mb-2">
-                    <li><strong>Correct the LibreNMS ID of this server</strong> in <strong>Edit server mappings</strong>. Do not clear the whole <code>librenms_id</code> custom field: that also removes the mappings of the other servers and the OOB controller.</li>
+                    {% if mapping_editor and not mapping_editor.blocked %}
+                    <li data-recovery-edit-mapping><strong>Correct the LibreNMS ID of this server</strong> in <strong>Edit server mappings</strong>.</li>
+                    {% else %}
+                    <li data-recovery-ask-for-mapping-edit>Ask a user who has the plugin write permission and can change this object to <strong>correct the LibreNMS ID of this server</strong>.</li>
+                    {% endif %}
+                    <li>Do not clear the whole <code>librenms_id</code> custom field: that also removes the mappings of the other servers and the OOB controller.</li>
                     <li><strong>Verify the device exists</strong> in LibreNMS at the configured server</li>
                 </ul>
             </span>
@@ -1015,8 +1020,9 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
         </span>
         {% elif link.state == "refused" %}
         <span data-link-branch="refused">
-            The stored LibreNMS mapping of this object cannot be read, so no match was looked up. Repair the
-            <code>librenms_id</code> custom field value, or clear it and set the IDs in the mapping editor.
+            The stored LibreNMS mapping of this object cannot be read, so no match was looked up. Ask a NetBox
+            administrator to repair the entry of this server in the <code>librenms_id</code> custom field. Do not
+            clear the whole field: that also removes the mappings of the other servers and the OOB controller.
         </span>
         {% elif link.state == "merged" %}
         <span data-link-branch="merged">
