@@ -1126,6 +1126,73 @@ def test_a_serial_stored_after_the_preload_offers_no_serial_update():
 
 
 @pytest.mark.django_db
+def test_a_serial_match_edited_after_the_serial_lookup_binds_the_device_that_the_serial_named():
+    """The object load ran after a serial edit that the serial lookup did not see; the match keeps the matched serial."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    device = make_device("imp-serial-edited", serial="IMP-EDITED-7294")
+    rows = [_import_row(7294, "imp-serial-edited-row", serial="IMP-EDITED-7294")]
+    loaded = preload_import_objects(rows, SERVER_KEY)
+    loaded.by_pk[(Device, device.pk)].serial = "IMP-EDITED-LATER"
+
+    validation = validate_device_for_import(rows[0], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["existing_match_type"] == "serial"
+    assert validation["existing_device"].pk == device.pk
+    assert validation["existing_device"].serial == "IMP-EDITED-7294"
+
+
+@pytest.mark.django_db
+def test_a_mapping_stored_after_the_preload_is_read_as_it_is_now():
+    """Another writer links the matched device after the preload; the row shows the link that NetBox holds now."""
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    device = make_device("imp-relinked")
+    rows = [_import_row(7295, "imp-relinked")]
+    loaded = preload_import_objects(rows, SERVER_KEY)
+    seed_mapping(device, SERVER_KEY, oob=8295)
+
+    with spy_mapping_reads() as spy:
+        validation = validate_device_for_import(rows[0], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["existing_device"].pk == device.pk
+    assert validation["existing_librenms_link"]["oob_id"] == 8295
+    _assert_prefetched(spy)
+
+
+@pytest.mark.django_db
+def test_a_merge_peer_outside_the_preload_is_prefetched_before_its_mapping_is_read():
+    """The peer got the serial after the preload, so only the merge lookup finds it; its mapping read is prefetched."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    host = make_device("imp-late-peer-host")
+    peer = seed_mapping(make_device("imp-late-peer-serial", serial="IMP-LATE-OLD"), SERVER_KEY, oob=8296)
+    rows = [_import_row(7296, host.name, serial="IMP-LATE-7296")]
+
+    # The preload runs in the spy, so the spy sees the instances that it prefetched.
+    with spy_mapping_reads() as spy:
+        loaded = preload_import_objects(rows, SERVER_KEY)
+        Device.objects.filter(pk=peer.pk).update(serial="IMP-LATE-7296")
+        validation = validate_device_for_import(rows[0], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["merge_candidates"]["oob_named"]["pk"] == peer.pk
+    _assert_prefetched(spy)
+
+
+@pytest.mark.django_db
 def test_the_import_preload_builds_each_predicate_list_once(monkeypatch):
     """The preload ORs the names and the hosts of the rows in one node each, so its ``|`` count does not grow."""
     from django.db.models import Q
