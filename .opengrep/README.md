@@ -94,6 +94,7 @@ orders and regex API aliases are outside this narrow check.
 
 The `snapshot-blocker-warning-needs-redirect` rule checks the interface and cable views that render
 snapshot blocker banners. It follows `blocker_notice` into a warning, including through a local variable.
+It matches the notice as the positional or the `message=` argument, with other arguments or without.
 A warning inside `if not request.htmx` or `if condition and not request.htmx` is allowed for a redirect.
 Other banner renderers and equivalent conditions are outside this narrow check.
 
