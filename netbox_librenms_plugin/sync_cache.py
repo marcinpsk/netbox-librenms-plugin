@@ -356,10 +356,22 @@ class SyncCacheConsistency:
             raise MappingOwnerError(self._ownership)
         return owner
 
+    @cached_property
+    def _chassis_members(self):
+        from dcim.models import Device
+
+        virtual_chassis_id = getattr(self.subject, "virtual_chassis_id", None)
+        if virtual_chassis_id is None:
+            return ()
+        return tuple(Device.objects.filter(virtual_chassis_id=virtual_chassis_id).order_by("pk"))
+
     def _candidate_owners(self, tab, server_key):
         owners = {self.subject.pk: self.subject}
-        if _shares_vc_owner(tab) and (shared_owner := self._owner(tab, server_key)) is not None:
-            owners[shared_owner.pk] = shared_owner
+        if _shares_vc_owner(tab):
+            shared_owner = self._owner(tab, server_key)
+            # A chassis with no owner can still hold the snapshot of its earlier owner, so every member is a candidate.
+            for owner in (shared_owner,) if shared_owner is not None else self._chassis_members:
+                owners[owner.pk] = owner
         return tuple(owners.values())
 
     def snapshot_key(self, tab, server_key):
