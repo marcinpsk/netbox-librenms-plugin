@@ -36,6 +36,15 @@ MALFORMED_CHASSIS_MESSAGE = (
 )
 
 
+def _mapping_readable(obj) -> bool:
+    """Return whether the stored mapping of *obj* can be read; a malformed row fails only its own status."""
+    try:
+        read_mapping(obj)
+    except MalformedCustomFieldData:
+        return False
+    return True
+
+
 class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
     """
     Check NetBox device status in LibreNMS.
@@ -97,9 +106,11 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
                 try:
                     # The client is built here, so a configuration error gets the answer of a failed lookup.
                     if merged is None:
-                        # A chassis with a malformed member has no status, so its members stay out of this read.
+                        # A malformed row, or a chassis with one, would fail this read for every row, so it stays out.
                         readable = [
-                            device for device in devices if device.virtual_chassis_id not in self.unknown_chassis
+                            listed
+                            for listed in devices
+                            if listed.virtual_chassis_id not in self.unknown_chassis and _mapping_readable(listed)
                         ]
                         merged = merged_pks(readable, self.librenms_api.server_key)
                     librenms_id, lookup_error = self.resolve_librenms_id(
