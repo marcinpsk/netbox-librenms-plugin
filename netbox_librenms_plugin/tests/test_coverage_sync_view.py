@@ -715,6 +715,19 @@ class TestServerMappingContext:
         assert mappings[0]["device_id"] == 6623
         assert mappings[0]["is_oob_only"] is True
 
+    def test_an_invalid_host_id_still_surfaces_the_oob_controller(self, librenms_server):
+        # Storage shape: a host ID that no reader accepts, next to a string controller ID.
+        device = seed_stored_mapping(
+            make_device("mapping-oob-invalid-host"),
+            {SERVER_KEY: {"id": "invalid", "oob": {"id": "6623", "type": "idrac"}}},
+            save=True,
+        )
+
+        mappings = self._mappings(device)
+
+        assert mappings[0]["device_id"] == 6623
+        assert mappings[0]["is_oob_only"] is True
+
     def test_invalid_mapping_entries_are_omitted(self, librenms_server):
         device = seed_stored_mapping(
             make_device("mapping-invalid-entries"),
