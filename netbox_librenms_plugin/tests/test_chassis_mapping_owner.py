@@ -247,8 +247,10 @@ def test_a_legacy_value_on_the_master_converts_and_then_the_member_data_moves(cl
     servers.secondary.device_info_response(device_id=7140, hostname=master.name, serial=master.serial)
     client.force_login(make_superuser("owner-legacy-master"))
 
-    master_page = client.get(_sync_url(master, server_key=SECONDARY))
     holder_page = client.get(_sync_url(holder, server_key=SECONDARY))
+    # The operator follows the master link of the member card, so the master page keeps the asked server.
+    master_page = client.get(holder_page.context["chassis_owner_problem"]["master"]["url"])
+    gone_server_page = client.get(_sync_url(master, server_key="gone-server"))
     form = re.search(
         r'<form[^>]*id="librenms-convert-master-legacy-id".*?</form>', master_page.content.decode(), flags=re.S
     ).group(0)
@@ -258,6 +260,8 @@ def test_a_legacy_value_on_the_master_converts_and_then_the_member_data_moves(cl
 
     assert fields["server_key"] == SECONDARY
     assert holder_page.context["chassis_owner_problem"]["convert_url"] is None
+    # A server that no longer resolves would fall back to the default server, so that page offers no conversion.
+    assert gone_server_page.context["chassis_owner_problem"]["convert_url"] is None
     assert (converted.status_code, moved.status_code) == (302, 302)
     assert mapping_summary(_fresh(master)) == {SECONDARY: {"own": 7140}, PRIMARY: {"own": 7141}}
     assert mapping_summary(_fresh(holder)) == {}

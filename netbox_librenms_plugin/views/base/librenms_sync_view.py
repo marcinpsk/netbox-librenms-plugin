@@ -3,6 +3,7 @@ import re
 from collections import Counter
 from dataclasses import asdict
 from functools import cached_property
+from urllib.parse import urlencode
 
 from dcim.models import Device
 from django.conf import settings as django_settings
@@ -440,13 +441,16 @@ class BaseLibreNMSSyncView(
         from dcim.models import Device, VirtualChassis
 
         user = self.request.user
+        requested = resolve_configured_server_key(requested_key or "")
+        # The links keep the server that the page asked for, so the master page converts under that server.
+        query = f"?{urlencode({'server_key': requested})}" if requested else ""
 
         def shown(device):
             label = visible_object_label(device, user)
             if label is None:
                 return None
             url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": device.pk})
-            return {"name": label[1], "url": url}
+            return {"name": label[1], "url": f"{url}{query}"}
 
         holders = [shown(holder) for holder in ownership.holders]
         master = shown(ownership.master) if ownership.master is not None else None
@@ -461,7 +465,9 @@ class BaseLibreNMSSyncView(
         chassis_visible = VirtualChassis.objects.restrict(user, "view").filter(pk=obj.virtual_chassis_id).exists()
         # A legacy value on the master combines with no member value, so the master page offers its conversion first.
         can_convert = (
-            ownership.problem is OwnerProblem.MISPLACED
+            # A requested server that no longer resolves would fall back to the default server, so it gets no form.
+            (requested is not None or not requested_key)
+            and ownership.problem is OwnerProblem.MISPLACED
             and ownership.master.pk == obj.pk
             and read_mapping(ownership.master).legacy.is_legacy
             and self.has_write_permission()
@@ -480,7 +486,7 @@ class BaseLibreNMSSyncView(
                 else None
             ),
             # The page has no active server here, so the conversion posts the server that the page asked for.
-            "convert_server_key": resolve_configured_server_key(requested_key or ""),
+            "convert_server_key": requested,
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
 
