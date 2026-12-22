@@ -552,6 +552,11 @@ def test_a_librenms_without_the_transceiver_route_still_shows_the_module_rows(cl
 
 def _read_inventory_indices(subject):
     """Return the entity indices that the cached Modules render reads for *subject*."""
+    return [item["entPhysicalIndex"] for item in _read_inventory(subject)]
+
+
+def _read_inventory(subject):
+    """Return the assessed rows that the cached Modules render reads for *subject*."""
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -561,14 +566,14 @@ def _read_inventory_indices(subject):
     view.cache_only = True
     _server, _owner, inventory, _policy, empty = view._read_render_inventory(request, subject, "default")
     assert empty is None, empty
-    return [item["entPhysicalIndex"] for item in inventory["inventory"]]
+    return inventory["inventory"]
 
 
 @pytest.mark.django_db
 def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(client, live_librenms):
     import sys
 
-    from netbox_librenms_plugin.assessment.modules import _merge_transceiver_data
+    from netbox_librenms_plugin.assessment.modules import TRANSCEIVER_API_MATCH, _merge_transceiver_data
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.serial_identity import SerialGroups
     from netbox_librenms_plugin.tests.source_snapshot_helpers import inventory_row, transceiver_row
@@ -612,7 +617,11 @@ def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(clie
 
     assert response.status_code == 200
     assert response.context["module_sync"]["table"] is not None
-    assert _read_inventory_indices(subject) == list(entity_indexes)
+    rows = _read_inventory(subject)
+    assert [item["entPhysicalIndex"] for item in rows] == list(entity_indexes)
+    # The optic serial names 32 entities, so no entity takes the transceiver or its port.
+    supplemented = {TRANSCEIVER_API_MATCH, "_librenms_port_id", "_librenms_ifname", "_librenms_ifdescr"}
+    assert [sorted(supplemented & item.keys()) for item in rows] == [[]] * len(entity_indexes)
     assert find_calls == 0
 
 
