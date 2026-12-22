@@ -1794,6 +1794,14 @@ def require_merge_verdicts(change: MergeChange, winner, verdicts: Iterable) -> N
         _require_verdict(verdicts, winner, change.server, move.device_id, move.to_role, change.winner.after, transfer)
 
 
+# Convert ID needs a chassis with an owner, so only an administrator can repair this chassis.
+LEGACY_MOVE_REFUSAL = (
+    "A legacy LibreNMS ID combines with no other mapping, and Convert ID needs a chassis with one owner. "
+    "Ask a NetBox administrator to remove the mapping data of the member that is not the master. "
+    "Then convert the ID on the master, and enter the IDs of that member again in the editor of the master."
+)
+
+
 def _with_member_mapping(merged, stored):
     """Return *merged*, the value for the chassis master, with the stored value of one member added."""
     if _decode_stored_mapping(stored).container is ContainerStatus.INVALID:
@@ -1803,7 +1811,7 @@ def _with_member_mapping(merged, stored):
     if _same_stored(merged, stored):
         return merged
     if not isinstance(merged, dict) or not isinstance(stored, dict):
-        raise MappingMoveRefused("A legacy LibreNMS ID combines with no other mapping. Convert it first.")
+        raise MappingMoveRefused(LEGACY_MOVE_REFUSAL)
     for key, value in stored.items():
         if key in merged and not _same_stored(merged[key], value):
             raise MappingMoveConflict(key)

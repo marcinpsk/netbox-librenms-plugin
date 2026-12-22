@@ -23,9 +23,7 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.mapping_owner import (
-    ensure_locked_mapping_master,
     ensure_locked_mapping_owner,
-    ensure_mapping_master,
     ensure_mapping_owner,
     lock_owner_chassis,
     mapping_owner,
@@ -1660,8 +1658,7 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             return error
 
         model, obj = self._get_model_and_object(object_type, pk)
-        # The master of a chassis whose members hold data converts too: Move to master refuses a legacy value.
-        ensure_mapping_master(obj)
+        ensure_mapping_owner(obj)
         # Rebind the API client to the POST-scoped server before any lookup/migration so the
         # legacy-ID conversion is verified (get_device_info), conflict-checked and written
         # (convert_legacy and its persistence) under the same server
@@ -1670,6 +1667,10 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, LIBRENMS_SERVER_UNCONFIGURED)
+            return self._sync_url(object_type, pk)
+        # The Sync page offers the conversion with the field rows, on the page of the chassis sync member only.
+        if refusal := chassis_member_refusal(is_sync_device=mapping_owner(obj).pk == obj.pk):
+            messages.error(request, refusal)
             return self._sync_url(object_type, pk)
 
         # Verify the device actually has a legacy bare-int librenms_id. The reader's wide rule
@@ -1698,7 +1699,7 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             return self._sync_url(object_type, pk)
 
         def convert(locked):
-            ensure_locked_mapping_master(locked, chassis_id)
+            ensure_locked_mapping_owner(locked, chassis_id)
             # Re-check preconditions on the locked row (another admin may have
             # changed cf_value or serial between the initial read and the lock).
             locked_mapping = read_mapping(locked)

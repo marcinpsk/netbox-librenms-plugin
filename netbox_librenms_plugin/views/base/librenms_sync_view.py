@@ -3,7 +3,6 @@ import re
 from collections import Counter
 from dataclasses import asdict
 from functools import cached_property
-from urllib.parse import urlencode
 
 from dcim.models import Device
 from django.conf import settings as django_settings
@@ -73,12 +72,7 @@ from netbox_librenms_plugin.utils import (
     resolve_naming_preferences,
     save_user_pref,
 )
-from netbox_librenms_plugin.views.mixins import (
-    LibreNMSAPIMixin,
-    LibreNMSPermissionMixin,
-    NetBoxObjectPermissionMixin,
-    resolve_configured_server_key,
-)
+from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin, LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 from netbox_librenms_plugin.views.sync.device_fields import (
     DEVICE_TYPE_ALREADY_MATCHES,
     NAME_ALREADY_MATCHES,
@@ -436,21 +430,18 @@ class BaseLibreNMSSyncView(
             "object_type": owner._meta.model_name,
         }
 
-    def _chassis_owner_problem(self, ownership, obj, requested_key=None):
+    def _chassis_owner_problem(self, ownership, obj):
         """Return the card of a chassis with no mapping owner; it names only the members that the user may view."""
         from dcim.models import Device, VirtualChassis
 
         user = self.request.user
-        requested = resolve_configured_server_key(requested_key or "")
-        # The links keep the server that the page asked for, so the master page converts under that server.
-        query = f"?{urlencode({'server_key': requested})}" if requested else ""
 
         def shown(device):
             label = visible_object_label(device, user)
             if label is None:
                 return None
             url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": device.pk})
-            return {"name": label[1], "url": f"{url}{query}"}
+            return {"name": label[1], "url": url}
 
         holders = [shown(holder) for holder in ownership.holders]
         master = shown(ownership.master) if ownership.master is not None else None
@@ -463,16 +454,6 @@ class BaseLibreNMSSyncView(
             and self.restricted_queryset(Device, "change").filter(pk__in=involved).count() == len(involved)
         )
         chassis_visible = VirtualChassis.objects.restrict(user, "view").filter(pk=obj.virtual_chassis_id).exists()
-        # A legacy value on the master combines with no member value, so the master page offers its conversion first.
-        can_convert = (
-            # A requested server that no longer resolves would fall back to the default server, so it gets no form.
-            (requested is not None or not requested_key)
-            and ownership.problem is OwnerProblem.MISPLACED
-            and ownership.master.pk == obj.pk
-            and read_mapping(ownership.master).legacy.is_legacy
-            and self.has_write_permission()
-            and self.restricted_queryset(Device, "change").filter(pk=obj.pk).exists()
-        )
         return {
             "problem": ownership.problem.value,
             "master": master,
@@ -480,20 +461,21 @@ class BaseLibreNMSSyncView(
             "hidden_holders": holders.count(None),
             "can_move": can_move,
             "move_url": reverse("plugins:netbox_librenms_plugin:move_chassis_mappings", kwargs={"pk": obj.pk}),
-            "convert_url": (
-                reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": obj.pk})
-                if can_convert
-                else None
-            ),
-            # The page has no active server here, so the conversion posts the server that the page asked for.
-            "convert_server_key": requested,
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
 
-    def _render_server_selection_blocked(self, request, obj, selection):
-        """Render the object page shell without constructing or querying an API client."""
+    def _blocked_migrated_context(self, obj, server_key):
+        """Return the merge banner context of the blocked page: none without an active server or with a hidden winner."""
         from netbox_librenms_plugin.utils import build_migrated_context
 
+        context = build_migrated_context(obj, server_key) if server_key else {}
+        marker = context.get("migrated_to_marker")
+        if marker is None or not visible_pks(Device, [marker.device_id], self.request.user):
+            return {"migrated_to_marker": None, "migrated_to_winner": None}
+        return context
+
+    def _render_server_selection_blocked(self, request, obj, selection):
+        """Render the object page shell without constructing or querying an API client."""
         applicable_tabs = SyncCacheConsistency(obj).applicable_tabs()
         applicable_tab_names = {tab.value for tab in applicable_tabs}
         requested_tab = request.GET.get("tab") or SyncTab.INTERFACES.value
@@ -507,7 +489,7 @@ class BaseLibreNMSSyncView(
         self.librenms_id = None
         chassis_owner_problem = None
         if selection.state == ServerSelectionState.OWNER_PROBLEM:
-            chassis_owner_problem = self._chassis_owner_problem(selection.ownership, obj, selection.requested_key)
+            chassis_owner_problem = self._chassis_owner_problem(selection.ownership, obj)
         return render(
             request,
             self.template_name,
@@ -534,7 +516,7 @@ class BaseLibreNMSSyncView(
                 "platform_info": {},
                 "has_write_permission": self.has_write_permission(),
                 "object_model_name": obj._meta.model_name,
-                **build_migrated_context(obj, selection.active_key),
+                **self._blocked_migrated_context(obj, selection.active_key),
             },
         )
 
