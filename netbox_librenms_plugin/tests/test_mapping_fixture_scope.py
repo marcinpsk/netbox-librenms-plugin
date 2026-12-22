@@ -3,11 +3,11 @@ Raw stored mapping values stay in the tests of the legacy runtime and of the sto
 
 A behaviour test seeds and reads a mapping through the semantic helpers of ``mapping_fixtures``, so a
 change of the storage changes the helpers and not the tests. The scan counts, per file, each call of
-a raw helper (through an import alias, a module attribute or a local alias too) and each
-``update_fields`` that names the storage field. It does not follow a raw value through any other
-local helper.
-Limits: it does not see ``partial`` under another name, and it keeps local aliases per file, not
-per function.
+a raw helper (through an import alias, a module attribute or a local alias too) and each save whose
+``update_fields`` names the storage field (inline, or through a local name of a literal list). It does
+not follow a raw value through any other local helper.
+Limits: it does not see ``partial`` under another name, and it keeps local aliases and field lists
+per file, not per function.
 """
 
 import ast
@@ -116,20 +116,46 @@ def _raw_helpers(tree):
     return helpers
 
 
-def _names_storage_field(keyword):
-    if keyword.arg != "update_fields" or not isinstance(keyword.value, (ast.List, ast.Tuple, ast.Set)):
+def _lists_storage_field(node):
+    if not isinstance(node, (ast.List, ast.Tuple, ast.Set)):
         return False
-    return any(isinstance(item, ast.Constant) and item.value == STORAGE_FIELD for item in keyword.value.elts)
+    return any(isinstance(item, ast.Constant) and item.value == STORAGE_FIELD for item in node.elts)
+
+
+def _storage_field_lists(tree):
+    """Return the names that a literal field list with the storage field binds."""
+    return {
+        node.targets[0].id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Name)
+        and _lists_storage_field(node.value)
+    }
+
+
+def _saves_storage_field(call, field_lists):
+    # Only a save writes: a call that checks the arguments of a mock does not.
+    if "save" not in (_callee(call.func) or ""):
+        return False
+    for keyword in call.keywords:
+        if keyword.arg != "update_fields":
+            continue
+        value = keyword.value
+        if _lists_storage_field(value) or (isinstance(value, ast.Name) and value.id in field_lists):
+            return True
+    return False
 
 
 def _count_raw_uses(source):
     tree = ast.parse(source)
     helpers = _raw_helpers(tree)
+    field_lists = _storage_field_lists(tree)
     count = 0
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             count += _callee(node.func) in helpers
-            count += any(_names_storage_field(keyword) for keyword in node.keywords)
+            count += _saves_storage_field(node, field_lists)
     return count
 
 
@@ -181,6 +207,9 @@ def test_every_pin_equals_the_raw_uses_found():
         ("device.save(update_fields=['custom_field_data'])", 1),
         ("device.save(update_fields=('custom_field_data', 'parent'))", 1),
         ("device.save(update_fields=['parent'])", 0),
+        ("fields = ['custom_field_data']\ndevice.save(update_fields=fields)", 1),
+        ("_save_device(device, update_fields=['custom_field_data'])", 1),
+        ("expected_write(update_fields=['custom_field_data'])", 0),
         ("seed_mapping(make_device('x'), own=1, oob=2)", 0),
     ],
     ids=[
@@ -192,6 +221,9 @@ def test_every_pin_equals_the_raw_uses_found():
         "update-fields",
         "update-fields-with-another-field",
         "update-fields-without-the-storage-field",
+        "update-fields-from-a-local-list",
+        "update-fields-of-a-save-wrapper",
+        "update-fields-of-a-call-that-does-not-save",
         "semantic-seed",
     ],
 )
