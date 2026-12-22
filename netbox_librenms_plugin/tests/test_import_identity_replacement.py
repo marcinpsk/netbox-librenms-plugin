@@ -668,7 +668,9 @@ def test_a_replacement_with_an_interface_cascade_is_sent_to_the_sync_page(client
     )
 
     assert response.status_code == 200
-    assert b"Change it on the sync page" in response.content
+    # The sync page refuses a legacy port value too, so that refusal asks for the repair and names the interface.
+    assert (b"Change it on the sync page" in response.content) is (value == "port")
+    assert (f"{device.name} eth0".encode() in response.content) is (value == "legacy")
     assert _INTENT_PATTERN.search(response.content.decode()) is None
     device.refresh_from_db()
     assert mapping_summary(device) == {"secondary": {"own": 52301}}

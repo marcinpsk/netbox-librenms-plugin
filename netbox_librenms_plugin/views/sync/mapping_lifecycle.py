@@ -97,15 +97,18 @@ def sync_page_url(obj, *, server_key=None, tab=None):
     return f"{url}?{urlencode(query)}" if query else url
 
 
-def _refused_interfaces_text(refused, user):
-    """Name the refused interfaces that *user* may see, and count the others."""
+def refused_interfaces_message(refused, user):
+    """Return the refusal of a host change whose scope holds *refused* interface values; it names those *user* may see."""
     rows = type(refused[0]).objects.filter(pk__in=[row.pk for row in refused])
     # A user who may only change an interface may see its name too.
     visible = {pk for action in ("view", "change") for pk in rows.restrict(user, action).values_list("pk", flat=True)}
     names = [f"{row.parent_object.name} {row.name}" for row in refused if row.pk in visible]
     if hidden := len(refused) - len(names):
         names.append(f"{hidden} outside your view scope")
-    return ", ".join(names)
+    return (
+        f"{len(refused)} interfaces in the scope have a legacy or invalid LibreNMS port value "
+        f"({', '.join(names)}). Convert or repair them first."
+    )
 
 
 def _refusal_text(assessment, obj, user):
@@ -124,11 +127,7 @@ def _refusal_text(assessment, obj, user):
     if state is HostChangeState.IDENTITY:
         return assessment.refusal
     if state is HostChangeState.INTERFACES:
-        refused = assessment.scope.refused
-        return (
-            f"{len(refused)} interfaces in the scope have a legacy or invalid LibreNMS port value "
-            f"({_refused_interfaces_text(refused, user)}). Convert or repair them first."
-        )
+        return refused_interfaces_message(assessment.scope.refused, user)
     return "Your permissions do not cover every object and interface that this change clears. Nothing was changed."
 
 
