@@ -960,3 +960,23 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
     assert live_librenms.server.requests
     assert all(str(OOB_ID) not in request["path"] for request in live_librenms.server.requests)
+
+
+@pytest.mark.parametrize("number", [2, 0])
+def test_a_numeric_row_name_makes_a_shared_name(number):
+    """LibreNMS returns the name "2" as a JSON number, so it names the parent of 2/1 as "Slot 2" does."""
+    from netbox_librenms_plugin.assessment.modules import _nest_synthetic_transceivers
+    from netbox_librenms_plugin.inventory_tree import TRANSCEIVER_API_ROW_KEY
+
+    inventory = [
+        {"entPhysicalIndex": 50, "entPhysicalName": f"Slot {number}", "entPhysicalContainedIn": 1},
+        {"entPhysicalIndex": 60, "entPhysicalName": number, "entPhysicalContainedIn": 1},
+        {
+            "entPhysicalIndex": 1001,
+            "entPhysicalName": f"{number}/1",
+            "entPhysicalContainedIn": 0,
+            TRANSCEIVER_API_ROW_KEY: True,
+        },
+    ]
+    _nest_synthetic_transceivers(inventory)
+    assert inventory[2]["entPhysicalContainedIn"] == 0
