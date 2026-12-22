@@ -17,7 +17,7 @@ from virtualization.models import VirtualMachine
 from netbox_librenms_plugin.identity_rule import Discovery, log_refusal, recheck
 from netbox_librenms_plugin.assessment.mapping_lifecycle import host_change_action
 from netbox_librenms_plugin.import_utils import _determine_device_name
-from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label, visible_pks
+from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
 from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name, stack_rows_refusal
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
@@ -573,8 +573,8 @@ def _live_platform_row(view, subject, server_key):
 
     """
     source = mapping_owner(subject)
-    if source.pk != subject.pk and not visible_pks(type(source), [source.pk], view.request.user):
-        # A writer who may change every member may see the master, so the sync of a hidden master reads nothing.
+    if source.pk != subject.pk and not view.restricted_queryset(type(source), "change").filter(pk=source.pk).exists():
+        # Discovery stores the master's ID, and the writer needs change on every member: refuse before any lookup.
         return None, None, None, CHASSIS_MEMBER_DENIED_MESSAGE
     checked = view.live_host_row(source)
     refusal = view.host_row_refusal(source, checked)

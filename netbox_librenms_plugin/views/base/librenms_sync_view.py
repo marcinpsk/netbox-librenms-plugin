@@ -72,7 +72,12 @@ from netbox_librenms_plugin.utils import (
     resolve_naming_preferences,
     save_user_pref,
 )
-from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin, LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
+from netbox_librenms_plugin.views.mixins import (
+    LibreNMSAPIMixin,
+    LibreNMSPermissionMixin,
+    NetBoxObjectPermissionMixin,
+    resolve_configured_server_key,
+)
 from netbox_librenms_plugin.views.sync.device_fields import (
     DEVICE_TYPE_ALREADY_MATCHES,
     NAME_ALREADY_MATCHES,
@@ -278,9 +283,7 @@ class BaseLibreNMSSyncView(
 
         # Store for use in get_context_data (badge generation needs the same object)
         self._librenms_lookup_device = librenms_lookup_device
-        self._lookup_owner_hidden = librenms_lookup_device.pk != obj.pk and not visible_pks(
-            type(librenms_lookup_device), [librenms_lookup_device.pk], request.user
-        )
+        self._lookup_owner_hidden = self._owner_hidden(obj, librenms_lookup_device)
         # Store the unresolved flag so get_context_data's VC-status block can fail closed the
         # same way this method does. Without it that block would recompute the sync-device
         # linkage against the default-bound client (the rebind declined) and leak the default
@@ -373,9 +376,11 @@ class BaseLibreNMSSyncView(
 
     def _visible_mapping_owner_pk(self, obj, owner):
         """Return the pk of the mapping owner *owner* when the viewer may view or change it, else None."""
-        if owner.pk == obj.pk or visible_pks(type(owner), [owner.pk], self.request.user):
-            return owner.pk
-        return None
+        return None if self._owner_hidden(obj, owner) else owner.pk
+
+    def _owner_hidden(self, obj, owner):
+        """Return whether *owner*, the mapping owner of *obj*, is another object that the viewer may not see."""
+        return owner is not None and owner.pk != obj.pk and not visible_pks(type(owner), [owner.pk], self.request.user)
 
     def _mapping_table_context(self, obj, owner, selection):
         """Return the form context of the server mapping table of *owner*; its pk only for a viewer who may see it."""
@@ -430,7 +435,7 @@ class BaseLibreNMSSyncView(
             "object_type": owner._meta.model_name,
         }
 
-    def _chassis_owner_problem(self, ownership, obj):
+    def _chassis_owner_problem(self, ownership, obj, requested_key=None):
         """Return the card of a chassis with no mapping owner; it names only the members that the user may view."""
         from dcim.models import Device, VirtualChassis
 
@@ -474,6 +479,8 @@ class BaseLibreNMSSyncView(
                 if can_convert
                 else None
             ),
+            # The page has no active server here, so the conversion posts the server that the page asked for.
+            "convert_server_key": resolve_configured_server_key(requested_key or ""),
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
 
@@ -487,13 +494,14 @@ class BaseLibreNMSSyncView(
         active_sync_tab = requested_tab if requested_tab in applicable_tab_names else SyncTab.INTERFACES.value
         # None for a chassis with no mapping owner: the page then shows the owner problem card.
         self._librenms_lookup_device = selection.mapping_owner
+        self._lookup_owner_hidden = self._owner_hidden(obj, selection.mapping_owner)
         table_context = self._mapping_table_context(obj, selection.mapping_owner, selection)
         self._server_key_unresolved = True
         self._scoped_render_server_key = selection.active_key
         self.librenms_id = None
         chassis_owner_problem = None
         if selection.state == ServerSelectionState.OWNER_PROBLEM:
-            chassis_owner_problem = self._chassis_owner_problem(selection.ownership, obj)
+            chassis_owner_problem = self._chassis_owner_problem(selection.ownership, obj, selection.requested_key)
         return render(
             request,
             self.template_name,
@@ -645,9 +653,6 @@ class BaseLibreNMSSyncView(
             and not read_mapping(_lookup_device or obj).merged(render_server_key)
         )
         selection = getattr(self, "_server_selection", None)
-        lookup_device_shown = self._visible_mapping_owner_pk(obj, _lookup_device or obj) is not None
-        if not lookup_device_shown:
-            librenms_info["librenms_device_details"]["librenms_device_url"] = None
         # The mapping table and its forms read one owner, which can differ from the sync member of the active server.
         table_owner = selection.mapping_owner if selection is not None else mapping_owner(obj)
         table_context = self._mapping_table_context(obj, table_owner, selection)
@@ -676,8 +681,7 @@ class BaseLibreNMSSyncView(
                 if show_add_device
                 else None,
                 "v3form": AddToLIbreSNMPV3(prefix="v3", server_key=render_server_key) if show_add_device else None,
-                # None also for a link of a chassis member that the viewer may not see.
-                "librenms_device_id": self.librenms_id if lookup_device_shown else None,
+                "librenms_device_id": self.librenms_id,
                 "show_add_device": show_add_device,
                 **self._identity_context(_lookup_device or obj),
                 "found_in_librenms": librenms_info.get("found_in_librenms"),
