@@ -467,13 +467,14 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         if request.POST.get("force_all"):
             return list(intent_rows)
         posted = request.POST.getlist("force_conflict") or [request.POST.get("sync_one")]
-        rows = []
+        rows = {}
         for value in posted:
             try:
-                rows.append(normalize_ip_sync_row_id(value))
+                # Keyed by the canonical row ID, so a value posted twice is one row.
+                rows[normalize_ip_sync_row_id(value)] = None
             except (TypeError, ValueError):
                 continue
-        return rows
+        return list(rows)
 
     @staticmethod
     def _confirmed_rows(request, force_intents):

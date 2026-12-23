@@ -2153,6 +2153,47 @@ def test_an_expired_confirmation_alone_writes_nothing(client, settings, monkeypa
 
 
 @pytest.mark.django_db
+def test_a_repeated_confirmation_checkbox_counts_its_row_once(client, settings):
+    """One confirmed management row, posted twice, is one row: the primary IP is set."""
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Repeated Blue")
+    device = seed_mapping(make_device("ip-confirm-repeated"), "default", own=42)
+    target = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(target, "default", own=7001)
+    holder = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    IPAddress.objects.create(address="198.18.6.20/24", vrf=blue, assigned_object=holder)
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.6.20", 7001)],
+        [{"port_id": 7001, "ifName": "Ethernet1"}],
+        device={"ip": "198.18.6.20"},
+    )
+    client.force_login(make_superuser("ip-confirm-repeated-user"))
+    row = "198.18.6.20/24"
+    intent = submit_ip_selection(client, device, [row], vrfs={row: str(blue.pk)}, headers=HTMX).context["conflicts"][0][
+        "intent"
+    ]
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {
+            "server_key": "default",
+            "force_conflict": [row, row],
+            "conflict_intent": intent,
+            "set-primary-ip-toggle": "on",
+        },
+    )
+
+    device.refresh_from_db()
+    assert device.primary_ip4 is not None
+    assert device.primary_ip4.assigned_object == target
+
+
+@pytest.mark.django_db
 def test_a_force_checkbox_without_a_valid_intent_syncs_nothing(client, settings, live_librenms):
     """An expired confirmation must drop its row, not sync it against the Global VRF."""
     # The checkbox and its signed intent post together, so a token that has aged past max_age
