@@ -373,6 +373,40 @@ class TestSingleModuleVerifyRow:
         actions = response.json()["formatted_row"]["actions"]
         assert f'name="selected_device_id" value="{selected.pk}"' in actions
 
+    def test_a_verify_accepts_a_member_that_the_user_may_only_change(self, client, librenms_server):
+        """The member select offers a change-only member, so the verify of that selection reads it too."""
+        from dcim.models import Device, Module, ModuleBay, ModuleType, VirtualChassis
+
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        first = make_device_with_module_bays("module-verify-change-first", ["Bay 1"], serial="VERIFY-CH-FIRST")
+        selected = make_device_with_module_bays("module-verify-change-other", ["Bay 1"], serial="VERIFY-CH-OTHER")
+        chassis = VirtualChassis.objects.create(name="module-verify-change", master=first)
+        for position, member in ((1, first), (2, selected)):
+            member.virtual_chassis = chassis
+            member.vc_position = position
+            member.save(update_fields=["virtual_chassis", "vc_position"])
+        seed_mapping(first, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        first.save()
+        make_module_type("LC-24")
+        _register_inventory(librenms_server, [{**INVENTORY[0], "entPhysicalParentRelPos": 1}])
+        user = make_user_with_perms("module-verify-change-user", [("view", Module), ("view", ModuleBay)])
+        user = grant(user, "view", ModuleType)
+        user = grant(user, "view", Device, constraints={"pk": first.pk})
+        client.force_login(grant(user, "change", Device, constraints={"pk__in": [first.pk, selected.pk]}))
+
+        refreshed = _refresh_modules(client, first)
+        assert refreshed.status_code == 200
+        response = _verify_module(
+            client,
+            refreshed,
+            first,
+            {"device_id": selected.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200, response.content.decode()
+
     @pytest.mark.parametrize(
         ("serials", "installed"),
         [(("12", "34"), {"Slot 3"}), (("OPTIC-SN-0001", "OPTIC-SN-0002"), {"Slot 1", "Slot 2", "Slot 3"})],

@@ -1185,11 +1185,20 @@ def test_the_relationship_context_keeps_a_member_that_the_user_may_only_change(d
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     user = grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]})
 
+    # An interface of the page already sits in the LAG, so the LAG is also an existing target.
+    source = make_interface(page, "Gi1/0/5", iface_type="1000base-t")
+    source.lag = lag
+    source.save()
+    seed_mapping(source, "default", own=971, save=True)
+
     context = build_candidate_relationship_context(page, "default", user, True, {970}, {lag.name})
+    targets_only = build_candidate_relationship_context(page, "default", user, True, {971}, {source.name})
 
     assert member.pk in context.actionable_owner_ids
     assert lag.pk in context.viewable_interface_ids
     assert lag.pk in context.changeable_interface_ids
+    # The LAG is not a candidate here: only the existing-target read can show it.
+    assert lag.pk in targets_only.viewable_interface_ids
 
 
 def test_the_interface_delete_removes_an_interface_that_the_user_may_delete_and_change(client):

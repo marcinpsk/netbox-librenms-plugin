@@ -1577,10 +1577,11 @@ def test_create_missing_interfaces_creates_on_a_member_that_the_user_may_only_ch
     user = make_user_with_perms("ip-create-change-member-user", [])
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     user = grant(user, "change", Device, constraints={"pk": other.pk})
-    for action, model in (("view", Interface), ("add", Interface), ("change", Interface)):
-        user = grant(user, action, model)
-    for action in ("view", "add", "change"):
-        user = grant(user, action, IPAddress)
+    # The created interface and address are visible only through the change grants.
+    for model in (Interface, IPAddress):
+        user = grant(user, "view", model, constraints={"pk__in": [0]})
+        user = grant(user, "add", model)
+        user = grant(user, "change", model)
     client.force_login(user)
     _seed_ip_rows(page, [_ip_row("198.18.32.10", 7032, "Ethernet2/1", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
 
