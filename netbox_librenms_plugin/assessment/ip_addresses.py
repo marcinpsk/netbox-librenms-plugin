@@ -381,14 +381,19 @@ def _index_snapshot_ports(ports, row_port_keys, bound_port_keys):
         key = _port_key(port.get("port_id"))
         if key is None:
             continue
-        # Two records of one canonical port ID ("7" and "007") are ambiguous: neither one counts.
         if key in wanted:
-            ports_by_id[key] = None if key in ports_by_id else port
+            ports_by_id.setdefault(key, port)
         elif key in bound_port_keys:
-            bound_ports_by_id[key] = None if key in bound_ports_by_id else port
+            bound_ports_by_id.setdefault(key, port)
     for key in wanted:
         ports_by_id.setdefault(key, None)
     return ports_by_id, bound_ports_by_id
+
+
+def _repeats_a_port_id(ports):
+    """Return whether two port records of the snapshot have one canonical port ID, such as 7 and "007"."""
+    keys = [key for port in ports if (key := _port_key(port.get("port_id"))) is not None]
+    return len(keys) != len(set(keys))
 
 
 def _vrf_identities(ports_by_id, row_port_keys, vrf_rows):
@@ -485,9 +490,8 @@ class _Assessment:
         }
         # One conversion per row: every reader of the rows' ports takes these keys.
         row_port_keys = [_port_key(ip_entry["port_id"]) for ip_entry in ip_data]
-        ports_by_id, bound_ports_by_id = _index_snapshot_ports(
-            snapshot.value(resource, "ports"), row_port_keys, bound_port_keys
-        )
+        ports = snapshot.value(resource, "ports")
+        ports_by_id, bound_ports_by_id = _index_snapshot_ports(ports, row_port_keys, bound_port_keys)
         # The dropdown lists only VRFs the user may view; identity matching is scoped separately.
         vrfs = list(visible_to(VRF.objects.all(), self.actor))
         rows = self._enrich_rows(
@@ -508,8 +512,12 @@ class _Assessment:
         self._add_ip_rule_blocks(rows, address_states)
         self._add_host_blocks(scope, enriched_data)
         self._flag_management_ip(enriched_data, mgmt_ip)
+        identified = identify_ip_sync_rows(enriched_data)
+        if _repeats_a_port_id(ports):
+            # LibreNMS port IDs are unique, so a repeat is a damaged snapshot: no row names a sure port.
+            identified = [{**row, "row_id": None} for row in identified]
         return IPAssessment(
-            rows=identify_ip_sync_rows(enriched_data),
+            rows=identified,
             ports_by_id=ports_by_id,
             bound_ports_by_id=bound_ports_by_id,
             mgmt_ip=mgmt_ip,

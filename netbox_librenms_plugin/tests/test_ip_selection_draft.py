@@ -1002,29 +1002,39 @@ def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
     assert IPAddress.objects.get(address="198.18.65.10/24").assigned_object == created
 
 
-def test_two_records_of_one_port_id_name_no_interface(client):
+@pytest.mark.parametrize(
+    "repeat",
+    [
+        # An existing interface on the port: a lost VRF identity would write the address in Global.
+        "bound-port-vrf",
+        # Another row's port repeats: the writer's name check would miss that port's name.
+        "other-port-name",
+    ],
+)
+def test_a_snapshot_that_repeats_a_port_id_offers_no_row(client, repeat):
     from dcim.models import Interface
 
     from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 
-    client.force_login(make_superuser("ip-draft-port-conflict-user"))
-    device = seed_mapping(make_device("ip-draft-port-conflict"), SERVER_KEY, own=66)
-    typed = {"ifType": "ethernetCsmacd", "ifSpeed": 1000000000}
-    seed_ip_snapshot(
-        device,
-        [ip_address_row("198.18.66.10", 7), ip_address_row("198.18.66.20", "007")],
-        [{"port_id": 7, "ifName": "eth66a", **typed}, {"port_id": "007", "ifName": "eth66b", **typed}],
-    )
-
+    client.force_login(make_superuser(f"ip-draft-port-repeat-{repeat}-user"))
+    device = seed_mapping(make_device(f"ip-draft-port-repeat-{repeat}"), SERVER_KEY, own=66)
+    if repeat == "bound-port-vrf":
+        seed_mapping(make_interface(device, "eth0", iface_type="1000base-t"), SERVER_KEY, own=7)
+    typed = {"ifName": "eth0", "ifType": "ethernetCsmacd", "ifSpeed": 1000000000}
+    rows = [ip_address_row("198.18.66.10", 7), ip_address_row("198.18.66.20", 8)]
+    seed_ip_snapshot(device, rows, [{"port_id": 7, **typed}, {"port_id": 8, **typed}])
     state = ip_tab(client, device)
+    tokens = {row: state.rows[row]["data-evidence"] for row in ("198.18.66.10/24", "198.18.66.20/24")}
+    repeated = {"bound-port-vrf": "007", "other-port-name": "008"}[repeat]
+    seed_ip_snapshot(device, rows, [{"port_id": 7, **typed}, {"port_id": 8, **typed}, {"port_id": repeated, **typed}])
 
-    # "7" and "007" are one port with two records, so neither record names the rows' interface.
-    for row in ("198.18.66.10/24", "198.18.66.20/24"):
-        assert signed_operation(state.rows[row]["data-evidence"]).assumptions.interface_name is None
-    draft = _post_token_into(client, state, "198.18.66.10/24", state.rows["198.18.66.10/24"]["data-evidence"])
+    refreshed = ip_tab(client, device)
+
+    assert not any(attrs.get("data-evidence") for attrs in refreshed.rows.values())
+    draft = _post_token_into(client, refreshed, "198.18.66.10/24", tokens["198.18.66.10/24"])
     _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
-    assert not Interface.objects.filter(device=device).exists()
-    assert not IPAddress.objects.filter(address="198.18.66.10/24").exists()
+    assert not IPAddress.objects.filter(address__net_host="198.18.66.10").exists()
+    assert Interface.objects.filter(device=device).count() == (1 if repeat == "bound-port-vrf" else 0)
 
 
 def test_the_writer_refuses_a_member_that_changed_after_the_check(client, before_the_writer):
