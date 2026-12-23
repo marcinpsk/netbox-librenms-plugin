@@ -124,12 +124,14 @@ class IPRowAssumptions:
     """
     The state that the user saw: the row status, its NetBox addresses in the VRF (pks), and its interface.
 
-    ``interface_name`` is the name that the row shows, which an interface that the sync creates takes.
+    ``port`` is the LibreNMS port of the row and ``interface_name`` the name that the row shows: an
+    interface that the sync creates takes that name and binds that port.
     """
 
     status: str
     addresses: str
     interface: int | None
+    port: int | None
     interface_name: str | None
 
 
@@ -178,6 +180,7 @@ def ip_row_operation(row):
             str(row.get("status") or ""),
             address_ids_text(row["vrf_address_ids"]),
             row.get("interface_id"),
+            normalize_librenms_port_id(row.get("port_id")),
             row["interface_name"] if isinstance(row.get("interface_name"), str) else None,
         ),
         IPRowEffects(row["ip_with_mask"]),
