@@ -8576,7 +8576,7 @@ def test_a_decorated_junos_fpc_serial_that_names_another_member_refuses_the_tabl
 
 @pytest.mark.django_db
 def test_member_contexts_batch_interface_permissions_and_keep_action_scopes():
-    """Two permission reads cover every member without mixing view and change grants."""
+    """Two permission reads cover every member: a view or a change grant shows an interface, only change acts on it."""
     from dcim.models import Interface
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
@@ -8606,6 +8606,6 @@ def test_member_contexts_batch_interface_permissions_and_keep_action_scopes():
         if 'FROM "dcim_interface"' in query["sql"] and '"custom_field_data"' not in query["sql"]
     ]
     for index, interface in enumerate(interfaces):
-        assert contexts[members[index].pk]["viewable_interface_ids"] == ({interface.pk} if index < 2 else set())
+        assert contexts[members[index].pk]["viewable_interface_ids"] == {interface.pk}
         assert contexts[members[index].pk]["changeable_interface_ids"] == ({interface.pk} if index > 0 else set())
     assert len(permission_queries) == 2

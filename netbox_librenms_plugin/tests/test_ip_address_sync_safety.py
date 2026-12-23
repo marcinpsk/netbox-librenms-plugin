@@ -1525,6 +1525,46 @@ def test_interface_sync_keeps_its_source_snapshot_and_clears_the_ip_snapshot(
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("member_grant", ["change", None], ids=["change-only-member", "hidden-member"])
+def test_create_missing_interfaces_refuses_a_position_that_another_member_holds(client, settings, member_grant):
+    """The name names member 2 and the description member 1: a member the user cannot view still counts."""
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+    _configure_test_server(settings)
+    _vc, (page, other) = make_virtual_chassis_members(f"ip-create-position-{member_grant}")
+    seed_mapping(page, "default", own=42)
+    user = make_user_with_perms(f"ip-create-position-{member_grant}-user", [])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    if member_grant:
+        user = grant(user, member_grant, Device, constraints={"pk": other.pk})
+    for action, model in (("view", Interface), ("add", Interface), ("change", Interface)):
+        user = grant(user, action, model)
+    for action in ("view", "add", "change"):
+        user = grant(user, action, IPAddress)
+    client.force_login(user)
+    _seed_ip_rows(page, [_ip_row("198.18.31.10", 7031, "Ethernet2/1", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+            kwargs={"object_type": "device", "pk": page.pk},
+        ),
+        {
+            "server_key": "default",
+            "create-missing-interfaces-toggle": "on",
+            "select": "198.18.31.10/24",
+            "vrf_198.18.31.10/24": "",
+        },
+    )
+
+    assert response.status_code == 302
+    assert not Interface.objects.filter(device__in=[page, other], name="Ethernet2/1").exists()
+    assert not IPAddress.objects.filter(address="198.18.31.10/24").exists()
+
+
+@pytest.mark.django_db
 def test_create_missing_interfaces_does_not_adopt_a_hidden_existing_interface(client, settings):
     """A hidden stable-ID match must block the opt-in writer without exposing or mutating it."""
     from dcim.models import Device, Interface

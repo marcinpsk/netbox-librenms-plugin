@@ -598,7 +598,8 @@ def _constrained_user(name, *, interface_view=None, cable_change=None, cable_vie
     user = grant(user, "view", Interface, constraints=interface_view)
     user = grant(user, "change", Interface, constraints=interface_view)
     user = grant(user, "view", Cable, constraints=cable_view)
-    return grant(user, "change", Cable, constraints=cable_change)
+    # A change grant shows a cable too, so a hidden cable stays outside it unless the test sets its own.
+    return grant(user, "change", Cable, constraints=cable_change if cable_change is not None else cable_view)
 
 
 @requires_channels

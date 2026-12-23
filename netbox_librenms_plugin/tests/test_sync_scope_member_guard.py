@@ -28,6 +28,8 @@ LOCKED_MEMBER_READS = {
     ("views/sync/interfaces.py", "_lock_selected_device_targets"),
     ("views/sync/interfaces.py", "_lock_relationship_scope"),
     ("views/sync/ip_addresses.py", "_lock_interface_owner_scope"),
+    # The IP interface create resolves a port over every member and creates only on a visible one.
+    ("views/sync/ip_addresses.py", "_build_interface_creation_state"),
     # The VC serial dialog matches serials against every member and names only the members in the view scope.
     ("views/base/librenms_sync_view.py", "_get_vc_inventory_serials"),
 }
