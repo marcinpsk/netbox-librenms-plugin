@@ -821,6 +821,56 @@ def _submit(client, owner, draft, **fields):
     )
 
 
+def test_an_approval_of_one_interface_name_creates_no_interface_of_another(client):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser("ip-draft-name-field-user"))
+    device = seed_mapping(make_device("ip-draft-name-field"), SERVER_KEY, own=62)
+    row = "198.18.62.10/24"
+    _seed_ip_rows(device, [_ip_row("198.18.62.10", 7620, "missing-a", ifDescr="Missing A description")])
+    token = ip_tab(client, device, interface_name_field="ifName").rows[row]["data-evidence"]
+    descr = ip_tab(client, device, interface_name_field="ifDescr")
+
+    # A page of the ifDescr presentation posts the token that the ifName presentation showed.
+    selected = _command(
+        client,
+        descr.table["data-selection-url"],
+        draft_id=descr.table["data-draft-id"],
+        expected_revision=descr.table["data-draft-revision"],
+        assignments=json.dumps({row: {"state": "on", "token": token}}),
+    )
+    draft = {"draft_id": descr.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+    _submit(client, device, draft, interface_name_field="ifDescr", **{"create-missing-interfaces-toggle": "on"})
+
+    assert not Interface.objects.filter(device=device).exists()
+    assert not IPAddress.objects.filter(address=row).exists()
+
+
+def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkeypatch):
+    import time
+
+    from django.core import signing
+
+    from netbox_librenms_plugin import confirmation_intent
+
+    draft = select_ip_rows(client, tab, [CREATE_ROW])
+
+    class _Later:
+        """The clock that django.core.signing reads, after the approval's age passed."""
+
+        @staticmethod
+        def time():
+            return time.time() + confirmation_intent.MAX_AGE_SECONDS + 1
+
+    monkeypatch.setattr(signing, "time", _Later)
+    response = _submit(client, tab, draft)
+
+    assert not IPAddress.objects.filter(address=CREATE_ROW).exists()
+    assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
+
+
 class TestTheWriterChecksTheApprovedRow:
     """The writer compares the evidence the user approved with what it is about to write, after its locks."""
 

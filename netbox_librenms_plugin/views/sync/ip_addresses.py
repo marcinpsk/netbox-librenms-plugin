@@ -108,7 +108,7 @@ SELECTION_CHANGED = (
 # Selected rows whose evidence is not the evidence that the user approved; they are put back to select again.
 CHANGED_ROWS = "These IP addresses changed after you selected them, so they were not synced. Select them again: {}."
 # A selected row whose confirmation no longer matches the row; the paths name the changed facts.
-STALE_ROW = "IP address {}: the selection is no longer current ({}). Select the row again."
+STALE_ROW = "IP address {}: it changed after you selected it ({}), so it was not synced. Select the row again."
 # A row action of a page that does not show the row as it is now.
 ROW_CHANGED = "The IP address changed after the page showed it, so it was not synced. Review the row and sync it again."
 
@@ -331,7 +331,11 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
         force_intents, intent_errors = self._load_force_intents(request, obj, object_type, post_server_key)
         draft = claim = approved = None
-        if request.POST.get("force_all") or request.POST.getlist("force_conflict"):
+        confirming = bool(request.POST.get("force_all") or request.POST.getlist("force_conflict"))
+        if not confirming:
+            # A conflict intent applies only with its confirmation; a plain submit or a row action writes none.
+            force_intents = {}
+        if confirming:
             assessment = read_ip_assessment(request, obj, snapshot, post_server_key)
             selected = dict.fromkeys(self._confirmed_rows(request, force_intents))
         elif sync_one := request.POST.get("sync_one"):
