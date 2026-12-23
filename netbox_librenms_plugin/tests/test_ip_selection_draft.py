@@ -871,6 +871,66 @@ def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkey
     assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
 
 
+def test_an_expired_approval_still_counts_for_the_management_ambiguity(client, monkeypatch):
+    import time
+
+    from django.core import signing
+
+    from netbox_librenms_plugin import confirmation_intent
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    offset = {"seconds": 0}
+
+    class _Clock:
+        """The clock that django.core.signing reads, moved forward by the test."""
+
+        @staticmethod
+        def time():
+            return time.time() + offset["seconds"]
+
+    monkeypatch.setattr(signing, "time", _Clock)
+    client.force_login(make_superuser("ip-draft-mgmt-expiry-user"))
+    device = seed_mapping(make_device("ip-draft-mgmt-expiry"), SERVER_KEY, own=72)
+    for name, port_id in (("eth72a", 7201), ("eth72b", 7202)):
+        seed_mapping(make_interface(device, name, iface_type="1000base-t"), SERVER_KEY, own=port_id)
+    # One management address on two ports: two rows, and the user selects both.
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.72.10", 7201), ip_address_row("198.18.72.10", 7202)],
+        [{"port_id": 7201, "ifName": "eth72a"}, {"port_id": 7202, "ifName": "eth72b"}],
+        device={"ip": "198.18.72.10"},
+    )
+    first, second = "198.18.72.10/24@7201", "198.18.72.10/24@7202"
+    early = ip_tab(client, device).rows[first]["data-evidence"]
+    offset["seconds"] = 100
+    state = ip_tab(client, device)
+    selected = _command(
+        client,
+        state.table["data-selection-url"],
+        draft_id=state.table["data-draft-id"],
+        expected_revision=state.table["data-draft-revision"],
+        assignments=json.dumps(
+            {
+                first: {"state": "on", "token": early},
+                second: {"state": "on", "token": state.rows[second]["data-evidence"]},
+            }
+        ),
+    )
+    assert selected.status_code == 204, selected.content
+    # The first approval expires; the second one is still valid.
+    offset["seconds"] = confirmation_intent.MAX_AGE_SECONDS + 50
+
+    _submit(
+        client,
+        device,
+        {"draft_id": state.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]},
+        **{"set-primary-ip-toggle": "on"},
+    )
+
+    device.refresh_from_db()
+    assert device.primary_ip4 is None
+
+
 def test_an_approval_of_one_port_creates_no_interface_of_another(client):
     from dcim.models import Interface
 
