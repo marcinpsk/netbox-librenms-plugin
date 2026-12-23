@@ -693,16 +693,22 @@ def test_a_cable_on_the_far_end_that_the_user_may_not_view_is_never_reported():
 
 @requires_channels
 @pytest.mark.usefixtures("breakout_server")
-def test_a_direct_post_never_names_a_hidden_parent():
-    setup = _Breakout("hidden-parent-post")
+@pytest.mark.parametrize("parent_visible", [False, True], ids=["hidden-parent", "visible-parent"])
+def test_a_direct_post_never_names_a_hidden_parent(parent_visible):
+    setup = _Breakout(f"parent-post-{parent_visible}")
     setup.seed(setup.row(1), setup.row(2))
-    setup.client.force_login(_constrained_user("breakout-hidden-post", interface_view={"channels__isnull": True}))
+    interface_view = None if parent_visible else {"channels__isnull": True}
+    setup.client.force_login(_constrained_user(f"breakout-parent-post-{parent_visible}", interface_view=interface_view))
 
-    texts = setup.sync(2)
+    # Channel 1 needs no other channel; channel 2 would name the parent in its order refusal without the check.
+    texts = setup.sync(1 if parent_visible else 2)
 
-    assert any("the parent interface of this channel is not available" in text for text in texts), texts
-    assert not any("on et-0/0/1 " in text for text in texts), texts
-    assert setup.parent_cable() is None
+    # The same user cables the channel when the parent is visible, so the parent's view scope decides the refusal.
+    assert (setup.parent_cable() is not None) is parent_visible, texts
+    if not parent_visible:
+        # The parent is written with the channel, so a hidden parent refuses the row without naming it.
+        assert texts
+        assert not any("on et-0/0/1 " in text for text in texts), texts
 
 
 @requires_channels

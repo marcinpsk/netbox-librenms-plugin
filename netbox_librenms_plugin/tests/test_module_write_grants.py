@@ -4611,7 +4611,6 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     """Optic 1 belongs to the hidden member by its serial, so its select names no member."""
     from dcim.models import Device, ModuleBay, ModuleType
 
-    from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, read_module_grant
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     page, member = vc_grants(optic_1_on_member=True)
@@ -4629,12 +4628,9 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     assert member.name not in content
     assert options(OPTIC_1) == [("", " selected"), (str(page.pk), "")]
     assert options(CARD) == [(str(page.pk), " selected")]
-    # The client can read the signed verify token, so the row on the hidden member signs the page device.
+    # The client can read a signed verify token, so the row on the hidden member renders none.
     (select,) = [attrs for attrs in module_tab_forms(content).selects if attrs.get("data-module") == str(OPTIC_1)]
-    verify_grant = read_module_grant(
-        select["data-verify-binding"], action=ACTION_VERIFY_MODULE, page_device_id=page.pk, server_key=SERVER_KEY
-    )
-    assert verify_grant.device_id == page.pk
+    assert "data-verify-binding" not in select
 
 
 @pytest.mark.parametrize("module_serial", ["other", "row"])
@@ -4677,19 +4673,229 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
     (checkbox,) = re.findall(rf'<input type="checkbox" name="select" value="{OPTIC_1}"[^>]*>', content)
     assert " disabled" in checkbox
     # The grants are readable base64 JSON, so they sign no pk of the hidden member.
-    from netbox_librenms_plugin.module_grants import ACTION_INSTALL_SELECTED, ACTION_VERIFY_MODULE, read_module_grant
+    from netbox_librenms_plugin.module_grants import ACTION_INSTALL_SELECTED, read_module_grant
 
     scope = {"page_device_id": page.pk, "server_key": SERVER_KEY}
     _action, fields = rendered_module_form(content, "install-selected")
     manifest = read_module_grant(fields["inventory_binding"], action=ACTION_INSTALL_SELECTED, **scope)
     (select,) = [attrs for attrs in parsed.selects if attrs.get("data-module") == str(OPTIC_1)]
-    verify_grant = read_module_grant(select["data-verify-binding"], action=ACTION_VERIFY_MODULE, **scope)
     assert member.pk not in {row[1] for row in manifest.rows}
-    assert verify_grant.device_id == page.pk
-    # The client can read the signed Install Selected manifest, so the row names neither the member nor its bay.
-    assert _signed_manifest_rows(content)[OPTIC_1] == [OPTIC_1, page.pk, False, None, None, None]
+    # The row on the hidden member renders no verify grant at all.
+    assert "data-verify-binding" not in select
+    # The client can read the signed Install Selected manifest, and a row on a hidden member is not in it.
+    assert OPTIC_1 not in _signed_manifest_rows(content)
     # The page member keeps its rows: Card Slot still offers its install.
     assert rendered_module_form(content, "install-module", CARD)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["hidden-member", "type-outside-scope", "ambiguous-type", "ambiguous-type-all-viewable", "ambiguous-type-vendor"],
+)
+def test_a_row_names_a_module_type_only_to_a_viewer_of_the_type_and_the_member(client, vc_grants, case):
+    """A row on a hidden member, or with a type outside the view scope, names no type; a visible type keeps its link."""
+    from dcim.models import Device, Manufacturer, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_TYPE_LABEL
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    page, _member = vc_grants(
+        optic_1_on_member=case == "hidden-member",
+        card={"entPhysicalModelName": "GR-AMBIG"} if case.startswith("ambiguous-type") else None,
+    )
+    if case.startswith("ambiguous-type"):
+        make_module_type("GR-AMBIG", manufacturer=page.device_type.manufacturer)
+        hidden_vendor = Manufacturer.objects.create(name="Grants Hidden Vendor", slug="grants-hidden-vendor")
+        hidden = make_module_type("GR-AMBIG", manufacturer=hidden_vendor)
+        vendor_scope = {"slug": page.device_type.manufacturer.slug}
+        type_scope = (
+            None if case == "ambiguous-type-all-viewable" else {"manufacturer__slug__in": [vendor_scope["slug"]]}
+        )
+    else:
+        hidden = ModuleType.objects.get(model="GR-OPTIC")
+        type_scope = {"model__in": ["GR-CARRIER", "GR-CARD"]} if case == "type-outside-scope" else None
+    user = make_user_with_perms("module-type-view-scope", [("view", Device)], constraints={"pk": page.pk})
+    user = grant(user, "view", ModuleBay)
+    user = grant(user, "view", ModuleType, constraints=type_scope)
+    if case == "ambiguous-type-vendor":
+        user = grant(user, "view", Manufacturer, constraints=vendor_scope)
+    client.force_login(user)
+
+    content = render(client, page)
+
+    def row(index):
+        (html,) = re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S)
+        return html
+
+    def cell(index, column):
+        (html,) = re.findall(rf'<td[^>]*data-col="{column}"[^>]*>(.*?)</td>', row(index), flags=re.S)
+        return html
+
+    if case == "hidden-member":
+        assert hidden.get_absolute_url() not in row(OPTIC_1)
+    elif case != "ambiguous-type-all-viewable":
+        assert hidden.get_absolute_url() not in content
+    if case == "ambiguous-type-all-viewable":
+        # The user may view both types but no manufacturer, so the warning names no manufacturer.
+        assert "Grants Hidden Vendor" not in row(CARD)
+        assert page.device_type.manufacturer.name not in row(CARD)
+        assert "(GR-AMBIG, GR-AMBIG)" in row(CARD)
+        return
+    if case.startswith("ambiguous-type"):
+        # The status badge carries the warning that names the conflicting types, and a manufacturer only to its viewer.
+        shown_type = (
+            f"{page.device_type.manufacturer.name} / GR-AMBIG" if case == "ambiguous-type-vendor" else "(GR-AMBIG, "
+        )
+        assert "Grants Hidden Vendor" not in row(CARD)
+        assert shown_type in row(CARD)
+        if case == "ambiguous-type":
+            assert page.device_type.manufacturer.name not in row(CARD)
+        assert f"1 {RESTRICTED_TYPE_LABEL})" in row(CARD)
+        return
+    shown = ModuleType.objects.get(model="GR-CARD")
+    assert cell(CARD, "module_type") == f'<a href="{shown.get_absolute_url()}">GR-CARD</a>'
+    withheld = [OPTIC_1] if case == "hidden-member" else [OPTIC_1, OPTIC_2]
+    for index in withheld:
+        assert cell(index, "module_type") == RESTRICTED_TYPE_LABEL
+    if case == "hidden-member":
+        # Optic 2 is on the page member, so the type that the user may view keeps its link.
+        assert hidden.get_absolute_url() in cell(OPTIC_2, "module_type")
+
+
+def _page_only_module_user(username, page):
+    """Return a plugin writer who may view only *page* among the devices, and install modules."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    user = make_user_with_perms(username, [("view", Device)], constraints={"pk": page.pk})
+    # A carrier install adopts the standalone cage bays of the device, so it changes module bays too.
+    for action, model in (
+        ("view", ModuleBay),
+        ("change", ModuleBay),
+        ("view", ModuleType),
+        ("view", Module),
+        ("add", Module),
+    ):
+        user = grant(user, action, model)
+    # A branch install also creates, adopts and removes the module interfaces.
+    for action in ("view", "add", "change", "delete"):
+        user = grant(user, action, Interface)
+    return user
+
+
+def _grant_payloads(html):
+    from django.core import signing
+
+    from netbox_librenms_plugin.module_grants import _SALT
+
+    tokens = re.findall(r'(?:name="inventory_binding" value|data-verify-binding)="([^"]+)"', html)
+    return [signing.loads(token, salt=_SALT) for token in tokens]
+
+
+def test_no_signed_grant_of_the_page_names_a_hidden_member(client, vc_grants):
+    """Optic 1 belongs to the hidden member: no grant of the page names that member or Optic 1, its ancestors' too."""
+    from netbox_librenms_plugin.module_grants import _ROW_SHAPES
+
+    page, member = vc_grants(optic_1_on_member=True)
+    client.force_login(_page_only_module_user("module-grants-hidden-grants", page))
+
+    content = render(client, page)
+
+    payloads = _grant_payloads(content)
+    actions = {payload["action"] for payload in payloads}
+    assert {"install_selected", "verify_module"} <= actions
+    # The carrier is an ancestor of Optic 1, so its verify grant is the one that could name it.
+    assert any(payload["action"] == "verify_module" and payload["ent_index"] == CARRIER for payload in payloads)
+    for payload in payloads:
+        assert payload["device_id"] != member.pk
+        assert payload["ent_index"] != OPTIC_1
+        columns = [name for name, _kind in _ROW_SHAPES.get(payload["action"], ())]
+        for row in payload["rows"] or ():
+            assert row[columns.index("index")] != OPTIC_1, payload
+            if "target" in columns:
+                assert row[columns.index("target")] != member.pk, payload
+    (select,) = re.findall(rf'<select name="device_selection_{OPTIC_1}".*?</select>', content, flags=re.S)
+    assert " disabled" in select
+    assert "data-verify-binding" not in select
+
+
+def test_a_verified_branch_never_installs_a_row_of_a_hidden_member(client, vc_grants):
+    """Verifying the carrier onto the visible member signs its branch again: Optic 1 of the hidden member stays out."""
+    page, member = vc_grants(optic_1_on_member=True)
+    client.force_login(_page_only_module_user("module-grants-hidden-branch", page))
+
+    response = verify(client, render(client, page), page, page, CARRIER)
+
+    assert response.status_code == 200, response.content
+    formatted = response.json()["formatted_row"]
+    action, fields = rendered_module_form(formatted["actions"], "install-branch", CARRIER)
+    post(client, action, fields)
+    installed = _installed(page)
+    # Optic 2 belongs to the visible member, so the branch still installs it.
+    assert ("Cage 2", "GR-OPTIC") in installed
+    assert ("Cage 1", "GR-OPTIC") not in installed
+    assert _installed(member) == set()
+    for payload in _grant_payloads(formatted["actions"] + formatted["device_selection"]):
+        assert all(row[0] != OPTIC_1 for row in payload["rows"] or ()), payload
+
+
+def test_a_branch_grant_naming_a_row_of_a_hidden_member_installs_nothing(client, vc_grants):
+    """A branch grant that names Optic 1, as one signed before the hidden rows left the verify grant, refuses the whole branch."""
+    from django.core import signing
+
+    from netbox_librenms_plugin.module_grants import _SALT, GrantRefusal
+
+    page, member = vc_grants(optic_1_on_member=True)
+    client.force_login(_page_only_module_user("module-grants-hidden-old-branch", page))
+    formatted = verify(client, render(client, page), page, page, CARRIER).json()["formatted_row"]
+    action, fields = rendered_module_form(formatted["actions"], "install-branch", CARRIER)
+    payload = signing.loads(fields["inventory_binding"], salt=_SALT)
+    # The forged row has the placement of Optic 2: its bay comes with the carrier row.
+    payload["rows"] = [*payload["rows"], [OPTIC_1, page.pk, None, CARRIER, CARRIER]]
+    fields["inventory_binding"] = signing.dumps(payload, salt=_SALT, compress=True)
+
+    response = post(client, action, fields)
+
+    assert GrantRefusal.DESTINATION.message in messages_of(response)
+    assert _installed(page) == set()
+    assert _installed(member) == set()
+
+
+def test_a_verified_branch_leaves_out_a_row_whose_placement_parent_is_a_hidden_member_row(client, vc_grants):
+    """Optic 1 brings the bay of the sub optic: Optic 1 is the hidden member's, so the branch signs no sub optic."""
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    adapter_bay, sub_optic = 24, 25
+    make_module_type_with_bays("GR-ADAPTER", bay_names=["Sub 1"])
+    rows = _vc_rows("VCA-0001", "VCB-0001", optic_1_serial="VCB-0001")
+    rows = [
+        {**row, "entPhysicalModelName": "GR-ADAPTER"} if row["entPhysicalIndex"] == OPTIC_1 else row for row in rows
+    ]
+    rows += [
+        {"entPhysicalIndex": adapter_bay, "entPhysicalContainedIn": OPTIC_1, "entPhysicalClass": "container"}
+        | {"entPhysicalName": "Sub 1", "entPhysicalSerialNum": ""},
+        # Its own serial is the visible member's, so it is a row of the page member below a hidden member row.
+        {"entPhysicalIndex": sub_optic, "entPhysicalContainedIn": adapter_bay, "entPhysicalClass": "module"}
+        | {"entPhysicalName": "Sub Optic", "entPhysicalModelName": "GR-OPTIC", "entPhysicalSerialNum": "VCA-0001"},
+    ]
+    page, member = vc_grants(rows=rows)
+    assert (page.serial, member.serial) == ("VCA-0001", "VCB-0001")
+    client.force_login(_page_only_module_user("module-grants-hidden-parent", page))
+
+    response = verify(client, render(client, page), page, page, CARRIER)
+
+    assert response.status_code == 200, response.content
+    formatted = response.json()["formatted_row"]
+    signed = [row[0] for payload in _grant_payloads(formatted["actions"]) for row in payload["rows"] or ()]
+    assert CARRIER in signed
+    assert OPTIC_1 not in signed
+    assert sub_optic not in signed
+    action, fields = rendered_module_form(formatted["actions"], "install-branch", CARRIER)
+    post(client, action, fields)
+    assert _installed(page) == {("Carrier Slot", "GR-CARRIER"), ("Cage 2", "GR-OPTIC")}
+    assert _installed(member) == set()
 
 
 def test_a_serial_conflict_on_a_device_the_user_cannot_view_names_nothing_and_offers_no_move(client, vc_grants):

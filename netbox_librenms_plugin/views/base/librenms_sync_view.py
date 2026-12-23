@@ -9,6 +9,7 @@ from django.conf import settings as django_settings
 from django.contrib import messages
 from django.shortcuts import redirect, render
 from django.urls import reverse
+from ipam.models import IPAddress
 from netbox.views import generic
 
 from netbox_librenms_plugin.assessment.mapping_lifecycle import (
@@ -903,7 +904,23 @@ class BaseLibreNMSSyncView(
                 # Get NetBox device details
                 netbox_primary_ips = primary_ips(obj)
                 netbox_addresses = [str(ip.address.ip).lower() for ip in netbox_primary_ips]
-                netbox_dns_names = list(dict.fromkeys(ip.dns_name.lower() for ip in netbox_primary_ips if ip.dns_name))
+                # NetBox shows the primary addresses to every viewer of the device, but not their DNS names.
+                named_ips = [ip for ip in netbox_primary_ips if ip.dns_name]
+                request = getattr(self, "request", None)
+                viewable_ip_pks = (
+                    set(
+                        IPAddress.objects.restrict(request.user, "view")
+                        .filter(pk__in=[ip.pk for ip in named_ips])
+                        .values_list("pk", flat=True)
+                    )
+                    if named_ips and request is not None
+                    else set()
+                )
+                # The verdict compares every DNS name; the page shows only the names of viewable IPs.
+                netbox_dns_names = list(dict.fromkeys(ip.dns_name.lower() for ip in named_ips))
+                shown_dns_names = list(
+                    dict.fromkeys(ip.dns_name.lower() for ip in named_ips if ip.pk in viewable_ip_pks)
+                )
                 netbox_name = obj.name
 
                 # Get LibreNMS device details
@@ -1062,7 +1079,7 @@ class BaseLibreNMSSyncView(
                     mismatched_device = True
 
                 librenms_device_details["netbox_addresses"] = netbox_addresses
-                librenms_device_details["netbox_dns_names"] = netbox_dns_names
+                librenms_device_details["netbox_dns_names"] = shown_dns_names
 
         if lookup_error is not None:
             device_info_unavailable = True
@@ -1251,6 +1268,7 @@ class BaseLibreNMSSyncView(
             # A serial that two members share assigns neither.
             holders = members_by_serial.find(component["serial"])
             assigned_member = holders[0] if len(holders) == 1 else None
+            withheld = assigned_member is not None and assigned_member.pk not in visible
 
             result.append(
                 {
@@ -1259,9 +1277,12 @@ class BaseLibreNMSSyncView(
                     "librenms_serial": display(component["serial"]),
                     "model": component["model"] or "-",
                     "assigned_member": assigned_member,
-                    "holder_visible": assigned_member is not None and assigned_member.pk in visible,
+                    "holder_visible": assigned_member is not None and not withheld,
+                    # A hidden member keeps the serial, so the writer refuses it on any member the dialog can post.
                     # The writer refuses a member whose own rules give the serial no identity, and rolls back the post.
-                    "member_options": [
+                    "member_options": []
+                    if withheld
+                    else [
                         member
                         for member in assignable
                         if is_identity(component["serial"], self._serial_context(member))

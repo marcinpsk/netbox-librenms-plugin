@@ -177,6 +177,7 @@ ACTIONS = {
 SCANNED_HELPERS = (
     (DEVICE_FIELDS, "_write_device_field"),
     (DEVICE_FIELDS, "AssignVCSerialView._write_serials"),
+    (DEVICE_FIELDS, "AssignVCSerialView._written_set_conflicts"),
     (STACK, "_create_member_devices"),
     (STACK, "members_to_create"),
     (MODULE_WRITERS, "_GrantedInventory.row"),

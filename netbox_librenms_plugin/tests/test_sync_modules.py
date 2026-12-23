@@ -7061,6 +7061,101 @@ def test_hidden_child_bays_give_no_fix_model_offer(settings):
     assert 'data-action="fix-model"' not in rows[2]
 
 
+def _type_scoped_user(tag, visible_types, *, module_view=True):
+    """Return a user who may write modules and bay templates, and may view only the types *visible_types*."""
+    from dcim.models import Module, ModuleBayTemplate, ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate)])
+    if module_view:
+        user = grant(user, "view", Module)
+    for action, model in install_permissions():
+        if model is not ModuleType:
+            user = grant(user, action, model)
+    return grant(user, "view", ModuleType, constraints={"pk__in": [module_type.pk for module_type in visible_types]})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("hidden", [None, "type", "module"])
+def test_fix_model_names_the_installed_type_only_in_the_view_scope(settings, hidden):
+    """The card type has no bay for the fan; Fix Model names that type only to a viewer of the type and the card."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"fix-scope-device-{hidden}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(device, "Slot 1", "FIX-SCOPE-CARD", serial="FIX-SCOPE-SN", manufacturer=manufacturer)
+    installed = card.module_type
+    # LibreNMS reports the part number, so only the NetBox side can name the model.
+    installed.part_number = "FIX-SCOPE-PN"
+    installed.save()
+    visible = [] if hidden == "type" else [installed]
+    user = _type_scoped_user(f"fix-scope-{hidden}", visible, module_view=hidden != "module")
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", installed.part_number, "FIX-SCOPE-SN"),
+            _placement_row(3, 2, "Fan 9", "FIX-SCOPE-FAN", "FIX-SCOPE-FAN-SN"),
+        ],
+        user,
+    )
+
+    # Fix Model names only the type, so a viewer of the type gets it also on a module that the user may not view.
+    assert ('data-action="fix-model"' in rows[2]) is (hidden != "type")
+    assert (f"target_pk={installed.pk}&" in rows[2]) is (hidden != "type")
+    # The Module Type cell names a type that the user may view, also on a module that the user may not view.
+    assert (installed.model in rows[2]) is (hidden != "type")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "no-type-view"])
+def test_a_name_conflict_names_no_module_type_outside_the_view_scope(settings, monkeypatch, type_view):
+    """LibreNMS reports the part number, so only the Module Type cell can name the NetBox model, by the view scope."""
+    from dcim.models import InterfaceTemplate
+
+    from netbox_librenms_plugin import utils
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    # The conflict exists only before NetBox 4.5.6.
+    monkeypatch.setattr(utils, "netbox_resolves_module_token_per_leaf", lambda: False)
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"conflict-scope-device-{type_view}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(
+        device,
+        "Slot 1",
+        "CONFLICT-SCOPE-CARD",
+        serial="CONFLICT-SCOPE-CARD-SN",
+        child_bays=["Sub 1", "Sub 2"],
+        manufacturer=manufacturer,
+    )
+    leaf = make_module_type_with_bays("CONFLICT-SCOPE-LEAF", manufacturer=manufacturer)
+    leaf.part_number = "CONFLICT-SCOPE-PN"
+    leaf.save()
+    InterfaceTemplate.objects.create(module_type=leaf, name="eth{module}", type="1000base-t")
+    visible = [card.module_type, leaf] if type_view else [card.module_type]
+    user = _type_scoped_user(f"conflict-scope-{type_view}", visible)
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", card.module_type.model, "CONFLICT-SCOPE-CARD-SN"),
+            _placement_row(3, 2, "Sub 1", leaf.part_number, "CONFLICT-SCOPE-SN-3"),
+        ],
+        user,
+    )
+
+    assert 'data-status="Name Conflict"' in rows[3]
+    assert (leaf.model in rows[3]) is type_view
+
+
 @pytest.mark.django_db
 def test_a_no_bay_row_names_no_hidden_bay_in_its_hints(settings):
     """The fixes of a No Bay row name only bays that the user may view; a hidden mapping target is still a fix."""

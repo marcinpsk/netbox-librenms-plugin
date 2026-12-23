@@ -18,10 +18,12 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_VERIFY_MODULE,
     RENDER_ATTRIBUTED,
     RENDER_PINNED,
+    ROW_DEVICE_FIELD,
     Placement,
     installed_module_target,
     sign_module_grant,
     signed_device_id,
+    sign_row_device,
 )
 from netbox_librenms_plugin.serial_identity import page_text
 from netbox_librenms_plugin.utils import (
@@ -39,7 +41,7 @@ TREE_PREFIX = "└─\u00a0"
 # Only an install keeps its visible label; carrier installs differ from each other only by that label.
 LABELLED_MODULE_ACTIONS = frozenset({"install", "install-carrier"})
 
-# The Module Bay cell of a row that depends on a bay outside the view scope.
+# The Module Bay or Module Type cell of a row that depends on an object outside the view scope.
 BAY_WITHHELD_TEXT = "Not shown: outside your view permission"
 UNATTRIBUTED_ROW_REASON = (
     "The plugin cannot tell which stack member reported this part, so it offers no write action. "
@@ -664,6 +666,7 @@ class LibreNMSModuleTable(tables.Table):
                 fallback_url=url,
                 label="Fix Model",
                 action="fix-model",
+                row_device_id=record.get("selected_device_id"),
             )
             return status_html + fix_html + possible_carrier_html + interface_type_html
 
@@ -683,13 +686,24 @@ class LibreNMSModuleTable(tables.Table):
                 fallback_url=url,
                 label="Fix Device Type",
                 action="fix-device-type",
+                row_device_id=record.get("selected_device_id"),
             )
             return status_html + fix_html + possible_carrier_html + interface_type_html
 
         return status_html + possible_carrier_html + interface_type_html
 
     def _render_fix_bay_template_badge(
-        self, *, title, target_kind, target_pk, target_label, suggestion, fallback_url, label, action
+        self,
+        *,
+        title,
+        target_kind,
+        target_pk,
+        target_label,
+        suggestion,
+        fallback_url,
+        label,
+        action,
+        row_device_id=None,
     ):
         """
         Render a "Fix Model" / "Fix Device Type" badge.
@@ -714,6 +728,7 @@ class LibreNMSModuleTable(tables.Table):
             fallback_url (str): The URL for the linked fallback, or an empty string when it is unavailable.
             label (str): The text shown on the badge.
             action (str): The badge's data-action, one of :data:`PAGE_DEVICE_WRITE_ACTIONS`.
+            row_device_id (int | None): The device of the row, or None for a row record that names no device.
 
         Returns:
             SafeString: The HTMX button, empty safe string, linked fallback, or non-interactive fallback markup.
@@ -736,6 +751,8 @@ class LibreNMSModuleTable(tables.Table):
                     "librenms_name": suggestion.get("librenms_name", ""),
                     "librenms_class": suggestion.get("librenms_class", ""),
                     "server_key": getattr(self, "server_key", "") or "",
+                    # The row's member, not the page device, scopes the optional bay mapping.
+                    ROW_DEVICE_FIELD: sign_row_device(device.pk, row_device_id or device.pk),
                 }
             )
             return format_html(
@@ -1519,21 +1536,24 @@ class VCModuleTable(LibreNMSModuleTable):
         visible=False,
     )
 
-    def __init__(self, *args, device=None, allowed_vc_member_ids=None, **kwargs):
+    def __init__(self, *args, device=None, chassis, **kwargs):
         super().__init__(*args, device=device, **kwargs)
-        # Cache VC members once so render_device_selection doesn't re-query for
-        # every row in large module tables.
-        self._vc_members = []
+        # The member dropdowns offer only the members the user may view.
+        self._vc_members = list(chassis.visible)
         if hasattr(self.device, "virtual_chassis") and self.device.virtual_chassis:
-            members = self.device.virtual_chassis.members.all()
-            if allowed_vc_member_ids is not None:
-                members = members.filter(pk__in=allowed_vc_member_ids)
-            self._vc_members = list(members)
             self.columns.show("device_selection")
 
     def render_device_selection(self, value, record):
-        selected_device_id = record.get("selected_device_id") or self.device.id
         ent_index = record.get("ent_physical_index", "")
+        # A row on a member the user may not view names no member and carries no grant to retarget it.
+        if record.get("member_withheld"):
+            return format_html(
+                '<select name="device_selection_{0}" id="device_selection_{0}" '
+                'class="form-select vc-member-select" data-module="{0}" data-row-id="{0}" disabled>{1}</select>',
+                ent_index,
+                render_vc_member_options(self._vc_members, None),
+            )
+        selected_device_id = record.get("selected_device_id") or self.device.id
         # The verify grant signs the page table's rows of this subtree; the grant field carries a verified retarget.
         verify_rows = record.get("verify_rows")
         # The verify view reads no target from the grant, so the client-readable token never names a hidden member.
@@ -1552,13 +1572,10 @@ class VCModuleTable(LibreNMSModuleTable):
             if self.grant_index(record)
             else ""
         )
-
         # A row that no member reported names no member, so a pick of any member, the page device too, runs the verify.
-        shown_member_id = None if record.get("member_unattributed") else selected_device_id
-        options = render_vc_member_options(self._vc_members, shown_member_id)
-        # A row on a member the user may not view names no member.
-        if not any(str(member.pk) == str(shown_member_id) for member in self._vc_members):
-            options = format_html('<option value="" selected>Select a member</option>{}', options)
+        options = render_vc_member_options(
+            self._vc_members, None if record.get("member_unattributed") else selected_device_id
+        )
         return format_html(
             '<select name="device_selection_{0}" id="device_selection_{0}" '
             'class="form-select vc-member-select" data-module="{0}" data-row-id="{0}"'

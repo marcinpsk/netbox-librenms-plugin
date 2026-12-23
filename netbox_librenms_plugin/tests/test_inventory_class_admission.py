@@ -291,8 +291,8 @@ class TestEmptyPolicy:
         assert 'id="module-no-inventory-class"' not in response.content.decode()
 
     @staticmethod
-    def _render_vc_modules_tab(client, settings, tag, stack_of, admitted_manufacturer_of):
-        """Render a mixed-vendor VC's Modules tab, whose inventory *stack_of* returns, with one vendor's include rule."""
+    def _render_vc_modules_tab(client, settings, tag, stack_of, admitted_manufacturer_of, viewer_of=None):
+        """Render a mixed-vendor VC's Modules tab with one vendor's include rule; *viewer_of* returns the user."""
         from django.core.cache import cache
         from django.urls import reverse
 
@@ -316,7 +316,7 @@ class TestEmptyPolicy:
         )
         seed_mapped_modules(page, stack_of(page, member), librenms_id=9304)
         cache.set("librenms_device_info_default_9304", (True, {"device_id": 9304, "hostname": page.name}), 300)
-        client.force_login(make_superuser(f"{tag}-user"))
+        client.force_login(viewer_of(page, member) if viewer_of else make_superuser(f"{tag}-user"))
 
         response = client.get(
             reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[page.pk]),
@@ -327,6 +327,41 @@ class TestEmptyPolicy:
         rows = list(response.context["module_sync"]["table"].data)
         alert = re.search(r'id="module-no-inventory-class".*?</div>', response.content.decode(), re.S)
         return page, member, rows, alert
+
+    def test_a_vc_alert_never_names_a_member_that_the_user_cannot_view(self, client, settings):
+        """The refused member is hidden, so the page and the htmx tab name no refused device."""
+        from django.urls import reverse
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, stack_inventory
+
+        member_row = _entity(161, "module", "Member card", "Member card", contained_in=0, position=2)
+        page_row = _entity(163, "module", "Page card", "Page card", contained_in=0)
+        del page_row["entPhysicalParentRelPos"]
+
+        def stack_of(page, member):
+            # A row below the member's stack row belongs to the member; a row outside the stack stays on the page.
+            return stack_inventory([member_row, page_row], [page, member], on_member={161: member.vc_position})
+
+        def page_only(page, member):
+            return make_user_with_perms(
+                "vc-alert-hidden-user", [("view", Device), ("change", Device)], constraints={"pk": page.pk}
+            )
+
+        page, member, _rows, alert = self._render_vc_modules_tab(
+            client, settings, "vc-alert-hidden", stack_of, "page", page_only
+        )
+        fragment = client.get(
+            reverse(
+                "plugins:netbox_librenms_plugin:sync_cache_fragment",
+                kwargs={"object_type": "device", "pk": page.pk, "tab": "modules"},
+            ),
+            {"server_key": "default"},
+        )
+
+        assert fragment.status_code == 200
+        assert alert is not None and member.name not in alert.group(0)
+        assert member.name not in fragment.content.decode()
 
     @pytest.mark.parametrize("admitted_manufacturer_of", ["page", "member"])
     def test_a_vc_alert_names_the_member_whose_rows_no_rule_admits(self, client, settings, admitted_manufacturer_of):

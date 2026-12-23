@@ -923,6 +923,9 @@ class TestLibreNMSDeviceInfo:
         view = _device_view()
         view.librenms_id = 6633
 
+        from netbox_librenms_plugin.tests.conftest import make_superuser
+
+        view.request = _request_for(make_superuser("dns-identity-user"))
         result = view.get_librenms_device_info(device)
 
         assert result["mismatched_device"] is False
@@ -1436,6 +1439,22 @@ class TestVirtualChassisInventory:
 
         assert [item["librenms_serial"] for item in result] == ["VC-REAL-SERIAL"]
 
+    def test_the_dialog_skips_an_invalid_serial_and_keeps_a_valid_one(self, logged_in_client, librenms_server):
+        """The form submits the valid serial and omits the boolean serial."""
+        _vc, (member, _) = make_virtual_chassis_members("inventory-boolean", count=2)
+        inventory = _stack_inventory({"entPhysicalSerialNum": True}, {"entPhysicalSerialNum": "VC-REAL-SERIAL"})
+        seed_mapping(member, SERVER_KEY, own=6649)
+        _register_device(librenms_server, 6649, member.name, inventory=inventory)
+
+        response = logged_in_client.get(_sync_url(member))
+
+        assert response.status_code == 200
+        assert [row["serial"] for row in response.context["vc_inventory_serials"]] == ["VC-REAL-SERIAL"]
+        assert response.context["vc_inventory_unavailable"] is False
+        assert b"data-vc-inventory-error" not in response.content
+        assert b'id="vc-serials-form"' in response.content
+        assert re.findall(rb'name="librenms_serial_\d+" value="([^"]+)"', response.content) == [b"VC-REAL-SERIAL"]
+
     def test_the_dialog_stores_the_raw_serial_and_shows_the_member_as_assigned(self, logged_in_client, librenms_server):
         """The dialog posts and shows the LibreNMS serial, and finds the member on the next render."""
         from netbox_librenms_plugin.models import NormalizationRule
@@ -1549,7 +1568,7 @@ class TestVirtualChassisInventory:
     def test_the_dialog_names_a_holder_only_when_the_user_may_view_or_change_it(
         self, client, librenms_server, may_change_holder
     ):
-        """The user may view only A; a change grant on B lets the dialog name and offer B, without it B stays hidden."""
+        """The user may view only A; a change grant on B lets the dialog name B, without it B stays hidden."""
         from dcim.models import Device
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, module_tab_forms
@@ -1566,17 +1585,25 @@ class TestVirtualChassisInventory:
 
         response = client.get(_sync_url(page))
 
-        shown = [(item["serial"], item["assigned_member"]) for item in response.context["vc_inventory_serials"]]
-        assert shown == [("HIDDEN-A", None), ("HIDDEN-B", holder)]
+        shown = [
+            (item["serial"], item["assigned_member"], item["holder_visible"])
+            for item in response.context["vc_inventory_serials"]
+        ]
+        # The view scope withholds a hidden holder: the template reads holder_visible and names no member.
+        assert shown == [("HIDDEN-A", None, False), ("HIDDEN-B", holder, may_change_holder)]
         html = response.content.decode()
         (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
-        offered = {"", str(page.pk), str(holder.pk)} if may_change_holder else {"", str(page.pk)}
-        for row in ("member_id_1", "member_id_2"):
-            assert set(form["selects"][row]["options"]) == offered, form["selects"][row]
+        # The writer needs view and change on a member, so neither row offers B.
+        offered = {"", str(page.pk)}
+        assert set(form["selects"]["member_id_1"]["options"]) == offered
+        # A hidden member keeps its serial, so the row of that serial offers no member.
+        assert set(form["selects"]["member_id_2"]["options"]) == (offered if may_change_holder else {""})
         start = html.index("<code>HIDDEN-B</code>", html.index('id="vc-serials-form"'))
         held_row = html[start : html.index("</tr>", start)]
         assert (holder.name in held_row) is may_change_holder
         assert (f'href="{holder.get_absolute_url()}"' in held_row) is may_change_holder
+        # The row still shows that a member holds the serial, so it does not read as unassigned.
+        assert "mdi-check-circle" in held_row
         assert ("Another member" in held_row) is (not may_change_holder)
         # No other row or option of the dialog names a hidden member.
         form_start = html.index('id="vc-serials-form"')
@@ -2855,6 +2882,26 @@ class TestDualStackIdentity:
         assert response.context["mismatched_device"] is False
         assert _mismatch_modal(response) is None
 
+    def test_a_dns_name_of_a_hidden_primary_ip_still_matches_but_is_not_shown(self, client, librenms_server):
+        from dcim.models import Device
+        from ipam.models import IPAddress
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+        device = _dual_stack_device(
+            "dual-stack-hidden-dns", 6697, dns_names=("node-v4.example.test", "node-v6.example.test")
+        )
+        _register_device(librenms_server, 6697, "node-v4.example.test", sysName="other-sysname", ip="192.0.2.200")
+        user = make_user_with_perms("hidden-dns-viewer", [("view", Device)])
+        client.force_login(grant(user, "view", IPAddress, constraints={"pk": device.primary_ip6_id}))
+
+        response = client.get(_sync_url(device))
+
+        assert response.status_code == 200
+        assert response.context["mismatched_device"] is False
+        assert _mismatch_modal(response) is None
+        assert response.context["netbox_dns_names"] == ["node-v6.example.test"]
+
     def test_a_real_mismatch_lists_both_primary_addresses_and_dns_names(self, logged_in_client, librenms_server):
         device = _dual_stack_device(
             "dual-stack-other", 6693, dns_names=("node-v4.example.test", "node-v6.example.test")
@@ -2890,3 +2937,11 @@ class TestDualStackIdentity:
         assert 'data-link-state="conflict"' in response.content.decode()
         device.refresh_from_db()
         assert mapping_summary(device).get(SERVER_KEY, {}).get("own") is None
+
+
+def _request_for(user):
+    from django.test import RequestFactory
+
+    request = RequestFactory().get("/")
+    request.user = user
+    return request

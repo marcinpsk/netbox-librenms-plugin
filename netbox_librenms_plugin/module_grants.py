@@ -20,6 +20,35 @@ from netbox_librenms_plugin.utils import coerce_positive_int
 
 _SALT = "netbox_librenms_plugin.module_write_grant"
 
+_ROW_DEVICE_SALT = "netbox_librenms_plugin.bay_template_row_device"
+# The Add Bay Template modal carries the signed device of its row in this field.
+ROW_DEVICE_FIELD = "row_device"
+
+
+def sign_row_device(page_device_id, device_id) -> str:
+    """Sign the device of a Fix Model or Fix Device Type row on the Modules page of *page_device_id*."""
+    return signing.dumps([page_device_id, device_id], salt=_ROW_DEVICE_SALT)
+
+
+def read_row_device(token, page_device_id):
+    """
+    Return the row device pk that *token* signs for *page_device_id*; no token names the page device itself.
+
+    Raises:
+        GrantRefused: STALE when the token is malformed or signs another page.
+
+    """
+    if not token:
+        return page_device_id
+    try:
+        signed_page, device_id = signing.loads(token, salt=_ROW_DEVICE_SALT)
+    except (signing.BadSignature, TypeError, ValueError) as exc:
+        raise GrantRefused(GrantRefusal.STALE) from exc
+    if signed_page != page_device_id or not _is_pk(device_id):
+        raise GrantRefused(GrantRefusal.STALE)
+    return device_id
+
+
 RENDER_ATTRIBUTED = "attributed"
 RENDER_PINNED = "pinned"
 RENDER_MODES = frozenset({RENDER_ATTRIBUTED, RENDER_PINNED})
