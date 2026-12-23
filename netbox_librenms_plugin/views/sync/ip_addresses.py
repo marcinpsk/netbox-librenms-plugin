@@ -544,6 +544,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         """Validate submitted conflict intents and return them by canonical row id."""
         intents = {}
         errors = {}
+        duplicated = set()
         for token in request.POST.getlist("conflict_intent"):
             try:
                 payload = signing.loads(token, salt=IP_CONFLICT_SIGNING_SALT, max_age=3600)
@@ -555,12 +556,16 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 ):
                     raise signing.BadSignature("Conflict intent belongs to another sync context.")
                 if row_id in intents:
+                    duplicated.add(row_id)
                     raise signing.BadSignature("Duplicate conflict intent.")
                 intents[row_id] = payload
             except (KeyError, TypeError, ValueError, signing.BadSignature, signing.SignatureExpired):
                 errors["unknown"] = (
                     "IP address confirmation is invalid or has expired. Refresh the IP data and try again."
                 )
+        # Two intents for one row confirm no single change, so neither one applies.
+        for row_id in duplicated:
+            del intents[row_id]
         return intents, errors
 
     @staticmethod

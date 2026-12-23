@@ -1911,6 +1911,41 @@ def test_a_confirmation_posted_with_a_plain_submit_confirms_nothing(client, sett
 
 
 @pytest.mark.django_db
+def test_two_confirmations_of_one_row_confirm_neither(client, settings, live_librenms):
+    """Two conflict intents for one row, one per VRF, confirm no single change, so neither applies."""
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Twice Blue")
+    red = VRF.objects.create(name="Twice Red")
+    device = seed_mapping(make_device("ip-two-intents"), "default", own=42)
+    target = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(target, "default", own=7001)
+    blue_current = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    red_current = make_interface(device, "Ethernet3", iface_type="1000base-t")
+    blue_ip = IPAddress.objects.create(address="198.18.6.10/24", vrf=blue, assigned_object=blue_current)
+    red_ip = IPAddress.objects.create(address="198.18.6.10/24", vrf=red, assigned_object=red_current)
+    client.force_login(make_superuser("ip-two-intents-user"))
+    assert _refresh_ip_snapshot(client, device, "198.18.6.10", 24, live_librenms).status_code == 200
+    intents = [
+        submit_ip_selection(
+            client, device, ["198.18.6.10/24"], vrfs={"198.18.6.10/24": str(vrf.pk)}, headers=HTMX
+        ).context["conflicts"][0]["intent"]
+        for vrf in (blue, red)
+    ]
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {"server_key": "default", "force_conflict": "198.18.6.10/24", "conflict_intent": intents},
+    )
+
+    assert response.status_code == 302
+    blue_ip.refresh_from_db()
+    red_ip.refresh_from_db()
+    assert (blue_ip.assigned_object, red_ip.assigned_object) == (blue_current, red_current)
+
+
+@pytest.mark.django_db
 def test_a_force_checkbox_without_a_valid_intent_syncs_nothing(client, settings, live_librenms):
     """An expired confirmation must drop its row, not sync it against the Global VRF."""
     # The checkbox and its signed intent post together, so a token that has aged past max_age
