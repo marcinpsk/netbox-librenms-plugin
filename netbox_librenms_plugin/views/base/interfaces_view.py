@@ -35,6 +35,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import prefetch_mappings, read_mapping, read_mappings
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, request_actor_id
 from netbox_librenms_plugin.sync_filters import filter_sync_table, parse_table_filters, show_ignored_interfaces
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.utils import (
     build_migrated_context,
     get_interface_name_field,
@@ -571,11 +572,10 @@ class BaseInterfaceTableView(
             interface_model = self.get_interfaces(obj).model
             owner_field = self.get_select_related_field(obj)
             actionable_owner_ids = set(chassis.visible_ids)
-            # Only interfaces on owners the user may view are shown, named or acted on.
+            # Only interfaces on owners the user may see are shown, named or acted on.
             scoped_interfaces = interface_model.objects.filter(**{f"{owner_field}_id__in": actionable_owner_ids})
-            viewable_interface_ids = set(scoped_interfaces.restrict(request.user, "view").values_list("pk", flat=True))
-            # A change grant does not show an interface: an action needs both grants.
-            changeable_interface_ids = viewable_interface_ids & set(
+            viewable_interface_ids = set(visible_to(scoped_interfaces, request.user).values_list("pk", flat=True))
+            changeable_interface_ids = set(
                 scoped_interfaces.restrict(request.user, "change").values_list("pk", flat=True)
             )
             can_write_relationships = self.has_write_permission()

@@ -159,8 +159,7 @@ def device_field_permissions():
 
 def vc_serials_permissions():
     """Return the object permissions of the VC Serials writer; the dialog offers its members by them."""
-    # The writer names the members, so it needs the view permission too.
-    return [("view", Device), ("change", Device)]
+    return [("change", Device)]
 
 
 def field_permission_refusal(*, can_write, can_change) -> str:
@@ -1002,9 +1001,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         if error := self.require_all_permissions("POST"):
             return error
 
-        device = self.restrict_object_or_404(
-            Device, pk=pk, pk__in=self.restricted_queryset(Device, "change").values("pk")
-        )
+        device = self.restrict_object_or_404(Device, "change", pk=pk)
         # The modal posts the tab's server scope, so return the user to that same server and tab
         # instead of the session/default one.
         active_server_key = _validated_active_server_key(request, "server_key")
@@ -1097,7 +1094,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         lock_chassis_of(device.pk)
         # The lock is on the page device's current chassis: a page device that moved makes the dialog out of date.
         current = list(
-            self.restricted_queryset(Device).filter(pk=device.pk).values_list("virtual_chassis_id", flat=True)
+            self.restricted_queryset(Device, "change").filter(pk=device.pk).values_list("virtual_chassis_id", flat=True)
         )
         if current != [device.virtual_chassis_id]:
             raise _SerialsRefused([*errors, VC_SERIALS_DIALOG_STALE])
@@ -1210,11 +1207,9 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             saved.append(member)
             return None
 
-        # The member's pk comes from the POST: only a member the user may view and change is
-        # locked, and any other pk is "not found", so a constrained grant names no hidden member.
-        writable = self.restricted_queryset(Device).filter(
-            pk=member_id, pk__in=self.restricted_queryset(Device, "change").values("pk")
-        )
+        # The member's pk comes from the POST: only a member the user may change is locked, and any
+        # other pk is "not found", so a constrained grant names no hidden member.
+        writable = self.restricted_queryset(Device, "change").filter(pk=member_id)
         try:
             update_existing_row(writable, apply)
         except (ValidationError, IntegrityError, PermissionsViolation) as e:

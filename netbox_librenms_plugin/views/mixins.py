@@ -22,7 +22,7 @@ from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.server_mappings import MappingRole, identity_owners, read_mapping
-from netbox_librenms_plugin.sync_view_scope import SyncViewScope
+from netbox_librenms_plugin.sync_view_scope import SyncViewScope, visible_to
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode
 
 logger = logging.getLogger(__name__)
@@ -465,11 +465,9 @@ class NetBoxObjectPermissionMixin:
         """
         return model.objects.restrict(self.request.user, action)
 
-    def viewable_restricted_queryset(self, model, action):
-        """Return the *model* rows that the request user may *action* and also view: a hidden row answers as a missing one."""
-        return self.restricted_queryset(model, action).filter(
-            pk__in=self.restricted_queryset(model, "view").values("pk")
-        )
+    def visible_queryset(self, model):
+        """Return the *model* rows that the request user may see: a view or a change grant shows a row."""
+        return visible_to(model.objects.all(), self.request.user)
 
     # This is the canonical permission helper trusted by the import-disclosure rule.
     # nosemgrep: import-disclosure-sanitizer-shadow

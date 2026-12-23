@@ -338,7 +338,10 @@ class TestMoveIPAddressToWinner:
         donor_interface = make_interface(donor, "Ethernet1")
         make_interface(winner, donor_interface.name)
         address = make_ip("198.18.204.10/24", assigned_object=donor_interface)
-        user = make_user_with_perms("ip-winner-scope-user", [("change", IPAddress)])
+        from dcim.models import Interface
+
+        # The user sees the interfaces, so only the donor-only device grant can refuse the move.
+        user = make_user_with_perms("ip-winner-scope-user", [("change", IPAddress), ("view", Interface)])
         user = grant(user, "change", Device, constraints={"pk": donor.pk})
         client.force_login(user)
 
@@ -581,14 +584,20 @@ def test_device_ip_fk_labels_cover_every_supported_field():
 
 
 def _move_user(username, view=None, change=None):
-    """Return a plugin writer with view and change grants on devices, interfaces and IPs, constrained per model."""
+    """
+    Return a plugin writer with view and change grants on devices, interfaces and IPs, constrained per model.
+
+    A view or a change grant shows an object, so a *view* constraint also constrains the change grant
+    of its model unless *change* names that model.
+    """
     from dcim.models import Interface
     from ipam.models import IPAddress
 
+    view, change = view or {}, change or {}
     user = make_user_with_perms(username, [])
     for model in (Device, Interface, IPAddress):
-        user = grant(user, "view", model, constraints=(view or {}).get(model))
-        user = grant(user, "change", model, constraints=(change or {}).get(model))
+        user = grant(user, "view", model, constraints=view.get(model))
+        user = grant(user, "change", model, constraints=change.get(model, view.get(model)))
     return user
 
 

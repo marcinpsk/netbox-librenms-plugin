@@ -17,7 +17,7 @@ from netbox_librenms_plugin.ip_rules import IPRuleMatcher, row_ip_rule_block
 from netbox_librenms_plugin.ip_addressing import parse_librenms_ip_entry
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import prefetch_mappings, read_mapping
-from netbox_librenms_plugin.sync_view_scope import WITHHELD, SyncViewScope, VisibleInterface, host_key
+from netbox_librenms_plugin.sync_view_scope import WITHHELD, SyncViewScope, VisibleInterface, host_key, visible_to
 from netbox_librenms_plugin.utils import (
     identify_ip_sync_rows,
     index_ip_port_records,
@@ -258,7 +258,7 @@ class _Assessment:
             snapshot.value(resource, "ports"), ip_data, bound_port_keys
         )
         # The dropdown lists only VRFs the user may view; identity matching is scoped separately.
-        vrfs = list(VRF.objects.restrict(self.actor, "view"))
+        vrfs = list(visible_to(VRF.objects.all(), self.actor))
         rows = self._enrich_rows(
             ip_data,
             obj,

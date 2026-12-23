@@ -2262,8 +2262,12 @@ class DeleteNetBoxInterfacesView(
         return apply_request_cache_transition(request, JsonResponse(response_data))
 
     def _deletable_interface(self, model, interface_id):
-        """Return the *model* interface *interface_id* that the user may delete and view."""
-        return self.viewable_restricted_queryset(model, "delete").get(id=interface_id)
+        """Return the *model* interface *interface_id* that the user may delete and see."""
+        return (
+            self.restricted_queryset(model, "delete")
+            .filter(pk__in=self.visible_queryset(model).values("pk"))
+            .get(id=interface_id)
+        )
 
     def _delete_attempt(self, obj, object_type, interface_ids):
         """
@@ -2276,7 +2280,7 @@ class DeleteNetBoxInterfacesView(
         for interface_id in interface_ids:
             try:
                 if object_type == "device":
-                    # Scoped by "delete" and "view": an interface the user cannot view reads as missing.
+                    # Scoped by "delete" and the view scope: an interface the user cannot see reads as missing.
                     interface = self._deletable_interface(Interface, interface_id)
                     scope = self.sync_view_scope(obj)
                     if interface.device_id not in scope.chassis.visible_ids:

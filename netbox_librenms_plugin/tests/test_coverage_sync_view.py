@@ -1593,8 +1593,8 @@ class TestVirtualChassisInventory:
         assert shown == [("HIDDEN-A", None, False), ("HIDDEN-B", holder, may_change_holder)]
         html = response.content.decode()
         (form,) = [form for form in module_tab_forms(html).forms if "assign-vc-serial" in form["action"]]
-        # The writer needs view and change on a member, so neither row offers B.
-        offered = {"", str(page.pk)}
+        # A change grant shows B and lets the writer write it, so the rows offer B only with that grant.
+        offered = {"", str(page.pk), str(holder.pk)} if may_change_holder else {"", str(page.pk)}
         assert set(form["selects"]["member_id_1"]["options"]) == offered
         # A hidden member keeps its serial, so the row of that serial offers no member.
         assert set(form["selects"]["member_id_2"]["options"]) == (offered if may_change_holder else {""})

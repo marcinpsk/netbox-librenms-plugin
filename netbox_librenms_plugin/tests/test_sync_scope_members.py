@@ -157,18 +157,20 @@ def test_the_vc_serial_dialog_lists_only_visible_members_and_withholds_a_hidden_
 
 
 @pytest.mark.parametrize(
-    ("grants", "written"), [("view_and_change", True), ("change_only", False), ("outside_chassis", False)]
+    ("grants", "written"),
+    [("view_and_change", True), ("change_only", True), ("view_only", False), ("outside_chassis", False)],
 )
-def test_a_serial_post_needs_view_change_and_current_membership(client, servers, grants, written):
+def test_a_serial_post_needs_change_and_current_membership(client, servers, grants, written):
     from dcim.models import Device
 
     page, member = _linked_chassis(f"serial-post-{grants}", servers.primary, 14102, "SERIAL-POST-NEW")
     outsider = make_device(f"serial-post-{grants}-outsider", serial="OUTSIDER-OLD")
     target = outsider if grants == "outside_chassis" else member
-    view_pks = {"view_and_change": [page.pk, member.pk], "change_only": [page.pk]}.get(grants, [page.pk, outsider.pk])
+    view_pks = {"change_only": [page.pk]}.get(grants, [page.pk, member.pk, outsider.pk])
+    change_pks = {"view_only": [page.pk]}.get(grants, [page.pk, member.pk, outsider.pk])
     user = make_user_with_perms(f"serial-post-{grants}-user", [])
     user = grant(user, "view", Device, constraints={"pk__in": view_pks})
-    user = grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk, outsider.pk]})
+    user = grant(user, "change", Device, constraints={"pk__in": change_pks})
     client.force_login(user)
     before = target.serial
 
@@ -189,7 +191,8 @@ def test_a_serial_post_needs_view_change_and_current_membership(client, servers,
         errors
         == {
             "view_and_change": [],
-            "change_only": [VC_MEMBER_NOT_FOUND.format(member_id=member.pk)],
+            "change_only": [],
+            "view_only": [VC_MEMBER_NOT_FOUND.format(member_id=member.pk)],
             "outside_chassis": [VC_MEMBER_LEFT.format(member=outsider.name)],
         }[grants]
     )
@@ -542,8 +545,10 @@ def _verify_port(client, device, port_id):
     return json.dumps(response.json(), sort_keys=True)
 
 
-def test_an_interface_the_user_may_change_but_not_view_is_absent_from_the_tab_and_the_verify(client, default_server):
-    """A change grant does not show an interface: the row and the verify read as if it did not exist."""
+def test_an_interface_the_user_may_neither_view_nor_change_is_absent_from_the_tab_and_the_verify(
+    client, default_server
+):
+    """An interface outside the view and the change grant: the row and the verify read as if it did not exist."""
     from dcim.models import Device, Interface
 
     from netbox_librenms_plugin.tests.conftest import make_interface
@@ -555,8 +560,10 @@ def test_an_interface_the_user_may_change_but_not_view_is_absent_from_the_tab_an
     hidden = make_interface(owner, "HiddenEth5", iface_type="100gbase-x-qsfp28")
     seed_mapping(hidden, "default", own=905, save=True)
     seed_interfaces_snapshot(owner, [_interface_port(905, "Ethernet5")], server_key="default")
-    user = make_user_with_perms("iface-changeonly-user", [("view", Device), ("change", Device), ("change", Interface)])
-    client.force_login(grant(user, "view", Interface, constraints={"name": "VisibleOnly"}))
+    user = make_user_with_perms("iface-changeonly-user", [("view", Device), ("change", Device)])
+    for action in ("view", "change"):
+        user = grant(user, action, Interface, constraints={"name": "VisibleOnly"})
+    client.force_login(user)
     hidden_marks = (hidden.name, hidden.get_absolute_url(), hidden.type, f'"{hidden.pk}"')
 
     hidden_html = _interface_tab(client, owner)
@@ -925,7 +932,7 @@ def test_a_forged_member_selection_cannot_cable_the_namesake_of_a_hidden_bound_l
 
 
 def test_a_forged_cable_post_cannot_cable_a_local_interface_that_the_user_cannot_view(client, default_server):
-    """The user may change the bound local interface but not view it: no cable reaches it."""
+    """The user may neither view nor change the bound local interface: no cable reaches it."""
     from dcim.models import Cable, Device, Interface
 
     from netbox_librenms_plugin.tests.conftest import make_interface
@@ -947,7 +954,7 @@ def test_a_forged_cable_post_cannot_cable_a_local_interface_that_the_user_cannot
     user = make_user_with_perms("cable-hidden-local-user", [("view", Device), ("change", Device)])
     for action, model, constraints in (
         ("view", Interface, {"name__startswith": "Eth"}),
-        ("change", Interface, None),
+        ("change", Interface, {"name__startswith": "Eth"}),
         ("view", Cable, None),
         ("add", Cable, None),
         ("change", Cable, None),
@@ -1049,3 +1056,29 @@ def test_a_cable_row_cannot_be_moved_onto_a_member_the_user_cannot_view():
 
     assert sync._selected_device_is_in_page_context(page.pk)
     assert not sync._selected_device_is_in_page_context(hidden.pk)
+
+
+@pytest.mark.parametrize("action", ["view", "change"])
+def test_a_view_or_a_change_grant_shows_an_object_through_the_view_scope(action):
+    """NetBox's edit form shows an object to a change holder, so the view scope treats both grants alike."""
+    from dcim.models import Device
+    from ipam.models import VRF, IPAddress
+
+    from netbox_librenms_plugin.sync_view_scope import SyncViewScope, Visible, address_key
+    from netbox_librenms_plugin.tests.conftest import make_ip
+
+    page, member = _chassis(f"display-grant-{action}")
+    vrf = VRF.objects.create(name=f"display-grant-{action}")
+    address = make_ip(f"198.18.{150 + (action == 'change')}.10/24")
+    user = make_user_with_perms(f"display-grant-{action}-user", [("view", Device)], constraints={"pk": page.pk})
+    user = grant(user, action, Device, constraints={"pk": member.pk})
+    user = grant(user, action, VRF, constraints={"pk": vrf.pk})
+    user = grant(user, action, IPAddress, constraints={"pk": address.pk})
+
+    scope = SyncViewScope.for_request(user, page)
+
+    assert scope.chassis.visible_ids == {page.pk, member.pk}
+    assert isinstance(scope.owner(Device, member.pk), Visible)
+    assert scope.vrf(vrf.pk) == vrf
+    state = scope.address_states([address.address])[address_key(address.address)]
+    assert (state.visible, state.blocked) == ((address,), False)

@@ -34,11 +34,13 @@ from netbox_librenms_plugin.sync_cache import (
 )
 from netbox_librenms_plugin.sync_query import page_query_url
 from netbox_librenms_plugin.sync_view_scope import (
+    DISPLAY_ACTIONS,
     VRF_UNAVAILABLE,
     WITHHELD,
     SyncViewScope,
     VisibleInterface,
     address_key,
+    visible_to,
 )
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
@@ -699,7 +701,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         visible_pks = {ip.pk for ip in (*address_rows, *host_rows)}
         if visible_pks:
             list(
-                IPAddress.objects.restrict(scope.actor, "view")
+                visible_to(IPAddress.objects.all(), scope.actor)
                 .select_for_update(of=("self",))
                 .filter(pk__in=visible_pks)
                 .order_by("pk")
@@ -724,9 +726,11 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
     @staticmethod
     def _require_saved_in_scope(ip_obj, user, *actions):
         """Refuse the row when the written address is outside the *actions* or the view scope of *user*."""
-        for scope_action in (*actions, "view"):
+        for scope_action in actions:
             if not saved_in_scope(ip_obj, user, scope_action):
                 raise ValueError(f"The result would be outside your {scope_action} scope.")
+        if not any(saved_in_scope(ip_obj, user, action) for action in DISPLAY_ACTIONS):
+            raise ValueError("The result would be outside your view scope.")
 
     def _build_conflict(
         self,

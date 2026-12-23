@@ -78,6 +78,7 @@ from netbox_librenms_plugin.sync_cache import (
     withhold_unavailable_snapshots,
 )
 from netbox_librenms_plugin.sync_query import SyncQuery
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.utils import (
     build_migrated_context,
     get_interface_name_field,
@@ -909,7 +910,7 @@ class BaseLibreNMSSyncView(
                 request = getattr(self, "request", None)
                 viewable_ip_pks = (
                     set(
-                        IPAddress.objects.restrict(request.user, "view")
+                        visible_to(IPAddress.objects.all(), request.user)
                         .filter(pk__in=[ip.pk for ip in named_ips])
                         .values_list("pk", flat=True)
                     )
