@@ -31,7 +31,7 @@ _WALKED_MODULES = (
     "netbox_librenms_plugin.views.sync.",
     "netbox_librenms_plugin.views.status_check",
 )
-_ROUTE_ARGUMENTS = {"pk", "object_type", "tab"}
+_ROUTE_ARGUMENTS = {"pk", "object_type", "tab", "row_key"}
 _MATCHES = {"device": ("192.0.2.10", 5501), "virtualmachine": ("192.0.2.20", 5502)}
 
 
@@ -107,7 +107,8 @@ def _query(view, subject, kind, scoped):
 def test_a_get_writes_no_mapping_and_no_change_record(client, unlinked, name, view, arguments, kind, tab, scoped):
     assert arguments <= _ROUTE_ARGUMENTS, "Supply the arguments of the new GET route"
     subject = unlinked[kind]
-    kwargs = {"pk": subject.pk, "object_type": kind, "tab": tab}
+    # A row read names a row of the subject's primary IP, which the LibreNMS fake matches.
+    kwargs = {"pk": subject.pk, "object_type": kind, "tab": tab, "row_key": f"{_MATCHES[kind][0]}/24"}
     url = reverse(name, kwargs={key: value for key, value in kwargs.items() if key in arguments})
     client.force_login(make_superuser("walk-reader"))
     before = domain_state()
