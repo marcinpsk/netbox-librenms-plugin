@@ -593,8 +593,10 @@ def _constrained_user(name, *, interface_view=None, cable_change=None, cable_vie
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
-    user = make_user_with_perms(name, [("view", Device), ("add", Cable), ("add", Interface), ("change", Interface)])
+    user = make_user_with_perms(name, [("view", Device), ("add", Cable), ("add", Interface)])
+    # A view or a change grant shows an interface, so *interface_view* constrains both.
     user = grant(user, "view", Interface, constraints=interface_view)
+    user = grant(user, "change", Interface, constraints=interface_view)
     user = grant(user, "view", Cable, constraints=cable_view)
     return grant(user, "change", Cable, constraints=cable_change)
 
@@ -700,8 +702,8 @@ def test_a_direct_post_never_names_a_hidden_parent(parent_visible):
     interface_view = None if parent_visible else {"channels__isnull": True}
     setup.client.force_login(_constrained_user(f"breakout-parent-post-{parent_visible}", interface_view=interface_view))
 
-    # Channel 1 needs no other channel; channel 2 would name the parent in its order refusal without the check.
-    texts = setup.sync(1 if parent_visible else 2)
+    # Channel 1 needs no other channel, so only the parent's scope can refuse the row.
+    texts = setup.sync(1)
 
     # The same user cables the channel when the parent is visible, so the parent's view scope decides the refusal.
     assert (setup.parent_cable() is not None) is parent_visible, texts

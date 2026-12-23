@@ -814,6 +814,42 @@ class TestSingleModuleVerifyRow:
 
         assert response.status_code == 400
 
+    @pytest.mark.parametrize("manufacturer_grant", [None, "view", "change"])
+    def test_the_bay_template_modal_names_the_manufacturer_only_to_a_user_who_may_see_it(
+        self, client, manufacturer_grant
+    ):
+        """A view or a change grant shows the mapping manufacturer; without one, the modal names no manufacturer."""
+        from dcim.models import Device, DeviceType, Manufacturer, ModuleBay, ModuleBayTemplate
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        page = make_device_with_module_bays(f"bay-template-vendor-{manufacturer_grant}", [])
+        manufacturer = page.device_type.manufacturer
+        user = make_user_with_perms(
+            f"bay-template-vendor-{manufacturer_grant}-user",
+            [
+                ("view", Device),
+                ("view", DeviceType),
+                ("add", ModuleBayTemplate),
+                ("add", ModuleBay),
+                ("add", ModuleBayMapping),
+            ],
+        )
+        if manufacturer_grant:
+            user = grant(user, manufacturer_grant, Manufacturer)
+        client.force_login(user)
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+            {"target_kind": "device_type", "target_pk": page.device_type.pk, "librenms_name": "Daughter 9"},
+        )
+
+        assert response.status_code == 200
+        assert (manufacturer.name in response.content.decode()) is (manufacturer_grant is not None)
+
     def test_a_carrier_of_another_type_takes_no_fix_model_from_its_daughter(self, client, librenms_server):
         """LibreNMS reports a carrier of another type, so its daughter's bay does not belong to the installed type."""
         from dcim.models import ModuleBayTemplate

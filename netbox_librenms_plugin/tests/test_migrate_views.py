@@ -276,6 +276,8 @@ class TestMoveInterfaceToWinner:
         _mark(donor, winner)
         interface = make_interface(donor, "Ethernet1")
         user = make_user_with_perms("interface-winner-scope-user", [("change", Interface)])
+        # The user sees the winner, so only the donor-only change grant can refuse the move.
+        user = grant(user, "view", Device, constraints={"pk__in": [donor.pk, winner.pk]})
         user = grant(user, "change", Device, constraints={"pk": donor.pk})
         client.force_login(user)
 
@@ -283,6 +285,7 @@ class TestMoveInterfaceToWinner:
 
         assert response.status_code == 200
         assert "HX-Refresh" not in response.headers
+        assert "Winner device no longer exists" not in response.content.decode()
         interface.refresh_from_db()
         assert interface.device == donor
 
@@ -340,8 +343,9 @@ class TestMoveIPAddressToWinner:
         address = make_ip("198.18.204.10/24", assigned_object=donor_interface)
         from dcim.models import Interface
 
-        # The user sees the interfaces, so only the donor-only device grant can refuse the move.
+        # The user sees the interfaces and the winner, so only the donor-only change grant can refuse the move.
         user = make_user_with_perms("ip-winner-scope-user", [("change", IPAddress), ("view", Interface)])
+        user = grant(user, "view", Device, constraints={"pk__in": [donor.pk, winner.pk]})
         user = grant(user, "change", Device, constraints={"pk": donor.pk})
         client.force_login(user)
 
@@ -349,6 +353,7 @@ class TestMoveIPAddressToWinner:
 
         assert response.status_code == 200
         assert "HX-Refresh" not in response.headers
+        assert "Winner device no longer exists" not in response.content.decode()
         address.refresh_from_db()
         assert address.assigned_object == donor_interface
 
