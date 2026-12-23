@@ -375,8 +375,21 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     return self.tab_answer(request, obj)
                 messages.error(request, "No IP addresses selected for synchronization.")
                 return self.tab_answer(request, obj)
+            # Every row the user selected decides the management ambiguity, also a row that verification refused.
+            requested = (
+                [key for key, entry in claim.entries.items() if entry.intent is Intent.ON]
+                if claim is not None
+                else selected
+            )
             results = self.process_ip_sync(
-                request, selected, assessment, obj, object_type, force_intents=force_intents, approved=approved
+                request,
+                selected,
+                assessment,
+                obj,
+                object_type,
+                force_intents=force_intents,
+                approved=approved,
+                requested=requested,
             )
         except CommittedFollowUpError as exc:
             if claim is not None:
@@ -1181,7 +1194,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         except IPAddress.DoesNotExist:
             raise ValueError("The existing IP address is no longer available in your change scope.") from None
 
-    def process_ip_sync(self, request, selected, assessment, obj, object_type, force_intents=None, approved=None):
+    def process_ip_sync(
+        self, request, selected, assessment, obj, object_type, force_intents=None, approved=None, requested=None
+    ):
         """Sync selected IP rows in one transaction with per-row savepoints; a lock conflict retries the batch once."""
         return run_transaction(
             lambda: self._process_ip_sync(
@@ -1193,6 +1208,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 object_type,
                 force_intents=force_intents,
                 approved=approved,
+                requested=requested,
             )
         )
 
@@ -1205,6 +1221,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         object_type,
         force_intents=None,
         approved=None,
+        requested=None,
     ):
         """
         Create or update IP addresses in NetBox from the assessed snapshot rows.
@@ -1223,6 +1240,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             force_intents (dict[str, dict] | None): Confirmed IP changes indexed by canonical row identifier.
             approved (dict[str, IPRowSync] | None): The verified operation that the user approved, by row ID.
                 Under the row's locks, a row whose interface or address is not the approved one is refused as changed.
+            requested (Iterable[str] | None): Every row ID that the user selected, also one that verification
+                refused; more than one on the management IP sets no primary IP. None reads *selected*.
 
         Returns:
             dict: The per-outcome row lists, errors, conflicts, warnings, the batch mutation state, and
@@ -1250,7 +1269,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         mutated_rows = set()
 
         mgmt_ip = (assessment.mgmt_ip or None) if resolve_set_primary_ip(request) else None
-        if mgmt_ip and sum(self._same_host(str(row_id).partition("@")[0], mgmt_ip) for row_id in selected) > 1:
+        requested = selected if requested is None else requested
+        if mgmt_ip and sum(self._same_host(str(row_id).partition("@")[0], mgmt_ip) for row_id in requested) > 1:
             results["warnings"].append(
                 "Primary IP not set: multiple selected source rows match the management IP. Select one row to set it."
             )
