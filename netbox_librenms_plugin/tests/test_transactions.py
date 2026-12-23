@@ -288,7 +288,7 @@ def test_the_text_of_a_driver_error_is_the_generic_answer():
 def test_a_failure_after_a_commit_is_never_a_conflict():
     """A committed attempt must not be retried, whatever failed after it."""
     try:
-        raise CommittedFollowUpError("follow-up failed") from wrapped_database_error("40P01")
+        raise CommittedFollowUpError("follow-up failed", result=None) from wrapped_database_error("40P01")
     except CommittedFollowUpError as exc:
         error = exc
 
@@ -1519,6 +1519,7 @@ def test_a_failing_commit_callback_is_not_retried_and_keeps_the_committed_events
     site = Site.objects.get(name="runner-follow-up")
     assert calls == [1]
     assert isinstance(caught.value.__cause__, RuntimeError)
+    assert caught.value.result == site.pk
     assert queued == {f"dcim.site:{site.pk}"}, "a committed attempt keeps its events"
 
 
@@ -1594,6 +1595,7 @@ def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_wo
     def work():
         calls.append(len(calls) + 1)
         _site(f"freeze-failed-{entry}")
+        return {"written": {entry}}
 
     with _netbox_request_context():
         with pytest.raises(CommittedFollowUpError) as caught:
@@ -1608,6 +1610,8 @@ def test_a_failed_freeze_after_the_commit_keeps_the_events_and_never_runs_the_wo
     assert database_error_sqlstate(caught.value.__cause__) == "55P03"
     assert calls == [1]
     assert queued == {f"dcim.site:{site.pk}"}
+    # The runner gives the caller what the committed work returned; a block returns no value.
+    assert caught.value.result == ({"written": {entry}} if entry == "runner" else None)
 
 
 @needs_payload_freeze
@@ -1628,10 +1632,11 @@ def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follo
     def work():
         _write_site(site, "block")
         transaction.on_commit(save_after_commit)
+        return {"written": {entry}}
 
     site = _site(f"callback-unfrozen-{entry}")
     with _netbox_request_context():
-        with pytest.raises(CommittedFollowUpError):
+        with pytest.raises(CommittedFollowUpError) as caught:
             if entry == "runner":
                 run_transaction(work)
             else:
@@ -1640,6 +1645,7 @@ def test_a_callback_event_that_neither_the_instance_nor_the_row_holds_is_a_follo
         event = _the_one_event(site)
 
     assert event["snapshots"]["postchange"]["description"] == "callback"
+    assert caught.value.result == ({"written": {entry}} if entry == "runner" else None)
 
 
 @needs_payload_freeze

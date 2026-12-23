@@ -72,6 +72,11 @@ class ConcurrentRowChange(Exception):
 class CommittedFollowUpError(Exception):
     """The attempt committed, then a commit callback or the read of its events failed; ``__cause__`` is a raised failure."""
 
+    def __init__(self, message, *, result):
+        super().__init__(message)
+        # The value that the work returned in the committed attempt.
+        self.result = result
+
 
 class _SwallowedConflict(Exception):
     """The work caught a lock conflict or a recorded conflict, and did not raise it."""
@@ -183,7 +188,8 @@ def run_transaction(work):
 
     Raises:
         TransactionConflict: Both attempts met a lock conflict.
-        CommittedFollowUpError: The attempt committed, and then a commit callback failed.
+        CommittedFollowUpError: The attempt committed, and then a commit callback failed. Its
+            ``result`` is the value that ``work`` returned.
         RuntimeError: The runner was called inside an atomic block (Django's durable check).
         TransactionManagementError: The connection is in manual transaction management, or
             ``work`` left the attempt marked for rollback with no recorded conflict (rule 2).
@@ -349,7 +355,9 @@ def _run_attempt(work, connection):
         return result
     except Exception as exc:
         if committed:
-            raise CommittedFollowUpError("The transaction committed, but a commit callback failed.") from exc
+            raise CommittedFollowUpError(
+                "The transaction committed, but a commit callback failed.", result=result
+            ) from exc
         raise
     finally:
         _active_recorder.reset(recorder_token)
@@ -357,7 +365,7 @@ def _run_attempt(work, connection):
         events_queue.reset(queue_token)
         _open_queues.reset(open_token)
         if committed:
-            _keep_committed_events(attempt_events)
+            _keep_committed_events(attempt_events, result=result)
 
 
 @contextmanager
@@ -416,7 +424,8 @@ def _close_event_queue(tokens, *, committed, released=False):
     events_queue.reset(queue_token)
     _open_queues.reset(open_token)
     if committed:
-        _keep_committed_events(block_events)
+        # A block returns no value.
+        _keep_committed_events(block_events, result=None)
     elif released:
         _keep_events(block_events)
 
@@ -428,17 +437,21 @@ def row_savepoint():
         yield
 
 
-def _keep_committed_events(block_events):
+def _keep_committed_events(block_events, *, result):
     """Keep the events of a committed block; a commit callback can save after the freeze before the commit."""
     try:
         frozen = block_events.freeze()
     except Exception as exc:
         # The writes committed, so a failed freeze is a follow-up failure, never a conflict to retry.
-        raise CommittedFollowUpError("The transaction committed, but its events could not be read.") from exc
+        raise CommittedFollowUpError(
+            "The transaction committed, but its events could not be read.", result=result
+        ) from exc
     finally:
         _keep_events(block_events)
     if not frozen:
-        raise CommittedFollowUpError("The transaction committed, but a row changed before its event was read.")
+        raise CommittedFollowUpError(
+            "The transaction committed, but a row changed before its event was read.", result=result
+        )
 
 
 def _keep_events(block_events):
