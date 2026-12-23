@@ -593,10 +593,11 @@ def test_a_port_bound_on_an_interface_the_user_cannot_view_never_resolves_to_a_v
     seed_mapping(hidden, "default", own=906, save=True)
     namesake = make_interface(owner, "Ethernet6", iface_type="1000base-t")
     seed_interfaces_snapshot(owner, [_interface_port(906, "Ethernet6")], server_key="default")
-    user = make_user_with_perms(
-        "iface-bound-namesake-user", [("view", Device), ("change", Device), ("change", Interface)]
-    )
-    client.force_login(grant(user, "view", Interface, constraints={"name": "Ethernet6"}))
+    user = make_user_with_perms("iface-bound-namesake-user", [("view", Device), ("change", Device)])
+    # A view or a change grant shows an interface, so both leave the bound HiddenEth6 out.
+    for action in ("view", "change"):
+        user = grant(user, action, Interface, constraints={"name": "Ethernet6"})
+    client.force_login(user)
 
     with_namesake = (_table_rows(_interface_tab(client, owner), "data-port-id")[906], _verify_port(client, owner, 906))
     namesake.delete()
@@ -1082,3 +1083,35 @@ def test_a_view_or_a_change_grant_shows_an_object_through_the_view_scope(action)
     assert scope.vrf(vrf.pk) == vrf
     state = scope.address_states([address.address])[address_key(address.address)]
     assert (state.visible, state.blocked) == ((address,), False)
+
+
+def test_the_interface_rows_follow_a_change_grant_that_a_related_object_moves(client, default_server):
+    """A member shown only through a change grant leaves the rows when a related edit moves it out of that grant."""
+    from dcim.models import Device, Interface
+    from tenancy.models import Tenant
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+
+    page, member = _chassis("iface-change-member")
+    tenant = Tenant.objects.create(name="Change Scope Tenant", slug="change-scope-tenant")
+    member.tenant = tenant
+    member.save()
+    seed_mapping(page, "default", own=14281)
+    bound = make_interface(member, "Ethernet9", iface_type="1000base-t")
+    seed_mapping(bound, "default", own=951, save=True)
+    seed_interfaces_snapshot(page, [_interface_port(951, "Ethernet9")], server_key="default")
+    user = make_user_with_perms("iface-change-member-user", [("view", Interface)])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    client.force_login(grant(user, "change", Device, constraints={"tenant__name": tenant.name}))
+
+    shown = _table_rows(_interface_tab(client, page), "data-port-id")[951]
+    # The edit changes no device, interface or grant row: only the tenant that the grant reads.
+    Tenant.objects.filter(pk=tenant.pk).update(name="Renamed Scope Tenant")
+    withheld = _table_rows(_interface_tab(client, page), "data-port-id")[951]
+
+    assert f'value="{member.pk}" selected' in shown
+    assert 'name="sync_one"' in shown
+    assert str(member.pk) not in re.sub(r'data-port-id="\d+"', "", withheld)
+    assert '<option value="" selected>' in withheld
+    assert 'name="sync_one"' not in withheld

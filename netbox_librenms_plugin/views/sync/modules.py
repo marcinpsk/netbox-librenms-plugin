@@ -3843,6 +3843,10 @@ class MoveModuleView(
         return _modules_action_response(request, page_device, server_key)
 
 
+# The bay mapping modal names a manufacturer that the user may not see with this label.
+HIDDEN_MANUFACTURER_LABEL = "a manufacturer outside your view scope"
+
+
 class AddBayTemplateView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
@@ -3871,6 +3875,14 @@ class AddBayTemplateView(
         if target_kind == "module_type":
             return self.restrict_object_or_404(ModuleType, pk=target_pk)
         return None
+
+    def _manufacturer_label(self, manufacturer):
+        """Return the name of *manufacturer* when the user may see it; a hidden one gets a neutral label."""
+        from dcim.models import Manufacturer
+
+        if self.visible_queryset(Manufacturer).filter(pk=manufacturer.pk).exists():
+            return str(manufacturer)
+        return HIDDEN_MANUFACTURER_LABEL
 
     @staticmethod
     def _device_manufacturer(device):
@@ -4183,7 +4195,7 @@ class AddBayTemplateView(
                 "available_bay_names": available_bay_names,
                 "librenms_name": librenms_name,
                 "librenms_class": librenms_class,
-                "manufacturer_label": str(manufacturer) if manufacturer else "",
+                "manufacturer_label": self._manufacturer_label(manufacturer) if manufacturer else "",
                 "offer_mapping_checkbox": bool(available_bay_names),
                 "mapping_pattern": mapping_pattern,
                 "mapping_default_kind": "regex" if mapping_pattern else "exact",
@@ -4260,7 +4272,7 @@ class AddBayTemplateView(
             "suggested_label": request.GET.get("suggested_label", ""),
             "librenms_name": librenms_name,
             "librenms_class": librenms_class,
-            "manufacturer_label": str(manufacturer) if manufacturer else "",
+            "manufacturer_label": self._manufacturer_label(manufacturer) if manufacturer else "",
             "offer_mapping_checkbox": offer_mapping_checkbox,
             "mapping_exists": mapping_exists,
             "mapping_pattern": mapping_pattern,
@@ -4432,7 +4444,7 @@ class AddBayTemplateView(
                 plural = "" if instantiated_count == 1 else "s"
                 instantiate_note = f" Bay added to {instantiated_count} existing {noun}{plural}."
             if mapping_created:
-                vendor_note = f" (scoped to {manufacturer})" if manufacturer else " (global)"
+                vendor_note = f" (scoped to {self._manufacturer_label(manufacturer)})" if manufacturer else " (global)"
                 kind_note = "regex " if mapping_is_regex else ""
                 messages.success(
                     request,
