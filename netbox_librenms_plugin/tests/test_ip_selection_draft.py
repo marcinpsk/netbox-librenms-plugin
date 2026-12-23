@@ -927,6 +927,8 @@ def test_an_expired_approval_still_counts_for_the_management_ambiguity(client, m
         **{"set-primary-ip-toggle": "on"},
     )
 
+    # The second approval wrote its address, so only the ambiguity rule withholds the primary IP.
+    assert IPAddress.objects.get(address="198.18.72.10/24").assigned_object.name == "eth72b"
     device.refresh_from_db()
     assert device.primary_ip4 is None
 

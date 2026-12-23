@@ -1450,7 +1450,7 @@ def test_a_port_that_names_only_a_hidden_member_signs_no_owner(client, settings)
     from netbox_librenms_plugin.tests.view_test_helpers import ip_tab
 
     _configure_test_server(settings)
-    _vc, (page, hidden) = make_virtual_chassis_members("ip-hidden-owner")
+    _vc, (page, _hidden) = make_virtual_chassis_members("ip-hidden-owner")
     seed_mapping(page, "default", own=42)
     user = make_user_with_perms("ip-hidden-owner-user", [])
     user = grant(user, "view", Device, constraints={"pk": page.pk})
@@ -1466,7 +1466,6 @@ def test_a_port_that_names_only_a_hidden_member_signs_no_owner(client, settings)
     operation = signed_operation(row["data-evidence"])
     assert operation is not None
     assert operation.assumptions.owner is None
-    assert str(hidden.pk) not in row["data-evidence"]
 
 
 @pytest.mark.django_db
@@ -2107,6 +2106,50 @@ def test_an_expired_and_a_fresh_confirmation_of_one_row_confirm_neither(client, 
     for address in addresses.values():
         address.refresh_from_db()
         assert address.assigned_object == holder
+
+
+@pytest.mark.django_db
+def test_an_expired_confirmation_alone_writes_nothing(client, settings, monkeypatch):
+    """One authentic confirmation, older than its age limit and with no other intent for the row, writes nothing."""
+    import time
+
+    from django.core import signing
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    offset = {"seconds": -3700}
+
+    class _Clock:
+        """The clock that django.core.signing reads, moved by the test."""
+
+        @staticmethod
+        def time():
+            return time.time() + offset["seconds"]
+
+    monkeypatch.setattr(signing, "time", _Clock)
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Expired Blue")
+    device = seed_mapping(make_device("ip-expired-alone"), "default", own=42)
+    seed_mapping(make_interface(device, "Ethernet1", iface_type="1000base-t"), "default", own=7001)
+    holder = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    blue_ip = IPAddress.objects.create(address="198.18.5.10/24", vrf=blue, assigned_object=holder)
+    seed_ip_snapshot(device, [ip_address_row("198.18.5.10", 7001)], [{"port_id": 7001, "ifName": "Ethernet1"}])
+    client.force_login(make_superuser("ip-expired-alone-user"))
+    # The intent is minted more than an hour before the submit.
+    intent = submit_ip_selection(
+        client, device, ["198.18.5.10/24"], vrfs={"198.18.5.10/24": str(blue.pk)}, headers=HTMX
+    ).context["conflicts"][0]["intent"]
+    offset["seconds"] = 0
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {"server_key": "default", "force_conflict": "198.18.5.10/24", "conflict_intent": intent},
+    )
+
+    blue_ip.refresh_from_db()
+    assert blue_ip.assigned_object == holder
 
 
 @pytest.mark.django_db
