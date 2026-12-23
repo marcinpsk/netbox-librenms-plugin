@@ -7,6 +7,7 @@ submit leaves every domain table as it was.
 """
 
 import importlib
+import json
 import pkgutil
 import re
 import time
@@ -14,13 +15,16 @@ import time
 import pytest
 from dcim.models import Device, Interface
 from django.core import signing
-from ipam.models import VLAN, VLANGroup
+from django.urls import reverse
+from ipam.models import VLAN, VRF, IPAddress, VLANGroup
 
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.tests import link_intent_helpers as links
 from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device, make_interface
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
-from netbox_librenms_plugin.tests.view_test_helpers import domain_state, make_user_with_perms
+from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined, seed_unmapped
+from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+from netbox_librenms_plugin.tests.view_test_helpers import domain_state, ip_tab, make_user_with_perms
 from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
 
 SERVERS = {
@@ -29,6 +33,7 @@ SERVERS = {
 }
 VLAN_PERMISSIONS = [("view", Device), ("view", VLAN), ("view", VLANGroup), ("add", VLAN), ("change", VLAN)]
 _STALE = re.compile(r"^VLAN (\d+): .*\(([^)]*)\)")
+_IP_STALE = re.compile(r"^IP address (\S+): .*\(([^)]*)\)")
 
 
 class _Clock:
@@ -458,6 +463,153 @@ class _ChangeOOBScenario(_HostChangeScenario):
         return self.entry().get("oob") == self.claimed
 
 
+class _IPRowScenario:
+    """A linked device whose IP snapshot holds two rows on two bound interfaces, and a user who may sync IP addresses."""
+
+    resource = intent.Resource.IP_ADDRESS
+    action = "sync_row"
+    permissions = [
+        ("view", Device),
+        ("view", Interface),
+        ("view", IPAddress),
+        ("add", IPAddress),
+        ("change", IPAddress),
+        ("view", VRF),
+    ]
+    row = "198.18.90.10/24"
+    other_row = "198.18.90.20/24"
+    relevant = {
+        "address_appears": "assumptions.addresses",
+        "interface_unbound": "assumptions.interface",
+        "source_row_gone": "row.unavailable",
+    }
+    unrelated = ("other_row_address", "interface_description", "unrelated_address")
+    target_gone_path = "assumptions.interface"
+    revoked = "add"
+
+    def __init__(self, tag, client, settings, librenms_server):
+        self.tag = tag
+        self.client = client
+        self.device = self.linked(f"contract-{tag}")
+        self.interface = Interface.objects.get(device=self.device, name="eth10")
+        self.interface_pk = self.interface.pk
+        self.user = make_user_with_perms(f"contract-{tag}", self.permissions)
+        client.force_login(self.user)
+
+    def linked(self, name, server_key="default"):
+        device = seed_mapping(make_device(name), server_key, own=42)
+        for port_id, interface in ((7910, "eth10"), (7920, "eth20")):
+            seed_mapping(make_interface(device, interface, iface_type="1000base-t"), server_key, own=port_id)
+        self.seed(device, server_key)
+        return device
+
+    def seed(self, device=None, server_key="default", rows=None):
+        rows = rows if rows is not None else [("198.18.90.10", 7910), ("198.18.90.20", 7920)]
+        seed_ip_snapshot(
+            device or self.device,
+            [ip_address_row(address, port_id) for address, port_id in rows],
+            [{"port_id": 7910, "ifName": "eth10"}, {"port_id": 7920, "ifName": "eth20"}],
+            server_key=server_key,
+        )
+
+    def mint(self):
+        return ip_tab(self.client, self.device).rows[self.row]["data-evidence"]
+
+    def submit(self, tokens, *, subject=None, server_key="default"):
+        """Select the tokens' rows in the subject's draft as the page does, then submit the draft."""
+        subject = subject or self.device
+        tab = ip_tab(self.client, subject, server_key=server_key)
+        assignments = {}
+        for token in tokens:
+            operation = signed_operation(token)
+            key = operation.identity.row if operation is not None else self.row
+            # A repeated token goes to the other row, as a forged page could post it.
+            assignments[self.other_row if key in assignments else key] = {"state": "on", "token": token}
+        revision = tab.table["data-draft-revision"]
+        if assignments:
+            selected = self.client.post(
+                tab.table["data-selection-url"],
+                {
+                    "draft_id": tab.table["data-draft-id"],
+                    "expected_revision": revision,
+                    "assignments": json.dumps(assignments),
+                },
+            )
+            if selected.status_code != 204:
+                return selected
+            revision = selected["X-Draft-Revision"]
+        return self.client.post(
+            reverse(
+                "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+                kwargs={"object_type": "device", "pk": subject.pk},
+            ),
+            {"server_key": server_key, "draft_id": tab.table["data-draft-id"], "expected_revision": revision},
+        )
+
+    def applied(self):
+        return IPAddress.objects.filter(address=self.row, assigned_object_id=self.interface_pk).exists()
+
+    def stale_paths(self, response):
+        return {
+            path
+            for text in message_texts(response)
+            if (match := _IP_STALE.match(text)) and match.group(1) == self.row
+            for path in match.group(2).split(", ")
+        }
+
+    def change(self, name):
+        if name == "address_appears":
+            IPAddress.objects.create(address=self.row, status="active")
+        elif name == "interface_unbound":
+            # Neither the port binding nor the name finds the interface any more.
+            Interface.objects.filter(pk=self.interface_pk).update(name="eth10-renamed")
+            seed_unmapped(Interface.objects.get(pk=self.interface_pk))
+        elif name == "source_row_gone":
+            self.seed(rows=[("198.18.90.20", 7920)])
+        elif name == "other_row_address":
+            IPAddress.objects.create(address=self.other_row, status="active")
+        elif name == "interface_description":
+            Interface.objects.filter(pk=self.interface.pk).update(description="changed")
+        elif name == "unrelated_address":
+            IPAddress.objects.create(address="198.18.91.10/24", status="active")
+        else:
+            raise AssertionError(name)
+
+    def remove_target(self):
+        self.interface.delete()
+
+    def revoke(self, action):
+        from users.models import ObjectPermission
+
+        ObjectPermission.objects.filter(users=self.user, actions=[action], object_types__model="ipaddress").delete()
+
+    def other_subject(self):
+        return self.linked(f"other-subject-{self.tag}")
+
+    def prepare_server(self, server_key):
+        seed_mapping(self.device, server_key, own=42)
+        for port_id, interface in ((7910, "eth10"), (7920, "eth20")):
+            seed_mapping(Interface.objects.get(device=self.device, name=interface), server_key, own=port_id)
+        self.seed(server_key=server_key)
+
+    def legacy_tokens(self):
+        legacy = signing.dumps(
+            {
+                "subject": ["dcim.device", self.device.pk],
+                "server": "default",
+                "row": self.row,
+                "vrf": None,
+                "status": "sync",
+                "addresses": [],
+                "interface": self.interface.pk,
+                "selectable": True,
+            },
+            salt="netbox_librenms_plugin.selection_evidence.ipaddresses",
+            compress=True,
+        )
+        return [legacy, f"ip_address:{legacy}"]
+
+
 SCENARIOS = {
     (intent.Resource.VLAN, "create"): _VLANCreateScenario,
     (intent.Resource.VLAN, "update"): _VLANUpdateScenario,
@@ -465,6 +617,7 @@ SCENARIOS = {
     (intent.Resource.MAPPING_LIFECYCLE, "unlink"): _UnlinkScenario,
     (intent.Resource.MAPPING_LIFECYCLE, "relink"): _RelinkScenario,
     (intent.Resource.MAPPING_LIFECYCLE, "change_oob"): _ChangeOOBScenario,
+    (intent.Resource.IP_ADDRESS, "sync_row"): _IPRowScenario,
 }
 ACTION_IDS = {key: f"{key[0]}.{key[1]}" for key in SCENARIOS}
 

@@ -55,6 +55,15 @@ class InterfaceWrite(NamedTuple):
     changed: bool
 
 
+class ResolvedInterface(NamedTuple):
+    """The interface that :func:`resolve_or_create_interface_from_port` returns."""
+
+    interface: Interface | VMInterface
+    # True when the port was bound to it before the call; False when the call created it or bound it by name.
+    already_bound: bool
+    created: bool
+
+
 class ApplicationResult(NamedTuple):
     """What an ``apply`` callback of ``write_interface_row`` did to its row."""
 
@@ -604,7 +613,8 @@ def resolve_or_create_interface_from_port(  # noqa: C901
     Resolve or create one interface from an unambiguous LibreNMS port row.
 
     Returns:
-        tuple[Interface | VMInterface, bool]: The interface as written, and whether this call created it.
+        ResolvedInterface: The interface as written, whether the port was bound to it before the call,
+            and whether the call created it.
 
     Raises:
         PortSyncBlocked: Before any lookup or write, when ``rules`` block the port for ``owner``.
@@ -691,4 +701,4 @@ def resolve_or_create_interface_from_port(  # noqa: C901
         require_interfaces_in_scope({interface.pk}, {interface.pk}, addable_queryset, changeable_queryset)
     if not viewable_queryset.filter(pk=interface.pk).exists():
         raise ValueError("The synchronized NetBox interface is outside your view scope.")
-    return interface, created
+    return ResolvedInterface(interface, already_bound=by_id is not None, created=created)
