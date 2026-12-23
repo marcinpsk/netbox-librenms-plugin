@@ -390,12 +390,6 @@ def _index_snapshot_ports(ports, row_port_keys, bound_port_keys):
     return ports_by_id, bound_ports_by_id
 
 
-def _repeats_a_port_id(ports):
-    """Return whether two port records of the snapshot have one canonical port ID, such as 7 and "007"."""
-    keys = [key for port in ports if (key := _port_key(port.get("port_id"))) is not None]
-    return len(keys) != len(set(keys))
-
-
 def _vrf_identities(ports_by_id, row_port_keys, vrf_rows):
     """
     Return the LibreNMS VRF identity of each port the rows name and that LibreNMS tags with a VRF.
@@ -439,6 +433,8 @@ class IPAssessment:
     """The IP rows of one source snapshot, assessed against NetBox for one user."""
 
     rows: list
+    # The snapshot's port records: every reader of the row IDs passes them to identify_ip_sync_rows.
+    ports: list
     # The records of the ports the rows name; None for a port the snapshot lacks.
     ports_by_id: dict
     # The records of the ports bound to interfaces in scope: evidence for the interface rules only.
@@ -512,12 +508,9 @@ class _Assessment:
         self._add_ip_rule_blocks(rows, address_states)
         self._add_host_blocks(scope, enriched_data)
         self._flag_management_ip(enriched_data, mgmt_ip)
-        identified = identify_ip_sync_rows(enriched_data)
-        if _repeats_a_port_id(ports):
-            # LibreNMS port IDs are unique, so a repeat is a damaged snapshot: no row names a sure port.
-            identified = [{**row, "row_id": None} for row in identified]
         return IPAssessment(
-            rows=identified,
+            rows=identify_ip_sync_rows(enriched_data, ports),
+            ports=ports,
             ports_by_id=ports_by_id,
             bound_ports_by_id=bound_ports_by_id,
             mgmt_ip=mgmt_ip,

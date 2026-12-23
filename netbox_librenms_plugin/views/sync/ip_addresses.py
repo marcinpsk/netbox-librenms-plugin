@@ -808,9 +808,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         return changed
 
     @staticmethod
-    def _cached_ip_index(cached_ips):
+    def _cached_ip_index(assessment):
         """Index current source evidence through the table's shared identity rules."""
-        return index_ip_sync_rows(cached_ips)
+        return index_ip_sync_rows(assessment.rows, assessment.ports)
 
     def _prelock_ip_hosts(self, scope, selected, cached_index, duplicate_cached_rows, force_intents):
         """
@@ -1260,7 +1260,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         # Each row reads its interface again, so a later row resolves to an interface this sync created.
         scope = SyncViewScope.for_request(request.user, obj, server_key)
         attribution_ids = frozenset(member.pk for member in scope.chassis.attribution_members)
-        cached_index, duplicate_cached_rows = self._cached_ip_index(assessment.rows)
+        cached_index, duplicate_cached_rows = self._cached_ip_index(assessment)
         force_intents = force_intents or {}
         approved = approved or {}
         # The interfaces that this attempt created or bound to a port, for rows that approved no interface.
@@ -1676,7 +1676,7 @@ class CreateVRFFromIPRowView(SyncIPAddressesView):
             row_id = normalize_ip_sync_row_id(raw_row_id)
         except ValueError:
             raise _VRFCreateRefusedError("The Create VRF request names no valid IP row.") from None
-        index, duplicates = index_ip_sync_rows(assessment.rows)
+        index, duplicates = index_ip_sync_rows(assessment.rows, assessment.ports)
         row = index.get(row_id) if row_id not in duplicates else None
         if row is not None and row.get("can_create_vrf"):
             # As in the IP sync: the VRF does not exist yet, so only a mapping without a VRF can match.

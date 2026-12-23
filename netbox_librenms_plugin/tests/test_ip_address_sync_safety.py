@@ -81,7 +81,7 @@ class TestIPAddressTableSelectionColumn:
         from netbox_librenms_plugin.tables.ipaddresses import IPAddressTable
         from netbox_librenms_plugin.utils import identify_ip_sync_rows
 
-        table = IPAddressTable(identify_ip_sync_rows(rows))
+        table = IPAddressTable(identify_ip_sync_rows(rows, ()))
         return [row.get_cell("selection") for row in table.rows]
 
     @staticmethod
@@ -1943,6 +1943,37 @@ def test_two_confirmations_of_one_row_confirm_neither(client, settings, live_lib
     blue_ip.refresh_from_db()
     red_ip.refresh_from_db()
     assert (blue_ip.assigned_object, red_ip.assigned_object) == (blue_current, red_current)
+
+
+@pytest.mark.django_db
+def test_a_confirmation_writes_nothing_after_the_snapshot_repeats_a_port_id(client, settings):
+    """A refresh that repeats the row's port ID (7001 and "07001") damages the snapshot, so a confirmation writes nothing."""
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Repeat Blue")
+    device = seed_mapping(make_device("ip-confirm-repeat"), "default", own=42)
+    target = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(target, "default", own=7001)
+    current = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    blue_ip = IPAddress.objects.create(address="198.18.7.10/24", vrf=blue, assigned_object=current)
+    port = {"port_id": 7001, "ifName": "Ethernet1", "ifDescr": "Ethernet1", "ifType": "ethernetCsmacd"}
+    seed_ip_snapshot(device, [ip_address_row("198.18.7.10", 7001)], [port])
+    client.force_login(make_superuser("ip-confirm-repeat-user"))
+    conflict = submit_ip_selection(
+        client, device, ["198.18.7.10/24"], vrfs={"198.18.7.10/24": str(blue.pk)}, headers=HTMX
+    ).context["conflicts"][0]
+    seed_ip_snapshot(device, [ip_address_row("198.18.7.10", 7001)], [port, {**port, "port_id": "07001"}])
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {"server_key": "default", "force_conflict": "198.18.7.10/24", "conflict_intent": conflict["intent"]},
+    )
+
+    blue_ip.refresh_from_db()
+    assert blue_ip.assigned_object == current
 
 
 @pytest.mark.django_db

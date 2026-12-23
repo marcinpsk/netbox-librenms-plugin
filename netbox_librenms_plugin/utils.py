@@ -292,8 +292,15 @@ def normalize_ip_sync_row_id(value):
     return f"{address}@{port_id}"
 
 
-def identify_ip_sync_rows(rows):
-    """Give duplicate source addresses separate keys without trusting cached keys."""
+def identify_ip_sync_rows(rows, ports):
+    """
+    Give duplicate source addresses separate keys without trusting cached keys.
+
+    LibreNMS port IDs are unique, so *ports* (the snapshot's port records) that repeat one canonical
+    port ID, such as 7 and "007", are a damaged snapshot: every row gets the row ID None.
+    """
+    port_ids = [port_id for port in ports if (port_id := normalize_librenms_port_id(port.get("port_id"))) is not None]
+    damaged = len(port_ids) != len(set(port_ids))
     addresses = []
     counts = {}
     for row in rows:
@@ -310,19 +317,19 @@ def identify_ip_sync_rows(rows):
     for row, address in zip(rows, addresses, strict=True):
         if not isinstance(row, dict):
             continue
-        row_id = address
-        if address is not None and counts[address] > 1:
+        row_id = None if damaged else address
+        if row_id is not None and counts[address] > 1:
             port_id = normalize_librenms_port_id(row.get("port_id"))
             row_id = f"{address}@{port_id}" if port_id is not None else None
         identified.append({**row, "row_id": row_id})
     return identified
 
 
-def index_ip_sync_rows(rows):
-    """Index current source rows and reject duplicate source identities."""
+def index_ip_sync_rows(rows, ports):
+    """Index current source rows by :func:`identify_ip_sync_rows` and reject duplicate source identities."""
     index = {}
     duplicates = set()
-    for row in identify_ip_sync_rows(rows):
+    for row in identify_ip_sync_rows(rows, ports):
         row_id = row["row_id"]
         if row_id is None:
             continue
