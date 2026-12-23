@@ -682,6 +682,7 @@ def test_an_ip_sync_that_creates_interfaces_prefetches_the_existing_ones(client,
     from dcim.models import Interface
 
     from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _configure_test_server, _ip_row, _seed_ip_rows
+    from netbox_librenms_plugin.tests.view_test_helpers import submit_ip_selection
     from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
 
     _configure_test_server(settings)
@@ -692,12 +693,9 @@ def test_an_ip_sync_that_creates_interfaces_prefetches_the_existing_ones(client,
     client.force_login(make_superuser("mapping-prefetch-ip-create"))
 
     with spy_mapping_reads((SyncIPAddressesView, "_build_interface_creation_state")) as spy:
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
-                kwargs={"object_type": "device", "pk": device.pk},
-            ),
-            {"server_key": SERVER_KEY, "create-missing-interfaces-toggle": "on", "select": ["198.18.12.10/24"]},
+        # The page selects the row through the user's draft, then submits the draft.
+        response = submit_ip_selection(
+            client, device, ["198.18.12.10/24"], server_key=SERVER_KEY, **{"create-missing-interfaces-toggle": "on"}
         )
 
     assert response.status_code == 302

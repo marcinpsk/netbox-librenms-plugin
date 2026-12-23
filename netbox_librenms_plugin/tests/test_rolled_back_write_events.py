@@ -124,7 +124,7 @@ def test_an_address_whose_primary_ip_write_is_refused_sends_no_event_and_the_oth
     client.force_login(make_superuser("events-ip-primary-user"))
     flushed_events.clear()
 
-    client.post(_ip_url(device), _sync_payload(rows))
+    client.post(_ip_url(device), _sync_payload(client, device, rows))
 
     assert not IPAddress.objects.filter(address="198.18.41.10/24").exists()
     kept = IPAddress.objects.get(address="198.18.41.11/24")
