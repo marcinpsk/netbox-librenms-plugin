@@ -3,6 +3,7 @@ import copy
 from dcim.models import Device, Interface
 from django.core.cache import cache
 from django.http import JsonResponse
+from django.shortcuts import get_object_or_404
 from django.views import View
 from ipam.models import VLAN, VLANGroup
 from utilities.permissions import get_permission_for_model
@@ -208,10 +209,10 @@ class SingleInterfaceVerifyView(
         if server_key is None:
             return server_unavailable_json()
 
-        # Restrict the lookup to the caller's viewable devices: the gate above only checked the
-        # model-level view_device perm, so a site-scoped grant would otherwise read another
+        # Restrict the lookup to the devices the caller may see (view or change): the gate above only
+        # checked the model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
-        selected_device = self.restrict_object_or_404(Device, pk=selected_device_id)
+        selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
         interface_name_field = (
             posted_name_field
             if is_supported_interface_name_field(posted_name_field)
@@ -442,7 +443,8 @@ class SingleModuleVerifyView(
         # model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
         page_device = self.restrict_object_or_404(Device, pk=page_device_id)
-        selected_device = self.restrict_object_or_404(Device, pk=selected_device_id)
+        # The member selector offers every member that the user may see, so the verify reads the same scope.
+        selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
         if selected_device.pk != page_device.pk and (
             not page_device.virtual_chassis_id or selected_device.virtual_chassis_id != page_device.virtual_chassis_id
         ):

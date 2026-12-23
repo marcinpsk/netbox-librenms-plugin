@@ -854,7 +854,7 @@ def build_candidate_relationship_context(obj, server_key, user, can_write, port_
     owner_field = "device_id" if isinstance(obj, Device) else "virtual_machine_id"
     owner_ids = candidate_queryset.values_list(owner_field, flat=True)
     actionable_owner_ids = set(
-        owner_model.objects.restrict(user, "view").filter(pk__in=owner_ids).values_list("pk", flat=True)
+        visible_to(owner_model.objects.all(), user).filter(pk__in=owner_ids).values_list("pk", flat=True)
     )
     permitted_queryset = candidate_queryset.filter(**{f"{owner_field}__in": actionable_owner_ids})
     viewable_ids = set(visible_to(permitted_queryset, user).values_list("pk", flat=True))

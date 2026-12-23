@@ -140,22 +140,24 @@ class TestVCNormalizationReportView:
         assert response.status_code == 200
         assert (b"Bay 0" in response.content) is bay_view
 
+    @pytest.mark.parametrize("action", ["view", "change"])
     @pytest.mark.parametrize("maker_view", [True, False], ids=["maker-view", "no-maker-view"])
     @pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "other-type-view"])
-    def test_the_report_names_the_module_type_only_in_the_view_scope(self, client, type_view, maker_view):
-        """The report names the type with the ModuleType view, and its manufacturer with both views."""
+    def test_the_report_names_the_module_type_only_in_the_view_scope(self, client, type_view, maker_view, action):
+        """The report names the type to a user who may see it, and its manufacturer when both are visible."""
         from dcim.models import Device, Manufacturer, Module, ModuleBay, ModuleType
 
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
-        tag = f"{type_view}-{maker_view}"
+        tag = f"{type_view}-{maker_view}-{action}"
         device, module = _vc_member_with_module(f"type-scope-{tag}")
         other = make_module_type(f"vc-report-other-type-{tag}")
         user = make_user_with_perms(f"vc-report-type-{tag}", [("view", Device), ("view", Module)])
         user = grant(user, "view", ModuleBay)
-        user = grant(user, "view", ModuleType, constraints={"pk": (module.module_type if type_view else other).pk})
+        # A view or a change grant shows the type and the manufacturer.
+        user = grant(user, action, ModuleType, constraints={"pk": (module.module_type if type_view else other).pk})
         if maker_view:
-            user = grant(user, "view", Manufacturer)
+            user = grant(user, action, Manufacturer)
         client.force_login(user)
 
         response = client.get(_url(device), {"module_id": str(module.pk)})
