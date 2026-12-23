@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_interface
 
-from dcim.models import Device, Interface
+from dcim.models import Device
 from django.contrib.contenttypes.models import ContentType
 from ipam.models import VRF
 
@@ -22,7 +22,6 @@ from netbox_librenms_plugin.server_mappings import prefetch_mappings, read_mappi
 from netbox_librenms_plugin.sync_view_scope import WITHHELD, SyncViewScope, VisibleInterface, host_key, visible_to
 from netbox_librenms_plugin.utils import (
     identify_ip_sync_rows,
-    resolve_interface_row_device,
     index_ip_port_records,
     ip_row_port_record,
     PortDisclosure,
@@ -382,10 +381,11 @@ def _index_snapshot_ports(ports, row_port_keys, bound_port_keys):
         key = _port_key(port.get("port_id"))
         if key is None:
             continue
+        # Two records of one canonical port ID ("7" and "007") are ambiguous: neither one counts.
         if key in wanted:
-            ports_by_id.setdefault(key, port)
+            ports_by_id[key] = None if key in ports_by_id else port
         elif key in bound_port_keys:
-            bound_ports_by_id.setdefault(key, port)
+            bound_ports_by_id[key] = None if key in bound_ports_by_id else port
     for key in wanted:
         ports_by_id.setdefault(key, None)
     return ports_by_id, bound_ports_by_id
@@ -578,44 +578,27 @@ class _Assessment:
         """
         Stamp ``owner_id`` on each row of a chassis: the member of its interface, or the member that a created interface gets.
 
-        The writer resolves the member of a created interface with :func:`resolve_interface_row_device`
-        over every member, so the row signs the same member. A member that the actor cannot view, or no
-        member, signs None. A standalone subject signs None: the token's context names it.
+        The writer resolves the member of a created interface the same way, so the row signs that member.
+        A member that the actor cannot view, or no member, signs None. A standalone subject signs None: the
+        token's context names it.
         """
         subject = scope.subject
         if not isinstance(subject, Device) or subject.virtual_chassis_id is None:
             return
-        chassis = scope.chassis
-        members_by_id = {member.pk: member for member in chassis.attribution_members}
-        members_by_position = {
-            member.vc_position: member for member in chassis.attribution_members if member.vc_position is not None
-        }
-        interfaces_by_port_id = defaultdict(list)
-        for interface in prefetch_mappings(Interface.objects.filter(device_id__in=members_by_id)):
-            if (bound := read_mapping(interface).own_id(scope.server_key)) is not None:
-                interfaces_by_port_id[bound].append(interface)
-        for (row, target), port_key in zip(enriched, row_port_keys, strict=True):
-            if row.get("view_block") is not None:
-                continue
+        open_rows = [
+            (row, port_key)
+            for (row, target), port_key in zip(enriched, row_port_keys, strict=True)
+            if row.get("view_block") is None and target is None
+        ]
+        owners = scope.created_interface_owners(
+            (ports_by_id.get(port_key) for _row, port_key in open_rows), interface_name_field
+        )
+        for (row, _port_key_value), owner_id in zip(open_rows, owners, strict=True):
+            row["owner_id"] = owner_id
+        visible_ids = scope.chassis.visible_ids
+        for row, target in enriched:
             if target is not None:
-                owner_id = target.owner.pk
-            else:
-                port = ports_by_id.get(port_key)
-                owner = (
-                    resolve_interface_row_device(
-                        subject,
-                        port,
-                        interface_name_field,
-                        interfaces_by_port_id=interfaces_by_port_id,
-                        members_by_position=members_by_position,
-                        members_by_id=members_by_id,
-                        return_device_on_failure=False,
-                    )
-                    if isinstance(port, dict)
-                    else None
-                )
-                owner_id = owner.pk if owner is not None else None
-            row["owner_id"] = owner_id if owner_id in chassis.visible_ids else None
+                row["owner_id"] = target.owner.pk if target.owner.pk in visible_ids else None
 
     def _matching_netbox_ip(self, enriched_ip, source_address_counts, ip_matches, interface):
         """

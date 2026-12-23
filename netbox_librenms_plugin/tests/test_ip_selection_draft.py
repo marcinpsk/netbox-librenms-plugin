@@ -1002,6 +1002,59 @@ def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
     assert IPAddress.objects.get(address="198.18.65.10/24").assigned_object == created
 
 
+def test_two_records_of_one_port_id_name_no_interface(client):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    client.force_login(make_superuser("ip-draft-port-conflict-user"))
+    device = seed_mapping(make_device("ip-draft-port-conflict"), SERVER_KEY, own=66)
+    typed = {"ifType": "ethernetCsmacd", "ifSpeed": 1000000000}
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.66.10", 7), ip_address_row("198.18.66.20", "007")],
+        [{"port_id": 7, "ifName": "eth66a", **typed}, {"port_id": "007", "ifName": "eth66b", **typed}],
+    )
+
+    state = ip_tab(client, device)
+
+    # "7" and "007" are one port with two records, so neither record names the rows' interface.
+    for row in ("198.18.66.10/24", "198.18.66.20/24"):
+        assert signed_operation(state.rows[row]["data-evidence"]).assumptions.interface_name is None
+    draft = _post_token_into(client, state, "198.18.66.10/24", state.rows["198.18.66.10/24"]["data-evidence"])
+    _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
+    assert not Interface.objects.filter(device=device).exists()
+    assert not IPAddress.objects.filter(address="198.18.66.10/24").exists()
+
+
+def test_the_writer_refuses_a_member_that_changed_after_the_check(client, before_the_writer):
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser("ip-draft-member-late-user"))
+    _vc, (page, second) = make_virtual_chassis_members("ip-draft-member-late")
+    seed_mapping(page, SERVER_KEY, own=67)
+    row = "198.18.67.10/24"
+    # The description names position 1, which is member 1 when the user selects the row.
+    _seed_ip_rows(page, [_ip_row("198.18.67.10", 7670, "uplink", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
+    draft = select_ip_rows(client, page, [row])
+
+    def swap_the_positions():
+        # After the evidence check: the members swap positions, so position 1 is member 2.
+        Device.objects.filter(pk=page.pk).update(vc_position=3)
+        Device.objects.filter(pk=second.pk).update(vc_position=1)
+        Device.objects.filter(pk=page.pk).update(vc_position=2)
+
+    before_the_writer.append(swap_the_positions)
+    response = _submit(client, page, draft, **{"create-missing-interfaces-toggle": "on"})
+
+    assert not Interface.objects.filter(device__in=[page, second]).exists()
+    assert not IPAddress.objects.filter(address=row).exists()
+    assert any("assumptions.owner" in text for text in _messages(response))
+
+
 class TestTheWriterChecksTheApprovedRow:
     """The writer compares the evidence the user approved with what it is about to write, after its locks."""
 
