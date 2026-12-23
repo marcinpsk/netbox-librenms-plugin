@@ -9,11 +9,12 @@ own file because higher branches of the PR stack grow that file's tail.
 
 import html
 import json
+import re
 
 import pytest
 
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX, module_tab_forms, rendered_module_form
 
 
 SERVER_KEY = "default"
@@ -109,6 +110,49 @@ def _in_a_chassis(device):
     make_virtual_chassis(f"{device.name}-vc", device, make_device_with_module_bays(f"{device.name}-member", []))
     device.refresh_from_db()
     return device
+
+
+def _carrier_with_optics(client, server, serials):
+    """Render a chassis page whose carrier holds optics with *serials* and one optic with an identity serial."""
+    from netbox_librenms_plugin.tests.conftest import (
+        make_device_with_module_bays,
+        make_module_type,
+        make_superuser,
+        make_virtual_chassis,
+    )
+
+    bays = ["Slot 1", "Slot 2", "Slot 3"]
+    page = make_device_with_module_bays("module-verify-unattributed", bays, serial="CHASSIS-7")
+    member = make_device_with_module_bays("module-verify-unattributed-member", bays)
+    make_virtual_chassis("module-verify-unattributed-vc", page, member)
+    page.refresh_from_db()
+    seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+    page.save()
+    make_module_type("VERIFY-OPTIC")
+    # Directly under the stack root, the carrier belongs to the open page device.
+    carrier = {
+        "entPhysicalIndex": 1,
+        "entPhysicalName": "Carrier",
+        "entPhysicalModelName": "VERIFY-CARRIER",
+        "entPhysicalClass": "module",
+        "entPhysicalContainedIn": STACK_ROOT_INDEX,
+    }
+    children = [
+        {
+            "entPhysicalIndex": number + 1,
+            "entPhysicalName": f"Slot {number}",
+            "entPhysicalModelName": "VERIFY-OPTIC",
+            "entPhysicalClass": "module",
+            "entPhysicalContainedIn": 1,
+            "entPhysicalSerialNum": serial,
+        }
+        for number, serial in enumerate([*serials, "OPTIC-SN-0003"], start=1)
+    ]
+    _register_inventory(server, [carrier, *children])
+    client.force_login(make_superuser("module-verify-unattributed-user"))
+    refreshed = _refresh_modules(client, page)
+    assert refreshed.status_code == 200
+    return page, member, refreshed
 
 
 @pytest.mark.django_db
@@ -328,6 +372,551 @@ class TestSingleModuleVerifyRow:
         assert response.status_code == 200
         actions = response.json()["formatted_row"]["actions"]
         assert f'name="selected_device_id" value="{selected.pk}"' in actions
+
+    @pytest.mark.parametrize(
+        ("serials", "installed"),
+        [(("12", "34"), {"Slot 3"}), (("OPTIC-SN-0001", "OPTIC-SN-0002"), {"Slot 1", "Slot 2", "Slot 3"})],
+        ids=["short-serials", "identity-serials"],
+    )
+    def test_a_carrier_verify_pins_no_unattributed_child_to_the_member(
+        self, client, librenms_server, serials, installed
+    ):
+        """A child whose serial has no identity installs only after its own member pick, not after its carrier's."""
+        from dcim.models import Module
+
+        page, member, refreshed = _carrier_with_optics(client, librenms_server, serials)
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        url, fields = rendered_module_form(response.json()["formatted_row"]["actions"], "install-branch", 1)
+        assert fields["selected_device_id"] == str(member.pk)
+        assert client.post(url, fields).status_code == 302
+        assert set(Module.objects.filter(device=member).values_list("module_bay__name", flat=True)) == installed
+        assert not Module.objects.filter(device=page).exists()
+
+    @pytest.mark.parametrize(
+        ("serials", "placeholders"),
+        [(("12", "34"), [" selected"]), (("OPTIC-SN-0001", "OPTIC-SN-0002"), [])],
+        ids=["short-serials", "identity-serials"],
+    )
+    def test_an_unattributed_row_offers_one_member_placeholder(self, client, librenms_server, serials, placeholders):
+        """A row that no member reported selects the one placeholder; an attributed row offers none."""
+        _page, _member, refreshed = _carrier_with_optics(client, librenms_server, serials)
+
+        (select,) = re.findall(
+            r'<select[^>]*id="device_selection_2"[^>]*>(.*?)</select>', refreshed.content.decode(), re.S
+        )
+        assert re.findall(r'<option value=""([^>]*)>', select) == placeholders
+
+    @pytest.mark.parametrize(
+        ("serial", "fix_model"), [("12", False), ("DAUGHTER-SN-0001", True)], ids=["short-serial", "identity-serial"]
+    )
+    def test_a_carrier_verify_offers_no_fix_model_from_an_unattributed_daughter(
+        self, client, librenms_server, serial, fix_model
+    ):
+        """The verify of a carrier does not sign its unattributed daughter, so that daughter gives no Fix Model."""
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        page = make_device_with_module_bays("module-verify-fix-model", ["Slot 1"], serial="CHASSIS-8")
+        member = make_device_with_module_bays("module-verify-fix-model-member", ["Slot 1"])
+        make_virtual_chassis("module-verify-fix-model-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        # The carrier's module type has no bay templates, so its daughter has no bay on the member.
+        install_module(member, "Slot 1", "VERIFY-BAYLESS-CARRIER", serial="CARRIER-SN-0001")
+        make_module_type("VERIFY-DAUGHTER")
+        # Directly under the stack root, the carrier belongs to the open page device.
+        inventory = [
+            {
+                "entPhysicalIndex": 1,
+                "entPhysicalName": "Slot 1",
+                "entPhysicalModelName": "VERIFY-BAYLESS-CARRIER",
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": STACK_ROOT_INDEX,
+                "entPhysicalSerialNum": "CARRIER-SN-0001",
+            },
+            {
+                "entPhysicalIndex": 2,
+                "entPhysicalName": "Daughter Bay 1",
+                "entPhysicalModelName": "VERIFY-DAUGHTER",
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": 1,
+                "entPhysicalSerialNum": serial,
+            },
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("module-verify-fix-model-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        assert ('data-action="fix-model"' in response.json()["formatted_row"]["status"]) is fix_model
+
+    @pytest.mark.parametrize("signed_first", [True, False], ids=["signed-first", "unattributed-first"])
+    def test_a_carrier_verify_takes_fix_model_from_its_signed_daughter(self, client, librenms_server, signed_first):
+        """The daughters' inventory order does not change the Fix Model that a carrier verify offers."""
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        page = make_device_with_module_bays("module-verify-fix-order", ["Slot 1"], serial="CHASSIS-9")
+        member = make_device_with_module_bays("module-verify-fix-order-member", ["Slot 1"])
+        make_virtual_chassis("module-verify-fix-order-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        install_module(member, "Slot 1", "VERIFY-ORDER-CARRIER", serial="CARRIER-SN-0002")
+        make_module_type("VERIFY-ORDER-DAUGHTER")
+        daughters = [("Signed Daughter", "DAUGHTER-SN-0002"), ("Short Daughter", "12")]
+        if not signed_first:
+            daughters.reverse()
+        inventory = [
+            {
+                "entPhysicalIndex": 1,
+                "entPhysicalName": "Slot 1",
+                "entPhysicalModelName": "VERIFY-ORDER-CARRIER",
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": STACK_ROOT_INDEX,
+                "entPhysicalSerialNum": "CARRIER-SN-0002",
+            },
+            *(
+                {
+                    "entPhysicalIndex": index,
+                    "entPhysicalName": name,
+                    "entPhysicalModelName": "VERIFY-ORDER-DAUGHTER",
+                    "entPhysicalClass": "module",
+                    "entPhysicalContainedIn": 1,
+                    "entPhysicalSerialNum": serial,
+                }
+                for index, (name, serial) in enumerate(daughters, start=2)
+            ),
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("module-verify-fix-order-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        status = response.json()["formatted_row"]["status"]
+        assert 'data-action="fix-model"' in status
+        assert "suggested_name=Signed+Daughter" in status
+
+    def test_a_carrier_verify_takes_no_fix_model_from_the_optic_of_an_unattributed_adapter(
+        self, client, librenms_server
+    ):
+        """The optic sits in the adapter, not in the carrier, so it gives the carrier's type no bay template."""
+        from dcim.models import ModuleBayTemplate
+
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        page = make_device_with_module_bays("module-verify-fix-nested", ["Slot 1"], serial="CHASSIS-10")
+        member = make_device_with_module_bays("module-verify-fix-nested-member", ["Slot 1"], serial="MEMBER-SN-0010")
+        make_virtual_chassis("module-verify-fix-nested-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        carrier = install_module(member, "Slot 1", "VERIFY-NESTED-CARRIER", serial="CARRIER-SN-0003")
+        make_module_type("VERIFY-NESTED-ADAPTER")
+        make_module_type("VERIFY-NESTED-OPTIC")
+        rows = [
+            ("Slot 1", "VERIFY-NESTED-CARRIER", STACK_ROOT_INDEX, "CARRIER-SN-0003"),
+            # The adapter's "12" names no member, so the verify grant of the carrier omits it.
+            ("Adapter", "VERIFY-NESTED-ADAPTER", 1, "12"),
+            # The optic's own serial names the member, so the grant signs it.
+            ("Optic Port", "VERIFY-NESTED-OPTIC", 2, "MEMBER-SN-0010"),
+        ]
+        inventory = [
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalName": name,
+                "entPhysicalModelName": model,
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": parent,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, (name, model, parent, serial) in enumerate(rows, start=1)
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("module-verify-fix-nested-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        status = response.json()["formatted_row"]["status"]
+        for url in re.findall(r'data-action="fix-model"[^>]*?hx-get="([^"]*)"', status):
+            (form,) = module_tab_forms(client.get(html.unescape(url)).content.decode()).forms
+            client.post(form["action"], form["fields"])
+        assert not ModuleBayTemplate.objects.filter(module_type=carrier.module_type).exists()
+        assert 'data-action="fix-model"' not in status
+
+    def test_a_carrier_verify_takes_fix_model_from_the_optic_of_its_integrated_row(self, client, librenms_server):
+        """The Integrated row is part of the carrier, so the optic below it sits in a bay of the carrier's type."""
+        from dcim.models import ModuleBayTemplate
+
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        page = make_device_with_module_bays("module-verify-fix-integrated", ["Slot 1"], serial="CHASSIS-11")
+        member = make_device_with_module_bays(
+            "module-verify-fix-integrated-member", ["Slot 1"], serial="MEMBER-SN-0011"
+        )
+        make_virtual_chassis("module-verify-fix-integrated-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        carrier = install_module(member, "Slot 1", "VERIFY-INTEGRATED-CARRIER", serial="CARRIER-SN-0004")
+        make_module_type("VERIFY-INTEGRATED-OPTIC")
+        rows = [
+            ("Slot 1", "VERIFY-INTEGRATED-CARRIER", STACK_ROOT_INDEX, "CARRIER-SN-0004"),
+            # LibreNMS reports the carrier twice, so the second row is Integrated in the first.
+            ("Carrier Card", "VERIFY-INTEGRATED-CARRIER", 1, "CARRIER-SN-0004"),
+            ("Optic Port", "VERIFY-INTEGRATED-OPTIC", 2, "MEMBER-SN-0011"),
+        ]
+        inventory = [
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalName": name,
+                "entPhysicalModelName": model,
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": parent,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, (name, model, parent, serial) in enumerate(rows, start=1)
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("module-verify-fix-integrated-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        status = response.json()["formatted_row"]["status"]
+        (url,) = re.findall(r'data-action="fix-model"[^>]*?hx-get="([^"]*)"', status)
+        (form,) = module_tab_forms(client.get(html.unescape(url)).content.decode()).forms
+        client.post(form["action"], form["fields"])
+        assert list(
+            ModuleBayTemplate.objects.filter(module_type=carrier.module_type).values_list("name", flat=True)
+        ) == ["Optic Port"]
+
+    @pytest.mark.parametrize("in_container", [False, True])
+    def test_a_carrier_verify_offers_the_class_bay_of_a_nameless_daughter_only_where_it_matches(
+        self, client, librenms_server, in_container
+    ):
+        """A nameless fan gets the class bay name only when the next Verify places the fan in that bay."""
+        from dcim.models import ModuleBay, ModuleBayTemplate
+
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        tag = f"module-verify-fix-fan-{int(in_container)}"
+        page = make_device_with_module_bays(tag, ["Slot 1"], serial=f"CHASSIS-13-{int(in_container)}")
+        member_serial = f"MEMBER-SN-0013-{int(in_container)}"
+        member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"], serial=member_serial)
+        make_virtual_chassis(f"{tag}-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        carrier = install_module(member, "Slot 1", "VERIFY-FAN-CARRIER", serial=f"CARRIER-SN-0006-{int(in_container)}")
+        make_module_type("VERIFY-FAN")
+        # A modelless container gives the fan a position below the carrier; without it the fan has no position.
+        rows = [
+            ("Slot 1", "VERIFY-FAN-CARRIER", "module", STACK_ROOT_INDEX, f"CARRIER-SN-0006-{int(in_container)}"),
+            ("", "", "container", 1, ""),
+            # The fan has no name; its own serial names the member, so the grant signs it.
+            ("", "VERIFY-FAN", "fan", 2 if in_container else 1, member_serial),
+        ]
+        inventory = [
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalName": name,
+                "entPhysicalModelName": model,
+                "entPhysicalClass": phys_class,
+                "entPhysicalContainedIn": parent,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, (name, model, phys_class, parent, serial) in enumerate(rows, start=1)
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser(f"{tag}-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        status = response.json()["formatted_row"]["status"]
+        urls = re.findall(r'data-action="fix-model"[^>]*?hx-get="([^"]*)"', status)
+        assert len(urls) == int(in_container)
+        for url in urls:
+            (form,) = module_tab_forms(client.get(html.unescape(url)).content.decode()).forms
+            client.post(form["action"], form["fields"])
+        bays = list(ModuleBayTemplate.objects.filter(module_type=carrier.module_type).values_list("name", flat=True))
+        assert bays == (["Fan Tray 1"] if in_container else [])
+        if in_container:
+            fan = _verify_module(
+                client,
+                _refresh_modules(client, page),
+                page,
+                {"device_id": member.pk, "ent_physical_index": 3, "server_key": SERVER_KEY},
+            )
+            assert fan.status_code == 200
+            new_bay = ModuleBay.objects.get(module=carrier, name="Fan Tray 1")
+            assert new_bay.get_absolute_url() in fan.json()["formatted_row"]["module_bay"]
+
+    def test_a_fix_model_mapping_from_another_member_s_carrier_takes_that_member_s_manufacturer(
+        self, client, librenms_server
+    ):
+        """The bay matcher reads mappings by the row member's manufacturer, so Fix Model saves the mapping under it."""
+        from dcim.models import ModuleBay
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import install_module, make_module_type, make_superuser
+        from netbox_librenms_plugin.tests.test_modules_view import _make_mixed_manufacturer_chassis
+
+        page, member, member_manufacturer = _make_mixed_manufacturer_chassis("fix-model-vendor")
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        carrier = install_module(member, "Carrier Bay", "FIX-VENDOR-CARRIER", serial="FIX-VENDOR-CARRIER-SN")
+        make_module_type("FIX-VENDOR-DAUGHTER")
+        rows = [
+            ("Carrier Bay", "FIX-VENDOR-CARRIER", STACK_ROOT_INDEX, "FIX-VENDOR-CARRIER-SN"),
+            # The daughter's own serial names the member, so the grant signs it.
+            ("Daughter 1", "FIX-VENDOR-DAUGHTER", 1, member.serial),
+        ]
+        inventory = [
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalName": name,
+                "entPhysicalModelName": model,
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": parent,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, (name, model, parent, serial) in enumerate(rows, start=1)
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("fix-model-vendor-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+        assert response.status_code == 200
+        (url,) = re.findall(
+            r'data-action="fix-model"[^>]*?hx-get="([^"]*)"', response.json()["formatted_row"]["status"]
+        )
+        (form,) = module_tab_forms(client.get(html.unescape(url)).content.decode()).forms
+
+        # The user names the bay as NetBox does and asks for the mapping from the LibreNMS name.
+        fields = {**form["fields"], "name": "Daughter Slot 1", "also_create_mapping": "1", "mapping_kind": "exact"}
+        client.post(form["action"], fields)
+
+        assert ModuleBayMapping.objects.get(librenms_name="Daughter 1").manufacturer == member_manufacturer
+        daughter = _verify_module(
+            client,
+            _refresh_modules(client, page),
+            page,
+            {"device_id": member.pk, "ent_physical_index": 2, "server_key": SERVER_KEY},
+        )
+        assert daughter.status_code == 200
+        new_bay = ModuleBay.objects.get(module=carrier, name="Daughter Slot 1")
+        assert new_bay.get_absolute_url() in daughter.json()["formatted_row"]["module_bay"]
+
+    @pytest.mark.parametrize("token", ["forged", "other-page"])
+    def test_the_bay_template_modal_refuses_a_row_device_signed_for_another_page(self, client, token):
+        """The modal reads the mapping manufacturer only from a row device that the page itself signed."""
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.module_grants import ROW_DEVICE_FIELD, sign_row_device
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_superuser
+
+        page = make_device_with_module_bays("bay-template-row-device", [])
+        other = make_device_with_module_bays("bay-template-row-device-other", [])
+        signed = sign_row_device(other.pk, other.pk) if token == "other-page" else token
+        client.force_login(make_superuser("bay-template-row-device-user"))
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+            {
+                "target_kind": "device_type",
+                "target_pk": page.device_type.pk,
+                ROW_DEVICE_FIELD: signed,
+            },
+        )
+
+        assert response.status_code == 400
+
+    def test_a_carrier_of_another_type_takes_no_fix_model_from_its_daughter(self, client, librenms_server):
+        """LibreNMS reports a carrier of another type, so its daughter's bay does not belong to the installed type."""
+        from dcim.models import ModuleBayTemplate
+
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_superuser,
+            make_virtual_chassis,
+        )
+
+        page = make_device_with_module_bays("module-verify-fix-mismatch", ["Slot 1"], serial="CHASSIS-12")
+        member = make_device_with_module_bays("module-verify-fix-mismatch-member", ["Slot 1"], serial="MEMBER-SN-0012")
+        make_virtual_chassis("module-verify-fix-mismatch-vc", page, member)
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        page.save()
+        carrier = install_module(member, "Slot 1", "VERIFY-MISMATCH-INSTALLED", serial="CARRIER-SN-0005")
+        make_module_type("VERIFY-MISMATCH-REPORTED")
+        make_module_type("VERIFY-MISMATCH-DAUGHTER")
+        rows = [
+            ("Slot 1", "VERIFY-MISMATCH-REPORTED", STACK_ROOT_INDEX, "CARRIER-SN-0005"),
+            # The daughter's own serial names the member, so the grant signs it.
+            ("Daughter Bay", "VERIFY-MISMATCH-DAUGHTER", 1, "MEMBER-SN-0012"),
+        ]
+        inventory = [
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalName": name,
+                "entPhysicalModelName": model,
+                "entPhysicalClass": "module",
+                "entPhysicalContainedIn": parent,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, (name, model, parent, serial) in enumerate(rows, start=1)
+        ]
+        _register_inventory(librenms_server, inventory)
+        client.force_login(make_superuser("module-verify-fix-mismatch-user"))
+        refreshed = _refresh_modules(client, page)
+        assert refreshed.status_code == 200
+
+        response = _verify_module(
+            client,
+            refreshed,
+            page,
+            {"device_id": member.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 200
+        status = response.json()["formatted_row"]["status"]
+        for url in re.findall(r'data-action="fix-model"[^>]*?hx-get="([^"]*)"', status):
+            (form,) = module_tab_forms(client.get(html.unescape(url)).content.decode()).forms
+            client.post(form["action"], form["fields"])
+        assert not ModuleBayTemplate.objects.filter(module_type=carrier.module_type).exists()
+        assert 'data-action="fix-model"' not in status
+
+    def test_a_verify_after_a_refresh_that_moves_a_member_serial_answers_the_numbering_refusal(
+        self, client, librenms_server
+    ):
+        """The pinned table reads no member numbers, so the withheld rows must refuse the moved serial as a page does."""
+        from types import SimpleNamespace
+
+        from dcim.models import VirtualChassis
+
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
+        from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+        first = make_device_with_module_bays("module-verify-moved-first", ["Bay 1"], serial="VERIFY-MOVED-FIRST")
+        second = make_device_with_module_bays("module-verify-moved-second", ["Bay 1"], serial="VERIFY-MOVED-SECOND")
+        chassis = VirtualChassis.objects.create(name="module-verify-moved-vc", master=first)
+        for position, member in ((1, first), (2, second)):
+            member.virtual_chassis = chassis
+            member.vc_position = position
+            member.save(update_fields=["virtual_chassis", "vc_position"])
+        seed_mapping(first, SERVER_KEY, own=LIBRENMS_ID, save=False)
+        first.save()
+        make_module_type("LC-24")
+        librenms_server.register(f"/api/v0/devices/{LIBRENMS_ID}/transceivers", {"status": "ok", "transceivers": []})
+        librenms_server.register(f"/api/v0/devices/{LIBRENMS_ID}/ports", {"status": "ok", "ports": []})
+
+        def report(positions):
+            members = [SimpleNamespace(serial=member.serial, vc_position=position) for member, position in positions]
+            rows = stack_inventory([dict(INVENTORY[0])], members, on_member={1: 1})
+            librenms_server.inventory_response(LIBRENMS_ID, rows)
+
+        report([(first, 1), (second, 2)])
+        client.force_login(make_superuser("module-verify-moved-user"))
+        refreshed = _refresh_modules(client, first)
+        assert refreshed.status_code == 200
+        report([(first, 2), (second, 1)])
+        assert _refresh_modules(client, first).context["module_sync"]["vc_numbering_error"] == VC_NUMBERING_MISMATCH
+
+        response = _verify_module(
+            client,
+            refreshed,
+            first,
+            {"device_id": second.pk, "ent_physical_index": 1, "server_key": SERVER_KEY},
+        )
+
+        assert response.status_code == 409
+        assert response.json() == {"status": "error", "message": VC_NUMBERING_MISMATCH}
 
 
 @pytest.mark.django_db

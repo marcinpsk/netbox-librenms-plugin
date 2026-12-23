@@ -3032,6 +3032,15 @@ def vlan_source_namer(device):
 SYNC_TABLE_HEADER_ATTRS = {"class": "text-wrap", "data-col": lambda bound_column: bound_column.name}
 
 
+# The empty choice of a member dropdown whose row no listed member owns.
+VC_MEMBER_PLACEHOLDER = "Select a member"
+
+
+def selected_vc_member(members, selected_id):
+    """Return the member of *members* whose id is *selected_id* (int or numeric string), or None."""
+    return next((member for member in members if str(member.id) == str(selected_id)), None)
+
+
 def render_vc_member_options(members, selected_id):
     """
     Build the ``<option>`` list for a Virtual Chassis member dropdown.
@@ -3041,18 +3050,27 @@ def render_vc_member_options(members, selected_id):
     (the XSS escaping was previously added to each copy separately). Ids are compared as
     strings because the module table's selected id can arrive as a string from cached
     row data, while the other tables pass ints — ``str()`` makes both compare correctly.
+    When no listed member has *selected_id* (the row has no owner, or an owner the user may
+    not view), the list starts with the selected empty choice :data:`VC_MEMBER_PLACEHOLDER`.
 
     Args:
         members: Iterable of VC member devices (anything with ``.id`` and ``.name``).
-        selected_id: The member id to mark selected (int or numeric string).
+        selected_id: The member id to mark selected (int or numeric string), or None.
 
     Returns:
         SafeString: The concatenated ``<option>`` elements, member names escaped.
 
     """
+    members = list(members)
+    placeholder = (
+        f'<option value="" selected>{VC_MEMBER_PLACEHOLDER}</option>'
+        if selected_vc_member(members, selected_id) is None
+        else ""
+    )
     # Names are escaped above and the ids are model pks, so the markup is trusted.
     return mark_safe(
-        "".join(
+        placeholder
+        + "".join(
             f'<option value="{member.id}"{" selected" if str(member.id) == str(selected_id) else ""}>'
             f"{escape(member.name)}</option>"
             for member in members
@@ -3866,7 +3884,8 @@ def has_nested_name_conflict(module_type, module_bay, sibling_counts=None):
         return ""
 
     return (
-        f"Interface templates for '{module_type.model}' use {{module}}, which resolves to "
+        # The Module Type cell names the type only to a user who may view it, so the reason does not.
+        f"The interface templates of this module type use {{module}}, which resolves to "
         f"the same root bay name for all {sibling_count} sibling bays on this NetBox "
         "version — installing here would create duplicate interface names. "
         "Upgrade NetBox to 4.5.6 or later (issue #20467) to resolve this — the "

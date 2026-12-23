@@ -45,11 +45,13 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
     RENDER_PINNED,
+    ROW_DEVICE_FIELD,
     GrantRefusal,
     GrantRefused,
     Placement,
     installed_module_target,
     read_module_grant,
+    read_row_device,
     sign_module_grant,
 )
 from netbox_librenms_plugin.server_mappings import (
@@ -115,6 +117,7 @@ from netbox_librenms_plugin.utils import (
     rewrite_interface_name_for_vc_member,
     exception_text_for,
 )
+from netbox_librenms_plugin.sync_view_scope import SyncViewScope
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
     BAY_HOLDER_OTHER,
@@ -521,6 +524,12 @@ def _authorize_module_grant(page_device, server_key, action, token, *, user):
     inventory = assessed["inventory"]
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy, source=snapshot)
+    # A row on a member the actor may not view is written for no member, whatever render signed it.
+    withheld = BaseModuleTableView.withheld_indices(
+        inventory, policy, SyncViewScope.for_request(user, page_device).chassis
+    )
+    if grant.ent_index in withheld or any(row[0] in withheld for row in grant.rows or ()):
+        raise GrantRefused(GrantRefusal.DESTINATION)
     return _GrantedInventory(
         grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory), snapshot
     )
@@ -3255,7 +3264,7 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
     """Render a copyable markdown report describing a VC name-rewrite no-op for issue filing."""
 
     def get(self, request, pk):
-        from dcim.models import Device, Module
+        from dcim.models import Device, Manufacturer, Module, ModuleType
 
         from netbox_librenms_plugin.utils import (
             build_vc_normalization_report,
@@ -3291,6 +3300,11 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 "No VC name-rewrite no-op detected for this module — nothing to report.",
                 status=400,
             )
+        # The report names the type to a user who may view it, and its manufacturer only with both views.
+        if not self.restricted_queryset(ModuleType).filter(pk=module.module_type_id).exists():
+            diagnostic.update(module_type_model=None, manufacturer_slug=None)
+        elif not self.restricted_queryset(Manufacturer).filter(pk=module.module_type.manufacturer_id).exists():
+            diagnostic.update(manufacturer_slug=None)
 
         device_type_id = target_device.device_type_id
         shown = ModuleDisplay(
@@ -3864,6 +3878,20 @@ class AddBayTemplateView(
         device_type = getattr(device, "device_type", None)
         return getattr(device_type, "manufacturer", None) if device_type else None
 
+    def _row_manufacturer(self, inputs, device):
+        """
+        Return the Manufacturer of the device whose row opened the modal: the bay matcher reads mappings by it.
+
+        Raises:
+            GrantRefused: STALE when the signed row device is malformed or belongs to another page.
+
+        """
+        from dcim.models import Device
+
+        row_device_id = read_row_device(inputs.get(ROW_DEVICE_FIELD), device.pk)
+        row_device = device if row_device_id == device.pk else self.restrict_object_or_404(Device, pk=row_device_id)
+        return self._device_manufacturer(row_device)
+
     @staticmethod
     def _instantiate_template_on_existing(bay_template, target_kind, instances):
         """
@@ -4199,7 +4227,10 @@ class AddBayTemplateView(
         librenms_name = request.GET.get("librenms_name", "")
         librenms_class = request.GET.get("librenms_class", "")
         suggested_name = request.GET.get("suggested_name", "")
-        manufacturer = self._device_manufacturer(device)
+        try:
+            manufacturer = self._row_manufacturer(request.GET, device)
+        except GrantRefused as exc:
+            return HttpResponse(exc.refusal.message, status=400)
         mapping_exists = self._existing_bay_mapping(
             librenms_name, librenms_class, manufacturer
         ) or self._existing_regex_mapping_covers(librenms_name, librenms_class, manufacturer)
@@ -4233,6 +4264,8 @@ class AddBayTemplateView(
             "mapping_pattern": mapping_pattern,
             "mapping_default_kind": "regex" if mapping_pattern else "exact",
             "server_key": request.GET.get("server_key", ""),
+            "row_device_field": ROW_DEVICE_FIELD,
+            "row_device": request.GET.get(ROW_DEVICE_FIELD, ""),
         }
         return render(request, "netbox_librenms_plugin/htmx/add_bay_template_modal.html", context)
 
@@ -4309,7 +4342,11 @@ class AddBayTemplateView(
             and librenms_name != name
             and request.user.has_perm("netbox_librenms_plugin.add_modulebaymapping")
         )
-        manufacturer = self._device_manufacturer(device) if will_add_mapping else None
+        try:
+            manufacturer = self._row_manufacturer(request.POST, device) if will_add_mapping else None
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+            return _modules_action_response(request, device, server_key)
         # Resolve regex pattern + replacement when the user opted in.
         mapping_libre_value = librenms_name
         mapping_netbox_value = name

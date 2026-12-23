@@ -129,6 +129,13 @@ def make_user_with_perms(username, perm_specs, *, constraints=None, plugin_write
     return user
 
 
+def superuser_chassis(device):
+    """Return the chassis scope of *device* as a superuser sees it: every member is visible."""
+    from netbox_librenms_plugin.sync_view_scope import SyncViewScope
+
+    return SyncViewScope.for_request(make_superuser(), device).chassis
+
+
 def plugin_perms():
     """The two plugin permission strings every write view checks."""
     return (PERM_VIEW_PLUGIN, PERM_CHANGE_PLUGIN)
@@ -436,7 +443,7 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     offers the Move; None takes the device of the target bay. A cached row of that serial signs the grant; without
     one, the row is added to the page's snapshot.
     """
-    from dcim.models import ModuleBay
+    from dcim.models import Device, ModuleBay
     from django.core.cache import cache
 
     from netbox_librenms_plugin import source_cache
@@ -503,6 +510,10 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
                 "entPhysicalSerialNum": serial,
             }
         )
+        if snapshot is None and sync_device.virtual_chassis_id:
+            # A chassis page attributes a row to a member only in a stack inventory.
+            members = Device.objects.filter(virtual_chassis_id=sync_device.virtual_chassis_id).order_by("vc_position")
+            parts["inventory"] = stack_inventory(parts["inventory"], members, on_member={index: bay.device.vc_position})
         seed_mapping(sync_device, server_key, own=read_mapping(sync_device).own_id(server_key) or 1)
         sync_device.__dict__.pop("cf", None)
         # The Move check compares the OOB controller of the snapshot, so the extended snapshot keeps it.

@@ -227,7 +227,7 @@ def _ip_writer(tag, *, device_change=None, ip_change=None):
     from ipam.models import VRF, IPAddress
 
     user = make_user_with_perms(
-        f"{tag}-user", [("view", Device), ("view", Interface), ("view", VRF), ("add", IPAddress)]
+        f"{tag}-user", [("view", Device), ("view", Interface), ("view", VRF), ("view", IPAddress), ("add", IPAddress)]
     )
     user = grant(user, "change", Device, constraints=device_change)
     return grant(user, "change", IPAddress, constraints=ip_change)
@@ -395,7 +395,14 @@ def test_an_existing_interface_that_the_ip_tab_writes_out_of_the_change_scope_is
     )
     user = make_user_with_perms(
         "rb-ip-interface-user",
-        [("view", Device), ("view", Interface), ("add", Interface), ("add", IPAddress), ("change", IPAddress)],
+        [
+            ("view", Device),
+            ("view", Interface),
+            ("add", Interface),
+            ("view", IPAddress),
+            ("add", IPAddress),
+            ("change", IPAddress),
+        ],
     )
     client.force_login(grant(user, "change", Interface, constraints={"description": ""}))
 
@@ -515,7 +522,7 @@ def test_an_interface_move_out_of_the_interface_change_scope_is_rolled_back(clie
 
     donor, _winner = _migrated_pair("rb-move-interface")
     interface = make_interface(donor, "Ethernet1")
-    user = make_user_with_perms("rb-move-interface-user", [("change", Device)])
+    user = make_user_with_perms("rb-move-interface-user", [("view", Device), ("change", Device), ("view", Interface)])
     client.force_login(grant(user, "change", Interface, constraints={"device__name": donor.name}))
 
     response = _post_move(client, "interface_move_to_winner", interface.pk)
@@ -529,7 +536,7 @@ def test_an_interface_move_out_of_the_interface_change_scope_is_rolled_back(clie
 
 @pytest.mark.django_db
 def test_an_ip_move_out_of_the_ip_change_scope_is_rolled_back(client, flushed_events):
-    from dcim.models import Device
+    from dcim.models import Device, Interface
     from ipam.models import IPAddress
 
     from netbox_librenms_plugin.tests.conftest import make_ip
@@ -538,7 +545,9 @@ def test_an_ip_move_out_of_the_ip_change_scope_is_rolled_back(client, flushed_ev
     donor_interface = make_interface(donor, "Ethernet1")
     make_interface(winner, "Ethernet1")
     address = make_ip("198.18.73.51/24", assigned_object=donor_interface)
-    user = make_user_with_perms("rb-move-ip-user", [("change", Device)])
+    user = make_user_with_perms(
+        "rb-move-ip-user", [("view", Device), ("change", Device), ("view", Interface), ("view", IPAddress)]
+    )
     client.force_login(grant(user, "change", IPAddress, constraints={"assigned_object_id": donor_interface.pk}))
 
     response = _post_move(client, "ipaddress_move_to_winner", address.pk)
@@ -547,6 +556,70 @@ def test_an_ip_move_out_of_the_ip_change_scope_is_rolled_back(client, flushed_ev
     address.refresh_from_db()
     assert address.assigned_object == donor_interface
     assert _changes(address) == []
+    assert flushed_events == []
+
+
+def _primary_ip_pair(tag):
+    """Return a migrated donor whose primary IPv4 is on its interface, the winner, the interface and the address."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import make_ip
+
+    donor, winner = _migrated_pair(tag)
+    donor_interface = make_interface(donor, "Ethernet1")
+    address = make_ip("198.18.73.71/24", assigned_object=donor_interface)
+    Device.objects.filter(pk=donor.pk).update(primary_ip4=address)
+    return donor, winner, donor_interface, address
+
+
+def _assert_primary_ip_kept(donor, winner, donor_interface, address):
+    for row in (donor, winner, donor_interface, address):
+        row.refresh_from_db()
+    assert (donor_interface.device_id, address.assigned_object_id) == (donor.pk, donor_interface.pk)
+    assert (donor.primary_ip4_id, winner.primary_ip4_id) == (address.pk, None)
+
+
+@pytest.mark.django_db
+def test_an_interface_move_that_the_primary_ip_transfer_takes_out_of_the_change_scope_is_rolled_back(
+    client, flushed_events
+):
+    """The moved interface is in the change scope until the winner takes the donor's primary IPv4."""
+    from dcim.models import Device, Interface
+    from ipam.models import IPAddress
+
+    donor, winner, donor_interface, address = _primary_ip_pair("rb-move-primary-interface")
+    user = make_user_with_perms(
+        "rb-move-primary-interface-user",
+        [("view", Device), ("change", Device), ("view", Interface), ("view", IPAddress), ("change", IPAddress)],
+    )
+    scope = [{"device__name": donor.name}, {"device__primary_ip4__isnull": True}]
+    client.force_login(grant(user, "change", Interface, constraints=scope))
+
+    response = _post_move(client, "interface_move_to_winner", donor_interface.pk)
+
+    _assert_refused(response)
+    _assert_primary_ip_kept(donor, winner, donor_interface, address)
+    assert flushed_events == []
+
+
+@pytest.mark.django_db
+def test_an_ip_move_that_the_primary_ip_transfer_takes_out_of_the_change_scope_is_rolled_back(client, flushed_events):
+    """The moved address is in the change scope until the winner takes it as its primary IPv4."""
+    from dcim.models import Device, Interface
+    from ipam.models import IPAddress
+
+    donor, winner, donor_interface, address = _primary_ip_pair("rb-move-primary-ip")
+    make_interface(winner, "Ethernet1")
+    user = make_user_with_perms(
+        "rb-move-primary-ip-user", [("view", Device), ("change", Device), ("view", Interface), ("view", IPAddress)]
+    )
+    scope = [{"interface__device__name": donor.name}, {"interface__device__primary_ip4__isnull": True}]
+    client.force_login(grant(user, "change", IPAddress, constraints=scope))
+
+    response = _post_move(client, "ipaddress_move_to_winner", address.pk)
+
+    _assert_refused(response)
+    _assert_primary_ip_kept(donor, winner, donor_interface, address)
     assert flushed_events == []
 
 

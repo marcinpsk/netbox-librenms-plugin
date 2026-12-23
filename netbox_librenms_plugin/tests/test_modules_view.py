@@ -6326,6 +6326,31 @@ class TestDeviceTypeIncompleteFlag:
             "librenms_class": "fan",
         }
 
+    def test_a_nameless_fan_that_no_class_bay_would_place_leaves_the_device_type_unflagged(
+        self, settings, librenms_server
+    ):
+        """The class bay name of a nameless fan gives the fan no position, so Fix Device Type would not fix it."""
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
+
+        device = make_device_with_module_bays("device-type-nameless-fan", ["Slot 0"])
+        make_module_type("FAN-MODULE")
+        inventory = [
+            {
+                "entPhysicalIndex": 1,
+                "entPhysicalName": "",
+                "entPhysicalModelName": "FAN-MODULE",
+                "entPhysicalClass": "fan",
+                "entPhysicalContainedIn": 0,
+                "entPhysicalSerialNum": "FAN-SERIAL",
+            }
+        ]
+
+        view = _real_api_view(settings, librenms_server, librenms_id=204)
+        (row,) = [row for row in _run_build_context_real(view, inventory, device) if row["ent_physical_index"] == 1]
+
+        assert row["status"] == "No Bay"
+        assert not any(key.startswith("device_type_incomplete") for key in row)
+
     def test_fan_bay_suggestion_leaves_the_device_type_unflagged(self, settings, librenms_server):
         """A fan-named bay yields a mapping suggestion instead of an incomplete flag."""
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type

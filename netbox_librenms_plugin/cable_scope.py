@@ -10,6 +10,7 @@ from netbox_librenms_plugin.mapping_owner import chassis_ownerships
 from netbox_librenms_plugin.server_mappings import (
     MappingRole,
     identity_q,
+    port_holders,
     prefetch_mappings,
     read_mapping,
     read_mappings,
@@ -63,6 +64,24 @@ def _pick(matches, ambiguous, queryset, catalog):
     if queryset is not None and not queryset.filter(pk=device.pk).exists():
         return None, False, None
     return device, True, None
+
+
+def bound_port_owner_ids(port_ids, server_key):
+    """
+    Map each bound LibreNMS port ID to the device that owns its one bound Interface, for attribution only.
+
+    A port bound to a VMInterface, or held twice, maps to None. An unbound port is absent.
+    """
+    holders = port_holders(port_ids, server=server_key)
+    interface_owner_ids = dict(
+        Interface.objects.filter(
+            pk__in=[holder[1] for holder in holders.values() if holder is not None and holder[0] == "dcim.interface"]
+        ).values_list("pk", "device_id")
+    )
+    return {
+        port_id: interface_owner_ids.get(holder[1]) if holder is not None and holder[0] == "dcim.interface" else None
+        for port_id, holder in holders.items()
+    }
 
 
 def resolve_remote_device(remote_device_id, hostname, *, server_key, queryset=None, catalog=None):

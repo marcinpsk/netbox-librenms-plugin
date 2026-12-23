@@ -474,3 +474,40 @@ class TestSaveVlanGroupOverridesBranches:
         assert response.status_code == 409
         assert response.json() == {"error": NO_MASTER_MESSAGE}
         assert cache.get(view.get_vlan_overrides_key(device, SERVER_KEY)) is None
+
+
+@pytest.mark.django_db
+def test_the_vlan_verify_reads_an_interface_the_user_cannot_view_as_absent(client):
+    """The verify compares only an interface in the view scope: a hidden one answers as a missing one."""
+    from dcim.models import Device, Interface
+    from ipam.models import VLAN, VLANGroup
+
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    device = make_device("vlan-verify-hidden-iface")
+    group = _vlan_group("Verify Hidden Iface")
+    hidden = _tagged_interface(device, "Ethernet4", [_vlan(932, "hidden-iface", group=group)])
+    user = make_user_with_perms("vlan-verify-hidden-user", [("view", Device), ("view", VLANGroup), ("view", VLAN)])
+    client.force_login(grant(user, "view", Interface, constraints={"name": "VisibleOnly"}))
+    body = {
+        "device_id": device.pk,
+        "interface_name": hidden.name,
+        "vid": "932",
+        "vlan_type": "T",
+        "vlan_group_id": group.pk,
+    }
+
+    hidden_response = _json_post(client, "verify_vlan_group", body)
+    hidden.delete()
+    absent_response = _json_post(client, "verify_vlan_group", body)
+
+    # Both answers come from the interface lookup, not from an error that a missing input gives.
+    assert (hidden_response.status_code, absent_response.status_code) == (200, 200)
+    absent_answer = absent_response.json()
+    assert (absent_answer["status"], absent_answer["css_class"], absent_answer["is_missing"]) == (
+        "success",
+        "text-danger",
+        False,
+    )
+    assert hidden_response.json() == absent_answer

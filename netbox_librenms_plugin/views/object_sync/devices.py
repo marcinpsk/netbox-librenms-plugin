@@ -119,6 +119,7 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
             table = VCInterfaceTable(
                 data,
                 device=obj,
+                chassis=self.sync_view_scope(obj).chassis,
                 interface_name_field=interface_name_field,
                 vlan_groups=vlan_groups,
                 server_key=server_key,
@@ -354,9 +355,9 @@ class SingleInterfaceVerifyView(
         view = DeviceInterfaceTableView()
         view.setup(request, pk=origin_device.pk)
         view.rebind_api_for_server(server_key)
-        members = (
-            list(origin_device.virtual_chassis.members.all()) if origin_device.virtual_chassis_id else [origin_device]
-        )
+        # The names are attributed to every member, as on the table; only a visible owner's interface is named.
+        chassis = view.sync_view_scope(origin_device).chassis
+        members = chassis.attribution_members
         interfaces_by_device = view._build_interface_lookup_maps(members, metadata_only=True)
         interfaces_by_port_id = {}
         for interface_maps in interfaces_by_device.values():
@@ -383,7 +384,7 @@ class SingleInterfaceVerifyView(
             )
             target_device_ids[port_id] = target.pk
         target_device_ids[posted_port_id] = selected_device.pk
-        interfaces = Interface.objects.filter(device_id__in=interfaces_by_device)
+        interfaces = Interface.objects.filter(device_id__in=chassis.visible_ids)
         view.enrich_interface_name_metadata(
             ports,
             interface_name_field,
@@ -513,7 +514,8 @@ class SingleModuleVerifyView(
             return JsonResponse({"status": "error", "message": GrantRefusal.POLICY.message}, status=409)
 
         # A grant needs both renders: the signed page rows show the row, and the table pinned to the member shows it.
-        page_rows = [index for (index,) in grant.rows]
+        # A row the page withholds now is never signed again, also from a grant signed before it was withheld.
+        page_rows = [index for (index,) in grant.rows if index not in context["withheld_indices"]]
         row = self._pinned_row(table.data, selected_device.pk, ent_physical_index, row_depth)
         if row is None or ent_physical_index not in page_rows:
             return JsonResponse(
@@ -522,14 +524,34 @@ class SingleModuleVerifyView(
             )
         row = {
             **row,
-            "branch_rows": [entry for entry in row.get("branch_rows", []) if entry[0] in page_rows],
+            "branch_rows": self._signed_branch_rows(row.get("branch_rows", []), page_rows),
             "verify_rows": page_rows,
         }
         BaseModuleTableView._mark_install_branch_offers([row], table.data)
+        # The Fix Model suggestion comes from the first child that the page rows sign, else it is not offered.
+        if row.get("model_incomplete"):
+            signed = next((s for index, s in row["model_incomplete_sources"] if index in page_rows), None)
+            if signed is None:
+                row = {key: value for key, value in row.items() if not key.startswith("model_incomplete")}
+            else:
+                row["model_incomplete_suggestion"] = signed
         if row.get("selectable") and table.selection_allowed:
             row["selection_grant"] = table.selection_override(row)
         formatted_row = table.format_module_data(row)
         return JsonResponse({"status": "success", "formatted_row": formatted_row})
+
+    @staticmethod
+    def _signed_branch_rows(branch_rows, page_rows):
+        """Return the branch rows in *page_rows* whose provider and parent rows stay too, as the page table selects."""
+        kept = set()
+        signed = []
+        # The table lists a row after its provider and parent rows, so one pass sees each before it is needed.
+        for entry in branch_rows:
+            index, _member, _bay, provider, parent = entry
+            if index in page_rows and all(row in kept for row in (provider, parent) if row is not None):
+                kept.add(index)
+                signed.append(entry)
+        return signed
 
     @staticmethod
     def _pinned_row(table_data, device_id, ent_physical_index, row_depth):
@@ -606,8 +628,8 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         is_missing = vid not in available_vids
         missing_vlans = [vid] if is_missing else []
 
-        # Get NetBox interface for comparison
-        netbox_interface = device.interfaces.filter(name=interface_name).first()
+        # Compare only an interface in the view scope: a hidden one reads as a missing one.
+        netbox_interface = device.interfaces.restrict(request.user, "view").filter(name=interface_name).first()
         exists_in_netbox = bool(netbox_interface)
 
         # Get NetBox VLAN assignments (VID + group for group-aware comparison)
@@ -864,10 +886,7 @@ class DeviceCableTableView(BaseCableTableView):
     def get_table(self, data, obj):
         """Return the appropriate cable table, selecting VC variant if needed."""
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-            allowed_vc_member_ids = set(
-                self._viewable_queryset(Device).filter(virtual_chassis=obj.virtual_chassis).values_list("pk", flat=True)
-            )
-            return VCCableTable(data, device=obj, allowed_vc_member_ids=allowed_vc_member_ids)
+            return VCCableTable(data, device=obj, chassis=self.sync_view_scope(obj).chassis)
         return LibreNMSCableTable(data, device=obj)
 
 
@@ -909,11 +928,7 @@ class DeviceModuleTableView(BaseModuleTableView):
         table_class, member_kwargs = LibreNMSModuleTable, {}
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
             table_class = VCModuleTable
-            member_kwargs["allowed_vc_member_ids"] = set(
-                self.restricted_queryset(Device)
-                .filter(virtual_chassis=obj.virtual_chassis)
-                .values_list("pk", flat=True)
-            )
+            member_kwargs["chassis"] = self.sync_view_scope(obj).chassis
         table = table_class(
             data,
             device=obj,

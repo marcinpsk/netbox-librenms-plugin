@@ -978,7 +978,8 @@ class TestGatedViewsResolveThroughRestrictedQuerysets:
             """Whether the queryset came from restricted_queryset(...) / .restrict(...)."""
             # Accepts the chained form too: self.restricted_queryset(Module).select_related(...).
             return any(
-                getattr(call.func, "attr", "") in ("restricted_queryset", "restrict") for call in _call_chain(node)
+                getattr(call.func, "attr", "") in ("restricted_queryset", "viewable_restricted_queryset", "restrict")
+                for call in _call_chain(node)
             )
 
         def _has_scoped_relationship_filter(call):
@@ -1138,6 +1139,8 @@ class TestGatedViewsResolveThroughRestrictedQuerysets:
             "    required_object_permissions = {'POST': []}\n"
             "    def post(self, request, pk):\n"
             "        return get_object_or_404(self.restricted_queryset(Device), pk=pk)\n"
+            "    def put(self, request, pk):\n"
+            "        return get_object_or_404(self.viewable_restricted_queryset(Device, 'change'), pk=pk)\n"
         )
         assert not self._scan_tree(ast.parse(source), "<fixture>")
 
@@ -3481,6 +3484,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
             "scope-serial-view",
             [
                 (Device, "view", None),
+                (ConsoleServerPort, "view", None),
                 (ConsoleServerPort, "change", None),
                 (ConsolePort, "view", None),
                 (Cable, "add", None),
@@ -3640,12 +3644,13 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         assert VMInterface.objects.filter(pk=outside.pk).exists()
         assert json.loads(response.content)["deleted_count"] == 0
 
-    def test_vc_serial_assign_refuses_a_member_outside_the_grant(self):
-        """AssignVCSerialView overwrites the member's serial and takes its pk from the POST, guarded only by same-VC membership."""
+    def test_vc_serial_assign_refuses_a_member_outside_the_grant(self, live_librenms):
+        """AssignVCSerialView takes the member pk from the POST; a viewable sibling outside the change grant is not found."""
         from dcim.models import Device, VirtualChassis
+        from django.contrib.messages import get_messages
 
         from netbox_librenms_plugin.tests.conftest import make_device
-        from netbox_librenms_plugin.views.sync.device_fields import AssignVCSerialView
+        from netbox_librenms_plugin.views.sync.device_fields import VC_MEMBER_NOT_FOUND, AssignVCSerialView
 
         vc = VirtualChassis.objects.create(name="VC-scope-vcser")
         page_member = make_device("scope-vcser-1")
@@ -3658,8 +3663,23 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         vc.save()
         sibling.serial = "ORIGINAL"
         sibling.save()
+        # The post reads a LibreNMS stack before it looks up a member.
+        seed_mapping(page_member, "default", own=5401, save=True)
+        root = {"entPhysicalIndex": 1, "entPhysicalClass": "stack", "entPhysicalContainedIn": 0}
+        rows = [
+            {"entPhysicalIndex": 100 + index, "entPhysicalClass": "chassis", "entPhysicalContainedIn": 1}
+            for index in (1, 2)
+        ]
+        for path in ("/api/v0/inventory/5401/all", "/api/v0/inventory/5401"):
+            live_librenms.server.register(path, {"status": "ok", "inventory": [root, *rows]})
 
-        user = self._user("scope-vcser", [(Device, "change", {"pk": page_member.pk})])
+        user = self._user(
+            "scope-vcser",
+            [
+                (Device, "view", {"pk__in": [page_member.pk, sibling.pk]}),
+                (Device, "change", {"pk": page_member.pk}),
+            ],
+        )
         view = AssignVCSerialView()
         request = self._request(
             user,
@@ -3670,6 +3690,8 @@ class TestGatedViewsRefuseOutOfScopeObjects:
 
         sibling.refresh_from_db()
         assert sibling.serial == "ORIGINAL"  # a sibling outside the grant keeps its serial
+        # The member lookup refused the sibling, not an earlier permission or inventory check.
+        assert [str(message) for message in get_messages(request)] == [VC_MEMBER_NOT_FOUND.format(member_id=sibling.pk)]
 
     def test_in_scope_object_still_resolves(self):
         """The device the grant DOES cover passes the lookup — the scoping must not over-block."""

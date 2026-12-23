@@ -159,7 +159,8 @@ def device_field_permissions():
 
 def vc_serials_permissions():
     """Return the object permissions of the VC Serials writer; the dialog offers its members by them."""
-    return [("change", Device)]
+    # The writer names the members, so it needs the view permission too.
+    return [("view", Device), ("change", Device)]
 
 
 def field_permission_refusal(*, can_write, can_change) -> str:
@@ -1001,7 +1002,9 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         if error := self.require_all_permissions("POST"):
             return error
 
-        device = self.restrict_object_or_404(Device, "change", pk=pk)
+        device = self.restrict_object_or_404(
+            Device, pk=pk, pk__in=self.restricted_queryset(Device, "change").values("pk")
+        )
         # The modal posts the tab's server scope, so return the user to that same server and tab
         # instead of the session/default one.
         active_server_key = _validated_active_server_key(request, "server_key")
@@ -1092,10 +1095,16 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         )
         # Every member that the attempt writes must be in this chassis, so one chassis lock covers them.
         lock_chassis_of(device.pk)
+        # The lock is on the page device's current chassis: a page device that moved makes the dialog out of date.
+        current = list(
+            self.restricted_queryset(Device).filter(pk=device.pk).values_list("virtual_chassis_id", flat=True)
+        )
+        if current != [device.virtual_chassis_id]:
+            raise _SerialsRefused([*errors, VC_SERIALS_DIALOG_STALE])
         if refusal := vc_serials_refusal(
             can_write=True,
             can_change=True,
-            in_chassis=Device.objects.filter(pk=device.pk, virtual_chassis_id=device.virtual_chassis_id).exists(),
+            in_chassis=current[0] is not None,
             inventory_refusal="",
         ):
             raise _SerialsRefused([*errors, refusal])
@@ -1121,7 +1130,15 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
                 errors.append(VC_MEMBER_NOT_FOUND.format(member_id=member_pk))
             except _WriteRefused as exc:
                 errors.append(str(exc))
+        errors.extend(self._written_set_conflicts(saved, serial_rules))
+        if errors:
+            raise _SerialsRefused(errors)
+        return len(saved)
+
+    def _written_set_conflicts(self, saved, serial_rules):
+        """Return a refusal for each written member whose final serial another device holds."""
         # The final serials of the set: a swap among the members is valid, two members with one identity are not.
+        errors = []
         written_pks = {member.pk for member, _raw_serial in saved}
         for member, raw_serial in saved:
             serial = display(raw_serial)
@@ -1136,9 +1153,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
                     errors.append(vc_member_refusal(member, _posted_serial_refusal(posted, serial)))
                 else:
                     errors.append(vc_member_refusal(member, serial_conflict_text(posted, serial, self.request.user)))
-        if errors:
-            raise _SerialsRefused(errors)
-        return len(saved)
+        return errors
 
     def _unchanged_member_pks(self, targets):
         """Return the pks of the posted members that store their posted serial already, read without a lock."""
@@ -1171,6 +1186,7 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
 
         def apply(member):
             locked.append(member)
+            # The lock reads the member's current chassis; the user may view it, so naming it is safe.
             if member.virtual_chassis_id != device.virtual_chassis_id:
                 raise _WriteRefused(VC_MEMBER_LEFT.format(member=member.name))
             if unchanged and not keeps_stored_serial(member.serial, raw_serial, Device):
@@ -1194,10 +1210,13 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             saved.append(member)
             return None
 
+        # The member's pk comes from the POST: only a member the user may view and change is
+        # locked, and any other pk is "not found", so a constrained grant names no hidden member.
+        writable = self.restricted_queryset(Device).filter(
+            pk=member_id, pk__in=self.restricted_queryset(Device, "change").values("pk")
+        )
         try:
-            # Scoped like the page device: the member's pk comes from the POST, so the same-VC
-            # check alone would let a constrained grant write a serial onto a member it does not cover.
-            update_existing_row(self.restricted_queryset(Device, "change").filter(pk=member_id), apply)
+            update_existing_row(writable, apply)
         except (ValidationError, IntegrityError, PermissionsViolation) as e:
             raise _WriteRefused(
                 write_failure_message(e, f"set serial on {locked[0].name}", "serial", Device, self.request.user)
