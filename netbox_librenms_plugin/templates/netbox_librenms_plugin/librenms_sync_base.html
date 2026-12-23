@@ -15,6 +15,7 @@
 {% block javascript %}
 {{ block.super }}
 <script src="{% static 'netbox_librenms_plugin/js/librenms_sync.js' %}"></script>
+<script src="{% static 'netbox_librenms_plugin/js/sync_draft.js' %}"></script>
 <script src="{% static 'netbox_librenms_plugin/js/toasts.js' %}"></script>
 {% endblock %}
 
@@ -884,6 +885,9 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
     data-server-key="{{ server_key }}"></div>
 {{ sync_cache_status|json_script:"librenms-sync-cache-initial" }}
 {% endif %}
+{# sync_draft.js sends every READ of the tabs through this loader; hx-history keeps htmx from storing page snapshots. #}
+<span class="d-none" id="librenms-sync-nav" hx-get="" hx-trigger="librenms:navigate" hx-sync="this:replace"
+    hx-target="#librenms-sync-tabs" hx-select="#librenms-sync-tabs" hx-swap="outerHTML" hx-history="false"></span>
 <div id="librenms-sync-tabs" data-active-tab="{{ active_sync_tab }}" data-server-key="{{ server_key|default:'' }}">
 {{ sync_cache_status|json_script:"librenms-sync-rendered-status" }}
 {% if sync_cache_contract %}{{ sync_cache_contract|json_script:"librenms-sync-cache-contract" }}{% endif %}
