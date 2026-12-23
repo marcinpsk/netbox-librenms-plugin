@@ -61,6 +61,7 @@ class ResolvedInterface(NamedTuple):
     interface: Interface | VMInterface
     # True when the port was bound to it before the call; False when the call created it or bound it by name.
     already_bound: bool
+    # True when the call created the interface; False when it took an existing one by the port or by its name.
     created: bool
 
 
@@ -613,8 +614,8 @@ def resolve_or_create_interface_from_port(  # noqa: C901
     Resolve or create one interface from an unambiguous LibreNMS port row.
 
     Returns:
-        ResolvedInterface: The interface as written, whether the port was bound to it before the call,
-            and whether the call created it.
+        ResolvedInterface: The interface as written, whether the port was bound to it before the call, and
+            whether the call created it.
 
     Raises:
         PortSyncBlocked: Before any lookup or write, when ``rules`` block the port for ``owner``.

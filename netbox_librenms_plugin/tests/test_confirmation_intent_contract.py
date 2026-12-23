@@ -22,7 +22,7 @@ from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.tests import link_intent_helpers as links
 from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device, make_interface
 from netbox_librenms_plugin.sync_rows import signed_operation
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined, seed_unmapped
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import domain_state, ip_tab, make_user_with_perms
 from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
@@ -464,13 +464,21 @@ class _ChangeOOBScenario(_HostChangeScenario):
 
 
 class _IPRowScenario:
-    """A linked device whose IP snapshot holds two rows on two bound interfaces, and a user who may sync IP addresses."""
+    """
+    A linked device whose IP snapshot holds two rows, and a user who may sync IP addresses and create interfaces.
+
+    The approved row names port 7910, which no interface holds: the sync creates interface eth10 for it. The
+    other row's port 7920 is bound to eth20. A row with no interface and a standalone subject signs neither
+    an interface nor an owner, so another subject with the same snapshot offers the same operation.
+    """
 
     resource = intent.Resource.IP_ADDRESS
     action = "sync_row"
     permissions = [
         ("view", Device),
         ("view", Interface),
+        ("add", Interface),
+        ("change", Interface),
         ("view", IPAddress),
         ("add", IPAddress),
         ("change", IPAddress),
@@ -480,35 +488,37 @@ class _IPRowScenario:
     other_row = "198.18.90.20/24"
     relevant = {
         "address_appears": "assumptions.addresses",
-        "interface_unbound": "assumptions.interface",
+        "interface_appears": "assumptions.interface",
+        "port_renamed": "assumptions.interface_name",
         "source_row_gone": "row.unavailable",
     }
     unrelated = ("other_row_address", "interface_description", "unrelated_address")
-    target_gone_path = "assumptions.interface"
+    target_gone_path = "assumptions.interface_name"
     revoked = "add"
 
     def __init__(self, tag, client, settings, librenms_server):
         self.tag = tag
         self.client = client
         self.device = self.linked(f"contract-{tag}")
-        self.interface = Interface.objects.get(device=self.device, name="eth10")
-        self.interface_pk = self.interface.pk
         self.user = make_user_with_perms(f"contract-{tag}", self.permissions)
         client.force_login(self.user)
 
     def linked(self, name, server_key="default"):
         device = seed_mapping(make_device(name), server_key, own=42)
-        for port_id, interface in ((7910, "eth10"), (7920, "eth20")):
-            seed_mapping(make_interface(device, interface, iface_type="1000base-t"), server_key, own=port_id)
+        seed_mapping(make_interface(device, "eth20", iface_type="1000base-t"), server_key, own=7920)
         self.seed(device, server_key)
         return device
 
-    def seed(self, device=None, server_key="default", rows=None):
+    def seed(self, device=None, server_key="default", rows=None, ports=None):
         rows = rows if rows is not None else [("198.18.90.10", 7910), ("198.18.90.20", 7920)]
+        ports = ports if ports is not None else {7910: "eth10", 7920: "eth20"}
         seed_ip_snapshot(
             device or self.device,
             [ip_address_row(address, port_id) for address, port_id in rows],
-            [{"port_id": 7910, "ifName": "eth10"}, {"port_id": 7920, "ifName": "eth20"}],
+            [
+                {"port_id": port_id, "ifName": name, "ifDescr": name, "ifType": "ethernetCsmacd", "ifSpeed": 10**9}
+                for port_id, name in ports.items()
+            ],
             server_key=server_key,
         )
 
@@ -543,11 +553,18 @@ class _IPRowScenario:
                 "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
                 kwargs={"object_type": "device", "pk": subject.pk},
             ),
-            {"server_key": server_key, "draft_id": tab.table["data-draft-id"], "expected_revision": revision},
+            {
+                "server_key": server_key,
+                "draft_id": tab.table["data-draft-id"],
+                "expected_revision": revision,
+                "create-missing-interfaces-toggle": "on",
+            },
         )
 
     def applied(self):
-        return IPAddress.objects.filter(address=self.row, assigned_object_id=self.interface_pk).exists()
+        return IPAddress.objects.filter(
+            address=self.row, interface__device=self.device, interface__name="eth10"
+        ).exists()
 
     def stale_paths(self, response):
         return {
@@ -560,23 +577,24 @@ class _IPRowScenario:
     def change(self, name):
         if name == "address_appears":
             IPAddress.objects.create(address=self.row, status="active")
-        elif name == "interface_unbound":
-            # Neither the port binding nor the name finds the interface any more.
-            Interface.objects.filter(pk=self.interface_pk).update(name="eth10-renamed")
-            seed_unmapped(Interface.objects.get(pk=self.interface_pk))
+        elif name == "interface_appears":
+            seed_mapping(make_interface(self.device, "eth10", iface_type="1000base-t"), "default", own=7910)
+        elif name == "port_renamed":
+            self.seed(ports={7910: "eth11", 7920: "eth20"})
         elif name == "source_row_gone":
             self.seed(rows=[("198.18.90.20", 7920)])
         elif name == "other_row_address":
             IPAddress.objects.create(address=self.other_row, status="active")
         elif name == "interface_description":
-            Interface.objects.filter(pk=self.interface.pk).update(description="changed")
+            Interface.objects.filter(device=self.device, name="eth20").update(description="changed")
         elif name == "unrelated_address":
             IPAddress.objects.create(address="198.18.91.10/24", status="active")
         else:
             raise AssertionError(name)
 
     def remove_target(self):
-        self.interface.delete()
+        # The port record that the created interface comes from leaves the snapshot.
+        self.seed(ports={7920: "eth20"})
 
     def revoke(self, action):
         from users.models import ObjectPermission
@@ -584,12 +602,16 @@ class _IPRowScenario:
         ObjectPermission.objects.filter(users=self.user, actions=[action], object_types__model="ipaddress").delete()
 
     def other_subject(self):
-        return self.linked(f"other-subject-{self.tag}")
+        other = self.linked(f"other-subject-{self.tag}")
+        # The other subject offers the same operation for the row, so only the subject check can refuse the token.
+        assert signed_operation(ip_tab(self.client, other).rows[self.row]["data-evidence"]) == signed_operation(
+            self.mint()
+        )
+        return other
 
     def prepare_server(self, server_key):
         seed_mapping(self.device, server_key, own=42)
-        for port_id, interface in ((7910, "eth10"), (7920, "eth20")):
-            seed_mapping(Interface.objects.get(device=self.device, name=interface), server_key, own=port_id)
+        seed_mapping(Interface.objects.get(device=self.device, name="eth20"), server_key, own=7920)
         self.seed(server_key=server_key)
 
     def legacy_tokens(self):
@@ -601,7 +623,7 @@ class _IPRowScenario:
                 "vrf": None,
                 "status": "sync",
                 "addresses": [],
-                "interface": self.interface.pk,
+                "interface": None,
                 "selectable": True,
             },
             salt="netbox_librenms_plugin.selection_evidence.ipaddresses",

@@ -254,8 +254,8 @@ def test_a_refresh_keeps_the_record_of_the_port_bound_to_the_target_interface(cl
 
     assert refreshed.status_code == 200
     assert [row["port_id"] for row in snapshot.value(Resource.IP_ADDRESSES, "addresses")] == [7101]
-    assert set(assessment.ports_by_id) == {"7101"}
-    assert assessment.bound_ports_by_id["7100"]["ifName"] == "eth9"
+    assert set(assessment.ports_by_id) == {7101}
+    assert assessment.bound_ports_by_id[7100]["ifName"] == "eth9"
     assert not IPAddress.objects.filter(address="198.18.80.10/24").exists()
     assert read_mapping(eth0).own_id(SERVER_KEY) == 7100
     assert "Skipped (no matching NetBox interface): 198.18.80.10/24" in " ".join(_messages(response))

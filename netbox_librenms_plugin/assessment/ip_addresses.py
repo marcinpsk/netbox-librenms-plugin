@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_interface
 
+from dcim.models import Device, Interface
 from django.contrib.contenttypes.models import ContentType
 from ipam.models import VRF
 
@@ -21,6 +22,7 @@ from netbox_librenms_plugin.server_mappings import prefetch_mappings, read_mappi
 from netbox_librenms_plugin.sync_view_scope import WITHHELD, SyncViewScope, VisibleInterface, host_key, visible_to
 from netbox_librenms_plugin.utils import (
     identify_ip_sync_rows,
+    resolve_interface_row_device,
     index_ip_port_records,
     ip_row_port_record,
     PortDisclosure,
@@ -125,7 +127,8 @@ class IPRowAssumptions:
     The state that the user saw: the row status, its NetBox addresses in the VRF (pks), and its interface.
 
     ``port`` is the LibreNMS port of the row and ``interface_name`` the name that the row shows: an
-    interface that the sync creates takes that name and binds that port.
+    interface that the sync creates takes that name and binds that port. ``owner`` is the chassis member
+    of the interface, or the member that a created interface gets; None on a standalone subject.
     """
 
     status: str
@@ -133,6 +136,7 @@ class IPRowAssumptions:
     interface: int | None
     port: int | None
     interface_name: str | None
+    owner: int | None
 
 
 @dataclass(frozen=True)
@@ -182,6 +186,7 @@ def ip_row_operation(row):
             row.get("interface_id"),
             normalize_librenms_port_id(row.get("port_id")),
             row["interface_name"] if isinstance(row.get("interface_name"), str) else None,
+            row.get("owner_id"),
         ),
         IPRowEffects(row["ip_with_mask"]),
     )
@@ -301,8 +306,13 @@ def decide_ip_row_rule(rules, ip_with_mask, vrf_id, interface, netbox_addresses)
 
 
 def _port_key(port_id):
-    """Return the one key form the port map uses; LibreNMS types an id as int here and str there."""
-    return str(port_id)
+    """
+    Return the one key form the port map uses: the canonical LibreNMS port ID, or None for an ID that is not one.
+
+    LibreNMS types an ID as int here and as text there ("007" is port 7). A row whose port ID is not a
+    clean positive integer names no port, so it shows no interface name and creates no interface.
+    """
+    return normalize_librenms_port_id(port_id)
 
 
 def ip_assignment_ports(ports_by_id, bound_ports_by_id, source_port_id, interface, server_key, owner):
@@ -347,7 +357,7 @@ def _management_ip(device_record):
     return ip_value.strip() if isinstance(ip_value, str) else ""
 
 
-def _index_snapshot_ports(ports, ip_data, bound_port_keys):
+def _index_snapshot_ports(ports, row_port_keys, bound_port_keys):
     """
     Index the snapshot's ports for the IP rows and for the interface rules.
 
@@ -357,21 +367,21 @@ def _index_snapshot_ports(ports, ip_data, bound_port_keys):
 
     Args:
         ports (list[dict]): The snapshot's port rows.
-        ip_data (list[dict]): The snapshot's IP rows.
-        bound_port_keys (set[str]): The :func:`_port_key` of each port bound to an interface in scope.
+        row_port_keys (list[int | None]): The :func:`_port_key` of each IP row of the snapshot.
+        bound_port_keys (set[int]): The :func:`_port_key` of each port bound to an interface in scope.
 
     Returns:
         tuple[dict, dict]: The records of the ports the rows name, and the records of the ports bound
             to interfaces in scope, both keyed by :func:`_port_key`.
 
     """
-    wanted = {_port_key(row["port_id"]) for row in ip_data}
+    wanted = set(row_port_keys) - {None}
     ports_by_id = {}
     bound_ports_by_id = {}
     for port in ports:
-        if port.get("port_id") is None:
+        key = _port_key(port.get("port_id"))
+        if key is None:
             continue
-        key = _port_key(port["port_id"])
         if key in wanted:
             ports_by_id.setdefault(key, port)
         elif key in bound_port_keys:
@@ -381,13 +391,13 @@ def _index_snapshot_ports(ports, ip_data, bound_port_keys):
     return ports_by_id, bound_ports_by_id
 
 
-def _vrf_identities(ports_by_id, ip_data, vrf_rows):
+def _vrf_identities(ports_by_id, row_port_keys, vrf_rows):
     """
     Return the LibreNMS VRF identity of each port the rows name and that LibreNMS tags with a VRF.
 
     Args:
         ports_by_id (dict): The records of the ports the rows name, keyed by :func:`_port_key`.
-        ip_data (list[dict]): The snapshot's IP rows.
+        row_port_keys (list[int | None]): The :func:`_port_key` of each IP row of the snapshot.
         vrf_rows (list[dict] | None): The snapshot's VRF rows; None when no port names a VRF.
 
     Returns:
@@ -395,8 +405,7 @@ def _vrf_identities(ports_by_id, ip_data, vrf_rows):
 
     """
     tagged_ports = {}
-    for row in ip_data:
-        port_key = _port_key(row["port_id"])
+    for port_key in row_port_keys:
         port = ports_by_id.get(port_key)
         if port is None:
             continue
@@ -474,8 +483,10 @@ class _Assessment:
             for interface in prefetch_mappings(scope.interfaces())
             if (port_id := read_mapping(interface).own_id(server_key)) is not None
         }
+        # One conversion per row: every reader of the rows' ports takes these keys.
+        row_port_keys = [_port_key(ip_entry["port_id"]) for ip_entry in ip_data]
         ports_by_id, bound_ports_by_id = _index_snapshot_ports(
-            snapshot.value(resource, "ports"), ip_data, bound_port_keys
+            snapshot.value(resource, "ports"), row_port_keys, bound_port_keys
         )
         # The dropdown lists only VRFs the user may view; identity matching is scoped separately.
         vrfs = list(visible_to(VRF.objects.all(), self.actor))
@@ -488,7 +499,8 @@ class _Assessment:
             vrfs,
             source_address_counts,
             ports_by_id,
-            _vrf_identities(ports_by_id, ip_data, vrf_rows),
+            _vrf_identities(ports_by_id, row_port_keys, vrf_rows),
+            row_port_keys,
         )
         assignments = [(row, target) for row, target in rows if target is not None]
         self._add_rule_blocks(assignments, (ports_by_id, bound_ports_by_id), server_key)
@@ -515,6 +527,7 @@ class _Assessment:
         source_address_counts,
         ports_by_id,
         vrf_identities,
+        row_port_keys,
     ):
         """
         Enrich each IP row with its NetBox address, interface and VRF suggestion.
@@ -528,8 +541,8 @@ class _Assessment:
         """
         vrf_matches = scope.vrf_matches(vrf_identities)
         bases = []
-        for ip_entry in ip_data:
-            port_info = ports_by_id.get(_port_key(ip_entry["port_id"]))
+        for ip_entry, port_key in zip(ip_data, row_port_keys, strict=True):
+            port_info = ports_by_id.get(port_key)
             enriched_ip = self._create_base_ip_entry(ip_entry, obj, vrfs)
             if port_info:
                 enriched_ip["interface_name"] = port_info.get(interface_name_field)
@@ -539,7 +552,7 @@ class _Assessment:
         )
 
         enriched = []
-        for enriched_ip, target in zip(bases, targets, strict=True):
+        for enriched_ip, target, port_key in zip(bases, targets, row_port_keys, strict=True):
             state = address_states[enriched_ip["ip_with_mask"]]
             view_block = row_view_block(state, target)
             if view_block is not None:
@@ -555,9 +568,54 @@ class _Assessment:
             if interface is not None:
                 enriched_ip["interface_name"] = interface.name
                 enriched_ip["netbox_interface"] = interface
-            self._add_vrf_suggestion(enriched_ip, vrf_identities.get(_port_key(enriched_ip["port_id"])), vrf_matches)
+            self._add_vrf_suggestion(enriched_ip, vrf_identities.get(port_key), vrf_matches, port_key)
             enriched.append((enriched_ip, target if interface is not None else None))
+        self._add_owners(scope, enriched, row_port_keys, ports_by_id, interface_name_field)
         return enriched
+
+    @staticmethod
+    def _add_owners(scope, enriched, row_port_keys, ports_by_id, interface_name_field):
+        """
+        Stamp ``owner_id`` on each row of a chassis: the member of its interface, or the member that a created interface gets.
+
+        The writer resolves the member of a created interface with :func:`resolve_interface_row_device`
+        over every member, so the row signs the same member. A member that the actor cannot view, or no
+        member, signs None. A standalone subject signs None: the token's context names it.
+        """
+        subject = scope.subject
+        if not isinstance(subject, Device) or subject.virtual_chassis_id is None:
+            return
+        chassis = scope.chassis
+        members_by_id = {member.pk: member for member in chassis.attribution_members}
+        members_by_position = {
+            member.vc_position: member for member in chassis.attribution_members if member.vc_position is not None
+        }
+        interfaces_by_port_id = defaultdict(list)
+        for interface in prefetch_mappings(Interface.objects.filter(device_id__in=members_by_id)):
+            if (bound := read_mapping(interface).own_id(scope.server_key)) is not None:
+                interfaces_by_port_id[bound].append(interface)
+        for (row, target), port_key in zip(enriched, row_port_keys, strict=True):
+            if row.get("view_block") is not None:
+                continue
+            if target is not None:
+                owner_id = target.owner.pk
+            else:
+                port = ports_by_id.get(port_key)
+                owner = (
+                    resolve_interface_row_device(
+                        subject,
+                        port,
+                        interface_name_field,
+                        interfaces_by_port_id=interfaces_by_port_id,
+                        members_by_position=members_by_position,
+                        members_by_id=members_by_id,
+                        return_device_on_failure=False,
+                    )
+                    if isinstance(port, dict)
+                    else None
+                )
+                owner_id = owner.pk if owner is not None else None
+            row["owner_id"] = owner_id if owner_id in chassis.visible_ids else None
 
     def _matching_netbox_ip(self, enriched_ip, source_address_counts, ip_matches, interface):
         """
@@ -602,7 +660,7 @@ class _Assessment:
                 break
 
     @staticmethod
-    def _add_vrf_suggestion(enriched_ip, librenms_vrf, vrf_matches):
+    def _add_vrf_suggestion(enriched_ip, librenms_vrf, vrf_matches, port_key):
         """
         Carry the source identity, and suggest or offer a create only for an address NetBox does not hold.
 
@@ -616,7 +674,7 @@ class _Assessment:
         # and preselecting a VRF on it contradicts the "Synced" status the row renders.
         if enriched_ip.get("vrf_id") is not None or enriched_ip.get("exists"):
             return
-        match = vrf_matches[_port_key(enriched_ip["port_id"])]
+        match = vrf_matches[port_key]
         if not match.blocks_create:
             enriched_ip["can_create_vrf"] = True
         elif match.suggested is not None:

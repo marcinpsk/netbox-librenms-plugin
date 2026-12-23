@@ -938,6 +938,70 @@ def test_the_selection_command_takes_no_token_of_another_user_or_age(client, tab
     assert fresh != expired
 
 
+def _post_token_into(client, state, row, token):
+    """Post *token* for *row* into the draft of the tab *state*, and return the draft that a submit names."""
+    selected = _command(
+        client,
+        state.table["data-selection-url"],
+        draft_id=state.table["data-draft-id"],
+        expected_revision=state.table["data-draft-revision"],
+        assignments=json.dumps({row: {"state": "on", "token": token}}),
+    )
+    assert selected.status_code == 204, selected.content
+    return {"draft_id": state.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+
+
+def test_an_approval_of_one_chassis_member_creates_no_interface_on_another(client):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser("ip-draft-member-user"))
+    _vc, (page, second) = make_virtual_chassis_members("ip-draft-member")
+    seed_mapping(page, SERVER_KEY, own=64)
+    row = "198.18.64.10/24"
+    # The name names no member; the description names member 1.
+    _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
+    token = ip_tab(client, page).rows[row]["data-evidence"]
+    assert signed_operation(token).assumptions.owner == page.pk
+    # A refresh: the description now names member 2.
+    _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
+
+    draft = _post_token_into(client, ip_tab(client, page), row, token)
+    response = _submit(client, page, draft, **{"create-missing-interfaces-toggle": "on"})
+
+    assert not Interface.objects.filter(device__in=[page, second]).exists()
+    assert not IPAddress.objects.filter(address=row).exists()
+    assert any("assumptions.owner" in text for text in _messages(response))
+
+
+def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    client.force_login(make_superuser("ip-draft-port-forms-user"))
+    device = seed_mapping(make_device("ip-draft-port-forms"), SERVER_KEY, own=65)
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.65.10", "007"), ip_address_row("198.18.65.20", 7)],
+        [{"port_id": 7, "ifName": "eth65", "ifDescr": "eth65", "ifType": "ethernetCsmacd", "ifSpeed": 1000000000}],
+    )
+
+    state = ip_tab(client, device)
+
+    # "007" is port 7, so both rows show and sign the name of port 7, which a created interface takes.
+    for row in ("198.18.65.10/24", "198.18.65.20/24"):
+        assert signed_operation(state.rows[row]["data-evidence"]).assumptions.interface_name == "eth65"
+    draft = _post_token_into(client, state, "198.18.65.10/24", state.rows["198.18.65.10/24"]["data-evidence"])
+    response = _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
+    created = Interface.objects.filter(device=device).first()
+    assert created is not None, _messages(response)
+    assert created.name == "eth65"
+    assert IPAddress.objects.get(address="198.18.65.10/24").assigned_object == created
+
+
 class TestTheWriterChecksTheApprovedRow:
     """The writer compares the evidence the user approved with what it is about to write, after its locks."""
 

@@ -260,7 +260,7 @@ class TestIpRowInterfaceNames:
         assert assessment.rows[0]["ip_address"] == "198.18.9.9"
         assert assessment.rows[0].get("interface_name") is None
         # Only the ports the rows name are in the row map; a named port the snapshot lacks maps to None.
-        assert assessment.ports_by_id == {"4242": None}
+        assert assessment.ports_by_id == {4242: None}
 
     def test_a_port_bound_in_netbox_is_rule_evidence_and_not_a_row_port(self):
         """A port no row names stays out of the row map; a bound one is kept as evidence for the rules."""
@@ -271,8 +271,8 @@ class TestIpRowInterfaceNames:
 
         assessment = _assess(device)
 
-        assert assessment.ports_by_id == {"9000": ports[0]}
-        assert assessment.bound_ports_by_id == {"9001": ports[1]}
+        assert assessment.ports_by_id == {9000: ports[0]}
+        assert assessment.bound_ports_by_id == {9001: ports[1]}
 
     def test_a_failed_port_read_fails_the_refresh_and_a_render_does_not_retry_it(self, client, live_librenms, caplog):
         """Without the ports the rows cannot be named, so no snapshot is stored and the render stays off LibreNMS."""
@@ -459,7 +459,7 @@ class TestIpRowVrfSuggestions:
 
     def test_ambiguous_route_distinguisher_does_not_suggest_a_vrf(self, live_librenms):
         """An RD claimed by two NetBox VRFs binds neither one."""
-        from netbox_librenms_plugin.assessment.ip_addresses import _index_snapshot_ports, _vrf_identities
+        from netbox_librenms_plugin.assessment.ip_addresses import _index_snapshot_ports, _port_key, _vrf_identities
         from netbox_librenms_plugin.sync_view_scope import match_vrf_identities
 
         first = VRF.objects.create(name="First RD claimant", rd=_RD_VRF_RD)
@@ -468,11 +468,12 @@ class TestIpRowVrfSuggestions:
         device = _acquired(live_librenms, "iosxe-subinterfaces")
         snapshot = source_cache.read(device, Resource.IP_ADDRESSES, SERVER_KEY)
         rows = snapshot.value(Resource.IP_ADDRESSES, "addresses")
-        ports_by_id, _bound = _index_snapshot_ports(snapshot.value(Resource.IP_ADDRESSES, "ports"), rows, set())
-        vrf_identities = _vrf_identities(ports_by_id, rows, snapshot.value(Resource.IP_ADDRESSES, "vrfs"))
+        keys = [_port_key(row["port_id"]) for row in rows]
+        ports_by_id, _bound = _index_snapshot_ports(snapshot.value(Resource.IP_ADDRESSES, "ports"), keys, set())
+        vrf_identities = _vrf_identities(ports_by_id, keys, snapshot.value(Resource.IP_ADDRESSES, "vrfs"))
 
-        assert str(_RD_PORT_ID) in vrf_identities
-        match = match_vrf_identities(vrf_identities, [first, second])[str(_RD_PORT_ID)]
+        assert _port_key(_RD_PORT_ID) in vrf_identities
+        match = match_vrf_identities(vrf_identities, [first, second])[_port_key(_RD_PORT_ID)]
 
         assert match.suggested is None
         assert match.blocks_create
