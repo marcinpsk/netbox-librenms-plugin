@@ -1497,6 +1497,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 row_written = False
                 if isinstance(exc, _ApprovedRowChanged):
                     # The savepoint dropped any write of the row; the restore puts the row back to select again.
+                    # The path is a fixed name of a signed field that the writer sets, never error text.
+                    # nosemgrep: caught-error-text  # noqa: ERA001
                     results["changed"].append((display_address, exc.path))
                     continue
                 detail = exception_text_for(exc, IPAddress, request.user)

@@ -588,8 +588,8 @@ class TestIPAddressHTTPAndORM:
         assert response.status_code == 200
         assert len(list(context["table"].data)) == 2
         assert live_librenms.server.requests == []
-        assert assessment.ports_by_id["101"]["ifName"] == "Ethernet1"
-        assert assessment.ports_by_id["202"] is None
+        assert assessment.ports_by_id[101]["ifName"] == "Ethernet1"
+        assert assessment.ports_by_id[202] is None
 
     @pytest.mark.parametrize(
         "body",

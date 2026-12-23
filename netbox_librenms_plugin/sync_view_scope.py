@@ -23,10 +23,11 @@ from ipam.models import VRF, IPAddress
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
-from netbox_librenms_plugin.server_mappings import MappingRole, identity_q
+from netbox_librenms_plugin.server_mappings import MappingRole, identity_q, prefetch_mappings, read_mapping
 from netbox_librenms_plugin.utils import (
     get_virtual_chassis_members,
     index_ip_source_interfaces,
+    resolve_interface_row_device,
     resolve_ip_source_interface,
 )
 
@@ -336,6 +337,54 @@ class SyncViewScope:
             else:
                 disclosed.append(WITHHELD)
         return disclosed
+
+    def created_interface_owners(self, ports, interface_name_field):
+        """
+        Return the chassis member that an interface created for each port gets, as the IP writer resolves it.
+
+        The member comes from :func:`resolve_interface_row_device` over every member and every bound
+        interface, so a hidden member stays an owner. Only the pk of a member that the actor may view
+        is returned; a hidden member, no member, or a subject outside a chassis gives None.
+
+        Args:
+            ports (Iterable[dict | None]): The snapshot record of each port; None for a port without one.
+            interface_name_field (str): The port field that names an interface.
+
+        Returns:
+            list[int | None]: One member pk or None per port.
+
+        Raises:
+            ServerKeyRequired: The scope has no validated server key.
+
+        """
+        ports = list(ports)
+        if not isinstance(self.subject, Device) or self.subject.virtual_chassis_id is None:
+            return [None] * len(ports)
+        server_key = self.server_key
+        members = self.chassis.attribution_members
+        members_by_id = {member.pk: member for member in members}
+        members_by_position = {member.vc_position: member for member in members if member.vc_position is not None}
+        interfaces_by_port_id = defaultdict(list)
+        for interface in prefetch_mappings(Interface.objects.filter(device_id__in=members_by_id)):
+            if (bound := read_mapping(interface).own_id(server_key)) is not None:
+                interfaces_by_port_id[bound].append(interface)
+        owners = []
+        for port in ports:
+            owner = (
+                resolve_interface_row_device(
+                    self.subject,
+                    port,
+                    interface_name_field,
+                    interfaces_by_port_id=interfaces_by_port_id,
+                    members_by_position=members_by_position,
+                    members_by_id=members_by_id,
+                    return_device_on_failure=False,
+                )
+                if isinstance(port, dict)
+                else None
+            )
+            owners.append(owner.pk if owner is not None and owner.pk in self.chassis.visible_ids else None)
+        return owners
 
     def resolve_ip_interface(self, row):
         """Return :meth:`resolve_ip_interfaces` for one row."""
