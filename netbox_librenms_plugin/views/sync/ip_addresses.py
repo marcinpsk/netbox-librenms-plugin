@@ -3,6 +3,8 @@ import logging
 from copy import deepcopy
 from dataclasses import dataclass, field
 
+from collections import Counter
+
 import netaddr
 
 from dcim.models import Device, Interface, VirtualChassis
@@ -577,9 +579,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 context at any age, also a duplicate: the rows that the user confirmed.
 
         """
+        invalid = "IP address confirmation is invalid or has expired. Refresh the IP data and try again."
         intents = {}
         errors = {}
-        duplicated = set()
         named = []
         for token in request.POST.getlist("conflict_intent"):
             try:
@@ -594,17 +596,14 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     raise signing.BadSignature("Conflict intent belongs to another sync context.")
                 named.append(row_id)
                 signing.loads(token, salt=IP_CONFLICT_SIGNING_SALT, max_age=3600)
-                if row_id in intents:
-                    duplicated.add(row_id)
-                    raise signing.BadSignature("Duplicate conflict intent.")
                 intents[row_id] = payload
             except (KeyError, TypeError, ValueError, signing.BadSignature, signing.SignatureExpired):
-                errors["unknown"] = (
-                    "IP address confirmation is invalid or has expired. Refresh the IP data and try again."
-                )
-        # Two intents for one row confirm no single change, so neither one applies.
-        for row_id in duplicated:
-            del intents[row_id]
+                errors["unknown"] = invalid
+        # Two authentic intents for one row, at any age, confirm no single change, so neither one applies.
+        for row_id, count in Counter(named).items():
+            if count > 1:
+                intents.pop(row_id, None)
+                errors["unknown"] = invalid
         return intents, errors, list(dict.fromkeys(named))
 
     @staticmethod

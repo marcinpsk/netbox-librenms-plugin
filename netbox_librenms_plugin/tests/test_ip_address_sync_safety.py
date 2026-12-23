@@ -1441,6 +1441,35 @@ def test_create_missing_interfaces_refuses_a_position_that_another_member_holds(
 
 
 @pytest.mark.django_db
+def test_a_port_that_names_only_a_hidden_member_signs_no_owner(client, settings):
+    """The name and the description both name member 2, which the user cannot view: the row signs no member."""
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.sync_rows import signed_operation
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.view_test_helpers import ip_tab
+
+    _configure_test_server(settings)
+    _vc, (page, hidden) = make_virtual_chassis_members("ip-hidden-owner")
+    seed_mapping(page, "default", own=42)
+    user = make_user_with_perms("ip-hidden-owner-user", [])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    for action, model in (("view", Interface), ("add", Interface), ("change", Interface)):
+        user = grant(user, action, model)
+    for action in ("view", "add", "change"):
+        user = grant(user, action, IPAddress)
+    client.force_login(user)
+    _seed_ip_rows(page, [_ip_row("198.18.32.10", 7032, "Ethernet2/1", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
+
+    row = ip_tab(client, page).rows["198.18.32.10/24"]
+
+    operation = signed_operation(row["data-evidence"])
+    assert operation is not None
+    assert operation.assumptions.owner is None
+    assert str(hidden.pk) not in row["data-evidence"]
+
+
+@pytest.mark.django_db
 def test_create_missing_interfaces_creates_on_a_member_that_the_user_may_only_change(client, settings):
     """A change grant shows member 2, so a port that names only member 2 gets its interface and IP there."""
     from dcim.models import Device, Interface
@@ -1978,14 +2007,15 @@ def test_a_confirmation_writes_nothing_after_the_snapshot_repeats_a_port_id(clie
 
 
 @pytest.mark.django_db
-def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambiguity(client, settings):
+@pytest.mark.parametrize("confirm", ["checkboxes", "force_all"])
+def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambiguity(client, settings, confirm):
     """Two confirmed rows of the management IP set no primary IP, also when one row's two intents both drop."""
     from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 
     _configure_test_server(settings)
     blue = VRF.objects.create(name="Ambiguity Blue")
     red = VRF.objects.create(name="Ambiguity Red")
-    device = seed_mapping(make_device("ip-confirm-mgmt"), "default", own=42)
+    device = seed_mapping(make_device(f"ip-confirm-mgmt-{confirm}"), "default", own=42)
     for name, port_id in (("Ethernet1", 7001), ("Ethernet2", 7002)):
         seed_mapping(make_interface(device, name, iface_type="1000base-t"), "default", own=port_id)
     holder = make_interface(device, "Ethernet3", iface_type="1000base-t")
@@ -1997,7 +2027,7 @@ def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambi
         [{"port_id": 7001, "ifName": "Ethernet1"}, {"port_id": 7002, "ifName": "Ethernet2"}],
         device={"ip": "198.18.8.10"},
     )
-    client.force_login(make_superuser("ip-confirm-mgmt-user"))
+    client.force_login(make_superuser(f"ip-confirm-mgmt-{confirm}-user"))
     first, second = "198.18.8.10/24@7001", "198.18.8.10/24@7002"
 
     def intent(row, vrf):
@@ -2013,7 +2043,7 @@ def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambi
         ),
         {
             "server_key": "default",
-            "force_conflict": [first, second],
+            **({"force_all": "1"} if confirm == "force_all" else {"force_conflict": [first, second]}),
             "conflict_intent": intents,
             "set-primary-ip-toggle": "on",
         },
@@ -2023,6 +2053,60 @@ def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambi
     # The second row's surviving intent wrote its address, so only the ambiguity rule withholds the primary IP.
     assert IPAddress.objects.get(address="198.18.8.10/24", vrf=blue).assigned_object.name == "Ethernet2"
     assert device.primary_ip4 is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("expired", ["blue", "red"])
+def test_an_expired_and_a_fresh_confirmation_of_one_row_confirm_neither(client, settings, monkeypatch, expired):
+    """Two authentic intents for one row confirm no single change, also when one of them expired."""
+    import time
+
+    from django.core import signing
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    offset = {"seconds": 0}
+
+    class _Clock:
+        """The clock that django.core.signing reads, moved by the test."""
+
+        @staticmethod
+        def time():
+            return time.time() + offset["seconds"]
+
+    monkeypatch.setattr(signing, "time", _Clock)
+    _configure_test_server(settings)
+    vrfs = {"blue": VRF.objects.create(name="Aged Blue"), "red": VRF.objects.create(name="Aged Red")}
+    device = seed_mapping(make_device(f"ip-aged-intents-{expired}"), "default", own=42)
+    target = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(target, "default", own=7001)
+    holder = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    addresses = {
+        name: IPAddress.objects.create(address="198.18.9.10/24", vrf=vrf, assigned_object=holder)
+        for name, vrf in vrfs.items()
+    }
+    seed_ip_snapshot(device, [ip_address_row("198.18.9.10", 7001)], [{"port_id": 7001, "ifName": "Ethernet1"}])
+    client.force_login(make_superuser(f"ip-aged-intents-{expired}-user"))
+    intents = []
+    for name, vrf in vrfs.items():
+        # The expired intent is minted more than an hour before the submit.
+        offset["seconds"] = -3700 if name == expired else 0
+        response = submit_ip_selection(
+            client, device, ["198.18.9.10/24"], vrfs={"198.18.9.10/24": str(vrf.pk)}, headers=HTMX
+        )
+        intents.append(response.context["conflicts"][0]["intent"])
+    offset["seconds"] = 0
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {"server_key": "default", "force_conflict": "198.18.9.10/24", "conflict_intent": intents},
+    )
+
+    for address in addresses.values():
+        address.refresh_from_db()
+        assert address.assigned_object == holder
 
 
 @pytest.mark.django_db
