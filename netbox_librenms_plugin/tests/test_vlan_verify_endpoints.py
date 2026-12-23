@@ -511,3 +511,35 @@ def test_the_vlan_verify_reads_an_interface_the_user_cannot_view_as_absent(clien
         False,
     )
     assert hidden_response.json() == absent_answer
+
+
+@pytest.mark.django_db
+def test_the_vlan_verify_compares_an_interface_that_the_user_may_only_change(client):
+    """A change grant shows the interface, so the verify compares its tagged VLAN as the table does."""
+    from dcim.models import Device, Interface
+    from ipam.models import VLAN, VLANGroup
+
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    device = make_device("vlan-verify-change-iface")
+    group = _vlan_group("Verify Change Iface")
+    interface = _tagged_interface(device, "Ethernet5", [_vlan(933, "change-iface", group=group)])
+    user = make_user_with_perms("vlan-verify-change-user", [("view", Device), ("view", VLANGroup), ("view", VLAN)])
+    user = grant(user, "view", Interface, constraints={"name": "VisibleOnly"})
+    client.force_login(grant(user, "change", Interface))
+
+    response = _json_post(
+        client,
+        "verify_vlan_group",
+        {
+            "device_id": device.pk,
+            "interface_name": interface.name,
+            "vid": "933",
+            "vlan_type": "T",
+            "vlan_group_id": group.pk,
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json()["css_class"] == "text-success"

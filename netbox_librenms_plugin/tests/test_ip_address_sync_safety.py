@@ -1565,6 +1565,45 @@ def test_create_missing_interfaces_refuses_a_position_that_another_member_holds(
 
 
 @pytest.mark.django_db
+def test_create_missing_interfaces_creates_on_a_member_that_the_user_may_only_change(client, settings):
+    """A change grant shows member 2, so a port that names only member 2 gets its interface and IP there."""
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+    _configure_test_server(settings)
+    _vc, (page, other) = make_virtual_chassis_members("ip-create-change-member")
+    seed_mapping(page, "default", own=42)
+    user = make_user_with_perms("ip-create-change-member-user", [])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    user = grant(user, "change", Device, constraints={"pk": other.pk})
+    for action, model in (("view", Interface), ("add", Interface), ("change", Interface)):
+        user = grant(user, action, model)
+    for action in ("view", "add", "change"):
+        user = grant(user, action, IPAddress)
+    client.force_login(user)
+    _seed_ip_rows(page, [_ip_row("198.18.32.10", 7032, "Ethernet2/1", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+            kwargs={"object_type": "device", "pk": page.pk},
+        ),
+        {
+            "server_key": "default",
+            "create-missing-interfaces-toggle": "on",
+            "select": "198.18.32.10/24",
+            "vrf_198.18.32.10/24": "",
+        },
+    )
+
+    assert response.status_code == 302
+    created = Interface.objects.get(name="Ethernet2/1")
+    assert created.device == other, _message_texts(response)
+    assert IPAddress.objects.get(address="198.18.32.10/24").assigned_object == created
+
+
+@pytest.mark.django_db
 def test_create_missing_interfaces_does_not_adopt_a_hidden_existing_interface(client, settings):
     """A hidden stable-ID match must block the opt-in writer without exposing or mutating it."""
     from dcim.models import Device, Interface

@@ -1135,3 +1135,80 @@ def test_the_platform_modal_lists_only_the_manufacturers_that_the_user_may_see(c
 
     assert response.status_code == 200
     assert list(response.context["manufacturers"]) == ([shown] if manufacturer_grant else [])
+
+
+@pytest.mark.parametrize("endpoint", ["verify_interface", "verify_cable"])
+def test_a_verify_accepts_a_member_that_the_user_may_only_change(client, default_server, endpoint):
+    """The member selector offers a change-only member, so the verify of that selection reads it too."""
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import (
+        link_row,
+        port_row,
+        seed_cables_snapshot,
+        seed_interfaces_snapshot,
+    )
+
+    page, member = _chassis(f"verify-change-member-{endpoint}")
+    seed_mapping(page, "default", own=14301)
+    seed_interfaces_snapshot(page, [_interface_port(960, "Ethernet2/1")], server_key="default")
+    seed_cables_snapshot(
+        page,
+        [link_row(960, "Ethernet9", local_port="Ethernet2/1", remote_hostname="far-end")],
+        [port_row(960, "Ethernet2/1", device_id=14301, if_descr=None)],
+        server_key="default",
+    )
+    user = make_user_with_perms(f"verify-change-member-{endpoint}-user", [("view", Interface)])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    client.force_login(grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]}))
+    body = {"device_id": member.pk, "origin_device_id": page.pk, "server_key": "default"}
+    body.update({"port_id": 960} if endpoint == "verify_interface" else {"row_id": "960"})
+
+    response = client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{endpoint}"), data=json.dumps(body), content_type="application/json"
+    )
+
+    assert response.status_code == 200, response.content.decode()
+
+
+def test_the_relationship_context_keeps_a_member_that_the_user_may_only_change(default_server):
+    """A proposed LAG on a change-only member stays a relationship target, as the table shows it."""
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.interface_relationships import build_candidate_relationship_context
+    from netbox_librenms_plugin.tests.conftest import make_interface
+
+    page, member = _chassis("relationship-change-member")
+    lag = make_interface(member, "Port-Channel5", iface_type="lag")
+    seed_mapping(lag, "default", own=970, save=True)
+    user = make_user_with_perms("relationship-change-member-user", [("view", Interface), ("change", Interface)])
+    user = grant(user, "view", Device, constraints={"pk": page.pk})
+    user = grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]})
+
+    context = build_candidate_relationship_context(page, "default", user, True, {970}, {lag.name})
+
+    assert member.pk in context.actionable_owner_ids
+    assert lag.pk in context.viewable_interface_ids
+    assert lag.pk in context.changeable_interface_ids
+
+
+def test_the_interface_delete_removes_an_interface_that_the_user_may_delete_and_change(client):
+    """A change grant shows the interface, so delete and change without view still delete it."""
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+
+    page = make_device("delete-change-only-page")
+    target = make_interface(page, "Gi9/0/2", iface_type="1000base-t")
+    extra = [("delete", Interface, None), ("change", Interface, None), ("view", Interface, {"pk__in": [0]})]
+    client.force_login(_page_only_user("delete-change-only-user", page, extra=extra))
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:delete_netbox_interfaces",
+            kwargs={"object_type": "device", "object_id": page.pk},
+        ),
+        {"interface_ids": [str(target.pk)]},
+    )
+
+    assert not Interface.objects.filter(pk=target.pk).exists(), response.content.decode()

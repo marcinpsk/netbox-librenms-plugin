@@ -8,7 +8,7 @@ from django.contrib import messages
 from django.core.cache import cache
 from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
-from django.shortcuts import render
+from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
@@ -2401,7 +2401,7 @@ class SingleCableVerifyView(BaseCableTableView):
         if selected_device_id:
             # Object-scope the lookup: the gate only checked model-level view_device, so an
             # out-of-scope pk must 404 rather than expose that device's cached cable row.
-            selected_device = self.restrict_object_or_404(Device, pk=selected_device_id)
+            selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
             origin_device = selected_device
             raw_origin_device_id = data.get("origin_device_id")
             if raw_origin_device_id is not None:

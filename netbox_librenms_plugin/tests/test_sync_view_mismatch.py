@@ -306,8 +306,8 @@ class TestVirtualChassisLookup:
         assert mapping_owner(device) is device
 
 
-@pytest.mark.parametrize("ip_view", [True, False], ids=["visible_ip", "hidden_ip"])
-def test_the_identity_check_names_the_primary_dns_name_only_when_the_user_may_view_the_ip(live_librenms, ip_view):
+@pytest.mark.parametrize("ip_grant", ["view", "change", None], ids=["view_ip", "change_ip", "hidden_ip"])
+def test_the_identity_check_names_the_primary_dns_name_only_when_the_user_may_see_the_ip(live_librenms, ip_grant):
     from dcim.models import Device
     from ipam.models import IPAddress
 
@@ -316,13 +316,13 @@ def test_the_identity_check_names_the_primary_dns_name_only_when_the_user_may_vi
     device = _netbox_device("dns-scope", name="switch-dns", primary_ip="198.18.0.1", dns_name="private.example.test")
     _register_device_info(live_librenms, {"device_id": 42, "sysName": "other", "hostname": "other", "ip": "198.18.0.9"})
     user = make_user_with_perms("dns-scope-user", [("view", Device)])
-    user = grant(user, "view", IPAddress, constraints=None if ip_view else {"pk__in": [0]})
+    user = grant(user, ip_grant or "view", IPAddress, constraints=None if ip_grant else {"pk__in": [0]})
 
     view = _view(live_librenms)
     view.request = _request_for(user)
     result = view.get_librenms_device_info(device)
 
-    assert result["librenms_device_details"]["netbox_dns_names"] == (["private.example.test"] if ip_view else [])
+    assert result["librenms_device_details"]["netbox_dns_names"] == (["private.example.test"] if ip_grant else [])
 
 
 def _request_for(user):
