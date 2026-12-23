@@ -818,7 +818,7 @@ class TestMoveEndpointsViewScope:
 
 @pytest.mark.django_db
 class TestInterfaceMoveResultScope:
-    """An interface move refuses when a moved interface, as the move saved it, leaves the view or change scope."""
+    """An interface move refuses when a moved interface, as the move saved it, leaves the scope that shows it."""
 
     @pytest.mark.parametrize("action", ["view", "change"])
     def test_a_moved_interface_that_leaves_its_scope_rolls_back(self, client, action):
@@ -858,6 +858,31 @@ class TestInterfaceMoveResultScope:
         member.refresh_from_db()
         assert lag.device == donor
         assert member.device == donor
+
+
+@pytest.mark.django_db
+def test_a_move_that_leaves_only_the_view_scope_succeeds_through_the_change_grant(client):
+    """A change grant shows the moved interface and IP on the winner, so a view grant on the donor alone does not refuse."""
+    from dcim.models import Interface
+    from ipam.models import IPAddress
+
+    donor = make_device("result-changeonly-donor")
+    winner = make_device("result-changeonly-winner")
+    _mark(donor, winner)
+    interface = make_interface(donor, "Ethernet1")
+    address = make_ip("198.18.251.10/24", assigned_object=make_interface(donor, "Ethernet2"))
+    make_interface(winner, "Ethernet2")
+    view = {Device: {"pk": donor.pk}, Interface: {"device_id": donor.pk}, IPAddress: {"pk": 0}}
+    change = {Device: None, Interface: None, IPAddress: None}
+    client.force_login(_move_user("result-changeonly-user", view=view, change=change))
+
+    moved_interface = _move_interface(client, interface)
+    moved_ip = _move_ip(client, address)
+
+    interface.refresh_from_db()
+    address.refresh_from_db()
+    assert interface.device == winner, moved_interface.content.decode()
+    assert address.assigned_object.device == winner, moved_ip.content.decode()
 
 
 @pytest.mark.django_db

@@ -408,7 +408,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         whose members changed since then refuses the row, because that resolution is stale.
         """
         if isinstance(obj, VirtualMachine):
-            locked = self.restricted_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
+            locked = self.visible_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
             return locked, [locked] if locked is not None else []
 
         virtual_chassis_id = obj.virtual_chassis_id
@@ -422,7 +422,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             raise ValueError(STALE_MEMBERSHIP_REFUSAL)
         locked_by_id = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .select_for_update(of=("self",))
             .filter(pk__in=owner_ids)
             .order_by("pk")
@@ -439,12 +439,19 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         if locked_obj is None:
             raise ValueError("The interface owner is no longer available in your view scope.")
 
+        # The port resolves over every member, so a port of a hidden member never falls back to a visible one.
+        attribution_members = (
+            list(Device.objects.filter(virtual_chassis_id=locked_obj.virtual_chassis_id))
+            if isinstance(locked_obj, Device) and locked_obj.virtual_chassis_id is not None
+            else locked_members
+        )
         state = {
             "locked_obj": locked_obj,
             "locked_members": locked_members,
-            "members_by_id": {member.pk: member for member in locked_members},
+            "visible_member_ids": {member.pk for member in locked_members},
+            "members_by_id": {member.pk: member for member in attribution_members},
             "members_by_position": (
-                {member.vc_position: member for member in locked_members if member.vc_position is not None}
+                {member.vc_position: member for member in attribution_members if member.vc_position is not None}
                 if isinstance(locked_obj, Device)
                 else {}
             ),
@@ -505,7 +512,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 members_by_id=interface_creation_state["members_by_id"],
                 return_device_on_failure=False,
             )
-            if owner is None or owner.pk not in interface_creation_state["members_by_id"]:
+            if owner is None or owner.pk not in interface_creation_state["visible_member_ids"]:
                 raise ValueError("The LibreNMS port does not identify one viewable chassis member.")
             if read_mapping(locked_obj).migrated_to(server_key) or read_mapping(owner).migrated_to(server_key):
                 raise ValueError("The interface owner is read-only because it was migrated.")
@@ -523,7 +530,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             interface_name_field=interface_name_field,
             addable_queryset=self.restricted_queryset(interface_model, "add"),
             changeable_queryset=self.restricted_queryset(interface_model, "change"),
-            viewable_queryset=self.restricted_queryset(interface_model, "view"),
+            viewable_queryset=self.visible_queryset(interface_model),
         )
         interface_creation_state["interfaces_by_port_id"].setdefault(
             normalize_librenms_port_id(port.get("port_id")), []
@@ -551,10 +558,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 return None, None
             allowed_owner_ids = {owner.pk for owner in locked_owners}
             locked_interface = (
-                self.restricted_queryset(Interface, "view")
-                .select_for_update(of=("self",))
-                .filter(pk=interface.pk)
-                .first()
+                self.visible_queryset(Interface).select_for_update(of=("self",)).filter(pk=interface.pk).first()
             )
             if locked_interface is None or locked_interface.device_id not in allowed_owner_ids:
                 return None, None
@@ -566,10 +570,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         if not isinstance(interface, VMInterface):
             return None, None
         locked_interface = (
-            self.restricted_queryset(VMInterface, "view")
-            .select_for_update(of=("self",))
-            .filter(pk=interface.pk)
-            .first()
+            self.visible_queryset(VMInterface).select_for_update(of=("self",)).filter(pk=interface.pk).first()
         )
         if locked_interface is None or locked_interface.virtual_machine_id != locked_obj.pk:
             return None, None

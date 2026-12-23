@@ -1112,6 +1112,26 @@ def test_the_interface_rows_follow_a_change_grant_that_a_related_object_moves(cl
 
     assert f'value="{member.pk}" selected' in shown
     assert 'name="sync_one"' in shown
-    assert str(member.pk) not in re.sub(r'data-port-id="\d+"', "", withheld)
+    assert f'value="{member.pk}"' not in withheld
     assert '<option value="" selected>' in withheld
     assert 'name="sync_one"' not in withheld
+
+
+@pytest.mark.parametrize("manufacturer_grant", [None, "view", "change"])
+def test_the_platform_modal_lists_only_the_manufacturers_that_the_user_may_see(client, servers, manufacturer_grant):
+    from dcim.models import Manufacturer
+
+    page = make_device(f"platform-vendors-{manufacturer_grant}")
+    seed_mapping(page, "primary", own=14291)
+    _register(servers.primary, 14291)
+    shown = Manufacturer.objects.create(name=f"Shown Vendor {manufacturer_grant}", slug=f"shown-{manufacturer_grant}")
+    Manufacturer.objects.create(name=f"Hidden Vendor {manufacturer_grant}", slug=f"hidden-{manufacturer_grant}")
+    user = _page_only_user(f"platform-vendors-{manufacturer_grant}-user", page)
+    if manufacturer_grant:
+        user = grant(user, manufacturer_grant, Manufacturer, constraints={"pk": shown.pk})
+    client.force_login(user)
+
+    response = client.get(_sync_url(page), {"server_key": "primary"})
+
+    assert response.status_code == 200
+    assert list(response.context["manufacturers"]) == ([shown] if manufacturer_grant else [])

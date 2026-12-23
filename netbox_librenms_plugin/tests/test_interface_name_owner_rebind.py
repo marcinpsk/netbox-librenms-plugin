@@ -252,6 +252,36 @@ class TestTheTabReportsTheHolder:
 
 
 @pytest.mark.django_db
+def test_a_holder_that_the_user_may_change_is_named_by_the_tab_and_the_verify(client, settings):
+    """A change grant shows the holding interface, so the verify repaint keeps the holder and its Rebind."""
+    import json
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    configure_default_librenms_server(settings)
+    device = _device("name-owner-change-only")
+    _bound_interface(device, "eth0", STALE_PORT)
+    _seed(device, [_port(HOST_PORT, "eth0")])
+    user = make_user_with_perms("name-owner-change-only-user", [("view", Device), ("change", Device)])
+    user = grant(user, "view", Interface, constraints={"name": "not-eth0"})
+    client.force_login(grant(user, "change", Interface))
+
+    row = _row_html(device, client, HOST_PORT)
+    verified = client.post(
+        reverse("plugins:netbox_librenms_plugin:verify_interface"),
+        data=json.dumps(
+            {"device_id": device.pk, "origin_device_id": device.pk, "port_id": HOST_PORT, "server_key": SERVER_KEY}
+        ),
+        content_type="application/json",
+    )
+
+    assert f'name="rebind_one" value="{HOST_PORT}"' in row
+    assert verified.status_code == 200
+    cells = "".join(str(cell) for cell in verified.json()["formatted_row"].values())
+    assert f'name="rebind_one" value="{HOST_PORT}"' in cells
+
+
+@pytest.mark.django_db
 class TestRebind:
     """The Rebind POST re-derives every precondition and moves only the LibreNMS binding."""
 

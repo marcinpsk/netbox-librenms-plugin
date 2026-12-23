@@ -2273,7 +2273,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         member_ids = [member.pk for member in context_members]
         viewable_ids_by_member = {member_id: set() for member_id in member_ids}
         for member_id, interface_id in (
-            self.restricted_queryset(Interface).filter(device_id__in=member_ids).values_list("device_id", "pk")
+            self.visible_queryset(Interface).filter(device_id__in=member_ids).values_list("device_id", "pk")
         ):
             viewable_ids_by_member[member_id].add(interface_id)
         changeable_ids_by_member = {member_id: set() for member_id in member_ids}

@@ -691,10 +691,10 @@ class BaseLibreNMSSyncView(
         # Get platform info for display and sync
         platform_info = self._get_platform_info(librenms_info, obj, request.user)
 
-        # Get manufacturers for platform creation modal
+        # The platform creation modal lists only the manufacturers that the user may see.
         from dcim.models import Manufacturer
 
-        manufacturers = Manufacturer.objects.all().order_by("name")
+        manufacturers = visible_to(Manufacturer.objects.all(), request.user).order_by("name")
 
         # Detect legacy bare-int librenms_id format for conversion badge
         _lookup_device = getattr(self, "_librenms_lookup_device", obj)

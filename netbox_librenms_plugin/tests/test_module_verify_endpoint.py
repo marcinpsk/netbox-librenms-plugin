@@ -850,6 +850,86 @@ class TestSingleModuleVerifyRow:
         assert response.status_code == 200
         assert (manufacturer.name in response.content.decode()) is (manufacturer_grant is not None)
 
+    @pytest.mark.parametrize("manufacturer_grant", [None, "view"])
+    def test_the_map_existing_modal_names_the_manufacturer_only_to_a_user_who_may_see_it(
+        self, client, manufacturer_grant
+    ):
+        from dcim.models import Device, Manufacturer, ModuleBay
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        page = make_device_with_module_bays(f"bay-map-vendor-{manufacturer_grant}", ["RE0"])
+        user = make_user_with_perms(
+            f"bay-map-vendor-{manufacturer_grant}-user",
+            [("view", Device), ("view", ModuleBay), ("add", ModuleBayMapping)],
+        )
+        if manufacturer_grant:
+            user = grant(user, manufacturer_grant, Manufacturer)
+        client.force_login(user)
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+            # The kind step of the chosen bay states the manufacturer scope of the mapping.
+            {
+                "mode": "map_existing",
+                "librenms_name": "Routing Engine 0",
+                "librenms_class": "other",
+                "step": "kind",
+                "name": "RE0",
+            },
+        )
+
+        assert response.status_code == 200
+        name = page.device_type.manufacturer.name
+        assert (name in response.content.decode()) is (manufacturer_grant is not None)
+
+    @pytest.mark.parametrize("manufacturer_grant", [None, "change"])
+    def test_the_bay_template_message_names_the_manufacturer_only_to_a_user_who_may_see_it(
+        self, client, manufacturer_grant
+    ):
+        from dcim.models import Device, DeviceType, Manufacturer, ModuleBay, ModuleBayTemplate
+        from django.contrib.messages import get_messages
+        from django.urls import reverse
+
+        from netbox_librenms_plugin.models import ModuleBayMapping
+        from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        page = make_device_with_module_bays(f"bay-post-vendor-{manufacturer_grant}", [])
+        user = make_user_with_perms(
+            f"bay-post-vendor-{manufacturer_grant}-user",
+            [
+                ("view", Device),
+                ("view", DeviceType),
+                ("add", ModuleBayTemplate),
+                ("add", ModuleBay),
+                ("add", ModuleBayMapping),
+            ],
+        )
+        if manufacturer_grant:
+            user = grant(user, manufacturer_grant, Manufacturer)
+        client.force_login(user)
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+            {
+                "target_kind": "device_type",
+                "target_pk": str(page.device_type.pk),
+                "name": "Fan Tray 0",
+                "librenms_name": "0/FT0",
+                "librenms_class": "fan",
+                "also_create_mapping": "1",
+                "mapping_kind": "exact",
+            },
+        )
+
+        text = " ".join(str(message) for message in get_messages(response.wsgi_request))
+        assert ModuleBayMapping.objects.filter(librenms_name="0/FT0").exists(), text
+        assert (page.device_type.manufacturer.name in text) is (manufacturer_grant is not None)
+
     def test_a_carrier_of_another_type_takes_no_fix_model_from_its_daughter(self, client, librenms_server):
         """LibreNMS reports a carrier of another type, so its daughter's bay does not belong to the installed type."""
         from dcim.models import ModuleBayTemplate

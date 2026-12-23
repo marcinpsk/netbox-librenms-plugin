@@ -392,7 +392,7 @@ class SingleInterfaceVerifyView(
             Interface,
             interfaces_by_device,
             target_device_ids,
-            set(interfaces.restrict(request.user, "view").values_list("pk", flat=True)),
+            set(visible_to(interfaces, request.user).values_list("pk", flat=True)),
             set(interfaces.restrict(request.user, "change").values_list("pk", flat=True)),
             snapshot_complete=snapshot_complete,
         )
