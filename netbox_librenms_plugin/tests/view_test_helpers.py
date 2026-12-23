@@ -757,7 +757,9 @@ def write_ip_rows(owner, user, selected, *, server_key="default", **fields):
     view = make_view(SyncIPAddressesView, request)
     view._post_server_key = server_key
     assessment = view.assess_cached_snapshot(owner)
-    results = view.process_ip_sync(request, selected, assessment, owner, owner._meta.model_name)
+    results = view.process_ip_sync(
+        request, selected, assessment, owner, owner._meta.model_name, ambiguity_rows=selected
+    )
     view.display_sync_results(request, results)
     return SimpleNamespace(results=results, messages=message_texts(request), request=request)
 
