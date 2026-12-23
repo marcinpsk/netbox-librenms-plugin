@@ -1891,6 +1891,35 @@ def test_force_reassigns_only_the_matching_vrf_row(client, settings, live_libren
 
 
 @pytest.mark.django_db
+def test_a_confirmation_posted_with_a_plain_submit_confirms_nothing(client, settings, live_librenms):
+    """A conflict intent counts only with its confirmation; a plain submit of the row in another VRF ignores it."""
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Blue")
+    red = VRF.objects.create(name="Red")
+    device = seed_mapping(make_device("ip-plain-submit-intent"), "default", own=42)
+    target = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(target, "default", own=7001)
+    blue_current = make_interface(device, "Ethernet2", iface_type="1000base-t")
+    red_current = make_interface(device, "Ethernet3", iface_type="1000base-t")
+    blue_ip = IPAddress.objects.create(address="198.18.3.10/24", vrf=blue, assigned_object=blue_current)
+    IPAddress.objects.create(address="198.18.3.10/24", vrf=red, assigned_object=red_current)
+    client.force_login(make_superuser("ip-plain-submit-intent-user"))
+    assert _refresh_ip_snapshot(client, device, "198.18.3.10", 24, live_librenms).status_code == 200
+    conflict_response = submit_ip_selection(
+        client, device, ["198.18.3.10/24"], vrfs={"198.18.3.10/24": str(blue.pk)}, headers=HTMX
+    )
+    conflict = conflict_response.context["conflicts"][0]
+
+    # The row in Red, with the Blue confirmation but no force_conflict or force_all.
+    submit_ip_selection(
+        client, device, ["198.18.3.10/24"], vrfs={"198.18.3.10/24": str(red.pk)}, conflict_intent=conflict["intent"]
+    )
+
+    blue_ip.refresh_from_db()
+    assert blue_ip.assigned_object == blue_current
+
+
+@pytest.mark.django_db
 def test_a_force_checkbox_without_a_valid_intent_syncs_nothing(client, settings, live_librenms):
     """An expired confirmation must drop its row, not sync it against the Global VRF."""
     # The checkbox and its signed intent post together, so a token that has aged past max_age

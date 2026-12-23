@@ -2035,10 +2035,11 @@ def test_a_row_read_that_answers_no_row_reads_the_tab(page):
     expect(page.locator("#login")).to_have_count(0)
 
 
-def test_a_command_answer_with_a_revision_beyond_the_safe_integers_is_no_acknowledgement(page):
+@pytest.mark.parametrize("header", ["9" * 400, "9007199254740993"], ids=["infinity", "unsafe-integer"])
+def test_a_command_answer_with_a_revision_beyond_the_safe_integers_is_no_acknowledgement(page, header):
     server = _DraftServer(page)
     server.open()
-    server.revision_headers.append("9" * 400)
+    server.revision_headers.append(header)
 
     _box(page, ROWS[0]).click()
 

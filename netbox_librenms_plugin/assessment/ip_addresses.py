@@ -121,11 +121,16 @@ class IPRowChoices:
 
 @dataclass(frozen=True)
 class IPRowAssumptions:
-    """The state that the user saw: the row status, its NetBox addresses in the VRF (pks) and its interface."""
+    """
+    The state that the user saw: the row status, its NetBox addresses in the VRF (pks), and its interface.
+
+    ``interface_name`` is the name that the row shows, which an interface that the sync creates takes.
+    """
 
     status: str
     addresses: str
     interface: int | None
+    interface_name: str | None
 
 
 @dataclass(frozen=True)
@@ -170,7 +175,10 @@ def ip_row_operation(row):
         IPRowIdentity(row["row_id"]),
         IPRowChoices(shown_vrf_id(row)),
         IPRowAssumptions(
-            str(row.get("status") or ""), address_ids_text(row["vrf_address_ids"]), row.get("interface_id")
+            str(row.get("status") or ""),
+            address_ids_text(row["vrf_address_ids"]),
+            row.get("interface_id"),
+            row["interface_name"] if isinstance(row.get("interface_name"), str) else None,
         ),
         IPRowEffects(row["ip_with_mask"]),
     )
