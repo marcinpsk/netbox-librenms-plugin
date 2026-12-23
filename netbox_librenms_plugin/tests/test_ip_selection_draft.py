@@ -1037,6 +1037,31 @@ def test_a_snapshot_that_repeats_a_port_id_offers_no_row(client, repeat):
     assert Interface.objects.filter(device=device).count() == (1 if repeat == "bound-port-vrf" else 0)
 
 
+def test_create_vrf_creates_nothing_from_a_snapshot_that_repeats_a_port_id(client):
+    from django.urls import reverse
+    from ipam.models import VRF
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    client.force_login(make_superuser("ip-draft-vrf-repeat-user"))
+    device = seed_mapping(make_device("ip-draft-vrf-repeat"), SERVER_KEY, own=69)
+    port = {"port_id": 7, "ifName": "eth69", "ifDescr": "eth69", "ifType": "ethernetCsmacd"}
+    # The two records of port 7 name two VRFs that NetBox lacks.
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.69.10", 7)],
+        [{**port, "ifVrf": 9}, {**port, "port_id": "007", "ifVrf": 10}],
+        vrfs=[{"vrf_id": 9, "vrf_name": "Repeat Blue"}, {"vrf_id": 10, "vrf_name": "Repeat Red"}],
+    )
+
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:create_ip_row_vrf", kwargs={"object_type": "device", "pk": device.pk}),
+        {"server_key": SERVER_KEY, "create_vrf": "198.18.69.10/24"},
+    )
+
+    assert not VRF.objects.filter(name__in=["Repeat Blue", "Repeat Red"]).exists()
+
+
 def test_the_writer_refuses_a_member_that_changed_after_the_check(client, before_the_writer):
     from dcim.models import Device, Interface
 
