@@ -871,6 +871,73 @@ def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkey
     assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
 
 
+def test_an_approval_of_one_port_creates_no_interface_of_another(client):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser("ip-draft-port-user"))
+    device = seed_mapping(make_device("ip-draft-port"), SERVER_KEY, own=63)
+    row = "198.18.63.10/24"
+    _seed_ip_rows(device, [_ip_row("198.18.63.10", 7630, "missing-b")])
+    token = ip_tab(client, device).rows[row]["data-evidence"]
+    # A refresh finds the address on another port with the same name.
+    _seed_ip_rows(device, [_ip_row("198.18.63.10", 7631, "missing-b")])
+    refreshed = ip_tab(client, device)
+
+    selected = _command(
+        client,
+        refreshed.table["data-selection-url"],
+        draft_id=refreshed.table["data-draft-id"],
+        expected_revision=refreshed.table["data-draft-revision"],
+        assignments=json.dumps({row: {"state": "on", "token": token}}),
+    )
+    draft = {"draft_id": refreshed.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+    _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
+
+    assert not Interface.objects.filter(device=device).exists()
+    assert not IPAddress.objects.filter(address=row).exists()
+
+
+def test_the_selection_command_takes_no_token_of_another_user_or_age(client, tab, monkeypatch):
+    import time
+
+    from django.contrib.auth import get_user_model
+    from django.core import signing
+
+    from netbox_librenms_plugin import confirmation_intent
+
+    own = ip_tab(client, tab)
+    fresh = own.rows[CREATE_ROW]["data-evidence"]
+
+    class _Earlier:
+        """The clock that django.core.signing reads, before the approval's age."""
+
+        @staticmethod
+        def time():
+            return time.time() - confirmation_intent.MAX_AGE_SECONDS - 1
+
+    with monkeypatch.context() as clock:
+        clock.setattr(signing, "time", _Earlier)
+        expired = ip_tab(client, tab).rows[CREATE_ROW]["data-evidence"]
+    other = Client()
+    other.force_login(get_user_model().objects.create_user(username="ip-draft-other-actor", is_superuser=True))
+    foreign = ip_tab(other, tab).rows[CREATE_ROW]["data-evidence"]
+    state = ip_tab(client, tab)
+
+    for token in (expired, foreign):
+        response = _command(
+            client,
+            state.table["data-selection-url"],
+            draft_id=state.table["data-draft-id"],
+            expected_revision=state.table["data-draft-revision"],
+            assignments=json.dumps({CREATE_ROW: {"state": "on", "token": token}}),
+        )
+        assert response.status_code == 400
+    assert ip_tab(client, tab).table["data-draft-revision"] == state.table["data-draft-revision"]
+    assert fresh != expired
+
+
 class TestTheWriterChecksTheApprovedRow:
     """The writer compares the evidence the user approved with what it is about to write, after its locks."""
 
