@@ -14,7 +14,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models
 from django.http import HttpResponse, QueryDict
-from django.shortcuts import redirect, render
+from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.html import escape
 from django.views import View
@@ -3300,10 +3300,10 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 "No VC name-rewrite no-op detected for this module — nothing to report.",
                 status=400,
             )
-        # The report names the type to a user who may view it, and its manufacturer only with both views.
-        if not self.restricted_queryset(ModuleType).filter(pk=module.module_type_id).exists():
+        # The report names the type to a user who may see it, and its manufacturer only when both are visible.
+        if not self.visible_queryset(ModuleType).filter(pk=module.module_type_id).exists():
             diagnostic.update(module_type_model=None, manufacturer_slug=None)
-        elif not self.restricted_queryset(Manufacturer).filter(pk=module.module_type.manufacturer_id).exists():
+        elif not self.visible_queryset(Manufacturer).filter(pk=module.module_type.manufacturer_id).exists():
             diagnostic.update(manufacturer_slug=None)
 
         device_type_id = target_device.device_type_id
@@ -3889,7 +3889,9 @@ class AddBayTemplateView(
         from dcim.models import Device
 
         row_device_id = read_row_device(inputs.get(ROW_DEVICE_FIELD), device.pk)
-        row_device = device if row_device_id == device.pk else self.restrict_object_or_404(Device, pk=row_device_id)
+        row_device = (
+            device if row_device_id == device.pk else get_object_or_404(self.visible_queryset(Device), pk=row_device_id)
+        )
         return self._device_manufacturer(row_device)
 
     @staticmethod

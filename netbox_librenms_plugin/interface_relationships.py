@@ -21,6 +21,7 @@ from netbox_librenms_plugin.server_mappings import (
     prefetch_mappings,
     read_mapping,
 )
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.utils import invert_relationship_edges
 
 RELATIONSHIP_CANDIDATE_BATCH_SIZE = 64
@@ -856,9 +857,8 @@ def build_candidate_relationship_context(obj, server_key, user, can_write, port_
         owner_model.objects.restrict(user, "view").filter(pk__in=owner_ids).values_list("pk", flat=True)
     )
     permitted_queryset = candidate_queryset.filter(**{f"{owner_field}__in": actionable_owner_ids})
-    viewable_ids = set(permitted_queryset.restrict(user, "view").values_list("pk", flat=True))
-    # A change grant does not show an interface: an action needs both grants.
-    changeable_ids = viewable_ids & set(permitted_queryset.restrict(user, "change").values_list("pk", flat=True))
+    viewable_ids = set(visible_to(permitted_queryset, user).values_list("pk", flat=True))
+    changeable_ids = set(permitted_queryset.restrict(user, "change").values_list("pk", flat=True))
     display_index = build_interface_index(obj, server_key, allowed_ids=viewable_ids)
     source_index = filter_interface_index(display_index, changeable_ids)
     # The current LAG, parent and bridge of each shown interface, so that the row can project them.
@@ -868,13 +868,14 @@ def build_candidate_relationship_context(obj, server_key, user, can_write, port_
         for target_id in row.values()
         if target_id is not None
     }
-    # A target is shown when the user may view it and its owner, whatever owners the candidates have.
+    # A target is shown when the user may see it and its owner, whatever owners the candidates have.
     viewable_target_ids = set(
-        interface_queryset.filter(
-            pk__in=target_ids, **{f"{owner_field}__in": owner_model.objects.restrict(user, "view").values("pk")}
-        )
-        .restrict(user, "view")
-        .values_list("pk", flat=True)
+        visible_to(
+            interface_queryset.filter(
+                pk__in=target_ids, **{f"{owner_field}__in": visible_to(owner_model.objects.all(), user).values("pk")}
+            ),
+            user,
+        ).values_list("pk", flat=True)
     )
     return RelationshipResolutionContext(
         obj=obj,

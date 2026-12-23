@@ -23,6 +23,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, GrantRefusal, GrantRefused, read_module_grant
 from netbox_librenms_plugin.mapping_owner import mapping_owner
 from netbox_librenms_plugin.sync_query import SyncQuery
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.tables.cables import (
     LibreNMSCableTable,
     VCCableTable,
@@ -629,7 +630,7 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         missing_vlans = [vid] if is_missing else []
 
         # Compare only an interface in the view scope: a hidden one reads as a missing one.
-        netbox_interface = device.interfaces.restrict(request.user, "view").filter(name=interface_name).first()
+        netbox_interface = visible_to(device.interfaces.all(), request.user).filter(name=interface_name).first()
         exists_in_netbox = bool(netbox_interface)
 
         # Get NetBox VLAN assignments (VID + group for group-aware comparison)

@@ -3,9 +3,10 @@ The sync tabs read IPAddress, VRF and interface rows only through the actor's vi
 
 The scan fails on an ``IPAddress``/``VRF`` manager chain in the sync tab modules, an
 ``Interface``/``VMInterface`` manager chain in the IP tab modules, and an ``<x>.interfaces.<m>``
-read of a subject's interfaces, when the chain does not pass through ``.restrict(<user>, "view")``.
-A ``"change"`` restrict does not count for a read. The scope module ``sync_view_scope.py`` is not
-scanned, and each other exception names one function, the first method of the chain, and its reason.
+read of a subject's interfaces, when the chain does not pass through a ``"view"`` or ``"change"``
+restrict or ``visible_to()``: a view or a change grant shows an object. Another action does not count
+for a read. The scope module ``sync_view_scope.py`` is not scanned, and each other exception names one
+function, the first method of the chain, and its reason.
 
 Limits: the scan reads direct chains and the simple local aliases they start (``qs =
 IPAddress.objects`` and ``rows = obj.interfaces`` are flagged where they are bound). It does not
@@ -20,6 +21,8 @@ import ast
 from pathlib import Path
 
 import pytest
+
+from netbox_librenms_plugin.sync_view_scope import DISPLAY_ACTIONS
 
 PACKAGE = Path(__file__).resolve().parent.parent
 SCANNED = ("assessment", "views/base", "views/object_sync", "views/sync", "tables")
@@ -75,14 +78,19 @@ ALLOWED = {
 
 
 def is_view_restrict(call):
-    """Return whether *call* is ``.restrict(user)`` or ``.restrict(user, "view")``."""
+    """Return whether *call* is ``.restrict(user)``, or ``.restrict(user, <action>)`` with a view or a change action."""
     if not (isinstance(call.func, ast.Attribute) and call.func.attr == "restrict"):
         return False
     action = call.args[1] if len(call.args) > 1 else None
     for keyword in call.keywords:
         if keyword.arg == "action":
             action = keyword.value
-    return action is None or (isinstance(action, ast.Constant) and action.value == "view")
+    return action is None or (isinstance(action, ast.Constant) and action.value in DISPLAY_ACTIONS)
+
+
+def is_visible_to(call, chain):
+    """Return whether *call* is ``visible_to(<chain>, user)``."""
+    return isinstance(call.func, ast.Name) and call.func.id == "visible_to" and call.args[:1] == [chain]
 
 
 def view_restricted_above(node, parents):
@@ -96,6 +104,8 @@ def view_restricted_above(node, parents):
             if is_view_restrict(parent):
                 return True
             current = parent
+        elif isinstance(parent, ast.Call) and is_visible_to(parent, current):
+            return True
         else:
             return False
 
@@ -157,27 +167,27 @@ def _scan(source, models=MODELS):
     [
         "IPAddress.objects.filter(address='192.0.2.1/24')",
         "VRF.objects.all()",
-        "IPAddress.objects.restrict(user, 'change').filter(pk=1)",
-        "IPAddress.objects.restrict(user, action='change').first()",
+        "IPAddress.objects.restrict(user, 'delete').filter(pk=1)",
+        "IPAddress.objects.restrict(user, action='add').first()",
         "rows = IPAddress.objects\nrows.filter(pk=1)",
         "IPAddress._default_manager.get(pk=1)",
         "IPAddress.objects.create(address='192.0.2.1/24')",
         "obj.interfaces.first()",
         "self.object.interfaces.filter(name='eth0').exists()",
-        "device.interfaces.restrict(user, 'change').all()",
+        "device.interfaces.restrict(user, 'delete').all()",
         "rows = obj.interfaces\nrows.first()",
     ],
     ids=[
         "filter",
         "all",
-        "change-restrict",
-        "change-keyword",
+        "delete-restrict",
+        "add-keyword",
         "alias",
         "default-manager",
         "create",
         "subject-interfaces",
         "attribute-subject-interfaces",
-        "subject-interfaces-change-restrict",
+        "subject-interfaces-delete-restrict",
         "subject-interfaces-alias",
     ],
 )
@@ -191,9 +201,9 @@ def test_an_unscoped_chain_is_found(source):
         "Interface.objects.filter(device=obj)",
         "VMInterface.objects.get(pk=1)",
         "rows = Interface.objects\nrows.filter(device=obj)",
-        "Interface.objects.restrict(user, 'change').filter(device=obj)",
+        "Interface.objects.restrict(user, 'delete').filter(device=obj)",
     ],
-    ids=["interface", "vm-interface", "alias", "change-restrict"],
+    ids=["interface", "vm-interface", "alias", "delete-restrict"],
 )
 def test_an_unscoped_interface_chain_is_found_in_the_ip_tab(source):
     assert _scan(source, MODELS | IP_TAB_MODELS) == [1]
@@ -214,6 +224,9 @@ def test_an_unscoped_interface_chain_is_found_in_the_ip_tab(source):
         "Interface.objects.restrict(user, 'view').filter(device=obj)",
         "port.get('interfaces')",
         "rows = obj.interfaces.restrict(user, 'view')\nrows.first()",
+        "IPAddress.objects.restrict(user, 'change').filter(pk=1)",
+        "visible_to(IPAddress.objects.all(), user).filter(pk=1)",
+        "visible_to(obj.interfaces.all(), user).first()",
     ],
     ids=[
         "view",
@@ -227,6 +240,9 @@ def test_an_unscoped_interface_chain_is_found_in_the_ip_tab(source):
         "interface-view",
         "dict-key",
         "subject-interfaces-alias-view",
+        "change",
+        "visible-to",
+        "subject-interfaces-visible-to",
     ],
 )
 def test_a_view_scoped_chain_passes(source):
@@ -248,6 +264,6 @@ def test_the_sync_tab_modules_read_addresses_vrfs_and_interfaces_through_the_vie
             else:
                 found.append(f"{relative}:{line} in {function}")
 
-    assert found == [], "Read through SyncViewScope or .restrict(user, 'view'):\n" + "\n".join(found)
+    assert found == [], "Read through SyncViewScope or visible_to():\n" + "\n".join(found)
     # A stale exception would hide a new chain in that function, so each one must still be needed.
     assert allowed_seen == set(ALLOWED)

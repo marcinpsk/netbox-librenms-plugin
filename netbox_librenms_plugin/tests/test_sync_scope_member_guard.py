@@ -7,7 +7,7 @@ only through ``owner(pk)``.
 
 The scan flags ``<x>.virtual_chassis.members``, ``get_virtual_chassis_members()``, a
 ``Device.objects`` chain filtered on ``virtual_chassis*`` and any ``VirtualChassis.objects`` chain,
-unless the chain passes through ``.restrict(<user>, "view")``. It recognizes direct chains, a local
+unless the chain passes through a ``"view"`` or ``"change"`` restrict or ``visible_to()``. It recognizes direct chains, a local
 name bound to ``<x>.virtual_chassis`` and a local name bound to ``Device.objects``. A direct
 ``Device.objects.get(pk=...)`` is not a member read: ``test_view_wiring`` covers raw pk lookups. It does not
 follow calls into other functions, ``getattr`` or generic relations. It covers the views, the tables
@@ -167,13 +167,13 @@ def test_the_scan_flags_each_direct_member_read():
         "def f(obj):\n    return get_virtual_chassis_members(obj)\n",
         "def f(ids):\n    return Device.objects.filter(virtual_chassis_id__in=ids)\n",
         "def f(obj):\n    return Device.objects.filter(virtual_chassis=obj.virtual_chassis).first()\n",
-        "def f(user, ids):\n    return Device.objects.restrict(user, 'change').filter(virtual_chassis_id__in=ids)\n",
+        "def f(user, ids):\n    return Device.objects.restrict(user, 'delete').filter(virtual_chassis_id__in=ids)\n",
         "def f(pk):\n    rows = Device.objects\n    return rows.filter(virtual_chassis_id=pk)\n",
         "def f(pk):\n    rows = Device.objects.all()\n    return rows.filter(virtual_chassis=pk).first()\n",
         "def f(pk):\n    return VirtualChassis.objects.get(pk=pk)\n",
-        "def f(user, pk):\n    return VirtualChassis.objects.restrict(user, 'change').filter(pk=pk)\n",
+        "def f(user, pk):\n    return VirtualChassis.objects.restrict(user, 'delete').filter(pk=pk)\n",
         "def f():\n    chassis = VirtualChassis.objects\n    return chassis.all()\n",
-        "def f(user, obj):\n    return obj.virtual_chassis.members.restrict(user, 'change').all()\n",
+        "def f(user, obj):\n    return obj.virtual_chassis.members.restrict(user, 'delete').all()\n",
     ):
         assert _scan(source), source
 
@@ -183,6 +183,8 @@ def test_the_scan_passes_the_scoped_reads():
         "def f(scope):\n    return scope.chassis.attribution_members\n",
         "def f(scope):\n    return [m.pk for m in scope.chassis.visible]\n",
         "def f(user, ids):\n    return Device.objects.restrict(user, 'view').filter(virtual_chassis_id__in=ids)\n",
+        "def f(user, ids):\n    return Device.objects.restrict(user, 'change').filter(virtual_chassis_id__in=ids)\n",
+        "def f(user, ids):\n    return visible_to(Device.objects.filter(virtual_chassis_id__in=ids), user)\n",
         "def f(maps, port_id):\n    return maps.lag_members.get(port_id)\n",
         "def f(obj):\n    return obj.virtual_chassis_id is not None\n",
         "def f(user, obj):\n    return obj.virtual_chassis.members.restrict(user, 'view').order_by('vc_position')\n",

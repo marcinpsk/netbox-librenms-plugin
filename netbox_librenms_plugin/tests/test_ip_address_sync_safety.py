@@ -1535,9 +1535,10 @@ def test_create_missing_interfaces_does_not_adopt_a_hidden_existing_interface(cl
     seed_mapping(hidden_interface, "default", own=7018)
     user = make_user_with_perms("ip-hidden-interface-user", [])
     user = grant(user, "view", Device, constraints={"pk": device.pk})
+    # A view or a change grant shows an interface, so both leave the existing interface out.
     user = grant(user, "view", Interface, constraints={"name": "another-interface"})
     user = grant(user, "add", Interface)
-    user = grant(user, "change", Interface)
+    user = grant(user, "change", Interface, constraints={"name": "another-interface"})
     user = grant(user, "add", IPAddress)
     user = grant(user, "change", IPAddress)
     client.force_login(user)

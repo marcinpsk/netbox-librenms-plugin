@@ -67,10 +67,11 @@ def _device(name, *interface_names, servers=(SERVER_KEY,)):
 
 
 def _reader(name, *, ip_view=VISIBLE_STATUS, owner=Device, interface=Interface, owner_view=None, interface_view=None):
-    """A real user who may sync IPs, with the IP view grant constrained by *ip_view*."""
-    user = make_user_with_perms(f"{name}-user", [("view", VRF), ("add", IPAddress), ("change", IPAddress)])
+    """A real user who may sync IPs; *ip_view* constrains the view and the change grant on IPs, as either one shows an IP."""
+    user = make_user_with_perms(f"{name}-user", [("view", VRF), ("add", IPAddress)])
     user = grant(user, "view", owner, constraints=owner_view)
     user = grant(user, "view", interface, constraints=interface_view)
+    user = grant(user, "change", IPAddress, constraints=ip_view)
     return grant(user, "view", IPAddress, constraints=ip_view)
 
 
@@ -139,10 +140,11 @@ def _intents(html):
 
 
 def _hide_ip_again(user, constraints):
-    """Narrow the user's IP view grant after the fact, as an administrator would."""
-    (permission,) = ObjectPermission.objects.filter(users=user, actions=["view"], object_types__model="ipaddress")
-    permission.constraints = constraints
-    permission.save()
+    """Narrow the user's IP view and change grants after the fact, as an administrator would."""
+    for action in ("view", "change"):
+        (permission,) = ObjectPermission.objects.filter(users=user, actions=[action], object_types__model="ipaddress")
+        permission.constraints = constraints
+        permission.save()
 
 
 # =============================================================================
@@ -679,9 +681,13 @@ class TestTheWriterRefusesWhatTheActorCannotView:
         _seed(device, [("198.18.115.10", 24, 7115, "eth1")], management_ip="198.18.115.10")
         user = make_user_with_perms(
             f"ip-scope-writer-create-{constrained}-user",
-            [("view", Device), ("change", Device), ("view", Interface), ("change", IPAddress)],
+            [("view", Device), ("change", Device), ("view", Interface)],
         )
-        user = grant(user, "view", IPAddress, constraints={"status": HIDDEN_STATUS} if constrained == "view" else None)
+        # A view or a change grant shows an address, so the view case constrains both.
+        for action in ("view", "change"):
+            user = grant(
+                user, action, IPAddress, constraints={"status": HIDDEN_STATUS} if constrained == "view" else None
+            )
         # The last case may add an address only on a device that has no primary IPv4, so the Primary IP refuses it.
         add_scope = {
             "add": {"status": HIDDEN_STATUS},

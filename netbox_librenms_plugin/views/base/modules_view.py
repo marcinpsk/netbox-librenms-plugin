@@ -77,7 +77,7 @@ from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     request_actor_id,
 )
-from netbox_librenms_plugin.sync_view_scope import Visible
+from netbox_librenms_plugin.sync_view_scope import DISPLAY_ACTIONS, Visible
 from netbox_librenms_plugin.utils import (
     coerce_positive_int,
     get_module_adoptable_interface_names,
@@ -388,10 +388,6 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     # A serial or type edit after the preview is not the occupant that the offer showed.
     occupants = [list(node) for node in occupant_tree]
     return keyed_token(["move-offer", *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
-
-
-# NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
-DISPLAY_ACTIONS = ("view", "change")
 
 
 def displayable(view, model):

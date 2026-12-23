@@ -464,33 +464,32 @@ class _MoveResourceToWinnerView(_BaseMoveToWinnerView):
     """
     Shared view scope of the interface and IP moves.
 
-    A move names the objects that it re-homes and the winner, so each one must be in the user's view
-    scope as well as the change scope. A hidden object answers as a missing one.
+    A move names the objects that it re-homes and the winner, so the user must see each one (a view or
+    a change grant). A hidden object answers as a missing one.
     """
 
     def _require_viewable(self, model, obj):
         """Raise Http404 unless the user may view *obj*: a hidden object answers as a missing one."""
-        if not self.restricted_queryset(model, "view").filter(pk=obj.pk).exists():
+        if not self.visible_queryset(model).filter(pk=obj.pk).exists():
             raise Http404
 
     def _resolve_winner_or_fail(self, request, donor, server_key):
         """Resolve the winner as the base does, but answer a winner the user may not view as a deleted one."""
         winner, marker = _resolve_winner_for_donor(donor, server_key)
-        if winner is not None and not self.restricted_queryset(Device, "view").filter(pk=winner.pk).exists():
+        if winner is not None and not self.visible_queryset(Device).filter(pk=winner.pk).exists():
             return None, _fail_winner_unavailable(self, request, donor, marker)
         return super()._resolve_winner_or_fail(request, donor, server_key)
 
     def _lock_donor_winner_and_reverify(self, request, donor, winner, server_key):
         """Lock and re-verify as the base does, then re-check the view scope of both locked devices."""
         donor, winner, err = super()._lock_donor_winner_and_reverify(request, donor, winner, server_key)
-        if err is None and self.restricted_queryset(Device, "view").filter(pk__in={donor.pk, winner.pk}).count() != 2:
+        if err is None and self.visible_queryset(Device).filter(pk__in={donor.pk, winner.pk}).count() != 2:
             return None, None, self._fail(request, "Device was deleted concurrently.", status=410)
         return donor, winner, err
 
     def _moved_out_of_scope(self, moved):
-        """Return whether a moved interface or IP, as the move saved it, is outside the user's change or view scope."""
-        user = self.request.user
-        return any(not (saved_in_scope(obj, user, "change") and saved_in_scope(obj, user, "view")) for obj in moved)
+        """Return whether a moved interface or IP, as the move saved it, is outside the user's change scope."""
+        return any(not saved_in_scope(obj, self.request.user, "change") for obj in moved)
 
 
 def _addresses_on(interfaces):
@@ -578,9 +577,7 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
     # _reconcile_donor_device_ip_fks(), which writes device-level FKs
     # (winner/donor primary_ip4/primary_ip6/oob_ip). NetBoxObjectPermissionMixin is
     # model-level only, so Device must be in the declared boundary.
-    required_object_permissions = {
-        "POST": [("view", Interface), ("change", Interface), ("view", Device), ("change", Device)]
-    }
+    required_object_permissions = {"POST": [("change", Interface), ("change", Device)]}
 
     def post(self, request, pk):  # noqa: C901
         gate = self._gate(request)
@@ -589,7 +586,7 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
 
         # Object-scoped: the gate above is model-level only, so a constrained interface grant
         # would otherwise move or name an interface that the user cannot see.
-        interface = get_object_or_404(self.viewable_restricted_queryset(Interface, "change"), pk=pk)
+        interface = get_object_or_404(self.restricted_queryset(Interface, "change"), pk=pk)
         donor = interface.device
         if donor is None:
             return self._fail(request, "Interface has no device.")
@@ -623,7 +620,7 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
                 # concurrent rename would otherwise let a stale name slip past the
                 # collision check below while the row is still moved by pk.
                 interface = (
-                    self.viewable_restricted_queryset(Interface, "change")
+                    self.restricted_queryset(Interface, "change")
                     .select_for_update(of=("self",))
                     .filter(pk=interface.pk, device=donor)
                     .first()
@@ -651,7 +648,7 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
                 if dependents:
                     dependent_pks = {dep.pk for dep in dependents}
                     authorized = set(
-                        self.viewable_restricted_queryset(Interface, "change")
+                        self.restricted_queryset(Interface, "change")
                         .filter(pk__in=dependent_pks)
                         .values_list("pk", flat=True)
                     )
@@ -667,7 +664,7 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
                 if attached_ips:
                     attached_pks = {ip.pk for ip in attached_ips}
                     permitted = set(
-                        self.viewable_restricted_queryset(IPAddress, "change")
+                        self.restricted_queryset(IPAddress, "change")
                         .filter(pk__in=attached_pks)
                         .values_list("pk", flat=True)
                     )
@@ -831,9 +828,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
     # _reconcile_donor_device_ip_fks(), which writes device-level FKs
     # (winner/donor primary_ip4/primary_ip6/oob_ip). NetBoxObjectPermissionMixin is
     # model-level only, so Device must be in the declared boundary.
-    required_object_permissions = {
-        "POST": [("view", IPAddress), ("change", IPAddress), ("view", Interface), ("view", Device), ("change", Device)]
-    }
+    required_object_permissions = {"POST": [("change", IPAddress), ("change", Device)]}
 
     def post(self, request, pk):
         gate = self._gate(request)
@@ -841,7 +836,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
             return gate
 
         # Object-scoped — see MoveInterfaceToWinnerView.post.
-        ip = get_object_or_404(self.viewable_restricted_queryset(IPAddress, "change"), pk=pk)
+        ip = get_object_or_404(self.restricted_queryset(IPAddress, "change"), pk=pk)
         assigned = ip.assigned_object
         if not isinstance(assigned, Interface):
             return self._fail(
@@ -864,7 +859,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
             return err
 
         # Quick pre-check before acquiring the lock.  Repeated under lock below.
-        if not self.restricted_queryset(Interface, "view").filter(device=winner, name=assigned.name).exists():
+        if not self.visible_queryset(Interface).filter(device=winner, name=assigned.name).exists():
             return self._fail(
                 request,
                 f"Winner '{winner.name}' has no interface named '{assigned.name}'. "
@@ -878,7 +873,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
                 if err is not None:
                     return err
                 ip = (
-                    self.viewable_restricted_queryset(IPAddress, "change")
+                    self.restricted_queryset(IPAddress, "change")
                     .select_for_update(of=("self",))
                     .filter(pk=ip.pk)
                     .first()
@@ -891,7 +886,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
                 # Lock the donor interface row too and re-read it: its name is used
                 # below to find the winner-side interface, so a concurrent rename
                 # would otherwise send the IP to the wrong interface (TOCTOU).
-                viewable_interfaces = self.restricted_queryset(Interface, "view").select_for_update(of=("self",))
+                viewable_interfaces = self.visible_queryset(Interface).select_for_update(of=("self",))
                 assigned = viewable_interfaces.filter(pk=assigned.pk, device=donor).first()
                 if assigned is None:
                     return self._fail(request, "IP is no longer assigned to the donor interface.", status=409)

@@ -3,12 +3,15 @@ Decide what one actor may see on the sync tabs and the sync page.
 
 The source snapshots are shared by every user, so this module applies the actor's view scope after
 the cache: assessment, the tab views, the verifies and the writers ask it, and tables and templates
-render only the projections it returns. A NetBox object the actor cannot view leaves this module
-only as :class:`Withheld`, with no pk and no name.
+render only the projections it returns. The actor sees an object through a view or a change grant
+(:func:`visible_to`). A NetBox object the actor cannot see leaves this module only as
+:class:`Withheld`, with no pk and no name.
 """
 
+import operator
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import reduce
 from ipaddress import ip_address, ip_interface
 
 from dcim.models import Device, Interface
@@ -28,6 +31,14 @@ from netbox_librenms_plugin.utils import (
 )
 
 VRF_UNAVAILABLE = "Selected VRF is no longer available or you do not have permission to view it."
+
+# NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
+DISPLAY_ACTIONS = ("view", "change")
+
+
+def visible_to(queryset, actor):
+    """Return the rows of *queryset* that *actor* may see: one queryset of the view and change scopes."""
+    return reduce(operator.or_, (queryset.restrict(actor, action) for action in DISPLAY_ACTIONS))
 
 
 class ServerKeyRequired(Exception):
@@ -217,7 +228,7 @@ class SyncViewScope:
             else:
                 members = tuple(get_virtual_chassis_members(self.subject))
                 visible_ids = set(
-                    Device.objects.restrict(self.actor, "view")
+                    visible_to(Device.objects.all(), self.actor)
                     .filter(pk__in=[member.pk for member in members])
                     .values_list("pk", flat=True)
                 )
@@ -240,7 +251,7 @@ class SyncViewScope:
         for member in Device.objects.filter(virtual_chassis_id__in=members_by_chassis):
             members_by_chassis[member.virtual_chassis_id].append(member)
         visible_ids = set(
-            Device.objects.restrict(self.actor, "view")
+            visible_to(Device.objects.all(), self.actor)
             .filter(pk__in=[member.pk for members in members_by_chassis.values() for member in members])
             .values_list("pk", flat=True)
         )
@@ -264,7 +275,7 @@ class SyncViewScope:
             raise TypeError(f"An owner is a Device or a VirtualMachine, not {getattr(model, '__name__', model)}.")
         if pk is None:
             return WITHHELD
-        obj = model.objects.restrict(self.actor, "view").filter(pk=pk).first()
+        obj = visible_to(model.objects.all(), self.actor).filter(pk=pk).first()
         return Visible(obj) if obj is not None else WITHHELD
 
     def interfaces(self):
@@ -275,8 +286,8 @@ class SyncViewScope:
         resolve to that interface and then be withheld, not fall back by name to a visible one.
         """
         if isinstance(self.subject, VirtualMachine):
-            return list(VMInterface.objects.restrict(self.actor, "view").filter(virtual_machine=self.subject))
-        return list(Interface.objects.restrict(self.actor, "view").filter(device__in=self.chassis.visible))
+            return list(visible_to(VMInterface.objects.all(), self.actor).filter(virtual_machine=self.subject))
+        return list(visible_to(Interface.objects.all(), self.actor).filter(device__in=self.chassis.visible))
 
     def resolve_ip_interfaces(self, rows):
         """
@@ -311,7 +322,7 @@ class SyncViewScope:
         by_port_id, by_name = index_ip_source_interfaces(candidates, server_key, subject_device_id)
         resolved = [resolve_ip_source_interface(row, by_port_id, by_name, server_key=server_key) for row in rows]
         viewable = set(
-            model.objects.restrict(self.actor, "view")
+            visible_to(model.objects.all(), self.actor)
             .filter(pk__in={interface.pk for interface in resolved if interface is not None})
             .values_list("pk", flat=True)
         )
@@ -350,7 +361,7 @@ class SyncViewScope:
             every_pk[address_key(address)].add(pk)
         visible = defaultdict(list)
         for ip in (
-            IPAddress.objects.restrict(self.actor, "view")
+            visible_to(IPAddress.objects.all(), self.actor)
             .filter(address__in=list(keys))
             .select_related("vrf")
             .order_by("pk")
@@ -385,7 +396,7 @@ class SyncViewScope:
         for pk, address, vrf_id in IPAddress.objects.filter(match).values_list("pk", "address", "vrf_id"):
             every_pk[(host_key(address.ip), vrf_id)].add(pk)
         visible = defaultdict(list)
-        for ip in IPAddress.objects.restrict(self.actor, "view").filter(match).select_related("vrf").order_by("pk"):
+        for ip in visible_to(IPAddress.objects.all(), self.actor).filter(match).select_related("vrf").order_by("pk"):
             visible[(host_key(ip.address.ip), ip.vrf_id)].append(ip)
         return self._states({key: (visible[key], every_pk[key]) for key in keys})
 
@@ -408,7 +419,7 @@ class SyncViewScope:
         vrf_ids = {ip.vrf_id for ip in ips if ip.vrf_id is not None}
         if not vrf_ids:
             return set()
-        viewable = set(VRF.objects.restrict(self.actor, "view").filter(pk__in=vrf_ids).values_list("pk", flat=True))
+        viewable = set(visible_to(VRF.objects.all(), self.actor).filter(pk__in=vrf_ids).values_list("pk", flat=True))
         return {ip.pk for ip in ips if ip.vrf_id is not None and ip.vrf_id not in viewable}
 
     def _on_hidden_holder(self, ips):
@@ -430,14 +441,14 @@ class SyncViewScope:
 
     def _viewable_holders(self, model, pks):
         """Return the pks of the *model* objects the actor may view; an interface also needs a viewable owner."""
-        queryset = model.objects.restrict(self.actor, "view").filter(pk__in=pks)
+        queryset = visible_to(model.objects.all(), self.actor).filter(pk__in=pks)
         owner = {Interface: (Device, "device_id"), VMInterface: (VirtualMachine, "virtual_machine_id")}.get(model)
         if owner is None:
             return set(queryset.values_list("pk", flat=True))
         owner_model, owner_field = owner
         rows = list(queryset.values_list("pk", owner_field))
         viewable_owners = set(
-            owner_model.objects.restrict(self.actor, "view")
+            visible_to(owner_model.objects.all(), self.actor)
             .filter(pk__in={owner_pk for _pk, owner_pk in rows})
             .values_list("pk", flat=True)
         )
@@ -455,7 +466,7 @@ class SyncViewScope:
         pk = parse_vrf_id(vrf_id)
         if pk is None:
             return None
-        vrf = VRF.objects.restrict(self.actor, "view").filter(pk=pk).first()
+        vrf = visible_to(VRF.objects.all(), self.actor).filter(pk=pk).first()
         if vrf is None:
             raise Http404(VRF_UNAVAILABLE)
         return vrf
@@ -480,7 +491,7 @@ class SyncViewScope:
         names = {identity["name"] for identity in identities.values()}
         matches = match_vrf_identities(identities, VRF.objects.filter(Q(rd__in=rds) | Q(name__in=names)))
         viewable = set(
-            VRF.objects.restrict(self.actor, "view")
+            visible_to(VRF.objects.all(), self.actor)
             .filter(pk__in={match.suggested.pk for match in matches.values() if match.suggested is not None})
             .values_list("pk", flat=True)
         )
@@ -502,12 +513,12 @@ class SyncViewScope:
             return []
         names = {
             interface.pk: interface.name
-            for interface in Interface.objects.restrict(self.actor, "view").filter(device=self.subject)
+            for interface in visible_to(Interface.objects.all(), self.actor).filter(device=self.subject)
         }
         if not names:
             return []
         addresses = list(
-            IPAddress.objects.restrict(self.actor, "view")
+            visible_to(IPAddress.objects.all(), self.actor)
             .filter(
                 assigned_object_type=ContentType.objects.get_for_model(Interface), assigned_object_id__in=list(names)
             )
