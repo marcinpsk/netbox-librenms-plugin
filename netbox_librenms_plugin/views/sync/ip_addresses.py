@@ -144,7 +144,11 @@ class _PrimaryIPNotEligible(Exception):
 
 
 class _ApprovedRowChanged(Exception):
-    """Under the row's locks, the interface or the address of the row is not the one that the user approved."""
+    """Under the row's locks, a fact of the row is not the one that the user approved; ``path`` names the fact."""
+
+    def __init__(self, path):
+        super().__init__(path)
+        self.path = path
 
 
 def _primary_ip_interface_is_eligible(owner, interface):
@@ -480,6 +484,22 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             request, obj, server_key, [request.POST.get("evidence") or ""], assessment.rows
         )
         return assessment, {key: operation for key, operation in verification.approved.items() if key == row_id}
+
+    @staticmethod
+    def _check_created_interface(approval, resolved):
+        """
+        Refuse an interface that the approval of a row without an interface did not show, under the port claim.
+
+        Such an approval shows that the row creates its interface on one member. A binding of the port, an
+        existing interface found by its name, or another member came after the approval.
+        """
+        if resolved.already_bound or not resolved.created:
+            raise _ApprovedRowChanged("assumptions.interface")
+        interface = resolved.interface
+        owner = interface.device if isinstance(interface, Interface) else None
+        signed_owner = owner.pk if owner is not None and owner.virtual_chassis_id is not None else None
+        if signed_owner != approval.assumptions.owner:
+            raise _ApprovedRowChanged("assumptions.owner")
 
     @staticmethod
     def _approved_rows(request, obj, server_key, claim, assessment):
@@ -1306,7 +1326,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     if approval is not None and resolved_id != approval.assumptions.interface:
                         # A row that approved no interface may use one that an earlier row of this batch created or bound.
                         if not (approval.assumptions.interface is None and resolved_id in batch_interface_ids):
-                            raise _ApprovedRowChanged
+                            raise _ApprovedRowChanged("assumptions.interface")
 
                     if interface is None and create_missing_interfaces:
                         resolved, interface_creation_state = self._create_interface_for_ip(
@@ -1324,9 +1344,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             written.created_interface_ids.add(interface.pk)
                         row_mutations.add(row_id)
                         if interface.pk not in batch_interface_ids:
-                            # Read under the port claim: a binding that the approval did not show came after it.
-                            if approval is not None and resolved.already_bound:
-                                raise _ApprovedRowChanged
+                            if approval is not None:
+                                self._check_created_interface(approval, resolved)
                             row_batch_interface_id = interface.pk
                             batch_interface_ids.add(interface.pk)
 
@@ -1414,7 +1433,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             address_ids_text(vrf_address_ids(viewable_rows[0], vrf_id))
                             != approval.assumptions.addresses
                         ):
-                            raise _ApprovedRowChanged
+                            raise _ApprovedRowChanged("assumptions.addresses")
                         ip_obj, outcome, conflict = self._classify_ip_change(
                             viewable_rows=viewable_rows,
                             row_id=row_id,
@@ -1478,7 +1497,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 row_written = False
                 if isinstance(exc, _ApprovedRowChanged):
                     # The savepoint dropped any write of the row; the restore puts the row back to select again.
-                    results["changed"].append(display_address)
+                    results["changed"].append((display_address, exc.path))
                     continue
                 detail = exception_text_for(exc, IPAddress, request.user)
                 if isinstance(exc, PortSyncBlocked):
@@ -1505,8 +1524,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         """Display flash messages summarizing the IP sync results."""
         for warning in results["warnings"]:
             messages.warning(request, warning)
-        if results["changed"]:
-            messages.warning(request, CHANGED_ROWS.format(", ".join(results["changed"])))
+        for address, path in results["changed"]:
+            messages.warning(request, STALE_ROW.format(address, path))
         if results["created"]:
             messages.success(request, f"Created IP addresses: {', '.join(results['created'])}")
         if results["updated"]:

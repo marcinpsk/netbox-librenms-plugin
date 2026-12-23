@@ -627,30 +627,23 @@ def _ip_tab_chassis(tag, names):
     return page, [make_interface(member, name, iface_type="1000base-t") for name in names]
 
 
-@transactional_db_with_all_apps()
-def test_a_stale_row_in_the_ip_tab_retries_the_batch_and_every_row_syncs(client, monkeypatch):
-    device, (stale, fine) = _ip_tab_chassis("late-write-ip", ["Ethernet2/1", "Ethernet2/2"])
+@pytest.mark.django_db
+def test_the_ip_tab_never_adopts_a_member_interface_that_its_rows_did_not_show(client):
+    """The rows show no interface (the name is ambiguous), so the create-missing writer adopts no member-2 interface."""
+    device, (first, second) = _ip_tab_chassis("late-write-ip", ["Ethernet2/1", "Ethernet2/2"])
     seed_ip_rows(device, [("198.18.20.10", 7020, "Ethernet2/1"), ("198.18.21.10", 7021, "Ethernet2/2")])
     client.force_login(make_superuser("late-write-ip-user"))
 
-    with second_connection() as other:
-        commits = commit_at_the_fresh_read(
-            monkeypatch,
-            stale.pk,
-            lambda: commit_row_change(other, Interface, stale.pk, {"label": "set by another operation"}),
-        )
-        response = post_ip_sync(client, device, ["198.18.20.10", "198.18.21.10"])
+    response = post_ip_sync(client, device, ["198.18.20.10", "198.18.21.10"])
 
-    assert commits.commits == 1
     assert response.status_code == 302
-    assert messages_on(response.wsgi_request) == [("success", "Created IP addresses: 198.18.20.10/24, 198.18.21.10/24")]
-    stale.refresh_from_db()
-    assert (stale.label, stale.description) == ("set by another operation", "Ethernet2/1 uplink")
-    assert read_mapping(stale).own_id(SERVER_KEY) == 7020
-    assert IPAddress.objects.get(address="198.18.20.10/24").assigned_object == stale
-    fine.refresh_from_db()
-    assert fine.description == "Ethernet2/2 uplink"
-    assert IPAddress.objects.get(address="198.18.21.10/24").assigned_object == fine
+    warnings = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
+    for address in ("198.18.20.10/24", "198.18.21.10/24"):
+        assert any(address in text and "assumptions.interface" in text for text in warnings), warnings
+        assert not IPAddress.objects.filter(address=address).exists()
+    for interface in (first, second):
+        interface.refresh_from_db()
+        assert read_mapping(interface).own_id(SERVER_KEY) is None
 
 
 @transactional_db_with_all_apps()

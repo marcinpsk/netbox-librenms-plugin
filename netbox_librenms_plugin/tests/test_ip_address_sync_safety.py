@@ -1430,20 +1430,11 @@ def test_create_missing_interfaces_refuses_a_position_that_another_member_holds(
     client.force_login(user)
     _seed_ip_rows(page, [_ip_row("198.18.31.10", 7031, "Ethernet2/1", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
 
-    response = client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
-            kwargs={"object_type": "device", "pk": page.pk},
-        ),
-        {
-            "server_key": "default",
-            "create-missing-interfaces-toggle": "on",
-            "select": "198.18.31.10/24",
-            "vrf_198.18.31.10/24": "",
-        },
-    )
+    # The page offers the row, so its draft submit reaches the writer, which refuses the two positions.
+    response = submit_ip_selection(client, page, ["198.18.31.10/24"], **{"create-missing-interfaces-toggle": "on"})
 
     assert response.status_code == 302
+    assert any("does not identify one viewable chassis member" in text for text in _message_texts(response))
     assert not Interface.objects.filter(device__in=[page, other], name="Ethernet2/1").exists()
     assert not IPAddress.objects.filter(address="198.18.31.10/24").exists()
 
