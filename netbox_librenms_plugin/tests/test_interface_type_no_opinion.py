@@ -33,7 +33,7 @@ def _sync(device, port):
 
     from netbox_librenms_plugin.interface_sync import resolve_or_create_interface_from_port
 
-    interface, _created = resolve_or_create_interface_from_port(
+    interface = resolve_or_create_interface_from_port(
         device,
         port,
         rules=InterfaceRuleMatcher.load(),
@@ -42,7 +42,7 @@ def _sync(device, port):
         addable_queryset=Interface.objects.all(),
         changeable_queryset=Interface.objects.all(),
         viewable_queryset=Interface.objects.all(),
-    )
+    ).interface
     interface.refresh_from_db()
     return interface
 
