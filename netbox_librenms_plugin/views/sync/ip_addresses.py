@@ -333,7 +333,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             messages.error(request, "Cache has expired. Please refresh the IP data.")
             return self.tab_answer(request, obj)
 
-        force_intents, intent_errors = self._load_force_intents(request, obj, object_type, post_server_key)
+        force_intents, intent_errors, intent_rows = self._load_force_intents(request, obj, object_type, post_server_key)
         draft = claim = approved = None
         confirming = bool(request.POST.get("force_all") or request.POST.getlist("force_conflict"))
         if not confirming:
@@ -375,12 +375,6 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     return self.tab_answer(request, obj)
                 messages.error(request, "No IP addresses selected for synchronization.")
                 return self.tab_answer(request, obj)
-            # Every row the user selected decides the management ambiguity, also a row that verification refused.
-            requested = (
-                [key for key, entry in claim.entries.items() if entry.intent is Intent.ON]
-                if claim is not None
-                else selected
-            )
             results = self.process_ip_sync(
                 request,
                 selected,
@@ -389,7 +383,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 object_type,
                 force_intents=force_intents,
                 approved=approved,
-                requested=requested,
+                ambiguity_rows=self._ambiguity_rows(request, claim, intent_rows),
             )
         except CommittedFollowUpError as exc:
             if claim is not None:
@@ -457,6 +451,27 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         schedule_request_cache_mutation(
             request, obj, SyncTab.IP_ADDRESSES, server_key, source_fragment_required=bool(results["conflicts"])
         )
+
+    @staticmethod
+    def _ambiguity_rows(request, claim, intent_rows):
+        """
+        Return every row that the user selected or confirmed, whether its approval or intent survived or not.
+
+        These rows decide whether the management IP is ambiguous. A draft submit reads its claimed selection,
+        Confirm all every posted intent, a confirmation its checked rows, and a row action its row.
+        """
+        if claim is not None:
+            return [key for key, entry in claim.entries.items() if entry.intent is Intent.ON]
+        if request.POST.get("force_all"):
+            return list(intent_rows)
+        posted = request.POST.getlist("force_conflict") or [request.POST.get("sync_one")]
+        rows = []
+        for value in posted:
+            try:
+                rows.append(normalize_ip_sync_row_id(value))
+            except (TypeError, ValueError):
+                continue
+        return rows
 
     @staticmethod
     def _confirmed_rows(request, force_intents):
@@ -554,13 +569,22 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         }
 
     def _load_force_intents(self, request, obj, object_type, server_key):
-        """Validate submitted conflict intents and return them by canonical row id."""
+        """
+        Validate submitted conflict intents and return them by canonical row id.
+
+        Returns:
+            tuple: The valid intents by row ID, the errors, and the row ID of every posted intent of this sync
+                context at any age, also a duplicate: the rows that the user confirmed.
+
+        """
         intents = {}
         errors = {}
         duplicated = set()
+        named = []
         for token in request.POST.getlist("conflict_intent"):
             try:
-                payload = signing.loads(token, salt=IP_CONFLICT_SIGNING_SALT, max_age=3600)
+                # Without an age limit first, so an expired intent still names the row that the user confirmed.
+                payload = signing.loads(token, salt=IP_CONFLICT_SIGNING_SALT)
                 row_id = normalize_ip_sync_row_id(payload["row_id"])
                 if (
                     payload.get("object_type") != object_type
@@ -568,6 +592,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     or payload.get("server_key") != server_key
                 ):
                     raise signing.BadSignature("Conflict intent belongs to another sync context.")
+                named.append(row_id)
+                signing.loads(token, salt=IP_CONFLICT_SIGNING_SALT, max_age=3600)
                 if row_id in intents:
                     duplicated.add(row_id)
                     raise signing.BadSignature("Duplicate conflict intent.")
@@ -579,7 +605,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         # Two intents for one row confirm no single change, so neither one applies.
         for row_id in duplicated:
             del intents[row_id]
-        return intents, errors
+        return intents, errors, list(dict.fromkeys(named))
 
     @staticmethod
     def _same_host(a, b):
@@ -1195,7 +1221,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             raise ValueError("The existing IP address is no longer available in your change scope.") from None
 
     def process_ip_sync(
-        self, request, selected, assessment, obj, object_type, force_intents=None, approved=None, requested=None
+        self, request, selected, assessment, obj, object_type, *, ambiguity_rows, force_intents=None, approved=None
     ):
         """Sync selected IP rows in one transaction with per-row savepoints; a lock conflict retries the batch once."""
         return run_transaction(
@@ -1206,9 +1232,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 # Each attempt reads the owner again: a rolled-back attempt leaves its writes on the instance.
                 self.get_object(object_type, obj.pk, self._owner_action(request)),
                 object_type,
+                ambiguity_rows=ambiguity_rows,
                 force_intents=force_intents,
                 approved=approved,
-                requested=requested,
             )
         )
 
@@ -1219,9 +1245,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         assessment,
         obj,
         object_type,
+        *,
+        ambiguity_rows,
         force_intents=None,
         approved=None,
-        requested=None,
     ):
         """
         Create or update IP addresses in NetBox from the assessed snapshot rows.
@@ -1240,8 +1267,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             force_intents (dict[str, dict] | None): Confirmed IP changes indexed by canonical row identifier.
             approved (dict[str, IPRowSync] | None): The verified operation that the user approved, by row ID.
                 Under the row's locks, a row whose interface or address is not the approved one is refused as changed.
-            requested (Iterable[str] | None): Every row ID that the user selected, also one that verification
-                refused; more than one on the management IP sets no primary IP. None reads *selected*.
+            ambiguity_rows (Iterable[str]): The rows of :meth:`_ambiguity_rows`; more than one on the
+                management IP sets no primary IP.
 
         Returns:
             dict: The per-outcome row lists, errors, conflicts, warnings, the batch mutation state, and
@@ -1269,8 +1296,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         mutated_rows = set()
 
         mgmt_ip = (assessment.mgmt_ip or None) if resolve_set_primary_ip(request) else None
-        requested = selected if requested is None else requested
-        if mgmt_ip and sum(self._same_host(str(row_id).partition("@")[0], mgmt_ip) for row_id in requested) > 1:
+        if mgmt_ip and sum(self._same_host(str(row_id).partition("@")[0], mgmt_ip) for row_id in ambiguity_rows) > 1:
             results["warnings"].append(
                 "Primary IP not set: multiple selected source rows match the management IP. Select one row to set it."
             )

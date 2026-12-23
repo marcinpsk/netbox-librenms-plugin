@@ -1131,6 +1131,7 @@ def test_failed_create_missing_row_does_not_leak_interface_catalog(settings):
         view.assess_cached_snapshot(device),
         device,
         "device",
+        ambiguity_rows=[first_row, second_row],
         force_intents={
             first_row: {
                 "target_interface": {"model": "dcim.interface", "pk": "999999"},
@@ -1974,6 +1975,54 @@ def test_a_confirmation_writes_nothing_after_the_snapshot_repeats_a_port_id(clie
 
     blue_ip.refresh_from_db()
     assert blue_ip.assigned_object == current
+
+
+@pytest.mark.django_db
+def test_a_confirmed_management_row_whose_intents_drop_still_counts_for_the_ambiguity(client, settings):
+    """Two confirmed rows of the management IP set no primary IP, also when one row's two intents both drop."""
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+
+    _configure_test_server(settings)
+    blue = VRF.objects.create(name="Ambiguity Blue")
+    red = VRF.objects.create(name="Ambiguity Red")
+    device = seed_mapping(make_device("ip-confirm-mgmt"), "default", own=42)
+    for name, port_id in (("Ethernet1", 7001), ("Ethernet2", 7002)):
+        seed_mapping(make_interface(device, name, iface_type="1000base-t"), "default", own=port_id)
+    holder = make_interface(device, "Ethernet3", iface_type="1000base-t")
+    for vrf in (blue, red):
+        IPAddress.objects.create(address="198.18.8.10/24", vrf=vrf, assigned_object=holder)
+    seed_ip_snapshot(
+        device,
+        [ip_address_row("198.18.8.10", 7001), ip_address_row("198.18.8.10", 7002)],
+        [{"port_id": 7001, "ifName": "Ethernet1"}, {"port_id": 7002, "ifName": "Ethernet2"}],
+        device={"ip": "198.18.8.10"},
+    )
+    client.force_login(make_superuser("ip-confirm-mgmt-user"))
+    first, second = "198.18.8.10/24@7001", "198.18.8.10/24@7002"
+
+    def intent(row, vrf):
+        response = submit_ip_selection(client, device, [row], vrfs={row: str(vrf.pk)}, headers=HTMX)
+        return next(conflict["intent"] for conflict in response.context["conflicts"] if conflict["row_id"] == row)
+
+    # The first row gets two intents, one per VRF, so both drop; the second row's intent survives.
+    intents = [intent(first, blue), intent(first, red), intent(second, blue)]
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+        ),
+        {
+            "server_key": "default",
+            "force_conflict": [first, second],
+            "conflict_intent": intents,
+            "set-primary-ip-toggle": "on",
+        },
+    )
+
+    device.refresh_from_db()
+    # The second row's surviving intent wrote its address, so only the ambiguity rule withholds the primary IP.
+    assert IPAddress.objects.get(address="198.18.8.10/24", vrf=blue).assigned_object.name == "Ethernet2"
+    assert device.primary_ip4 is None
 
 
 @pytest.mark.django_db
