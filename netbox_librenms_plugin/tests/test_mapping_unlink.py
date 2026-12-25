@@ -893,11 +893,7 @@ def test_the_owner_guidance_does_not_name_a_master_outside_the_view_scope(
     assert master.name not in body
     assert sync_page_url(master) not in body
     assert lifecycle_url(master) not in body
-    if guidance == "librenms-connections":
-        # The card lists the IDs of the mapping owner, so a hidden master shows no card.
-        assert f'id="{guidance}"' not in body
-    else:
-        assert 'data-mapping-owner="restricted"' in body[body.index(f'id="{guidance}"') :]
+    assert 'data-mapping-owner="restricted"' in body[body.index(f'id="{guidance}"') :]
 
 
 @pytest.mark.django_db

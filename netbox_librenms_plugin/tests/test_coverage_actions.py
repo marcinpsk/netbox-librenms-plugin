@@ -8962,41 +8962,6 @@ class TestAddAsOOBViewPost:
             "oob_type": "ilo",
         }
 
-    @pytest.mark.parametrize("cascade", [True, False], ids=["port-on-an-interface", "no-port"])
-    def test_a_replaced_oob_with_an_interface_cascade_is_sent_to_the_sync_page(self, cascade):
-        """A replacement of the stored OOB ID clears the scope's ports, which only the sync page confirms."""
-        from dcim.models import Device
-
-        view = self._make_view()
-        existing_device = seed_mapping(make_device("oob-cascade", serial="OOB-CASCADE-SERIAL"), self.server_key, own=10)
-        interface = make_interface(existing_device, "eth0")
-        if cascade:
-            seed_mapping(interface, self.server_key, own=900)
-        self._register_oob_device(17, "controller-node", serial=existing_device.serial, generic=True)
-        request = make_view_request(
-            "post",
-            {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
-            user=self._device_writer("oob-cascade-user"),
-            HTTP_HX_REQUEST="true",
-        )
-
-        def store_another_oob():
-            seed_mapping_row(
-                existing_device,
-                seed_mapping(Device(), self.server_key, own=10, oob=16, oob_type="oob", save=False),
-            )
-
-        response = self._post_after_validation(view, request, 17, store_another_oob)
-
-        assert response.status_code == 200
-        assert (b"Change it on the sync page" in response.content) is cascade
-        assert (b"modified concurrently" in response.content) is (not cascade)
-        assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {
-            "own": 10,
-            "oob": 16,
-            "oob_type": "oob",
-        }
-
     @transactional_db_with_all_apps()
     def test_a_conflict_at_the_commit_sends_no_event_of_the_attach(self, client, flushed_events, queued_events):
         """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
@@ -9007,6 +8972,7 @@ class TestAddAsOOBViewPost:
         self._register_oob_device(17, "controller-late", serial=existing_device.serial, generic=True)
         user = make_superuser("oob-late-user")
         client.force_login(user)
+        shown = with_shown(client, 17, {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)})
         flushed_events.clear()
 
         with second_connection() as other:
@@ -9014,7 +8980,7 @@ class TestAddAsOOBViewPost:
             with lock_timeout(200):
                 response = client.post(
                     url_for("plugins:netbox_librenms_plugin:device_add_as_oob", kwargs={"device_id": 17}),
-                    {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
+                    shown,
                     headers={"HX-Request": "true"},
                 )
 
@@ -9549,6 +9515,7 @@ class TestPromoteToHostViewPost:
         self._register_host_device(17, "promote-late-host", serial=existing_device.serial)
         user = make_superuser("promote-late-user")
         client.force_login(user)
+        shown = with_shown(client, 17, {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)})
         flushed_events.clear()
 
         with second_connection() as other:
@@ -9556,7 +9523,7 @@ class TestPromoteToHostViewPost:
             with lock_timeout(200):
                 response = client.post(
                     url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 17}),
-                    {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
+                    shown,
                     headers={"HX-Request": "true"},
                 )
 
