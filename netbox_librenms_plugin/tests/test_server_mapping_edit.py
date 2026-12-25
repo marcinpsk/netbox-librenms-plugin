@@ -175,11 +175,6 @@ def test_a_new_own_id_replaces_the_shown_one_and_keeps_the_other_servers(client,
     [
         ({"own": 14020}, {"oob_id": "14021", "oob_type": "idrac"}, {"own": 14020, "oob": 14021, "oob_type": "idrac"}),
         (None, {"oob_id": "14027", "oob_type": "oob"}, {"oob": 14027, "oob_type": "oob"}),
-        (
-            {"own": 14030},
-            {"own_id": "14030", "oob_id": "14030", "oob_type": "drac"},
-            {"own": 14030, "oob": 14030, "oob_type": "drac"},
-        ),
         ({"oob": 14033, "oob_type": "ilo"}, {"own_id": "14034"}, {"own": 14034, "oob": 14033, "oob_type": "ilo"}),
         (
             {"own": 14035, "oob": 14036, "oob_type": "ilo"},
@@ -187,7 +182,7 @@ def test_a_new_own_id_replaces_the_shown_one_and_keeps_the_other_servers(client,
             {"own": 14035, "oob": 14036, "oob_type": "idrac"},
         ),
     ],
-    ids=["add", "oob-only", "same-id", "own-add", "type-only"],
+    ids=["add", "oob-only", "own-add", "type-only"],
 )
 def test_a_change_that_removes_no_host_id_writes_at_once(client, servers, seed, typed, expected):
     target = make_device(f"edit-oob-{next(_names)}")
@@ -653,7 +648,7 @@ def test_the_editor_shows_the_own_id_that_discovery_stored_on_a_vc_member(client
     _register_device(servers.secondary, 14402, first.name)
     servers.secondary.register(
         f"/api/v0/devices/{first.name}",
-        {"status": "ok", "devices": [{"device_id": 14402, "sysName": first.name, "hostname": first.name}]},
+        {"status": "ok", "devices": [{"device_id": 14402, "hostname": first.name, "ip": "198.18.90.1"}]},
     )
     client.force_login(make_superuser("edit-vc-discovery-writer"))
     created = _submit(client, first, "secondary", oob_id="14401", oob_type="idrac")

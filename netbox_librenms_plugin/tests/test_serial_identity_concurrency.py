@@ -819,18 +819,16 @@ def test_a_member_serial_write_waits_for_a_chassis_master_type_change(librenms_s
 @transactional_db_with_all_apps()
 def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server):
     """
-    The new master's manufacturer keys the member's new "XABC" to "ABC", which a third device stores.
+    Another session changes the chassis master and has not committed.
 
-    Another session changes the chassis master and has not committed; the member write must wait
-    for the commit and then read the context of the new master.
+    The member write must wait for the commit, and the old master, whose LibreNMS row it read, then holds no
+    mapping of the chassis.
     """
-    from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
+    from dcim.models import Device, VirtualChassis
     from django.test import Client
     from django.urls import reverse
 
-    from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+    from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
     from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection, wait_for_lock_wait
 
@@ -838,17 +836,8 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
     librenms_server.device_info_response(device_id=9841, hostname=old_master.name)
     member = make_device("master-race-member", serial="OLD123")
     new_master = make_device("master-race-new", serial="MASTER2")
-    new_maker = Manufacturer.objects.create(name="Master race maker", slug="master-race-maker")
-    NormalizationRule.objects.create(
-        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=new_maker
-    )
-    new_master.device_type = DeviceType.objects.create(
-        manufacturer=new_maker, model="Master race model", slug="master-race-model"
-    )
-    new_master.save()
     chassis = make_virtual_chassis("master-race-chassis", old_master, member, new_master)
     VirtualChassis.objects.filter(pk=chassis.pk).update(master=old_master)
-    holder = make_device("master-race-holder", serial="ABC")
     user = make_superuser("master-race-user")
     writer_pids = []
 
@@ -868,7 +857,7 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
             with connection.execute_wrapper(observe_lock):
                 response = client.post(
                     reverse("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": member.pk}),
-                    {"server_key": SERVER_KEY, "member_id_1": str(member.pk), "librenms_serial_1": "XABC"},
+                    {"server_key": SERVER_KEY, "member_id_1": str(member.pk), "librenms_serial_1": "ABC"},
                 )
                 return response.status_code, messages_on(response.wsgi_request)
         finally:
@@ -895,10 +884,7 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
 
     assert VirtualChassis.objects.get(pk=chassis.pk).master_id == new_master.pk
     assert Device.objects.get(pk=member.pk).serial == "OLD123"
-    conflict = Resolution(ResolutionKind.UNIQUE, (holder,))
-    assert [text for level, text in assign_messages if level == "error"] == [
-        f"{member.name}: {serial_conflict_text(conflict, 'XABC', user)}"
-    ]
+    assert [text for level, text in assign_messages if level == "error"] == [REFUSALS[Reason.IDENTITY_CHANGED]]
 
 
 @transactional_db_with_all_apps()

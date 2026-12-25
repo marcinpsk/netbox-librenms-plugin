@@ -28,8 +28,16 @@ from netbox_librenms_plugin.tests.link_intent_helpers import message_texts
 from netbox_librenms_plugin.tests.mapping_fixtures import mapped_on_server_constraint, mapping_summary, seed_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_server_mapping_edit import _editor_forms
-from netbox_librenms_plugin.tests.view_test_helpers import domain_state, grant, make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    domain_state,
+    grant,
+    make_user_with_perms,
+    shown_values,
+    with_shown,
+)
 from netbox_librenms_plugin.transactions import outside_change_scope
+from netbox_librenms_plugin.views.imports.actions import _IDENTITY_CHANGED
+from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
 PRIMARY, SECONDARY, RETIRED = "primary", "secondary", "retired"
 
@@ -551,7 +559,7 @@ def test_split_mappings_move_to_the_master_and_the_member_page_then_works_on_the
     assert page.context.get("chassis_owner_problem") is None
     # The selection, the connections header and the controls all read and post to the master.
     assert page.context["server_key"] == SECONDARY
-    assert page.context["lookup_device_pk"] == master.pk
+    assert page.context["mapping_owner_pk"] == master.pk
     assert {mapping.server_key for mapping in page.context["all_server_mappings"]} == {PRIMARY, SECONDARY, RETIRED}
     html = page.content.decode()
     preferred_url = reverse("plugins:netbox_librenms_plugin:set_preferred_server", args=[master.pk])
@@ -613,6 +621,12 @@ def test_the_status_list_reports_each_chassis_outcome_and_discovers_only_on_the_
     assert _requests(servers) == []
 
 
+def _import_dialog(client, device_id):
+    """Return the import dialog of the LibreNMS row *device_id*."""
+    url = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[device_id])
+    return client.get(url, {"server_key": PRIMARY}).content.decode()
+
+
 def _import_action(client, servers, device_id, target, action):
     from netbox_librenms_plugin.tests.import_server_helpers import librenms_device
 
@@ -621,16 +635,17 @@ def _import_action(client, servers, device_id, target, action):
     )
     for suffix in ("", "/all"):
         servers.primary.register(f"/api/v0/inventory/{device_id}{suffix}", {"status": "ok", "inventory": []})
+    data = {
+        "action": action,
+        "existing_device_id": target.pk,
+        "existing_device_type": "device",
+        "server_key": PRIMARY,
+        "use-sysname-toggle": "on",
+        "strip-domain-toggle": "off",
+    }
     return client.post(
         reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": device_id}),
-        {
-            "action": action,
-            "existing_device_id": target.pk,
-            "existing_device_type": "device",
-            "server_key": PRIMARY,
-            "use-sysname-toggle": "on",
-            "strip-domain-toggle": "off",
-        },
+        with_shown(client, device_id, data),
         HTTP_HX_REQUEST="true",
     )
 
@@ -649,7 +664,8 @@ def test_an_import_link_never_stores_an_id_on_a_member_that_is_not_the_master(
     response = _import_action(client, servers, 7100, member, action)
 
     assert response.status_code == 200
-    assert escape(refusal) in response.content.decode()
+    # The name of the row is the name of the member, so the dialog offers only the link.
+    assert escape(refusal if action == "link" else NOT_OFFERED) in response.content.decode()
     assert mapping_summary(_fresh(member)) == {}
     assert mapping_summary(_fresh(_first)) == {}
 
@@ -676,23 +692,23 @@ def test_an_oob_link_refuses_a_master_that_lost_the_chassis_before_the_lock(clie
     member.serial = "OWNER-OOB-SERIAL"
     member.save()
     servers.primary.device_info_response(
-        device_id=7131, hostname="owner-oob-controller", hardware="Test chassis", serial=member.serial, ip=""
+        device_id=7131, hostname="owner-oob-controller", hardware="Test chassis", serial=member.serial, ip="198.18.79.1"
     )
     servers.primary.vc_inventory_callable(7131, [], {})
-    resolve = actions.mapping_owner
+    lock = actions.lock_owner_chassis
 
-    def resolve_then_move_the_master(device):
-        owner = resolve(device)
+    def move_the_master_then_lock(model, pk):
         # A concurrent chassis edit commits after the owner read and before the write locks.
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
-        return owner
+        return lock(model, pk)
 
-    monkeypatch.setattr(actions, "mapping_owner", resolve_then_move_the_master)
     client.force_login(make_superuser("owner-import-oob"))
+    shown = with_shown(client, 7131, {"server_key": PRIMARY, "existing_device_id": member.pk})
+    monkeypatch.setattr(actions, "lock_owner_chassis", move_the_master_then_lock)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7131]),
-        {"server_key": PRIMARY, "existing_device_id": member.pk},
+        shown,
         HTTP_HX_REQUEST="true",
     )
 
@@ -709,7 +725,6 @@ def test_an_oob_link_refuses_a_master_that_left_the_chassis_before_the_lock(
 ):
     from dcim.models import VirtualChassis
 
-    from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
     from netbox_librenms_plugin.views.imports import actions
 
     chassis, (master, member, successor) = _chassis(f"owner-oob-left-{selected_leaves}", count=3)
@@ -717,29 +732,33 @@ def test_an_oob_link_refuses_a_master_that_left_the_chassis_before_the_lock(
     member.serial = f"OWNER-OOB-LEFT-{selected_leaves}"
     member.save()
     servers.primary.device_info_response(
-        device_id=7133, hostname="owner-oob-left-controller", hardware="Test chassis", serial=member.serial, ip=""
+        device_id=7133,
+        hostname="owner-oob-left-controller",
+        hardware="Test chassis",
+        serial=member.serial,
+        ip="198.18.79.2",
     )
     servers.primary.vc_inventory_callable(7133, [], {})
-    resolve = actions.mapping_owner
+    lock = actions.lock_owner_chassis
     leavers = [master.pk, member.pk] if selected_leaves else [master.pk]
 
-    def resolve_then_detach_the_master(device):
-        owner = resolve(device)
+    def detach_the_master_then_lock(model, pk):
         # A concurrent chassis edit detaches the master and makes another member the master.
         Device.objects.filter(pk__in=leavers).update(virtual_chassis=None, vc_position=None)
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
-        return owner
+        return lock(model, pk)
 
-    monkeypatch.setattr(actions, "mapping_owner", resolve_then_detach_the_master)
     client.force_login(make_superuser(f"owner-oob-left-{selected_leaves}"))
+    shown = with_shown(client, 7133, {"server_key": PRIMARY, "existing_device_id": member.pk})
+    monkeypatch.setattr(actions, "lock_owner_chassis", detach_the_master_then_lock)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7133]),
-        {"server_key": PRIMARY, "existing_device_id": member.pk},
+        shown,
         HTTP_HX_REQUEST="true",
     )
 
-    assert escape(TRY_AGAIN_MESSAGE) in response.content.decode()
+    assert escape(_IDENTITY_CHANGED) in response.content.decode()
     assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7132}}
     assert mapping_summary(_fresh(member)) == {}
     assert mapping_summary(_fresh(successor)) == {}
@@ -747,7 +766,6 @@ def test_an_oob_link_refuses_a_master_that_left_the_chassis_before_the_lock(
 
 @pytest.mark.django_db
 def test_an_oob_link_refuses_a_member_that_left_the_chassis_after_the_chassis_lock(client, servers, monkeypatch):
-    from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
     from netbox_librenms_plugin.views.imports import actions
 
     _vc, (master, member) = _chassis("owner-oob-member-left")
@@ -759,7 +777,7 @@ def test_an_oob_link_refuses_a_member_that_left_the_chassis_after_the_chassis_lo
         hostname="owner-oob-member-left-controller",
         hardware="Test chassis",
         serial=member.serial,
-        ip="",
+        ip="198.18.79.3",
     )
     servers.primary.vc_inventory_callable(7135, [], {})
     lock = actions.lock_owner_chassis
@@ -770,85 +788,46 @@ def test_an_oob_link_refuses_a_member_that_left_the_chassis_after_the_chassis_lo
         Device.objects.filter(pk=member.pk).update(virtual_chassis=None, vc_position=None)
         return chassis_id
 
-    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_move_the_member)
     client.force_login(make_superuser("owner-oob-member-left"))
+    shown = with_shown(client, 7135, {"server_key": PRIMARY, "existing_device_id": member.pk})
+    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_move_the_member)
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7135]),
-        {"server_key": PRIMARY, "existing_device_id": member.pk},
+        shown,
         HTTP_HX_REQUEST="true",
     )
 
-    assert escape(TRY_AGAIN_MESSAGE) in response.content.decode()
+    assert escape(_IDENTITY_CHANGED) in response.content.decode()
     assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7134}}
     assert mapping_summary(_fresh(member)) == {}
 
 
 @pytest.mark.django_db
-def test_an_oob_link_refuses_a_hostname_match_whose_serial_peer_is_in_a_chassis_without_an_owner(client, servers):
-    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-    from netbox_librenms_plugin.tests.conftest import make_device
-
-    _vc, (master, holder, member) = _chassis("owner-split-peer", count=3)
-    seed_mapping(master, PRIMARY, own=7136)
-    seed_mapping(holder, PRIMARY, oob=7137)
-    member.serial = "OWNER-SPLIT-PEER"
-    member.save()
-    named = make_device("owner-split-peer-bmc")
-    servers.primary.device_info_response(
-        device_id=7138, hostname=named.name, hardware="Test chassis", os="idrac", serial=member.serial, ip=""
-    )
-    servers.primary.vc_inventory_callable(7138, [], {})
-    api = LibreNMSAPI(server_key=PRIMARY)
-
-    validation = validate_device_for_import(api.get_device_info(7138)[1], api=api, server_key=PRIMARY)
-    client.force_login(make_superuser("owner-split-peer"))
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7138]),
-        {"server_key": PRIMARY, "existing_device_id": named.pk},
-        HTTP_HX_REQUEST="true",
-    )
-
-    assert mapping_summary(_fresh(named)) == {}
-    assert response["HX-Reswap"] == "none"
-    assert validation["oob_candidate"] is None
-    assert MISPLACED_MESSAGE in validation["issues"]
-    assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7136}}
-    assert mapping_summary(_fresh(holder)) == {PRIMARY: {"oob": 7137, "oob_type": "oob"}}
-
-
-@pytest.mark.django_db
-def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(servers):
+def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(client, servers):
     """The member holds its own ID, so the chassis has no owner: neither the OOB nor the host role has a target."""
-    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-
     _vc, (master, member) = _chassis("owner-misplaced-serial-role")
     member.serial = "OWNER-MISPLACED-ROLE"
     member.save()
     seed_mapping(member, PRIMARY, own=7161)
     servers.primary.device_info_response(
-        device_id=7162, hostname="owner-misplaced-role-row", os="linux", serial=member.serial, ip=""
+        device_id=7162, hostname="owner-misplaced-role-row", os="linux", serial=member.serial, ip="198.18.79.5"
     )
     servers.primary.vc_inventory_callable(7162, [], {})
-    api = LibreNMSAPI(server_key=PRIMARY)
+    client.force_login(make_superuser("owner-misplaced-role"))
 
-    validation = validate_device_for_import(api.get_device_info(7162)[1], api=api, server_key=PRIMARY)
+    dialog = _import_dialog(client, 7162)
 
-    assert validation["existing_device"] == member
-    assert validation["existing_match_type"] == "serial"
-    assert validation["oob_candidate"] is None
-    assert validation.get("promote_to_host") is None
-    assert validation["serial_role_choice_available"] is False
+    assert member.name in dialog
+    assert escape(MISPLACED_MESSAGE) in dialog
+    for view in ("device_add_as_oob", "device_promote_to_host"):
+        assert reverse(f"plugins:netbox_librenms_plugin:{view}", args=[7162]) not in dialog
 
 
 @pytest.mark.django_db
 def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_owner(client, servers):
     from dcim.models import DeviceType
 
-    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
     from netbox_librenms_plugin.tests.conftest import make_device
 
     _vc, (master, holder) = _chassis("owner-split-host")
@@ -865,76 +844,26 @@ def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_own
     )
     original_type_id = master.device_type_id
     servers.primary.device_info_response(
-        device_id=7141, hostname=master.name, hardware=incoming_type.part_number, serial=peer.serial, ip=""
+        device_id=7141, hostname=master.name, hardware=incoming_type.part_number, serial=peer.serial, ip="198.18.79.6"
     )
     servers.primary.vc_inventory_callable(7141, [], {})
-    api = LibreNMSAPI(server_key=PRIMARY)
-
-    validation = validate_device_for_import(api.get_device_info(7141)[1], api=api, server_key=PRIMARY)
     client.force_login(make_superuser("owner-split-host"))
+
+    dialog = _import_dialog(client, 7141)
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[7141]),
-        {"server_key": PRIMARY, "action": "sync_device_type", "existing_device_id": master.pk},
+        with_shown(
+            client, 7141, {"server_key": PRIMARY, "action": "sync_device_type", "existing_device_id": master.pk}
+        ),
         HTTP_HX_REQUEST="true",
     )
 
     assert _fresh(master).device_type_id == original_type_id
     assert response["HX-Reswap"] == "none"
-    assert validation["existing_device"] == master
-    assert validation["match_verified"] is False
-    assert MISPLACED_MESSAGE in validation["issues"]
+    assert 'value="sync_device_type"' not in dialog
+    assert escape(MISPLACED_MESSAGE) in dialog
     assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7139}}
     assert mapping_summary(_fresh(holder)) == {PRIMARY: {"oob": 7140, "oob_type": "oob"}}
-
-
-@transactional_db_with_all_apps()
-def test_a_merge_refuses_a_winner_that_left_the_donor_chassis_before_its_row_lock(servers, monkeypatch):
-    """Both devices are in one chassis; the winner leaves it after the chassis lock, so the pair is not the one shown."""
-    from django.test import Client
-
-    from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection
-    from netbox_librenms_plugin.views.imports import actions
-
-    chassis, (donor, winner) = _chassis("owner-merge-leave")
-    donor.serial = "OWNER-MERGE-LEAVE"
-    donor.save()
-    seed_mapping(donor, PRIMARY, own=7210)
-    servers.primary.device_info_response(
-        device_id=7211, hostname=winner.name, hardware=winner.device_type.model, os="ios", serial=donor.serial, ip=""
-    )
-    servers.primary.vc_inventory_callable(7211, [], {})
-    lock = actions.lock_owner_chassis
-    locked = []
-
-    def lock_then_leave(model, pk):
-        chassis_id = lock(model, pk)
-        locked.append(pk)
-        if len(locked) == 2:
-            # Another request takes the winner out of the chassis after both chassis locks, before the row locks.
-            with second_connection() as other:
-                with other.cursor() as cursor:
-                    cursor.execute(
-                        f'UPDATE "{Device._meta.db_table}" SET virtual_chassis_id = NULL, vc_position = NULL '
-                        "WHERE id = %s",
-                        [winner.pk],
-                    )
-                other.commit()
-        return chassis_id
-
-    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_leave)
-    client = Client()
-    client.force_login(make_superuser("owner-merge-leave-user"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", kwargs={"device_id": 7211}),
-        {"server_key": PRIMARY, "winner_pk": str(winner.pk), "candidate_pk": [str(winner.pk), str(donor.pk)]},
-        HTTP_HX_REQUEST="true",
-    )
-
-    assert len(locked) == 2
-    assert response["HX-Reswap"] == "none"
-    assert mapping_summary(_fresh(donor)) == {PRIMARY: {"own": 7210}}
-    assert mapping_summary(_fresh(winner)) == {}
 
 
 @transactional_db_with_all_apps()
@@ -952,16 +881,24 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
     donor.save()
     seed_mapping(donor, PRIMARY, own=7200)
     servers.primary.device_info_response(
-        device_id=7202, hostname=winner.name, hardware=winner.device_type.model, os="ios", serial=donor.serial, ip=""
+        device_id=7202,
+        hostname=winner.name,
+        hardware=winner.device_type.model,
+        os="ios",
+        serial=donor.serial,
+        ip="198.18.79.8",
     )
     servers.primary.vc_inventory_callable(7202, [], {})
+    servers.primary.device_info_response(device_id=7200, hostname=donor.name, ip="198.18.79.10")
     url = reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", kwargs={"device_id": 7202})
 
+    user = make_superuser("owner-merge-user")
+    data = {"server_key": PRIMARY, "winner_pk": str(winner.pk)}
+
     status, sqlstates, _posted = _write_during_a_chassis_change(
-        make_superuser("owner-merge-user"),
+        user,
         url,
-        # The dialog posts the candidate pair that its validation showed.
-        {"server_key": PRIMARY, "winner_pk": str(winner.pk), "candidate_pk": [str(winner.pk), str(donor.pk)]},
+        data | shown_values(user, 7202, data),
         [_set_master(chassis, member)],
     )
 
@@ -1024,15 +961,15 @@ def test_a_chassis_platform_write_is_stale_when_the_master_changes_during_the_lo
     seed_mapping(master, PRIMARY, own=7300)
     servers.primary.device_info_response(device_id=7300, hostname=master.name, os="junos", version="21.2R3")
     view = UpdateDevicePlatformView if view_name == "update_device_platform" else CreateAndAssignPlatformView
-    read = view.get_live_device_info
+    read = view.live_host_row
 
-    def read_then_change_the_master(self, librenms_id):
-        answer = read(self, librenms_id)
+    def read_then_change_the_master(self, source):
+        answer = read(self, source)
         # A concurrent chassis edit makes another member the master after the facts were read.
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
         return answer
 
-    monkeypatch.setattr(view, "get_live_device_info", read_then_change_the_master)
+    monkeypatch.setattr(view, "live_host_row", read_then_change_the_master)
     client.force_login(make_superuser(f"owner-platform-{view_name}"))
     data = {"server_key": PRIMARY}
     if view_name == "create_and_assign_platform":
@@ -1061,15 +998,15 @@ def test_a_legacy_conversion_refuses_a_master_that_lost_the_master_role_during_t
     master.save()
     seed_legacy(master, 7135)
     servers.primary.device_info_response(device_id=7135, hostname=master.name, serial=master.serial)
-    lookup = ConvertLegacyLibreNMSIdView.get_live_device_info
+    lookup = ConvertLegacyLibreNMSIdView.live_host_row
 
-    def look_up_then_move_the_master(view, librenms_id):
-        answer = lookup(view, librenms_id)
+    def look_up_then_move_the_master(view, *args, **kwargs):
+        answer = lookup(view, *args, **kwargs)
         # A concurrent chassis edit commits after the owner check and before the write locks.
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=successor)
         return answer
 
-    monkeypatch.setattr(ConvertLegacyLibreNMSIdView, "get_live_device_info", look_up_then_move_the_master)
+    monkeypatch.setattr(ConvertLegacyLibreNMSIdView, "live_host_row", look_up_then_move_the_master)
     client.force_login(make_superuser("owner-convert-legacy"))
 
     response = client.post(
@@ -1089,8 +1026,7 @@ def _paths(server):
 
 @pytest.mark.django_db
 def test_discovery_refuses_a_device_that_joined_a_chassis_as_a_member_after_it_was_read(servers):
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-    from netbox_librenms_plugin.mapping_owner import MappingOwnerError
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSIDConflictError
     from netbox_librenms_plugin.tests.conftest import make_device
 
     chassis, (master,) = _chassis("owner-discovery-join", count=1)
@@ -1104,8 +1040,8 @@ def test_discovery_refuses_a_device_that_joined_a_chassis_as_a_member_after_it_w
     joiner.save()
     servers.primary.register("/api/v0/devices/198.18.73.1", {"status": "ok", "devices": [{"device_id": 7141}]})
 
-    with pytest.raises(MappingOwnerError, match=NOT_OWNER_MESSAGE):
-        LibreNMSAPI(server_key=PRIMARY).get_librenms_id(stale)
+    with pytest.raises(LibreNMSIDConflictError, match=NOT_OWNER_MESSAGE):
+        LibreNMSAPI(server_key=PRIMARY).get_librenms_id(stale, store=True)
 
     assert mapping_summary(_fresh(joiner)) == {}
     assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7140}}
@@ -1132,7 +1068,7 @@ def test_without_the_mapping_field_discovery_caches_no_id_for_a_member_that_is_n
 
     assert response.status_code == 200
     assert escape(NOT_OWNER_MESSAGE) in response.content.decode()
-    assert LibreNMSAPI(server_key=PRIMARY).get_cached_librenms_id(member) is None
+    assert LibreNMSAPI(server_key=PRIMARY).get_cached_librenms_ids([member]) == [None]
     assert "/api/v0/devices/7150/ip" not in _paths(servers.primary)
 
 

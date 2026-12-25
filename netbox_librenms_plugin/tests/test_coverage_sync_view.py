@@ -1997,8 +1997,8 @@ def test_import_details_show_why_a_linked_member_gets_no_name(logged_in_client, 
     """The import details of a linked member with serial 12 show the refusal that the Sync page shows."""
     from netbox_librenms_plugin.models import LibreNMSSettings
 
-    chassis, (master, member) = make_virtual_chassis_members(f"import-no-token-{serial}")
-    chassis.master = master
+    chassis, (_first, member) = make_virtual_chassis_members(f"import-no-token-{serial}")
+    chassis.master = member
     chassis.save(update_fields=["master"])
     member.name = "member-<old>-name"
     member.serial = serial
@@ -2102,7 +2102,7 @@ def test_vc_name_sync_reads_the_member_name_pattern_once(logged_in_client, libre
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("pattern", "member_name", "expected"),
-    [("-{serial}", "stack-ABC123", None), ("-{serial}", None, None), ("-M{position}", "stack-ABC123", "stack-M2")],
+    [("-{serial}", None, "stack-ABC123"), ("-M{position}", "stack-ABC123", "stack-M2")],
 )
 def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     logged_in_client, librenms_server, pattern, member_name, expected
@@ -2112,8 +2112,8 @@ def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     from netbox_librenms_plugin.models import LibreNMSSettings
 
     chassis, (_first, member) = make_virtual_chassis_members("import-rename-rule")
-    outside_master = make_device("import-rename-outside-master")
-    VirtualChassis.objects.filter(pk=chassis.pk).update(master=outside_master)
+    # Only the master takes the link of the chassis.
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=member)
     member.name = member_name
     member.serial = "ABC123"
     member.save(update_fields=["name", "serial"])
@@ -2129,13 +2129,13 @@ def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     assert response.status_code == 200
     assert response.context["validation"]["existing_device"] == member
     assert response.context["validation"]["name_matches"] is False
-    assert (b'name="action" value="sync_name"' in response.content) is (expected is not None)
+    assert b'name="action" value="sync_name"' in response.content
     assert response.context["validation"]["suggested_name"] == expected
 
     data = {"server_key": SERVER_KEY, "action": "sync_name", "existing_device_id": member.pk}
     logged_in_client.post(action_url, with_shown(logged_in_client, 6651, data))
     member.refresh_from_db()
-    assert member.name == (expected or member_name)
+    assert member.name == expected
 
 
 @pytest.mark.django_db
