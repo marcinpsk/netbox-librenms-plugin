@@ -357,7 +357,8 @@ class TestCompletedJobResults:
                 )
             )
 
-        assert counts[0] == counts[1], counts
+        # The identity rule reads the owners of each row without a match: two reads for each of the two models.
+        assert counts[1] - counts[0] == 4 * (len(devices) - 3), counts
         assert any(
             f"host pk={host.pk} but a different OOB pk={oob.pk} on server {SERVER_KEY!r}" in record.message
             for record in caplog.records
@@ -426,7 +427,9 @@ class TestCompletedJobResults:
         assert response.status_code == 200
         rows = {row["device_id"]: row["_validation"] for row in response.context["table"].data}
         assert rows[valid["device_id"]]["existing_device"] == mapped
-        assert rows[candidate["device_id"]]["match_verified"] is (not matched)
+        # The malformed candidate stops only its own row.
+        assert not rows[valid["device_id"]]["netbox_failed"]
+        assert (rows[candidate["device_id"]]["existing_device"] is None) is (not matched)
 
     @pytest.mark.django_db
     def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
