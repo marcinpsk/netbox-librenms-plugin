@@ -23,6 +23,8 @@
         <form method="post" action="{{ problem.move_url }}" id="librenms-move-to-master" class="mt-2">
             {% csrf_token %}
             <input type="hidden" name="tab" value="{{ active_sync_tab|default:'' }}">
+            <input type="hidden" name="shown_chassis" value="{{ problem.chassis_pk }}">
+            <input type="hidden" name="shown_master" value="{{ problem.master_pk }}">
             <button type="submit" class="btn btn-sm btn-warning"
                     data-confirm="Move the LibreNMS mapping data of each member to the master?">
                 <i class="mdi mdi-arrow-collapse-up" aria-hidden="true"></i> Move to master

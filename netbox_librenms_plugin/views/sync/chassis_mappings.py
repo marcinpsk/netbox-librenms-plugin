@@ -27,6 +27,10 @@ from netbox_librenms_plugin.views.sync.mapping_lifecycle import posted_tab, sync
 MOVE_PERMISSION_MESSAGE = (
     "You need change permission on the master and on each member that holds LibreNMS mapping data. Nothing was moved."
 )
+CHASSIS_CHANGED_MESSAGE = (
+    "The virtual chassis of this device, or its master, changed after the page loaded. Nothing was moved. "
+    "Reload the page and try again."
+)
 NOTHING_TO_MOVE_MESSAGE = "No LibreNMS mapping data is stored outside the master of this virtual chassis."
 
 
@@ -42,7 +46,8 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
     """
     Move the LibreNMS mapping data of the members of a virtual chassis to its master.
 
-    The move locks the chassis and then its members in pk order. It refuses the whole move when two
+    The move locks the chassis and then its members in pk order, and refuses another chassis or master than the
+    page showed. It refuses the whole move when two
     values differ for one key, and it writes every row through the mapping writers in one
     transaction. A row that leaves the change scope rolls the move back with its NetBox events.
     """
@@ -55,7 +60,8 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
             return error
         page = self.restrict_object_or_404(Device, pk=pk)
         try:
-            run_transaction(partial(self._move, page.pk))
+            shown = (request.POST.get("shown_chassis"), request.POST.get("shown_master"))
+            run_transaction(partial(self._move, page.pk, shown))
         except _MoveRefused as exc:
             messages.add_message(request, exc.level, str(exc))
         except MappingMoveRefused as exc:
@@ -70,8 +76,8 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
             messages.success(request, "Moved the LibreNMS mapping data of the chassis members to the master.")
         return redirect(sync_page_url(page, tab=posted_tab(request.POST)))
 
-    def _move(self, pk):
-        """Lock the chassis of *pk*, and move the mapping data of its members to the master."""
+    def _move(self, pk, shown):
+        """Lock the chassis of *pk*, compare it with the *shown* one, and move its mapping data to the master."""
         chassis, members = lock_device_chassis(pk)
         if chassis is None:
             raise _MoveRefused("This device is not a member of a virtual chassis.")
@@ -80,6 +86,8 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
             raise _MoveRefused(NO_MASTER_MESSAGE)
         if ownership.problem is None:
             raise _MoveRefused(NOTHING_TO_MOVE_MESSAGE, messages.INFO)
+        if shown != (str(chassis.pk), str(ownership.master.pk)):
+            raise _MoveRefused(CHASSIS_CHANGED_MESSAGE)
         rows = (ownership.master, *ownership.holders)
         if self.restricted_queryset(Device, "change").filter(pk__in=[row.pk for row in rows]).count() != len(rows):
             raise _MoveRefused(MOVE_PERMISSION_MESSAGE)
