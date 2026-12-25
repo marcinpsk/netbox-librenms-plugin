@@ -152,7 +152,7 @@ class SelectionDraft:
         self._key = key
         self._record = record
         self.cleared = cleared
-        # Set by restore(): another mutation of the draft came between the claim and the restore.
+        # Set by restore() and release(): another mutation of the draft came after the page's revision.
         self.changed_since_claim = False
 
     @classmethod
@@ -337,6 +337,32 @@ class SelectionDraft:
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
         return frozenset(restored)
+
+    def release(self, expected_revision, row_keys):
+        """
+        Take the rows out of the draft that a write outside a claim consumed: a row action or a confirmation.
+
+        The write made every approval of these rows stale, so they go at any revision of the draft.
+        ``changed_since_claim`` tells whether the draft was at another revision than *expected_revision*: then
+        the new revision holds a change that the submitting page did not see.
+
+        Args:
+            expected_revision (int | None): The revision that the submitting page read, or None when it named none.
+            row_keys (Iterable[str]): The rows that were written.
+
+        """
+        with _locked(self._key):
+            record = cache.get(self._key)
+            if record is None or record["draft_id"] != self.draft_id:
+                self.changed_since_claim = True
+                return
+            self.changed_since_claim = record["revision"] != expected_revision
+            released = [row_key for row_key in row_keys if record["entries"].pop(row_key, None) is not None]
+            if released:
+                record["revision"] += 1
+                record["fences"].update(dict.fromkeys(released, record["revision"]))
+                cache.set(self._key, record, DRAFT_TTL_SECONDS)
+        self._record = record
 
     def _mutate(self, draft_id, expected_revision, change):
         """Apply *change* to the stored entries when the draft is still the client's; it returns the changed keys."""
