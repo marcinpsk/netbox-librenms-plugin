@@ -25,8 +25,10 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_summary,
+    seed_mapping,
+    seed_mapping_row,
     seed_stored_mapping,
-    seed_stored_mapping_row,
     stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
@@ -57,7 +59,7 @@ def _row(stub, **row):
 
 
 def _linked(name, **kwargs):
-    return make_device(name, librenms_cf={SERVER: HOST_ID}, **kwargs)
+    return seed_mapping(make_device(name, **kwargs), SERVER, own=HOST_ID)
 
 
 def _set_oob_ip(device, address=ADDRESS):
@@ -78,7 +80,7 @@ def _post(client, user, view_name, device, data=None):
 def _state(device):
     device = Device.objects.get(pk=device.pk)
     platform, device_type = device.platform and device.platform.name, device.device_type.model
-    return device.name, device.serial, device_type, platform, stored_mapping_for_test(device)
+    return device.name, device.serial, device_type, platform, mapping_summary(device)
 
 
 def _written(before, after):
@@ -128,7 +130,7 @@ class TestARowOfAnotherControllerWritesNothing:
     def test_no_chassis_serial_is_assigned(self, client, stub):
         _set_oob_ip(make_device("writer-vc-owner"))
         _chassis, (source, member) = make_virtual_chassis_members("writer-vc")
-        seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
+        seed_mapping(source, SERVER, own=HOST_ID)
         _row(stub)
 
         texts = _post(
@@ -232,7 +234,7 @@ class TestAValidRowWrites:
     @pytest.mark.parametrize("view_name", [name for name in FIELD_WRITERS if name != "update_device_serial"])
     def test_a_chassis_that_librenms_polls_at_the_oob_ip_of_another_member_writes(self, client, stub, view_name):
         _chassis, (source, member) = make_virtual_chassis_members("writer-chassis-oob-ip")
-        seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
+        seed_mapping(source, SERVER, own=HOST_ID)
         _set_oob_ip(member)
         _row(stub)
         before = _state(source)
@@ -244,7 +246,7 @@ class TestAValidRowWrites:
     def test_a_platform_sync_of_one_member_writes_the_whole_chassis(self, client, stub):
         """One member holds the link; the other two take the platform of the chassis row."""
         _chassis, members = make_virtual_chassis_members("writer-chassis-platform", count=3)
-        seed_stored_mapping(members[1], {SERVER: HOST_ID}, save=True)
+        seed_mapping(members[1], SERVER, own=HOST_ID)
         _row(stub)
 
         texts = _post(client, make_superuser("writer-chassis-platform-user"), "update_device_platform", members[2])
@@ -254,7 +256,7 @@ class TestAValidRowWrites:
     def test_a_member_serial_needs_no_grant_on_the_sync_device(self, client, stub):
         """The write reads the sync device under a shared lock, so only the member needs the change grant."""
         _chassis, (source, member) = make_virtual_chassis_members("writer-member-serial")
-        seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
+        seed_mapping(source, SERVER, own=HOST_ID)
         _row(stub)
         user = make_user_with_perms("writer-member-serial-user", [("change", Device)], constraints={"pk": member.pk})
 
@@ -281,7 +283,7 @@ class TestAValidRowWrites:
             {"object_type": "device"},
         )
 
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {SERVER: HOST_ID}, texts
+        assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}, texts
 
 
 @pytest.mark.django_db
@@ -295,7 +297,7 @@ class TestADiscoveringWrite:
         texts = _post(client, make_superuser("writer-discovers-user"), "update_device_name", device)
 
         assert _state(device)[0] == "from-librenms", texts
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {SERVER: HOST_ID}
+        assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}
 
     def test_a_refused_row_stores_and_writes_nothing(self, client, stub):
         device = _set_oob_ip(make_device("writer-discovers-refused"))
@@ -318,7 +320,7 @@ class TestALinkThatChangesDuringTheReadWritesNothing:
 
         def relink_then_answer(**_request):
             try:
-                seed_stored_mapping_row(device, {SERVER: 6299})
+                seed_mapping_row(device, seed_mapping(Device(), SERVER, own=6299, save=False))
             finally:
                 connections.close_all()
             return 200, {"status": "ok", "devices": [row]}
@@ -425,7 +427,7 @@ class TestTheIdentityBanner:
 
     def test_a_chassis_that_librenms_polls_at_the_oob_ip_of_another_member_shows_no_banner(self, client, stub):
         _chassis, (source, member) = make_virtual_chassis_members("banner-chassis-oob-ip")
-        seed_stored_mapping(source, {SERVER: HOST_ID}, save=True)
+        seed_mapping(source, SERVER, own=HOST_ID)
         _set_oob_ip(member)
         _row(stub)
 
@@ -441,9 +443,9 @@ class TestTheIdentityBanner:
         assert _banner(page) == Reason.OWN_CONTROLLER_ADDRESS
         assert page.count(REFUSALS[Reason.OWN_CONTROLLER_ADDRESS]) == 1
         assert 'data-bs-target="#add-device-modal"' not in page
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) is None
+        assert mapping_summary(Device.objects.get(pk=device.pk)) == {}
 
-    @pytest.mark.parametrize(("may_change", "stored"), [(True, {SERVER: HOST_ID}), (False, None)])
+    @pytest.mark.parametrize(("may_change", "stored"), [(True, {SERVER: {"own": HOST_ID}}), (False, {})])
     def test_the_page_stores_a_discovered_id_only_for_a_user_who_may_change_the_device(
         self, client, stub, may_change, stored
     ):
@@ -454,7 +456,7 @@ class TestTheIdentityBanner:
         page = _page(client, make_user_with_perms(f"banner-discovery-user-{may_change}", grants), device)
 
         assert _banner(page) is None
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == stored
+        assert mapping_summary(Device.objects.get(pk=device.pk)) == stored
 
     @pytest.mark.parametrize("known_by", ["name", "stored ID"])
     def test_the_location_object_of_librenms_shows_as_its_name(self, client, stub, known_by):
@@ -503,8 +505,11 @@ class TestAHiddenSyncMemberStaysHidden:
     @pytest.mark.parametrize("answer", ["refused", "accepted", "missing", "failed"])
     @pytest.mark.parametrize("legacy", [False, True], ids=["mapping", "legacy"])
     def test_the_member_page_shows_no_id_url_or_pk(self, client, stub, member, answer, legacy):
-        stored = HIDDEN_ID if legacy else {SERVER: HIDDEN_ID, SECONDARY: HIDDEN_OTHER_ID, "_preferred_server": SERVER}
-        seed_stored_mapping(self.hidden, stored, save=True)
+        if legacy:
+            seed_stored_mapping(self.hidden, HIDDEN_ID, save=True)
+        else:
+            seed_mapping(self.hidden, SERVER, own=HIDDEN_ID, preferred=True, save=False)
+            seed_mapping(self.hidden, SECONDARY, own=HIDDEN_OTHER_ID)
         if answer == "refused":
             _set_oob_ip(make_device("hidden-sync-controller-owner"))
         if answer in ("refused", "accepted"):
@@ -520,7 +525,8 @@ class TestAHiddenSyncMemberStaysHidden:
         assert f"/api/v0/devices/{HIDDEN_ID}" in [request["path"] for request in stub.requests]
 
     def test_the_blocked_page_shows_no_id_url_or_pk(self, client, stub, member):
-        seed_stored_mapping(self.hidden, {SERVER: HIDDEN_ID, "retired": HIDDEN_OTHER_ID}, save=True)
+        seed_mapping(self.hidden, SERVER, own=HIDDEN_ID, save=False)
+        seed_mapping(self.hidden, "retired", own=HIDDEN_OTHER_ID)
 
         page = _page(client, self._viewer(member), member, server_key="retired")
 
@@ -528,7 +534,7 @@ class TestAHiddenSyncMemberStaysHidden:
         assert 'id="librenms-server-selector"' in page
 
     def test_a_viewer_who_may_see_the_sync_member_still_gets_its_link(self, client, stub, member):
-        seed_stored_mapping(self.hidden, {SERVER: HIDDEN_ID}, save=True)
+        seed_mapping(self.hidden, SERVER, own=HIDDEN_ID)
         stub.register_device_row(HIDDEN_ID, HIDDEN_ID, ip=ADDRESS, hostname="hidden-row")
 
         page = _page(client, make_superuser("hidden-sync-superuser"), member)

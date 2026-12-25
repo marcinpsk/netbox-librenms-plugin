@@ -37,10 +37,10 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_summary,
     retire_into,
     seed_stored_mapping,
     seed_stored_mapping_row,
-    stored_mapping_for_test,
 )
 
 SERVER = "default"
@@ -776,7 +776,7 @@ class TestCheckedHostRow:
         checked = checked_host_row(api, device, live=True, discovery=Discovery.STORE)
 
         assert checked.host_id == HOST_ID
-        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {SERVER: HOST_ID}
+        assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}
 
 
 @pytest.mark.django_db

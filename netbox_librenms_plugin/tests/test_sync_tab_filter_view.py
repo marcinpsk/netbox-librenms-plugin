@@ -17,7 +17,7 @@ from django.urls import reverse
 
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.tests.conftest import make_device
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_unmapped
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     SERVER_KEY,
@@ -89,7 +89,7 @@ def test_a_virtual_machine_filter_pushes_the_virtual_machine_page(client, settin
 def test_a_filter_of_a_controller_only_device_links_only_the_cables_tab(client, settings):
     """The page of a device with only a controller link has a pane for the cables tab alone."""
     client = _superuser_client(client, settings, "tab-filter-controller")
-    device = make_device("tab-filter-controller", librenms_cf={SERVER_KEY: {"oob": {"id": 4711, "type": "bmc"}}})
+    device = seed_mapping(make_device("tab-filter-controller"), SERVER_KEY, oob=4711, oob_type="bmc")
 
     response = _filter(client, device, tab="cables", query={**QUERY, "tab": "cables"})
 
@@ -102,7 +102,7 @@ def test_a_filter_keeps_the_link_of_its_tab_after_the_host_link_is_removed(clien
     """The interfaces tab is still open, so its link stays beside the visible pane."""
     client = _superuser_client(client, settings, "tab-filter-host-removed")
     device = _mixed_device("tab-filter-host-removed")
-    seed_stored_mapping(device, {SERVER_KEY: {"oob": {"id": 4712, "type": "bmc"}}}, save=True)
+    seed_mapping(seed_unmapped(device, SERVER_KEY), SERVER_KEY, oob=4712, oob_type="bmc")
 
     response = _filter(client, device)
 
