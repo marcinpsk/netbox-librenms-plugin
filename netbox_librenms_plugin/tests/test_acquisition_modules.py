@@ -768,9 +768,8 @@ def test_modules_refresh_without_the_optional_mapping_field(client, live_librenm
 
     CustomField.objects.filter(name="librenms_id").delete()
     subject = make_device("optional-mapping.example.invalid")
-    live_librenms.server.register(
-        f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [{"device_id": HOST_ID}]}
-    )
+    row = {"device_id": HOST_ID, "ip": "198.18.7.1"}
+    live_librenms.server.register(f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [row]})
     serve(live_librenms.server)
     client.force_login(make_superuser("optional-module-refresh"))
     response = client.post(
@@ -825,7 +824,9 @@ def test_identity_lost_after_discovery_reports_expiry_instead_of_not_found(clien
     CustomField.objects.filter(name="librenms_id").delete()
     subject = make_device("expired-source.example.invalid")
     discovery_path = f"/api/v0/devices/{subject.name}"
-    live_librenms.server.register(discovery_path, {"status": "ok", "devices": [{"device_id": HOST_ID}]})
+    # The identity rule accepts a discovered row only when it names an address.
+    row = {"device_id": HOST_ID, "ip": "198.18.7.1"}
+    live_librenms.server.register(discovery_path, {"status": "ok", "devices": [row]})
     serve(live_librenms.server)
     real_operation = getattr(source_cache, phase)
 
@@ -962,7 +963,8 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     assert cache.get(replacement_state_key) == replacement_state
     assert replacement_coordinator.status("default")["modules"]["snapshot_available"]
     assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
-    assert live_librenms.server.requests
+    # The new master holds the link, so the identity rule sends no lookup for the old one.
+    assert bool(live_librenms.server.requests) is (phase != "discovery")
     assert all(str(OOB_ID) not in request["path"] for request in live_librenms.server.requests)
 
 
