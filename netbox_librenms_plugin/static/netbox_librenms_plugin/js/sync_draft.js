@@ -19,8 +19,9 @@
  *
  * Every element of a tab or its dialogs that posts carries data-draft-command, and that marker alone makes
  * its request a command of the writer. The value says what else the command does: "draft" names the user's
- * draft (a bulk submit claims it), "refresh" answers with new tab content, "action" does neither. An
- * element with hx-confirm asks first: its command is admitted when the user confirms.
+ * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
+ * answers with new tab content, "action" does none of these. An element with hx-confirm asks first: its
+ * command is admitted when the user confirms.
  *
  * Every operation runs in ONE queue, one at a time in admission order (see admit()): the writes, the
  * commands and the READs. So a READ never shows a state from before an operation admitted ahead of it.
@@ -39,6 +40,8 @@
     const ROW_STALE_EVENT = 'lnms-row-stale';
     const RESULTS_STALE_EVENT = 'lnms-results-stale';
     const NOTICE_ID = 'librenms-draft-notice';
+    // The merge banner is outside the tabs, so a page READ swaps it out of band.
+    const MERGE_BANNER_ID = 'librenms-merge-banner';
     const BATCH_DELAY_MS = 100;
     const CONFLICT_NOTICE_MS = 10000;
     // The operations that write the draft with a fetch: a batch of row states, and a choice or Set Primary IP.
@@ -283,8 +286,22 @@
         return body?.childElementCount === 1 && Boolean(row?.matches('tr[data-row-key]')) && row.dataset.rowKey === key;
     }
 
-    function hasSyncTabs(html) {
-        return new DOMParser().parseFromString(html, 'text/html').getElementById('librenms-sync-tabs') !== null;
+    // Whether an answer is a sync page of the server that this page shows: only its tabs are swapped, so the
+    // page around them (the server selector, the cache controller) must belong to the same server.
+    function isPageOfThisServer(html) {
+        const tabs = new DOMParser().parseFromString(html, 'text/html').getElementById('librenms-sync-tabs');
+        const shown = document.getElementById('librenms-sync-tabs');
+        return tabs !== null && (tabs.dataset.serverKey ?? '') === (shown?.dataset.serverKey ?? '');
+    }
+
+    // The browser URL with the tab and the server that the page shows: the server resolves a URL without them
+    // from preferences, which another tab visit or another window changes.
+    function namedPageUrl() {
+        const url = new URL(window.location.href);
+        const { activeTab, serverKey } = document.getElementById('librenms-sync-tabs')?.dataset ?? {};
+        if (activeTab && url.searchParams.get('tab') !== activeTab) url.searchParams.set('tab', activeTab);
+        if (serverKey && !url.searchParams.get('server_key')) url.searchParams.set('server_key', serverKey);
+        return url.href;
     }
 
     // A filter request goes to the filter endpoint; its response names the page URL it shows.
@@ -316,7 +333,7 @@
         if (!document.getElementById(LOADER_ID)) return;
         // Replace htmx's handler and keep no reference to it, so no history snapshot is ever installed.
         window.onpopstate = () => navigate(window.location.href, 'none');
-        window.history.replaceState({ lnmsSync: true, url: window.location.href }, '', window.location.href);
+        writeHistory(namedPageUrl(), 'replace');
     }
 
     // ============================================
@@ -731,20 +748,18 @@
         readResults();
     });
 
-    // The unload carries the row states that no batch carries yet; the server takes them only for this revision.
-    // A write or command that waits is lost with the page (the unload prompt asks), so the rows go without it.
+    // The unload carries the row states that no batch carries yet; the server takes them only for the last
+    // acknowledged revision. A write or command that waits is lost with the page (the unload prompt asks), so the
+    // rows go without it. While one runs, nobody knows the revision that it leaves, so nothing goes.
     window.addEventListener('pagehide', function () {
-        if (writer.stale || !writer.urls.selection) return;
+        if (writer.stale || !writer.urls.selection || (writer.running && writes(writer.running))) return;
         const rows = new Map();
         writer.queue.forEach((op) => op.kind === 'batch' && op.rows.forEach((state, key) => rows.set(key, state)));
         if (!rows.size) return;
-        const running = writer.running;
         const body = new FormData();
         body.set('csrfmiddlewaretoken', csrfToken());
         body.set('draft_id', writer.draftId);
-        // A write or a claim in flight takes the next revision when it commits.
-        const nextRevision = running && (WRITES.has(running.kind) || running.claims);
-        body.set('expected_revision', String(writer.revision + (nextRevision ? 1 : 0)));
+        body.set('expected_revision', String(writer.revision));
         body.set('assignments', JSON.stringify(Object.fromEntries(rows)));
         navigator.sendBeacon(writer.urls.selection, body);
         writer.queue = writer.queue.filter((op) => op.kind !== 'batch');
@@ -765,8 +780,9 @@
     /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
-     * The command keeps the path and the submit button of its start: htmx posts the button that the user
-     * clicked last, which can be another one by the time the command runs.
+     * The command keeps the path, the submit button and the form values of its start, and the evidence of the
+     * row that a row action syncs: the user approved what the page showed then, and htmx would post the form
+     * and the last clicked button as they are when the command runs.
      *
      * @param {CustomEvent} event - The element's htmx:confirm event.
      * @param {string} command - The element's data-draft-command value.
@@ -789,6 +805,9 @@
             claims: command === 'draft' && isBulkSubmit(event),
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
+            values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
+            // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
+            evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
             run: (op) => {
                 // An operation before it replaced its element (a refresh), or the server refused a write and
@@ -868,8 +887,8 @@
      * End the command *op* when its answer comes: before htmx swaps the answer (so the writer can take a
      * table that the answer brings), or at the end of a request that swaps nothing.
      *
-     * A claim answers with the revision it left, and the input made during the submit goes with it. Any
-     * other command leaves the draft as it is. Each answer asks for the tab's results again.
+     * A command that changed the draft answers with the revision it left, and the input made during the
+     * command goes with it. Each answer asks for the tab's results again.
      *
      * @param {Object} op - The running command.
      * @param {?XMLHttpRequest} xhr - The command's request; null when htmx sent none.
@@ -877,15 +896,16 @@
      * @returns {void}
      */
     function finishCommand(op, xhr, succeeded) {
+        if (writer.running !== op) return;
         const revision = succeeded ? revisionOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
-        // A claim that htmx did not send left the draft as it was.
-        if (op.claims && op.xhr && revision === null) {
+        if (revision !== null) {
+            writer.revision = revision;
+        } else if (op.claims && op.xhr) {
+            // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
             writer.stale = true;
             dropQueued((other) => WRITES.has(other.kind), null);
             readResults();
-        } else if (op.claims && op.xhr) {
-            writer.revision = revision;
         }
         done(op);
     }
@@ -899,7 +919,6 @@
         pageSwap = false;
         const read = reads.get(event.detail.xhr);
         if (read && !read.rowKey && !read.region) endNavigation(read.navEpoch);
-        if (isCommandAnswer(event.detail)) finishCommand(writer.running, event.detail.xhr, event.detail.successful);
     });
 
     document.addEventListener(RESULTS_STALE_EVENT, readResults);
@@ -929,20 +948,18 @@
             event.detail.path = event.detail.triggeringEvent.detail.url;
             return;
         }
-        if (op?.kind === 'command' && op.elt === elt && elt instanceof HTMLFormElement) {
-            // htmx posts the button that the user clicked last; the command posts the one that started it.
+        if (op?.kind === 'command' && op.elt === elt && op.values) {
+            // The request posts the form and the button as they were when the user started the command.
             event.detail.path = op.path;
-            Array.from(elt.elements).forEach((control) => {
-                if (control.type === 'submit' && control.name) parameters.delete(control.name);
-            });
+            Array.from(elt.elements).forEach((control) => control.name && parameters.delete(control.name));
+            new Set(op.values.keys()).forEach((name) => parameters.delete(name));
+            op.values.forEach((value, name) => parameters.append(name, value));
             if (op.submitter) parameters.set(op.submitter.name, op.submitter.value);
+            if (op.evidence !== null) parameters.set('evidence', op.evidence);
         }
-        if (elt.matches?.('[data-draft-command="draft"]') && writer.draftId) {
+        if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {
             parameters.set('draft_id', writer.draftId);
             parameters.set('expected_revision', String(writer.revision));
-            // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
-            const rowKey = parameters.get('sync_one');
-            if (rowKey) parameters.set('evidence', rowByKey(rowKey)?.dataset.evidence || '');
         }
     });
 
@@ -950,7 +967,11 @@
         const { elt, xhr } = event.detail;
         const op = writer.running;
         // htmx fires this one on the element that sends the request, before any swap.
-        if (op?.kind === 'command' && !op.xhr && elt === op.elt) op.xhr = xhr;
+        if (op?.kind === 'command' && !op.xhr && elt === op.elt) {
+            op.xhr = xhr;
+            // Not an htmx event: htmx fires those on the element, which another script can remove meanwhile.
+            xhr.addEventListener('loadend', () => finishCommand(op, xhr, xhr.status >= 200 && xhr.status < 300));
+        }
         if (elt.id === LOADER_ID) {
             const { url, history, navEpoch: epoch } = event.detail.requestConfig.triggeringEvent.detail;
             reads.set(xhr, { navEpoch: epoch, inputEpoch, url, history });
@@ -1019,9 +1040,9 @@
         }
         if (!read?.accepted || read.rowKey || event.defaultPrevented || !event.detail.shouldSwap) return;
         const url = pageUrl(read, event.detail.xhr);
-        if (!url || (read.url && !hasSyncTabs(event.detail.serverResponse))) {
-            // The answer is no page of the sync tabs (a blocked server selection, or a filter answer without its
-            // page URL such as a login page), so the page loads whole.
+        if (!url || (read.url && !isPageOfThisServer(event.detail.serverResponse))) {
+            // The answer is no page of these sync tabs (a blocked server selection, a page of another server, or a
+            // filter answer without its page URL such as a login page), so the page loads whole.
             event.detail.shouldSwap = false;
             window.location.assign(url ?? window.location.href);
             return;
@@ -1030,10 +1051,10 @@
         pageSwap = Boolean(read.url);
     });
 
-    // A page READ shows only the sync tabs: the page's own out-of-band parts (NetBox's empty messages
-    // container) would remove the messages that the last request showed.
+    // A page READ shows only the sync tabs and the merge banner: the page's own out-of-band parts (NetBox's empty
+    // messages container) would remove the messages that the last request showed.
     document.addEventListener('htmx:oobBeforeSwap', function (event) {
-        if (pageSwap) event.detail.shouldSwap = false;
+        if (pageSwap && event.detail.target.id !== MERGE_BANNER_ID) event.detail.shouldSwap = false;
     });
 
     // A swap can bring a new draft table (a READ, a filter or a data refresh) or a new row (a row READ). The

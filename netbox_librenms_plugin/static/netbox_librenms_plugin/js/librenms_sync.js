@@ -4369,7 +4369,11 @@ document.addEventListener('htmx:beforeSend', function (event) {
     const tabs = document.getElementById('librenms-sync-tabs');
     if (elt.matches('.sync-filter-form')) {
         runningFilter = { xhr, sentAt: performance.now() };
-    } else if (tabs?.contains(elt) || tabs?.contains(target) || target?.id === 'htmx-modal-content') {
+        return;
+    }
+    // A row READ shows one row of the same page. The scheduler of sync_draft.js orders the page loader and the filters.
+    if (elt.matches('tr[data-row-key], #librenms-sync-nav')) return;
+    if (tabs?.contains(elt) || tabs?.contains(target) || target?.id === 'htmx-modal-content') {
         // The request itself reports its end, also when its element left the page.
         xhr.addEventListener('loadend', startSyncTabWork(), { once: true });
     }
