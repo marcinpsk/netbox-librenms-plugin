@@ -773,11 +773,11 @@
 <span class="fs-5 mt-2 text-muted">Last data updated: {{ last_fetched|date:"Y-m-d H:i" }}</span>
 {% endif %}
 
+{% if librenms_lookup_error and not has_librenms_id %}
+{% include "netbox_librenms_plugin/inc/_discovery_refused.html" %}
+{% endif %}
 {% if is_vc_member and not object_has_recorded_mapping %}
 <!-- VC Member Message - Non-sync members redirect to the designated sync device -->
-    {% if librenms_lookup_error and not has_librenms_id %}
-    {% include "netbox_librenms_plugin/inc/_discovery_refused.html" %}
-    {% endif %}
     {% if sync_device_has_librenms_id %}
     <!-- A VC member already has librenms_id configured -->
     <div class="alert alert-info" data-vc-sync-banner>
@@ -826,8 +826,8 @@ A failed lookup is not an answer about the device, so it is shown before the bra
 than as one of its outcomes. Saying "not found" here would send the user to clear a librenms_id
 that may well be correct.
 {% endcomment %}
-{% if librenms_lookup_error %}
-<div class="alert alert-danger d-flex align-items-center">
+{% if librenms_lookup_error and has_librenms_id %}
+<div class="alert alert-danger d-flex align-items-center" data-lookup-outage>
     <i class="mdi mdi-alert-circle me-2"></i>
     <div>
         <strong>LibreNMS lookup failed:</strong>
@@ -976,9 +976,7 @@ that may well be correct.
 
 </div>
 {% endif %}
-{% elif librenms_lookup_error %}
-{% include "netbox_librenms_plugin/inc/_discovery_refused.html" %}
-{% elif not host_row_refused and not found_but_not_linked %}
+{% elif not librenms_lookup_error and not host_row_refused and not found_but_not_linked %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 <!-- End Tab Content -->

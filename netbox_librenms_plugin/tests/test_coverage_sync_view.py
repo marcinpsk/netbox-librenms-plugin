@@ -850,6 +850,26 @@ class TestServerMappingForms:
         ]
         assert member.name not in card
 
+    def test_an_outage_shows_no_id_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
+        """The sync member of the secondary server is hidden, so the page knows an ID that it does not show."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        owner, _member = _split_owner_chassis("table-hidden-outage")
+        librenms_server.register("/api/v0/devices/6804", {"status": "error"}, status=500)
+        client.force_login(
+            make_user_with_perms("table-hidden-outage-viewer", [("view", Device)], constraints={"pk": owner.pk})
+        )
+
+        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
+
+        assert page.context["librenms_lookup_error"] is not None
+        assert (page.context["has_librenms_id"], page.context["librenms_device_id"]) == (True, None)
+        assert "data-lookup-outage" in page.content.decode()
+        assert "data-discovery-refused" not in page.content.decode()
+        assert "<code>None</code>" not in page.content.decode()
+
     @pytest.mark.parametrize("may_view_owner", [True, False], ids=["viewable-owner", "hidden-owner"])
     def test_a_blocked_member_page_links_the_owner_only_to_its_viewer(self, client, librenms_server, may_view_owner):
         from dcim.models import Device
@@ -3063,6 +3083,16 @@ class TestDualStackIdentity:
         assert librenms_server.requests[0]["path"] == "/api/v0/devices/192.0.2.8"
 
 
+def _refused_discovery_alert(response):
+    """Return the one alert that shows the lookup error of the page, if it shows a refused discovery, else None."""
+    html = response.content.decode()
+    if "data-lookup-outage" in html:
+        return None
+    alerts = re.findall(r"<div[^>]*data-discovery-refused>.*?</div>\s*</div>", html, re.S)
+    message = response.context["librenms_lookup_error"].message
+    return alerts[0] if len(alerts) == 1 and message in alerts[0] else None
+
+
 @pytest.mark.django_db
 class TestDualStackDiscovery:
     def test_primaries_that_name_two_librenms_devices_store_no_id(self, logged_in_client, librenms_server):
@@ -3097,17 +3127,18 @@ class TestDualStackDiscovery:
         assert response.context["librenms_lookup_error"] is not None
         assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
 
-    def test_a_refused_primary_still_contradicts_the_other_dns_name(self, logged_in_client, librenms_server):
+    @pytest.mark.parametrize("ipv4_dns_name", ["node-v4.example.test", "192.0.2.8"], ids=["own-name", "the-address"])
+    def test_a_refused_primary_still_contradicts_the_other_dns_name(
+        self, logged_in_client, librenms_server, ipv4_dns_name
+    ):
         """The IPv4 primary finds a device of another object, and the DNS names find that one and a free one."""
         from netbox_librenms_plugin.server_mappings import read_mapping
 
         seed_mapping(make_device("dual-stack-owner"), SERVER_KEY, own=6681)
-        device = _dual_stack_device(
-            "dual-stack-refused", None, dns_names=("node-v4.example.test", "node-v6.example.test")
-        )
+        device = _dual_stack_device("dual-stack-refused", None, dns_names=(ipv4_dns_name, "node-v6.example.test"))
         for value, librenms_id in (
             ("192.0.2.8", 6681),
-            ("node-v4.example.test", 6681),
+            (ipv4_dns_name, 6681),
             ("node-v6.example.test", 6682),
         ):
             row = {"device_id": librenms_id, "ip": "192.0.2.8"}
@@ -3118,6 +3149,21 @@ class TestDualStackDiscovery:
         assert response.context["librenms_device_id"] is None
         assert response.context["librenms_lookup_error"] is not None
         assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
+        paths = [request["path"] for request in librenms_server.requests]
+        assert len(paths) == len(set(paths))
+
+    def test_the_page_of_a_controller_only_device_shows_why_the_discovery_stored_no_id(
+        self, logged_in_client, librenms_server
+    ):
+        device = _dual_stack_device("dual-stack-controller", None)
+        seed_mapping(device, SERVER_KEY, oob=6687, oob_type="bmc")
+        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6685}]})
+        librenms_server.register("/api/v0/devices/2001:db8::8", {"status": "ok", "devices": [{"device_id": 6686}]})
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["controller_rows_only"]
+        assert _refused_discovery_alert(response) is not None
 
     @pytest.mark.parametrize("viewed", ["the sync member", "another member"])
     def test_the_page_of_a_chassis_member_shows_why_the_discovery_stored_no_id(
@@ -3131,9 +3177,7 @@ class TestDualStackDiscovery:
 
         response = logged_in_client.get(_sync_url(master if viewed == "the sync member" else member))
 
-        error = response.context["librenms_lookup_error"]
-        alert = re.search(r"<div[^>]*data-discovery-refused>.*?</div>\s*</div>", response.content.decode(), re.S)
-        assert alert is not None and error.message in alert.group(0)
+        assert _refused_discovery_alert(response) is not None
 
     def test_primaries_that_name_one_librenms_device_store_its_id(self, logged_in_client, librenms_server):
         from netbox_librenms_plugin.server_mappings import read_mapping
