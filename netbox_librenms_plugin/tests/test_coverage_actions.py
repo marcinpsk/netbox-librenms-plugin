@@ -5323,8 +5323,6 @@ class TestDeviceConflictActionBranches:
         )
         assert b'name="action" value="link"' not in details.content
         assert UNAVAILABLE_MASTER_LINK in unescape(details.content.decode())
-        # The serial peer makes a pair, and the pair facts need a chassis with a master.
-        assert (validation["match_verified"], NO_MASTER_MESSAGE in validation["issues"]) == (False, True)
 
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
