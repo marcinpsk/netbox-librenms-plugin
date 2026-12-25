@@ -133,11 +133,8 @@ from netbox_librenms_plugin.serial_identity import (
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
-    ServerState,
     attach_oob,
     convert_legacy,
-    host_change_scope,
-    host_entry,
     link_import,
     lock_host_change_owner,
     lock_librenms_id_assignment,
@@ -196,9 +193,11 @@ from netbox_librenms_plugin.views.imports.offers import (
     Step,
     checked_import_row,
     field_refusal,
+    host_change_refusal,
     host_match_refusal,
     import_offers,
     needs_declared,
+    replacement_refusal,
 )
 from netbox_librenms_plugin.views.imports.oob_ip import (
     OOB_IP_TEXTS,
@@ -229,7 +228,6 @@ from netbox_librenms_plugin.views.mixins import (
     NetBoxObjectPermissionMixin,
     _htmx_error_response,
 )
-from netbox_librenms_plugin.views.sync.mapping_lifecycle import refused_interfaces_message
 
 logger = logging.getLogger(__name__)
 
@@ -393,37 +391,6 @@ def _invalid_import_intent_response(request, device_id: int) -> HttpResponse | N
     except InvalidImportIntent as exc:
         return _htmx_error_response(str(exc))
     return None
-
-
-HOST_CHANGE_ON_SYNC_PAGE = (
-    "This change removes or replaces a LibreNMS ID, and the interfaces of this object hold port IDs of that "
-    "server. Change it on the sync page: its confirmation names each interface it clears."
-)
-
-
-def _host_change_refusal(obj, server_key, *, own_id, oob_id, oob_type, user, lock=True):
-    """
-    Return the HTMX refusal of a host ID change with an interface cascade, which only the sync page confirms.
-
-    The sync page refuses a scope with a refused interface value, so that refusal asks *user* to repair it first.
-    With *lock*, it locks the interfaces of the scope too. The caller then locked the owner rows with
-    ``lock_host_change_owner`` before its target lock, and holds the locks through its write.
-    """
-    new_entry = ServerState(server_key, own_id=own_id, oob_id=oob_id, oob_type=oob_type)
-    scope = host_change_scope(obj, server_key, new_entry, lock=lock)
-    if scope.refused:
-        return _htmx_error_response(refused_interfaces_message(scope.refused, user))
-    if scope.is_empty:
-        return None
-    return _htmx_error_response(HOST_CHANGE_ON_SYNC_PAGE)
-
-
-def _replacement_refusal(obj, server_key, own_id, *, user, lock=True):
-    """Return the refusal of :func:`_host_change_refusal` for *own_id* as the new host ID beside the stored controller."""
-    entry = host_entry(obj, server_key)
-    return _host_change_refusal(
-        obj, server_key, own_id=own_id, oob_id=entry.oob_id, oob_type=entry.oob_type, user=user, lock=lock
-    )
 
 
 def _render_identity_replacement_confirmation(request, obj, action, force, conflict, selections) -> HttpResponse:
@@ -2414,10 +2381,6 @@ class DeviceConflictActionView(
         if offer.withheld:
             return _htmx_error_response(offer.text)
         if offer.step is Step.CONFIRM:
-            if refusal := _replacement_refusal(
-                existing_device, self.librenms_api.server_key, device_id, user=request.user, lock=False
-            ):
-                return refusal
             return _render_identity_replacement_confirmation(
                 request, existing_device, action, force, offer.conflict, selections
             )
@@ -2463,10 +2426,10 @@ class DeviceConflictActionView(
             verdict = recheck(plan.checked, locked)
             if not verdict.allowed:
                 log_refusal(verdict)
-            elif refusal := _replacement_refusal(
-                locked, self.librenms_api.server_key, device_id, user=self.request.user
+            elif refusal := replacement_refusal(
+                locked, self.librenms_api.server_key, device_id, user=self.request.user, lock=True
             ):
-                return refusal
+                return _htmx_error_response(refusal)
             try:
                 mapping_change = link_import(
                     locked,
@@ -3347,15 +3310,16 @@ class PromoteToHostView(
             verdicts = [recheck(row, existing_device) for row in (plan.checked, plan.checked_old)]
             if refused := next((verdict for verdict in verdicts if not verdict.allowed), None):
                 return _identity_refusal_response(refused)
-            if refusal := _host_change_refusal(
+            if refusal := host_change_refusal(
                 existing_device,
                 server_key,
                 own_id=new_host_id,
                 oob_id=plan.old_host_id,
                 oob_type=plan.oob_type,
                 user=request.user,
+                lock=True,
             ):
-                return refusal
+                return _htmx_error_response(refusal)
             try:
                 # The incoming LibreNMS device becomes the host; the previous one moves to the OOB slot.
                 mapping_change = promote_to_host(
