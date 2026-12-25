@@ -1221,3 +1221,125 @@ def test_the_interface_delete_removes_an_interface_that_the_user_may_delete_and_
     )
 
     assert not Interface.objects.filter(pk=target.pk).exists(), response.content.decode()
+
+
+def _change_only_member_user(username, page, member, *grants):
+    """Return a user who sees *page* through a view grant and *member* only through a change grant."""
+    from dcim.models import Device
+
+    user = make_user_with_perms(username, [("view", Device)], constraints={"pk": page.pk})
+    user = grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]})
+    for action, model in grants:
+        user = grant(user, action, model)
+    return user
+
+
+def test_the_interface_sync_writes_on_a_member_that_the_user_may_only_change(client, default_server):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+
+    page, member = _chassis("sync-change-member-interface")
+    seed_mapping(page, "default", own=14311)
+    seed_interfaces_snapshot(page, [_interface_port(961, "Ethernet2/1")], server_key="default")
+    client.force_login(
+        _change_only_member_user(
+            "sync-change-member-interface-user", page, member, ("add", Interface), ("change", Interface)
+        )
+    )
+
+    client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_selected_interfaces",
+            kwargs={"object_type": "device", "object_id": page.pk},
+        ),
+        {
+            "server_key": "default",
+            "interface_name_field": "ifName",
+            "select": "961",
+            "device_selection_961": member.pk,
+        },
+    )
+
+    assert Interface.objects.get(name="Ethernet2/1").device == member
+
+
+def test_the_relationship_sync_links_interfaces_of_a_member_that_the_user_may_only_change(client, default_server):
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, seed_interfaces_snapshot
+
+    page, member = _chassis("sync-change-member-lag")
+    seed_mapping(page, "default", own=14312)
+    port = make_interface(member, "Ethernet2/1", iface_type="1000base-t")
+    lag = make_interface(member, "Port-Channel5", iface_type="lag")
+    seed_mapping(port, "default", own=962, save=True)
+    seed_mapping(lag, "default", own=963, save=True)
+    seed_interfaces_snapshot(
+        page,
+        [_interface_port(962, port.name), _interface_port(963, lag.name, if_type="ieee8023adLag")],
+        port_stack=[port_pair(962, 963)],
+        server_key="default",
+    )
+    client.force_login(
+        _change_only_member_user(
+            "sync-change-member-lag-user", page, member, ("view", Interface), ("change", Interface)
+        )
+    )
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_interface_lag",
+            kwargs={"object_type": "device", "object_id": member.pk},
+        ),
+        {"port_id": "962", "lag_port_id": "963", "server_key": "default"},
+    )
+
+    assert response.status_code == 200, response.content.decode()
+    port.refresh_from_db()
+    assert port.lag == lag
+
+
+def test_the_cable_sync_cables_a_selected_member_that_the_user_may_only_change(client, default_server):
+    from dcim.models import Cable, Device, Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_row, seed_cables_snapshot
+
+    page, member = _chassis("sync-change-member-cable")
+    seed_mapping(page, "default", own=14313)
+    local = make_interface(member, "Ethernet2/1", iface_type="1000base-t")
+    remote_port = make_interface(make_device("sync-change-member-cable-far"), "Ethernet9", iface_type="1000base-t")
+    remote = remote_port.device
+    seed_cables_snapshot(
+        page,
+        [link_row(964, remote_port.name, local_port=local.name, remote_hostname=remote.name)],
+        [port_row(964, local.name, device_id=14313, if_descr=None)],
+        server_key="default",
+    )
+    user = _change_only_member_user(
+        "sync-change-member-cable-user",
+        page,
+        member,
+        *((action, model) for model in (Interface, Cable) for action in ("view", "add", "change")),
+    )
+    client.force_login(grant(user, "view", Device, constraints={"pk": remote.pk}))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:sync_device_cables", args=[page.pk]),
+        {
+            "sync_one": "964",
+            "server_key": "default",
+            "device_selection_964": member.pk,
+            "expected_local_id_964": local.pk,
+            "expected_local_device_id_964": member.pk,
+            "expected_remote_id_964": remote_port.pk,
+            "expected_remote_device_id_964": remote.pk,
+        },
+        HTTP_HX_REQUEST="true",
+    )
+
+    local.refresh_from_db()
+    remote_port.refresh_from_db()
+    assert local.cable_id is not None and local.cable_id == remote_port.cable_id, response.content.decode()

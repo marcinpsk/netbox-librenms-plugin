@@ -1320,7 +1320,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -1563,7 +1563,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             return
         targets = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .filter(pk__in={target_id for _item, target_id in entries})
             .select_related("device_type__manufacturer")
         }
@@ -2233,7 +2233,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         target_ids = {target_id for _index, target_id, _pinned, _placement in plan}
         targets = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .filter(pk__in=target_ids)
             .select_related("device_type__manufacturer")
         }
@@ -2283,7 +2283,7 @@ class UpdateModuleSerialView(
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -2423,7 +2423,7 @@ class UpdateModuleInterfaceView(
             return _modules_action_response(request, page_device, server_key)
 
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -2659,7 +2659,7 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
         if server_key is None:
             return HttpResponse(NO_LIBRENMS_SERVER_MESSAGE, status=400)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -2736,7 +2736,7 @@ class ApplyModuleInterfaceTypesView(
             return _modules_action_response(request, page_device)
 
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -3012,7 +3012,7 @@ class ModuleMismatchPreviewView(
         if server_key is None:
             return HttpResponse(NO_LIBRENMS_SERVER_MESSAGE, status=400)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -3282,7 +3282,7 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
 
         page_device = self.restrict_object_or_404(Device, pk=pk)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -3350,7 +3350,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -3660,7 +3660,7 @@ class MoveModuleView(
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -4527,7 +4527,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         """
         from dcim.models import Device
 
-        target = _resolve_destination(page_device, data.get("selected_device_id"), self.restricted_queryset(Device))
+        target = _resolve_destination(page_device, data.get("selected_device_id"), self.visible_queryset(Device))
         if target is None:
             raise GrantRefused(GrantRefusal.DESTINATION)
         if write:

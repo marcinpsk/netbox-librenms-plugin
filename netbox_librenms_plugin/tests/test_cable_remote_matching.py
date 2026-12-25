@@ -1827,9 +1827,10 @@ class TestCheckAndCreateTheRemoteEnd:
         hidden = make_interface(remote, "Gi0/1")
         user = make_user_with_perms(
             "hidden-taken-name",
-            [("view", Device), ("change", Interface), ("add", Interface), ("add", Cable), ("change", Cable)],
+            [("view", Device), ("add", Interface), ("add", Cable), ("change", Cable)],
         )
-        user = grant(user, "view", Interface, constraints={"pk": near.pk})
+        for action in ("view", "change"):
+            user = grant(user, action, Interface, constraints={"pk": near.pk})
 
         response = _logged_in(user).post(
             _remote_create_url(local),
