@@ -6,7 +6,7 @@ created or changed must be in the user's change scope, and each row that it crea
 scope. The check reads the rows after the last write of the sync, the relationship pass too. A row
 outside the scope refuses the whole sync: nothing is saved, and NetBox sends no event. Every pass
 reads the rows that it may change from one selection, read before the first write, and every text
-names only a row that the user may view. The IP tab creates a missing interface with the same rule,
+names only a row that the user may see (view or change). The IP tab creates a missing interface with the same rule,
 and refuses only that address.
 """
 
@@ -21,6 +21,7 @@ from ipam.models import VLAN, IPAddress, VLANGroup
 from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -43,7 +44,6 @@ from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
 IN_SCOPE = {"name__startswith": "eth"}
-HIDDEN = "an interface you cannot view"
 NO_LAG = {"lag__isnull": True}
 CACHE_TRANSITION_HEADER = "X-LibreNMS-Cache-Transition"
 OWNERS = pytest.mark.parametrize(
@@ -519,8 +519,8 @@ def test_a_final_state_in_the_change_scope_is_saved_through_an_intermediate_stat
 
 
 @pytest.mark.django_db
-def test_the_attribute_pass_names_a_refused_row_only_when_the_user_may_view_it(client):
-    """The user may change ``private0`` but not view it, so the refusal counts it and does not name it."""
+def test_the_attribute_pass_names_a_refused_row_that_the_user_may_only_change(client):
+    """A change grant shows ``private0``, so the refusal names it like the table does."""
     device = seed_mapping(make_device("written-scope-hidden-row"), "default", own=501)
     synced_interface(device, "eth0", 10, description="old")
     synced_interface(device, "private0", 11, description="old")
@@ -531,12 +531,12 @@ def test_the_attribute_pass_names_a_refused_row_only_when_the_user_may_view_it(c
 
     response = _post_sync(client, device, "device", [10, 11], exclude_columns=("vlans",))
 
-    assert messages_on(response.wsgi_request) == [_refused("eth0 (change) and 1 interface you cannot view")]
+    assert messages_on(response.wsgi_request) == [_refused("eth0 (change), private0 (change)")]
 
 
 @pytest.mark.django_db
-def test_the_relationship_pass_names_a_refused_row_only_when_the_user_may_view_it(client):
-    """The pass finds the aggregate through its port and may change it, but the user may not view it."""
+def test_the_relationship_pass_names_a_refused_row_that_the_user_may_only_change(client):
+    """The pass finds the aggregate through its port, and the user may change it but not view it."""
     device = seed_mapping(make_device("written-scope-hidden-aggregate"), "default", own=501)
     aggregate = bound_interface(device, "private-current", 100)
     seed_ports(
@@ -549,7 +549,7 @@ def test_the_relationship_pass_names_a_refused_row_only_when_the_user_may_view_i
 
     response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
 
-    assert messages_on(response.wsgi_request) == [_refused("1 interface you cannot view")]
+    assert messages_on(response.wsgi_request) == [_refused("private-current (change)")]
     assert Interface.objects.get(pk=aggregate.pk).type == "other"
 
 
@@ -617,20 +617,20 @@ def _hidden_child_whose_type_is_excluded(device):
     ],
     ids=lambda scenario: scenario.__name__.strip("_"),
 )
-def test_no_text_of_the_sync_names_a_row_that_the_user_may_change_but_not_view(client, scenario):
+def test_no_text_of_the_sync_names_a_row_that_the_user_may_not_see(client, scenario):
     """Each scenario drives one warning path of the sync to a row whose name starts with ``private``."""
     name = scenario.__name__.strip("_")[:60]
     device = seed_mapping(make_device(name), "default", own=501)
     port_ids, exclude_columns = scenario(device)
-    user = _user(f"{name}-user", Device, Interface, view=IN_SCOPE)
+    user = _user(f"{name}-user", Device, Interface, view=IN_SCOPE, change=IN_SCOPE)
     private = Interface.objects.filter(device=device, name__startswith="private")
-    assert private.exists() and not private.restrict(user, "view").exists(), "precondition: the private rows are hidden"
+    assert private.exists() and not visible_to(private, user).exists(), "precondition: the private rows are hidden"
     client.force_login(user)
 
     response = _post_sync(client, device, "device", port_ids, exclude_columns=exclude_columns, htmx=True)
 
     texts = [text for _level, text in messages_on(response.wsgi_request)]
-    assert any(HIDDEN in text.lower() for text in texts), texts
+    assert texts
     assert all("private" not in text for text in texts), texts
     assert "private" not in response.content.decode()
 

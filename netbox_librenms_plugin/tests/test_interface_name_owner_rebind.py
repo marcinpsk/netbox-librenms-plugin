@@ -280,6 +280,10 @@ def test_a_holder_that_the_user_may_change_is_named_by_the_tab_and_the_verify(cl
     cells = "".join(str(cell) for cell in verified.json()["formatted_row"].values())
     assert f'name="rebind_one" value="{HOST_PORT}"' in cells
 
+    _rebind(client, device, HOST_PORT)
+
+    assert _binding(Interface.objects.get(device=device, name="eth0")) == HOST_PORT
+
 
 @pytest.mark.django_db
 class TestRebind:
@@ -434,8 +438,9 @@ class TestRebind:
         device = _device("name-owner-rebind-hidden")
         interface = _bound_interface(device, "eth0", STALE_PORT)
         _seed(device, [_port(HOST_PORT, "eth0")], oob_ports=oob_ports)
-        user = make_user_with_perms("name-owner-rebind-hidden-user", [("view", Device), ("change", Interface)])
-        user = grant(user, "view", Interface, constraints={"name": "not-eth0"})
+        user = make_user_with_perms("name-owner-rebind-hidden-user", [("view", Device)])
+        for action in ("view", "change"):
+            user = grant(user, action, Interface, constraints={"name": "not-eth0"})
         client.force_login(user)
 
         response = _rebind(client, device, HOST_PORT)

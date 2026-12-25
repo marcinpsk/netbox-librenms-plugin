@@ -13,6 +13,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
 from django.views import View
+from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.cable_scope import remote_name_candidates as _remote_name_candidates
 from netbox_librenms_plugin.cable_scope import bound_port_owner_ids, hostless_link_ids, resolve_remote_device
@@ -57,7 +58,7 @@ from netbox_librenms_plugin.sync_cache import (
 )
 from netbox_librenms_plugin.sync_filters import filter_sync_table, parse_table_filters
 from netbox_librenms_plugin.sync_query import SyncQuery
-from netbox_librenms_plugin.sync_view_scope import Visible
+from netbox_librenms_plugin.sync_view_scope import DISPLAY_ACTIONS, Visible, visible_to
 from netbox_librenms_plugin.tables.cables import SYNC_CABLE_LABEL
 from netbox_librenms_plugin.utils import (
     any_device_migrated,
@@ -254,7 +255,7 @@ class BaseCableTableView(
         """Return a read-scoped queryset during a real authenticated request."""
         user = getattr(getattr(self, "request", None), "user", None)
         if getattr(user, "is_authenticated", False) is True:
-            return model.objects.restrict(user, "view")
+            return visible_to(model.objects.all(), user)
         return model.objects.all()
 
     def _changeable_queryset(self, model):
@@ -2662,10 +2663,9 @@ class CableRemotePickerView(BaseCableTableView):
 
     def _viewable_ports(self, request, model):
         """Return the permission-filtered port queryset, or None without model access."""
-        permission = f"{model._meta.app_label}.view_{model._meta.model_name}"
-        if not request.user.has_perm(permission):
+        if not any(request.user.has_perm(get_permission_for_model(model, action)) for action in DISPLAY_ACTIONS):
             return None
-        queryset = self.restricted_queryset(model, "view")
+        queryset = self.visible_queryset(model)
         if model is Interface:
             queryset = queryset.exclude(type__in=VIRTUAL_IFACE_TYPES)
         return queryset
@@ -2699,12 +2699,12 @@ class CableRemotePickerView(BaseCableTableView):
                 port_id=row.get("local_port_id"),
                 name_candidates=[local_name, row.get("local_port_alt")],
             )
-            return bool(interface is not None and self.restricted_queryset(Interface).filter(pk=interface.pk).exists())
+            return bool(interface is not None and self.visible_queryset(Interface).filter(pk=interface.pk).exists())
 
         owner_id = coerce_librenms_id(row.get("device_id"))
         if owner_id is None:
             return False
-        if not self.restricted_queryset(Device).filter(pk=owner_id).exists():
+        if not self.visible_queryset(Device).filter(pk=owner_id).exists():
             return False
         viewable_ports = self._viewable_ports(request, ConsoleServerPort)
         return bool(viewable_ports is not None and viewable_ports.filter(device_id=owner_id, name=local_name).exists())
@@ -2728,10 +2728,7 @@ class CableRemotePickerView(BaseCableTableView):
             if action == "search":
                 q = (request.GET.get("q") or "").strip()
                 devices = (
-                    self.restricted_queryset(Device)
-                    .filter(name__icontains=q)
-                    .select_related("site")
-                    .order_by("name")[:20]
+                    self.visible_queryset(Device).filter(name__icontains=q).select_related("site").order_by("name")[:20]
                     if q
                     else []
                 )
@@ -2745,17 +2742,14 @@ class CableRemotePickerView(BaseCableTableView):
                     target_pk = int(request.GET.get("device_id", ""))
                 except (TypeError, ValueError):
                     return HttpResponse("Select a device.", status=400)
-                target = self.restrict_object_or_404(Device, pk=target_pk)
+                target = get_object_or_404(self.visible_queryset(Device), pk=target_pk)
                 serial = source == "serial"
                 port_model = ConsolePort if serial else Interface
                 viewable_ports = self._viewable_ports(request, port_model)
                 if viewable_ports is None:
                     return HttpResponse("You do not have permission to view these ports.", status=403)
                 ports = viewable_ports.filter(device=target)
-                cabled_ports = ports.none()
-                if request.user.has_perm("dcim.view_cable"):
-                    visible_cables = self.restricted_queryset(Cable, "view")
-                    cabled_ports = ports.filter(cable__in=visible_cables).order_by("name")
+                cabled_ports = ports.filter(cable__in=self.visible_queryset(Cable)).order_by("name")
                 return render(
                     request,
                     "netbox_librenms_plugin/htmx/_remote_picker_ports.html",
@@ -2798,7 +2792,7 @@ class CableRemotePickerView(BaseCableTableView):
             device, found, _ = self.get_device_by_id_or_name(row.get("remote_device_id"), label, server_key)
             # The match runs against the plain manager (it is shared with the render path),
             # so keep the prefill inside the user's own scope.
-            if found and self.restricted_queryset(Device).filter(pk=device.pk).exists():
+            if found and self.visible_queryset(Device).filter(pk=device.pk).exists():
                 initial_devices = [device]
         return render(
             request,
@@ -2846,7 +2840,7 @@ class CableRemotePickerView(BaseCableTableView):
         # so a forged remote_interface_id can't bind a termination on an out-of-scope device.
         viewable_ports = self._viewable_ports(request, port_model)
         port = (
-            viewable_ports.filter(pk=remote_pk, device__in=self.restricted_queryset(Device))
+            viewable_ports.filter(pk=remote_pk, device__in=self.visible_queryset(Device))
             .select_related("device")
             .first()
             if viewable_ports is not None

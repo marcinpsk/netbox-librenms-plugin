@@ -1605,6 +1605,40 @@ def test_create_missing_interfaces_creates_on_a_member_that_the_user_may_only_ch
 
 
 @pytest.mark.django_db
+def test_the_sync_uses_an_interface_and_a_vrf_that_the_user_may_only_change(client, settings):
+    """The tab offers both through the change grants, so the POST needs no view grant for them."""
+    from dcim.models import Device, Interface
+    from ipam.models import VRF
+
+    _configure_test_server(settings)
+    device = seed_mapping(make_device("ip-change-only-targets"), "default", own=42)
+    interface = make_interface(device, "Ethernet1", iface_type="1000base-t")
+    seed_mapping(interface, "default", own=7033)
+    interface.save()
+    vrf = VRF.objects.create(name="ip-change-only-vrf")
+    user = make_user_with_perms(
+        "ip-change-only-targets-user",
+        [("view", Device), ("change", Interface), ("change", VRF)]
+        + [(action, IPAddress) for action in ("view", "add", "change")],
+    )
+    client.force_login(user)
+    _seed_ip_rows(device, [_ip_row("198.18.33.10", 7033, "Ethernet1")])
+
+    response = client.post(
+        reverse(
+            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
+            kwargs={"object_type": "device", "pk": device.pk},
+        ),
+        {"server_key": "default", "select": "198.18.33.10/24", "vrf_198.18.33.10/24": str(vrf.pk)},
+    )
+
+    assert response.status_code == 302
+    created = IPAddress.objects.filter(address="198.18.33.10/24").first()
+    assert created is not None, _message_texts(response)
+    assert (created.assigned_object, created.vrf) == (interface, vrf)
+
+
+@pytest.mark.django_db
 def test_create_missing_interfaces_does_not_adopt_a_hidden_existing_interface(client, settings):
     """A hidden stable-ID match must block the opt-in writer without exposing or mutating it."""
     from dcim.models import Device, Interface

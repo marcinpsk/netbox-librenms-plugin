@@ -403,23 +403,23 @@ def displayable_modules(view):
 
 
 def viewable_modules(view):
-    """Return the Modules that a writer of *view* may name: the Module, its Device and its bay are in view scope."""
+    """Return the Modules that a writer of *view* may name: the Module and its bay are in view scope, on a Device the user may see."""
     from dcim.models import Device, Module, ModuleBay
 
     return view.restricted_queryset(Module).filter(
-        device__in=view.restricted_queryset(Device), module_bay__in=view.restricted_queryset(ModuleBay)
+        device__in=displayable(view, Device), module_bay__in=view.restricted_queryset(ModuleBay)
     )
 
 
 def authorized_modules(view, action):
-    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a viewable Device."""
+    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a Device the user may see."""
     from dcim.models import Device, Module
 
-    return view.restricted_queryset(Module, action).filter(device__in=view.restricted_queryset(Device))
+    return view.restricted_queryset(Module, action).filter(device__in=displayable(view, Device))
 
 
 def replace_removable_holders(view):
-    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a viewable Device."""
+    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a Device the user may see."""
     from dcim.models import Module
 
     return authorized_modules(view, "delete").filter(pk__in=view.restricted_queryset(Module).values("pk"))

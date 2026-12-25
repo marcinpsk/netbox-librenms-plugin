@@ -7,7 +7,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.http import Http404, JsonResponse
-from django.shortcuts import redirect
+from django.shortcuts import get_object_or_404, redirect
 from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine, VMInterface
@@ -62,7 +62,7 @@ from netbox_librenms_plugin.sync_cache import (
     schedule_request_cache_mutation,
 )
 from netbox_librenms_plugin.sync_query import page_query_url
-from netbox_librenms_plugin.sync_view_scope import Withheld
+from netbox_librenms_plugin.sync_view_scope import Withheld, visible_to
 from netbox_librenms_plugin.transactions import (
     CommittedFollowUpError,
     atomic_with_events,
@@ -133,7 +133,7 @@ class _RowSelection:
     # The locked owners (Devices or the VirtualMachine) whose interfaces the selection holds.
     owner_ids: frozenset
     changeable_ids: frozenset
-    # The name of each row in the user's view scope, read with the scope.
+    # The name of each row that the user may see (view or change), read with the scope.
     viewable_names: dict
     created_names: dict = field(default_factory=dict)
 
@@ -178,7 +178,7 @@ class _RowSelection:
         This is the final write check. Call it after the last write, inside the transaction of the writes.
 
         Raises:
-            _RowsOutsideScopeError: A written row is outside the scope. The text names only a row that the user may view.
+            _RowsOutsideScopeError: A written row is outside the scope. The text names only a row that the user may see.
 
         """
         if refused := writes.outside_scope(self.selected):
@@ -1470,7 +1470,7 @@ class SyncInterfacesView(
             model=model,
             owner_ids=frozenset(owner_ids),
             changeable_ids=frozenset(interfaces.restrict(user, "change").values_list("pk", flat=True)),
-            viewable_names=dict(interfaces.restrict(user, "view").values_list("pk", "name")),
+            viewable_names=dict(visible_to(interfaces, user).values_list("pk", "name")),
         )
 
     def _shown_name(self, model, pk):
@@ -1579,7 +1579,7 @@ class SyncInterfacesView(
 
         locked = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .select_for_update(of=("self",))
             .filter(pk__in=target_ids)
             .order_by("pk")
@@ -1663,7 +1663,7 @@ class SyncInterfacesView(
             return locked_targets.get(device_id)
         # Scoped: the id comes from the POST, and VC membership proves where the device sits,
         # not that the caller's grant covers it.
-        return self.restricted_queryset(Device).filter(pk=device_id).first()
+        return self.visible_queryset(Device).filter(pk=device_id).first()
 
     def _resolve_row_target_device(self, obj, port_id=None):
         """
@@ -1879,7 +1879,7 @@ class SyncInterfacesView(
         interface, created = Interface.objects.get_or_create(device=target_device, name=interface_name)
         if oob and not created:
             # The controller row has no claim on an existing host interface by name.
-            if not self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
+            if not self.visible_queryset(Interface).filter(pk=interface.pk).exists():
                 return None
             raise _HostInterfaceNameConflict
         if not created and not name_match_may_be_port(interface, server=server_key, port_id=port_id):
@@ -2145,8 +2145,8 @@ class RebindInterfacePortView(SyncInterfacesView):
             .filter(**holder_filter)
             .first()
         )
-        # Only a holder the caller may both view and change can name its port in a message.
-        if interface is None or not self.restricted_queryset(writer_model, "view").filter(pk=interface.pk).exists():
+        # The row comes from the change scope, so the caller may see the port that a message names.
+        if interface is None:
             raise _RebindRefusedError(f"You cannot change NetBox interface '{owner.name}'.")
         current_port_id = normalize_librenms_port_id(read_mapping(interface).own_id(server_key))
         if current_port_id != expected_port_id or owner.port_id != expected_port_id:
@@ -2417,7 +2417,7 @@ def _user_scope(obj, user, locked_device_ids):
     actionable_owner_ids = None
     if isinstance(obj, Device):
         actionable_owner_ids = set(
-            Device.objects.restrict(user, "view").filter(pk__in=locked_device_ids).values_list("pk", flat=True)
+            visible_to(Device.objects.all(), user).filter(pk__in=locked_device_ids).values_list("pk", flat=True)
         )
 
     def permitted(pks):
@@ -2425,7 +2425,7 @@ def _user_scope(obj, user, locked_device_ids):
         if actionable_owner_ids is not None:
             candidates = candidates.filter(device_id__in=actionable_owner_ids)
         return (
-            set(candidates.restrict(user, "view").values_list("pk", flat=True)),
+            set(visible_to(candidates, user).values_list("pk", flat=True)),
             set(candidates.restrict(user, "change").values_list("pk", flat=True)),
         )
 
@@ -2687,13 +2687,11 @@ class _BaseRelationshipSyncView(
         raise Http404("Invalid object type.")
 
     def _get_object(self, object_type, object_id):
-        # restrict_object_or_404, not get_object_or_404: the POST gate above clears a CONSTRAINED
-        # change grant (has_perm is asked without an instance), so a raw pk lookup would resolve a
-        # device the user may not see. An out-of-scope id 404s like a nonexistent one.
+        # The button of a row names the row's owner, which the table shows by the same scope (view or change).
         if object_type == "device":
-            return self.restrict_object_or_404(Device, pk=object_id)
+            return get_object_or_404(self.visible_queryset(Device), pk=object_id)
         if object_type == "virtualmachine" and self.supports_vm:
-            return self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            return get_object_or_404(self.visible_queryset(VirtualMachine), pk=object_id)
         raise Http404("Invalid object type.")
 
     def _prepare_related(self, related_iface):
@@ -2880,7 +2878,7 @@ class _BaseRelationshipSyncView(
         self._attempt_texts = (self.source_label.lower(), self.related_label.lower())
         obj, locked_device_ids = _lock_relationship_scope(
             obj,
-            self.restricted_queryset(type(obj)),
+            self.visible_queryset(type(obj)),
         )
         if obj is None:
             return JsonResponse(

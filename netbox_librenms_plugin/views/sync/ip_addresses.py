@@ -148,9 +148,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         """
         Return the POST permissions, narrowed to the owner model this request targets.
 
-        The owner and target interfaces are resolved through restricted querysets, so their view
-        permissions belong in the gate. They cannot be declared statically because one view serves
-        both Devices and VirtualMachines.
+        One view serves both Devices and VirtualMachines, so the permissions cannot be declared statically. The
+        interfaces and the VRF of each row resolve through the display scope (view or change), so no gate asks for them.
 
         Args:
             object_type (str): ``"device"`` or ``"virtualmachine"`` from the URL.
@@ -170,18 +169,12 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
         perms = [
             ("view", owner_model),
-            ("view", interface_model),
             *type(self).required_object_permissions["POST"],
         ]
         if resolve_set_primary_ip(self.request):
             perms.append(("change", owner_model))
         if self._create_missing_interfaces(self.request):
             perms.extend((("add", interface_model), ("change", interface_model)))
-        # A per-row VRF is resolved by client-supplied id through a restricted queryset. Only
-        # demand its view permission when one is actually posted, so the common no-VRF sync
-        # is not gated on a permission it never uses.
-        if any(key.startswith("vrf_") and value for key, value in self.request.POST.items()):
-            perms.append(("view", VRF))
         return {"POST": perms}
 
     def get_selected_ips(self, request):
@@ -1351,7 +1344,7 @@ def _vrf_collision_refusal(user, name, rd, *, collided=False):
     clash_pks = set(clash.values_list("pk", flat=True))
     if not clash_pks and not collided:
         return None
-    visible_pks = set(VRF.objects.restrict(user, "view").filter(pk__in=clash_pks).values_list("pk", flat=True))
+    visible_pks = set(visible_to(VRF.objects.all(), user).filter(pk__in=clash_pks).values_list("pk", flat=True))
     if not clash_pks or visible_pks != clash_pks:
         return _VRFCreateRefusedError("NetBox cannot create this VRF. Refresh the IP data and try again.")
     return _VRFCreateRefusedError(

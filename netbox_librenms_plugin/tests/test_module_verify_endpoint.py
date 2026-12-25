@@ -373,9 +373,9 @@ class TestSingleModuleVerifyRow:
         actions = response.json()["formatted_row"]["actions"]
         assert f'name="selected_device_id" value="{selected.pk}"' in actions
 
-    def test_a_verify_accepts_a_member_that_the_user_may_only_change(self, client, librenms_server):
+    def test_a_verify_and_its_install_accept_a_member_that_the_user_may_only_change(self, client, librenms_server):
         """The member select offers a change-only member, so the verify of that selection reads it too."""
-        from dcim.models import Device, Module, ModuleBay, ModuleType, VirtualChassis
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType, VirtualChassis
 
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -394,6 +394,8 @@ class TestSingleModuleVerifyRow:
         user = make_user_with_perms("module-verify-change-user", [("view", Module), ("view", ModuleBay)])
         user = grant(user, "view", ModuleType)
         user = grant(user, "view", Device, constraints={"pk": first.pk})
+        for action, model in (("add", Module), ("add", Interface), ("change", Interface), ("delete", Interface)):
+            user = grant(user, action, model)
         client.force_login(grant(user, "change", Device, constraints={"pk__in": [first.pk, selected.pk]}))
 
         refreshed = _refresh_modules(client, first)
@@ -406,6 +408,11 @@ class TestSingleModuleVerifyRow:
         )
 
         assert response.status_code == 200, response.content.decode()
+        # The offered control installs on that member.
+        url, fields = rendered_module_form(response.json()["formatted_row"]["actions"], "install-module", 1)
+        assert fields["selected_device_id"] == str(selected.pk)
+        assert client.post(url, fields).status_code == 302
+        assert list(Module.objects.values_list("device", "module_bay__name")) == [(selected.pk, "Bay 1")]
 
     @pytest.mark.parametrize(
         ("serials", "installed"),

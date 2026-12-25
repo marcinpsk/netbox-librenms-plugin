@@ -33,6 +33,7 @@ from netbox_librenms_plugin.acquisition.snapshot import (
 from netbox_librenms_plugin.librenms_api import configured_cache_timeout
 from netbox_librenms_plugin.server_mappings import MappingRole, identity_q, prefetch_mappings, read_mapping
 from netbox_librenms_plugin.sync_cache import sync_snapshot_key
+from netbox_librenms_plugin.sync_view_scope import visible_to
 
 IDENTITY_CHANGED = "LibreNMS source identity changed or expired. Refresh this tab and try again."
 
@@ -67,9 +68,7 @@ def snapshot_key(subject, resource, server_key):
 def can_view_serial_ports(user, owner):
     """Return whether the actor can view a ConsoleServerPort on the source owner."""
     return bool(
-        isinstance(owner, Device)
-        and user.has_perm("dcim.view_consoleserverport")
-        and ConsoleServerPort.objects.restrict(user, "view").filter(device=owner).exists()
+        isinstance(owner, Device) and visible_to(ConsoleServerPort.objects.all(), user).filter(device=owner).exists()
     )
 
 
@@ -86,11 +85,11 @@ def visible_cable_port_sources(user, server_key, identities):
     )
     owner_ids = {owner.pk for owner in owners}
     hidden_ids = owner_ids - set(
-        Device.objects.restrict(user, "view").filter(pk__in=owner_ids).values_list("pk", flat=True)
+        visible_to(Device.objects.all(), user).filter(pk__in=owner_ids).values_list("pk", flat=True)
     )
     hidden_ids.update(
         Interface.objects.filter(device_id__in=owner_ids)
-        .exclude(pk__in=Interface.objects.restrict(user, "view").values("pk"))
+        .exclude(pk__in=visible_to(Interface.objects.all(), user).values("pk"))
         .values_list("device_id", flat=True)
     )
     hidden_chassis = {owner.virtual_chassis_id for owner in owners if owner.pk in hidden_ids}
@@ -139,7 +138,7 @@ def authorized_plan(request, subject, *, server_key, resources):
         raise TypeError("A source refresh needs a request.")
     plan = plan_acquisition(subject, server_key=server_key, resources=resources)
     for _resource, owner in plan.owners:
-        if not type(owner).objects.restrict(request.user, "view").filter(pk=owner.pk).exists():
+        if not visible_to(type(owner).objects.all(), request.user).filter(pk=owner.pk).exists():
             raise Http404
     return plan
 
@@ -148,7 +147,7 @@ def snapshot_visible(user, snapshot, resource):
     """Return whether the actor can still view the source owner bound to this snapshot."""
     ref = snapshot.resources[resource].owner
     model = apps.get_model(ref.label)
-    return model.objects.restrict(user, "view").filter(pk=ref.pk).exists()
+    return visible_to(model.objects.all(), user).filter(pk=ref.pk).exists()
 
 
 def refresh(request, plan):
@@ -156,7 +155,7 @@ def refresh(request, plan):
     if request is None:
         raise TypeError("A source refresh needs a request.")
     ((resource, owner),) = plan.owners
-    if not type(owner).objects.restrict(request.user, "view").filter(pk=owner.pk).exists():
+    if not visible_to(type(owner).objects.all(), request.user).filter(pk=owner.pk).exists():
         raise Http404
     options = {}
     if RESOURCE_SPECS[resource].serial_sensors:

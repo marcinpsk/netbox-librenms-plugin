@@ -248,7 +248,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
         self._cable_port_acquisition = None
         server_key = getattr(self, "_post_server_key", None) or self.librenms_api.server_key
         cache_obj = mapping_owner(obj)
-        if not self.restricted_queryset(Device, "view").filter(pk=cache_obj.pk).exists():
+        if not self.visible_queryset(Device).filter(pk=cache_obj.pk).exists():
             self._cable_source_refusal = "You do not have permission to view the LibreNMS cable source device."
             return None
         self._cache_device = cache_obj
@@ -414,7 +414,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
             )
             locked_cables = self._lock_current_cables(local_term, remote_term, locked_parent)
             visible_cable_ids = set(
-                self.restricted_queryset(Cable, "view").filter(pk__in=locked_cables).values_list("pk", flat=True)
+                self.visible_queryset(Cable).filter(pk__in=locked_cables).values_list("pk", flat=True)
             )
             if visible_cable_ids != set(locked_cables):
                 return {"status": "denied", "interface": display_name}
@@ -700,9 +700,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
 
     def _owners_are_viewable(self, owner_ids):
         """Return whether the request may view every owning Device."""
-        visible_owner_ids = set(
-            self.restricted_queryset(Device, "view").filter(pk__in=owner_ids).values_list("pk", flat=True)
-        )
+        visible_owner_ids = set(self.visible_queryset(Device).filter(pk__in=owner_ids).values_list("pk", flat=True))
         return visible_owner_ids == set(owner_ids)
 
     def _lock_owner_devices(self, owner_ids, evidence_owner_ids=()):
@@ -842,7 +840,8 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
 
     def _may(self, action, obj):
         """Return whether the request user may do *action* (``view`` or ``change``) on *obj*."""
-        return self.restricted_queryset(type(obj), action).filter(pk=obj.pk).exists()
+        queryset = self.visible_queryset(type(obj)) if action == "view" else self.restricted_queryset(type(obj), action)
+        return queryset.filter(pk=obj.pk).exists()
 
     @staticmethod
     def _breakout_result(decision, display_name):
@@ -1053,7 +1052,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
                 return None, {"status": "rejected_selection", "interface": display_name}
             if self._local_port_held_elsewhere(link_data, selected_device_id):
                 return None, {"status": "stale", "interface": display_name}
-            selected_device = self.restricted_queryset(Device, "view").filter(pk=selected_device_id).first()
+            selected_device = self.visible_queryset(Device).filter(pk=selected_device_id).first()
             if selected_device is None:
                 return None, {"status": "rejected_selection", "interface": display_name}
             selected_local = resolve_device_port(
@@ -1715,7 +1714,7 @@ class CableRemoteCreateView(SyncCablesView):
         expected_local_id = coerce_librenms_id(data.get("expected_local_id"))
         if expected_local_id is None or expected_local_id != row.get("netbox_local_interface_id"):
             return None, HttpResponse("The local interface changed. Refresh the Cables tab.", status=409)
-        remote_device = self.restricted_queryset(Device, "view").filter(pk=row["remote_port_owner_id"]).first()
+        remote_device = self.visible_queryset(Device).filter(pk=row["remote_port_owner_id"]).first()
         local_interface = (
             self.restricted_queryset(Interface, "change")
             .filter(pk=row["netbox_local_interface_id"])

@@ -1505,8 +1505,10 @@ def test_replace_refuses_a_holder_whose_device_the_user_can_no_longer_view(clien
     [(False, True), (True, True), (True, False)],
     ids=["remote-change-only", "remote-view", "holder-not-viewable"],
 )
-def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c8300, remote_view, holder_view):
-    """Replace deletes a holder only on a Device the user views, and only a holder in the Module view scope."""
+def test_replace_deletes_a_holder_only_in_the_module_view_scope_on_a_device_the_user_may_see(
+    client, c8300, remote_view, holder_view
+):
+    """A view or a change grant shows the remote Device; the holder itself must be in the Module view scope."""
     from core.models import ObjectType
     from dcim.models import Device, Module
     from users.models import ObjectPermission
@@ -1526,7 +1528,7 @@ def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c83
         ObjectPermission.objects.filter(
             users__username=name, actions=["view"], object_types=ObjectType.objects.get_for_model(Module)
         ).update(constraints=_all_but(Module, holder))
-    removed = remote_view and holder_view
+    removed = holder_view
     before = written_state(device)
 
     response = post(client, *form)
@@ -1544,10 +1546,10 @@ def test_replace_deletes_a_holder_only_on_a_device_in_the_view_scope(client, c83
     [(False, True, True), (True, True, True), (True, True, False), (False, False, True)],
     ids=["remote-change-only", "remote-view", "holder-not-viewable", "remote-hidden"],
 )
-def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_scope(
+def test_the_preview_offers_replace_only_for_a_holder_on_a_device_the_user_may_see(
     client, c8300, remote_view, remote_change, holder_view
 ):
-    """The dialog offers no Replace that its writer refuses: a Device change grant alone does not authorize it."""
+    """The dialog offers no Replace that its writer refuses: the remote Device needs a view or a change grant."""
     from dcim.models import Device, Module
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant
@@ -1567,8 +1569,7 @@ def test_the_preview_offers_replace_only_for_a_holder_on_a_device_in_the_view_sc
 
     html = _preview_html(client, device)
 
-    assert len(_replace_forms(html)) == (remote_view and holder_view)
-    # A view or change grant on the remote device shows its name; Replace still needs the view grant.
+    assert len(_replace_forms(html)) == ((remote_view or remote_change) and holder_view)
     assert (holder.device.name in html) is (remote_view or remote_change)
 
 
