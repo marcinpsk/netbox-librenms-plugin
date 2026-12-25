@@ -896,8 +896,10 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         # Neither role is feasible -- fall back to legacy hostname/serial
         # warning behaviour so the user still sees a useful message.
         if existing_by_serial.name and existing_by_serial.name.lower() == hostname.lower():
-            # The links can be those of a chassis owner; the scoped link status of the page names them.
-            block_warnings.append("A device with this serial and hostname already exists in NetBox.")
+            block_warnings.append(
+                f"A device with this serial and hostname already exists in NetBox "
+                f"({_describe_link_note(existing_link)})"
+            )
             serial_action_value = "link"
         else:
             block_warnings.append(
@@ -1728,10 +1730,7 @@ def validate_device_for_import(  # noqa: C901
                     if existing_by_serial:
                         # Capture existing device's current LibreNMS linkage so the UI can
                         # present accurate state (NOT just "not linked to LibreNMS").
-                        # A chassis member holds no links: its mapping owner holds them.
-                        existing_link = _describe_existing_librenms_link(
-                            librenms_link_owner(existing_by_serial), server_key
-                        )
+                        existing_link = _describe_existing_librenms_link(existing_by_serial, server_key)
                         # Decide OOB-candidate / promote-to-host / link / hostname-differs role
                         # for the incoming device (pure: reads state, doesn't mutate result).
                         role = _detect_serial_match_role(
