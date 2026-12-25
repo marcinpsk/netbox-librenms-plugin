@@ -456,8 +456,9 @@ def test_an_import_conflict_action_out_of_the_change_scope_is_rolled_back(
 ):
     from netbox_librenms_plugin.server_mappings import read_mapping
 
-    link = None if linked_id is None else {SERVER_KEY: {"id": linked_id}}
-    device = make_device(f"managed-rb-{action}", serial=f"RB-SN-{action}", librenms_cf=link)
+    device = make_device(f"managed-rb-{action}", serial=f"RB-SN-{action}")
+    if linked_id is not None:
+        seed_mapping(device, SERVER_KEY, own=linked_id)
     _serve_import_device(live_librenms.server, 7341, f"other-rb-{action}", f"RB-SN-{action}")
     client.force_login(_device_writer(f"rb-{action}", MANAGED))
 
