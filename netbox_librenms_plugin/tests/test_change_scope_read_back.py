@@ -7,6 +7,7 @@ must get a refusal, not a server error.
 """
 
 from contextlib import contextmanager
+from html import unescape
 from uuid import uuid4
 
 import pytest
@@ -25,9 +26,16 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_request, make_user_with_perms, move_offer_fields
-from netbox_librenms_plugin.transactions import update_existing_row
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    grant,
+    make_request,
+    make_user_with_perms,
+    move_offer_fields,
+    with_shown,
+)
+from netbox_librenms_plugin.transactions import outside_change_scope, update_existing_row
 from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+from netbox_librenms_plugin.views.imports.oob_ip import OOB_IP_TEXTS, OobIpReason
 
 SERVER_KEY = "default"
 MANAGED = {"name__startswith": "managed-"}
@@ -45,6 +53,13 @@ def _changes(obj):
 def _errors(response):
     """Return the ERROR messages of *response*; NetBox shows that level with the "danger" tag."""
     return [str(m) for m in messages.get_messages(response.wsgi_request) if m.level == messages.ERROR]
+
+
+def _assert_outside_change_scope(response, row):
+    """Require the refusal of the read-back of *row*: an earlier refusal writes nothing, so it proves nothing."""
+    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
+    assert "HX-Refresh" not in response.headers
+    assert str(outside_change_scope(row)) in unescape(response.content.decode())
 
 
 @contextmanager
@@ -356,11 +371,11 @@ def test_a_device_type_mapping_out_of_the_mapping_change_scope_is_rolled_back(cl
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:add_device_type_mapping", kwargs={"device_id": 7321}),
-        {"device_type_id": str(other.pk), "server_key": SERVER_KEY},
+        with_shown(client, 7321, {"device_type_id": str(other.pk), "server_key": SERVER_KEY}),
         HTTP_HX_REQUEST="true",
     )
 
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
+    _assert_outside_change_scope(response, mapping)
     mapping.refresh_from_db()
     assert mapping.netbox_device_type_id == current.pk
     assert _changes(mapping) == []
@@ -436,29 +451,32 @@ def _serve_import_device(server, device_id, hostname, serial):
         server.register(f"/api/v0/inventory/{device_id}{suffix}", {"status": "ok", "inventory": []})
 
 
-def _post_conflict_action(client, device_id, device, action):
+def _post_conflict_action(client, device_id, device, action, **data):
+    data = {
+        "action": action,
+        "existing_device_id": device.pk,
+        "existing_device_type": "device",
+        "server_key": SERVER_KEY,
+        "use-sysname-toggle": "on",
+        "strip-domain-toggle": "off",
+        **data,
+    }
     return client.post(
         reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": device_id}),
-        {
-            "action": action,
-            "existing_device_id": device.pk,
-            "existing_device_type": "device",
-            "server_key": SERVER_KEY,
-            "use-sysname-toggle": "on",
-            "strip-domain-toggle": "off",
-        },
+        with_shown(client, device_id, data),
         HTTP_HX_REQUEST="true",
     )
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("action", ["sync_name", "link"])
+@pytest.mark.parametrize(("action", "linked_id"), [("sync_name", 7341), ("update", None)])
 def test_an_import_conflict_action_out_of_the_change_scope_is_rolled_back(
-    client, live_librenms, flushed_events, action
+    client, live_librenms, flushed_events, action, linked_id
 ):
     from netbox_librenms_plugin.server_mappings import read_mapping
 
-    device = make_device(f"managed-rb-{action}", serial=f"RB-SN-{action}")
+    link = None if linked_id is None else {SERVER_KEY: {"id": linked_id}}
+    device = make_device(f"managed-rb-{action}", serial=f"RB-SN-{action}", librenms_cf=link)
     _serve_import_device(live_librenms.server, 7341, f"other-rb-{action}", f"RB-SN-{action}")
     client.force_login(_device_writer(f"rb-{action}", MANAGED))
 
@@ -466,9 +484,9 @@ def test_an_import_conflict_action_out_of_the_change_scope_is_rolled_back(
 
     device.refresh_from_db()
     assert device.name == f"managed-rb-{action}"
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
-    # The link saves the mapping with the name, so the refusal rolls the mapping back too.
-    assert read_mapping(device).own_id(SERVER_KEY) is None
+    _assert_outside_change_scope(response, device)
+    # The update saves the mapping with the name, so the refusal rolls the mapping back too.
+    assert read_mapping(device).own_id(SERVER_KEY) == linked_id
     assert _changes(device) == []
     assert flushed_events == []
 
@@ -483,21 +501,11 @@ def test_a_legacy_id_migration_out_of_the_change_scope_is_rolled_back(client, li
     legacy_id = {"custom_field_data__librenms_id": 7342}  # nosemgrep: no-stored-mapping-access-orm
     client.force_login(_device_writer("rb-migrate-legacy", legacy_id))
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 7342}),
-        {
-            "action": "migrate_librenms_id",
-            "existing_device_id": device.pk,
-            "existing_device_type": "device",
-            "server_key": SERVER_KEY,
-            "force": "on",
-        },
-        HTTP_HX_REQUEST="true",
-    )
+    response = _post_conflict_action(client, 7342, device, "migrate_librenms_id", force="on")
 
     device.refresh_from_db()
     assert stored_mapping_for_test(device) == 7342
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
+    _assert_outside_change_scope(response, device)
     assert _changes(device) == []
     assert flushed_events == []
 
@@ -524,11 +532,6 @@ def _post_move(client, name, *args):
     )
 
 
-def _assert_refused(response):
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
-    assert "HX-Refresh" not in response.headers
-
-
 @pytest.mark.django_db
 def test_an_interface_move_out_of_the_interface_change_scope_is_rolled_back(client, flushed_events):
     from dcim.models import Device, Interface
@@ -540,7 +543,7 @@ def test_an_interface_move_out_of_the_interface_change_scope_is_rolled_back(clie
 
     response = _post_move(client, "interface_move_to_winner", interface.pk)
 
-    _assert_refused(response)
+    _assert_outside_change_scope(response, interface)
     interface.refresh_from_db()
     assert interface.device_id == donor.pk
     assert _changes(interface) == []
@@ -563,7 +566,7 @@ def test_an_ip_move_out_of_the_ip_change_scope_is_rolled_back(client, flushed_ev
 
     response = _post_move(client, "ipaddress_move_to_winner", address.pk)
 
-    _assert_refused(response)
+    _assert_outside_change_scope(response, address)
     address.refresh_from_db()
     assert address.assigned_object == donor_interface
     assert _changes(address) == []
@@ -586,7 +589,7 @@ def test_a_device_ip_transfer_out_of_the_device_change_scope_is_rolled_back(clie
 
     response = _post_move(client, "device_transfer_ip", donor.pk, "primary4")
 
-    _assert_refused(response)
+    _assert_outside_change_scope(response, winner)
     donor.refresh_from_db()
     winner.refresh_from_db()
     assert (donor.primary_ip4_id, winner.primary_ip4_id) == (address.pk, None)
@@ -617,23 +620,71 @@ def test_an_oob_link_out_of_the_change_scope_rolls_back_the_link_and_its_new_row
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7351]),
-        {
-            "existing_device_id": str(device.pk),
-            "server_key": SERVER_KEY,
-            "oob_interface_id": "__new__",
-            "oob_new_interface_name": "idrac",
-        },
+        with_shown(
+            client,
+            7351,
+            {
+                "existing_device_id": str(device.pk),
+                "server_key": SERVER_KEY,
+                "oob_interface_id": "__new__",
+                "oob_new_interface_name": "idrac",
+            },
+        ),
         HTTP_HX_REQUEST="true",
     )
 
     device.refresh_from_db()
     assert device.oob_ip_id is None
     assert not read_mapping(device).has_oob(SERVER_KEY)
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
+    _assert_outside_change_scope(response, device)
     assert not device.interfaces.filter(name="idrac").exists()
     assert not IPAddress.objects.filter(address__net_host="198.18.73.71").exists()
     assert _changes(device) == []
     assert flushed_events == []
+
+
+@pytest.mark.django_db
+def test_an_oob_address_out_of_the_change_scope_keeps_the_link_without_the_oob_ip(
+    client, live_librenms, flushed_events
+):
+    from dcim.models import Interface
+    from ipam.models import IPAddress
+
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import make_ip
+
+    device = make_device("rb-oob-address", serial="RB-OOB-ADDRESS")
+    address = make_ip("198.18.73.72/24")
+    live_librenms.server.device_info_response(
+        device_id=7352, hostname="rb-oob-bmc", hardware="iDRAC", os="idrac", serial=device.serial, ip="198.18.73.72"
+    )
+    live_librenms.server.vc_inventory_callable(7352, [], {})
+    user = _device_writer("rb-oob-address", None, ("view", Interface), ("add", Interface), ("view", IPAddress))
+    # The address may be changed only while it has no interface.
+    client.force_login(grant(user, "change", IPAddress, constraints={"assigned_object_id__isnull": True}))
+    data = {
+        "existing_device_id": str(device.pk),
+        "server_key": SERVER_KEY,
+        "oob_interface_id": "__new__",
+        "oob_new_interface_name": "idrac",
+    }
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7352]),
+        with_shown(client, 7352, data),
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    device.refresh_from_db()
+    address.refresh_from_db()
+    assert read_mapping(device).oob_id(SERVER_KEY) == 7352
+    assert (device.oob_ip_id, address.assigned_object_id) == (None, None)
+    assert not device.interfaces.exists()
+    warnings = [m for m in messages.get_messages(response.wsgi_request) if m.level == messages.WARNING]
+    assert [OOB_IP_TEXTS[OobIpReason.CHANGE_ADDRESS] in str(warning) for warning in warnings] == [True]
+    assert _changes(address) == []
+    assert flushed_events == [("device", device.pk)]
 
 
 @pytest.mark.django_db
@@ -642,31 +693,25 @@ def test_a_merge_whose_winner_leaves_the_change_scope_rolls_back_the_donor_too(c
 
     from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import ip_on
+    from netbox_librenms_plugin.tests.import_action_cases import MERGE, MergeCase, respond, serve
 
-    winner = make_device("rb-merge-winner", librenms_cf={SERVER_KEY: {"id": 20}})
-    donor = make_device("rb-merge-donor", serial="RB-MERGE", librenms_cf={SERVER_KEY: {"id": 10}})
+    case = MergeCase(live_librenms.server)
+    serve(live_librenms.server, **case.row)
+    winner, donor = case.target, case.donor
     # The donor's OOB IP sits on a winner interface, so the merge moves it to the winner.
     oob_ip = ip_on(winner, "198.18.73.81/32", "mgmt0")
     Device.objects.filter(pk=donor.pk).update(oob_ip=oob_ip)
-    live_librenms.server.device_info_response(
-        device_id=99, hostname=winner.name, hardware=winner.device_type.model, os="ios", serial=donor.serial, ip=""
-    )
-    live_librenms.server.vc_inventory_callable(99, [], {})
     # The winner may be changed only while it has no OOB IP.
     scope = [{"name": donor.name}, {"name": winner.name, "oob_ip__isnull": True}]
     client.force_login(grant(make_user_with_perms("rb-merge-user", []), "change", Device, constraints=scope))
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", kwargs={"device_id": 99}),
-        {"server_key": SERVER_KEY, "winner_pk": str(winner.pk)},
-        HTTP_HX_REQUEST="true",
-    )
+    response = respond(client, MERGE, **case.data)
 
     donor.refresh_from_db()
     winner.refresh_from_db()
     assert (donor.oob_ip_id, winner.oob_ip_id) == (oob_ip.pk, None)
     assert read_mapping(donor).migrated_to(SERVER_KEY) is None
-    assert (response.status_code, response["HX-Reswap"]) == (200, "none")
+    _assert_outside_change_scope(response, winner)
     assert _changes(donor) == _changes(winner) == []
     assert flushed_events == []
 

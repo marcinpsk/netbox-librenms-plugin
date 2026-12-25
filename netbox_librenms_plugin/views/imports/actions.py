@@ -504,8 +504,8 @@ def _write_mapping_in_scope(view, model, lookup, duplicate_message, *, field, ta
             raise
         logger.exception("%s: failed to save mapping: %s", type(view).__name__, exc)
         return _htmx_error_response("Error saving mapping. Please try again.")
-    except PermissionsViolation:
-        return _htmx_error_response("The changed mapping is outside your change permission constraints.")
+    except PermissionsViolation as exc:
+        return _htmx_error_response(str(exc))
 
 
 def _write_mapping_rows(view, model, lookup, duplicate_message, *, field, target, existing_mapping, create):
