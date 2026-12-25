@@ -845,7 +845,7 @@ def test_an_interface_verify_prefetches_the_relationship_index(superuser_client)
 
 
 def _status_chassis(tag, chassis_count, members_per_chassis=3):
-    """Return the filter of a new device role whose chassis members are all listed, in mixed mapping states."""
+    """Return the filter of a new device role whose chassis members are all listed, with mixed links."""
     from dcim.models import DeviceRole
 
     role = DeviceRole.objects.create(name=tag, slug=tag, color="00ff00")
@@ -854,9 +854,9 @@ def _status_chassis(tag, chassis_count, members_per_chassis=3):
         for position, member in enumerate(members):
             member.role = role
             member.save()
-            # The master holds the mapping of the chassis, so each other row points at the master.
+            # The master holds the mapping; it always has an ID, because each search for an ID reads its owner again.
             if not position:
-                _seed_device_mapping(member, chassis, NEIGHBOUR_BASE + chassis * 10)
+                _seed_device_mapping(member, chassis % 3, NEIGHBOUR_BASE + chassis * 10)
     return {"role": role.pk}
 
 

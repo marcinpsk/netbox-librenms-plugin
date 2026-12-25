@@ -93,7 +93,6 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             # Check LibreNMS status for each device
             devices = prefetch_mappings(queryset)
             storable, merged = storable_pks(request.user, Device, [device.pk for device in devices]), None
-            merged = None
             self._read_chassis_ownerships(devices)
             for device in devices:
                 if device.virtual_chassis_id in self.unknown_chassis:

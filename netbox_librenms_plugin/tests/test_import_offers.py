@@ -1073,7 +1073,7 @@ def test_the_hardware_of_a_member_beside_the_link_holder_can_be_mapped(client, s
     make_virtual_chassis("offer-map-vc", holder, member)
     serve(server, hostname="chassis-member", hardware="Unmapped hardware")
     dialog = open_dialog(client)
-    assert dialog.reasons == {Reason.LINK_HELD_ELSEWHERE}
+    assert dialog.reasons == {Reason.NOT_MAPPING_OWNER}
 
     post(client, MAP_TYPE, **dialog.form(MAP_TYPE).fields)
 
@@ -1339,7 +1339,7 @@ def _assert_each_edit_is_refused(client, submission):
 
 
 def _move_the_link_to_a_new_sibling(server, device):
-    """Put *device* in a chassis whose first member stores its LibreNMS link, and has the name of the linked row."""
+    """Put *device* in a chassis whose master stores its LibreNMS link, and has the name of the linked row."""
     sibling = make_device(f"{device.name}-sibling")
     _move_the_link(device, sibling)
     make_virtual_chassis("shown-chassis", sibling, device)
@@ -1349,12 +1349,9 @@ def _move_the_link_to_a_new_sibling(server, device):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
-@pytest.mark.parametrize(
-    "operation",
-    ["link", "attach", "merge", "map_type", "map_platform", "create_platform"],
-)
+@pytest.mark.parametrize("operation", ["attach", "merge", "map_type"])
 def test_an_edited_member_with_the_link_of_the_chassis_is_refused(client, server, operation):
-    """A promotion needs the link on the matched Device, so no other member has it."""
+    """The other operations need the mapping owner as the matched Device, so no other member has the link."""
     OPERATIONS[operation][0](server)
     # In a merge, the donor is the last Device of the state.
     _move_the_link_to_a_new_sibling(server, Device.objects.order_by("pk").last())

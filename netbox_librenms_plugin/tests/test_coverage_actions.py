@@ -2054,7 +2054,7 @@ class TestDeviceValidationDetailsView:
         assert "A device with this serial and hostname already exists in NetBox" in content
         assert "7260" not in content
         assert "7261" not in content
-        assert "LibreNMS links held by a device outside your view scope" in content
+        assert "linked to LibreNMS through another member of its virtual chassis" in content
         assert "currently linked to LibreNMS device #7260 (OOB #7261, idrac)" in unrestricted.content.decode()
 
     def test_a_serial_that_cannot_be_compared_shows_the_reason_not_a_match(self):
@@ -2813,7 +2813,7 @@ class TestDeviceValidationDetailsView:
         """The member's chassis names a master outside it, so the hostname match and its link cannot compare serials."""
         from django.utils.html import escape
 
-        from netbox_librenms_plugin.mapping_owner import MappingOwnerError
+        from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
         from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
 
@@ -2833,9 +2833,9 @@ class TestDeviceValidationDetailsView:
             HTTP_HX_REQUEST="true",
         )
         # The master of the chassis holds its mappings, and this chassis has none among its members.
-        with pytest.raises(MappingOwnerError):
-            post_view(DeviceConflictActionView(), request, device_id=1)
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
 
+        assert NO_MASTER_MESSAGE in response.content.decode()
         assert mapping_summary(member) == {}
 
     @staticmethod
@@ -5297,11 +5297,12 @@ class TestDeviceConflictActionBranches:
         assert b'name="action" value="update"' not in details.content
         assert vm.name.encode() not in details.content
 
-    def test_a_hostname_link_refuses_a_serial_that_a_broken_master_link_cannot_compare(self, client, caplog):
+    def test_a_hostname_link_refuses_a_serial_that_a_broken_master_link_cannot_compare(self, client):
         from html import unescape
 
         from django.urls import reverse
 
+        from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
         from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
 
@@ -5330,11 +5331,8 @@ class TestDeviceConflictActionBranches:
             HTTP_HX_REQUEST="true",
         )
 
-        self._assert_htmx_error(response, f"Serial 'UNAVAILABLE-SN-1' cannot be matched. {UNAVAILABLE_MASTER_LINK}")
-        # The lookup found no owner, so the log names none.
-        logged = [record.getMessage() for record in caplog.records if "UNAVAILABLE-SN-1" in record.getMessage()]
-        assert logged
-        assert not [message for message in logged if "assigned to another device" in message]
+        # The chassis has no mapping owner, so the owner refusal comes before the serial comparison.
+        self._assert_htmx_error(response, NO_MASTER_MESSAGE)
         target.refresh_from_db()
         assert mapping_summary(target) == {}
 
@@ -8825,7 +8823,7 @@ class TestAddAsOOBViewPost:
 
         response = post_view(view, request, device_id=17)
 
-        assert b"No OOB candidate" in response.content
+        assert REFUSALS[Reason.MERGED] in response.content.decode()
         assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
@@ -9721,15 +9719,17 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
         assert "own" not in self._entry(m2)
 
     def _merged_chassis(self, name):
-        """Return the winner, the master and the member of a chassis after the merge of the member with the link."""
+        """Return the winner, the master and the member of a chassis whose member was the master at the merge."""
         vc, m1, m2 = _two_member_vc(name)
         seed_mapping(m2, self.server_key, own=31)
         m1.primary_ip4 = make_ip("198.18.61.1/32", assigned_object=make_interface(m1, "mgmt0"))
         m1.save()
-        vc.master = m1
+        vc.master = m2
         vc.save()
         winner = seed_mapping(make_device(f"{name}-winner"), self.server_key, own=51)
         self._run_merge(winner=winner, donor=m2)
+        vc.master = m1
+        vc.save()
         assert self._entry(m2).get("migrated_to") == winner.pk
         assert self._entry(m1) == {}
         return winner, m1, m2
@@ -9769,7 +9769,7 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
         m1.refresh_from_db()
         assert m1.serial != "RETIRED-SERIAL"
-        assert view_message_texts(response.wsgi_request, level="error") == [REFUSALS[Reason.MERGED]]
+        assert view_message_texts(response.wsgi_request, level="error") == [REFUSALS[Reason.MISPLACED]]
         assert not any("/inventory/78" in request["path"] for request in self.librenms_server.requests)
 
     def test_legacy_id_on_donor_sync_sibling_gets_convert_first_message(self):
@@ -11268,7 +11268,7 @@ class TestSerialActionsNormalizeAndLock:
 
         resp = self._post_action("link", donor, "")
 
-        assert b"was merged into another device" in resp.content
+        assert REFUSALS[Reason.MERGED] in resp.content.decode()
         assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
     def test_update_serial_persists_trimmed_serial(self):
@@ -11551,7 +11551,7 @@ class TestConflictActionsObjectScope:
         """No member is linked, and the chassis names an outside master with a primary IP: it owns nothing."""
         from dcim.models import Device, VirtualChassis
 
-        from netbox_librenms_plugin.mapping_owner import MappingOwnerError
+        from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
         from netbox_librenms_plugin.tests.conftest import make_interface, make_ip, make_virtual_chassis
         from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
 
@@ -11581,11 +11581,9 @@ class TestConflictActionsObjectScope:
         )
 
         # The chassis has no mapping owner, so the attach refuses before any write.
-        with pytest.raises(MappingOwnerError):
-            post_view(AddAsOOBView(), request, device_id=4343)
+        response = post_view(AddAsOOBView(), request, device_id=4343)
 
-        # The member at the lowest position is the sync device, so it gets the OOB link.
-        assert read_mapping(Device.objects.get(pk=target.pk)).oob_id("default") == 4343
+        assert NO_MASTER_MESSAGE in response.content.decode()
         assert mapping_summary(Device.objects.get(pk=outside.pk)) == {}
         assert mapping_summary(Device.objects.get(pk=target.pk)) == {}
 
