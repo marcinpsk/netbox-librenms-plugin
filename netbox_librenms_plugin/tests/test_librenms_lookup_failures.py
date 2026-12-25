@@ -265,19 +265,21 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
 def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
     from ipam.models import VLAN
 
-    from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
+    from netbox_librenms_plugin.tests.vlan_intent_helpers import assessed_tokens, seed_vlans, sync
 
-    device, conflict = _device_whose_cached_id_a_vm_claims(settings, librenms_server, "claimed-vlans")
-    vlans = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
-    seed_source_snapshot(device, Resource.VLANS, source_id=CONFLICTING_DEVICE_ID, vlans=vlans)
-    client.force_login(make_superuser("librenms-claimed-vlans-user"))
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_vlans", kwargs={"object_type": "device", "object_id": device.pk}
+    user = make_superuser("librenms-claimed-vlans-user")
+    offered = {}
+
+    def open_the_tab(device):
+        seed_vlans(device, [{"vlan_vlan": 3091, "vlan_name": "Application"}])
+        offered.update(assessed_tokens(device, user))
+
+    device, conflict = _device_whose_cached_id_a_vm_claims(
+        settings, librenms_server, "claimed-vlans", before_claim=open_the_tab
     )
-    row = {"select": "3091", "vlan_group_3091": "", "expected_vlan_name_3091": "Application"}
+    client.force_login(user)
 
-    response = client.post(url, {"server_key": "default", "action": "create_vlans", **row})
+    response = sync(client, device, [offered[3091]], htmx=False)
 
     assert response.status_code == 302
     assert not VLAN.objects.filter(vid=3091).exists()
