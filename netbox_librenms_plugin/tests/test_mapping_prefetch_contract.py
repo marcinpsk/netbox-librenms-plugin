@@ -10,6 +10,7 @@ catch it after the storage moves to its own tables.
 """
 
 import json
+import re
 
 import pytest
 from dcim.models import Interface
@@ -31,7 +32,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.mapping_prefetch_spy import spy_mapping_reads
 from netbox_librenms_plugin.tests.source_snapshot_helpers import (
     link_row,
@@ -716,17 +717,39 @@ class TestMergeView(_merge_harness()):
         from dcim.models import Device
 
         from netbox_librenms_plugin import server_mappings
+        from netbox_librenms_plugin.views.imports.actions import MergeNetBoxDevicesView
 
         winner = make_device("prefetch-merge-winner", librenms_cf={self.server_key: {"id": 20}})
         donor = make_device("prefetch-merge-donor", librenms_cf={self.server_key: {"id": 10}})
 
-        with spy_mapping_reads((server_mappings, "merge_links")) as spy:
+        with spy_mapping_reads((MergeNetBoxDevicesView, "post"), (server_mappings, "merge_links")) as spy:
             response = self._post_merge(winner, donor)
 
         assert response.status_code == 200
         assert read_mapping(Device.objects.get(pk=donor.pk)).migrated_to(self.server_key) is not None
         assert {obj.pk for obj in spy.prefetched.values()} >= {winner.pk, donor.pk}
-        _assert_prefetched(spy)
+        assert spy.reading_scopes() == {"post", "merge_links"}
+        # The view reads the locked pair itself; the dialog check and the save of one row read one object at a time.
+        own_reads = [
+            line
+            for line in spy.unprefetched()
+            if " read in merge_links " in line or re.search(r" at (post|<genexpr>) \(actions\.py:", line)
+        ]
+        assert not own_reads, "\n".join(own_reads)
+
+
+@pytest.mark.django_db
+def test_the_search_for_retired_donors_prefetches_them():
+    from netbox_librenms_plugin import server_mappings
+
+    winner = make_device("prefetch-retired-winner")
+    donors = [retire_into(make_device(f"prefetch-retired-{i}"), winner, SERVER_KEY) for i in range(2)]
+
+    with spy_mapping_reads((server_mappings, "retired_donor_pks")) as spy:
+        found = server_mappings.retired_donor_pks([winner.pk], SERVER_KEY)
+
+    assert found == {donor.pk for donor in donors}
+    _assert_prefetched(spy)
 
 
 @pytest.mark.django_db
