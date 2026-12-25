@@ -429,7 +429,9 @@ class TestCompletedJobResults:
         assert rows[valid["device_id"]]["existing_device"] == mapped
         # The malformed candidate stops only its own row.
         assert not rows[valid["device_id"]]["netbox_failed"]
+        assert not rows[valid["device_id"]]["match_refusal"]
         assert (rows[candidate["device_id"]]["existing_device"] is None) is (not matched)
+        assert bool(rows[candidate["device_id"]]["match_refusal"]) is matched
 
     @pytest.mark.django_db
     def test_completed_job_validates_its_stored_rows_again_and_restores_its_options(
