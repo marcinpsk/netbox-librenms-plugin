@@ -121,7 +121,8 @@ class Match:
     LibreNMS knows the object as device *librenms_id*; *candidate* found it.
 
     *facts* are what the answers of the lookup tell about the device. A *verdict* that refuses it means that the
-    lookup found no device that can be the host of the object.
+    lookup found no device that can be the host of the object. *refused* are the other devices that the lookup
+    found and refused before this one.
     """
 
     librenms_id: int
@@ -132,6 +133,7 @@ class Match:
     verdict: Verdict
     inputs: LookupInputs
     probes: tuple[Probe, ...]
+    refused: tuple["Match", ...] = ()
 
 
 @dataclass(frozen=True)
@@ -238,18 +240,18 @@ def find_librenms_match(obj, api, *, deadline=None):
                 known = facts.get(read.device_id)
                 facts[read.device_id] = read if known is None else read.merged(known)
                 found.setdefault(read.device_id, (candidate, device))
+        # A device that an earlier lookup refused still answers its name, so it takes part in the conflict.
         matches = [
-            _match(obj, api, candidate, device, facts[librenms_id], inputs)
+            refused.get(librenms_id) or _match(obj, api, candidate, device, facts[librenms_id], inputs)
             for librenms_id, (candidate, device) in found.items()
-            if librenms_id not in refused
         ]
         hosts = [match for match in matches if not match.verdict.refused_as_controller]
         if len(hosts) > 1:
             return Conflict(tuple(match.librenms_id for match in hosts), inputs, tuple(probes))
+        refused.update((match.librenms_id, match) for match in matches if not match.verdict.allowed)
         for match in matches:
             if match.verdict.allowed:
-                return replace(match, probes=tuple(probes))
-            refused[match.librenms_id] = match
+                return replace(match, probes=tuple(probes), refused=tuple(refused.values()))
     if refused:
         return replace(next(iter(refused.values())), probes=tuple(probes))
     return NoMatch(inputs, tuple(probes))

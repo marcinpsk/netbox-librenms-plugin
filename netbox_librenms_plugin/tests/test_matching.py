@@ -215,6 +215,19 @@ class TestDualStackLookupOrder:
         ]
         assert isinstance(result, Match if matches else Conflict)
 
+    def test_a_host_that_an_earlier_lookup_refused_still_takes_part_in_the_dns_conflict(self, api, librenms_server):
+        """Another object owns the device of the address; the two DNS names then name it and a second host."""
+        seed_mapping(make_device("match-refused-owner"), "default", own=58, save=True)
+        device = _dual_stack_device("match-refused-dns", dns_names=("v4.example.net", "v6.example.net"))
+        librenms_server.register(IP_PATH, _found(58))
+        librenms_server.register("/api/v0/devices/v4.example.net", _found(58))
+        librenms_server.register("/api/v0/devices/v6.example.net", _found(59))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert isinstance(result, Conflict)
+        assert result.librenms_ids == (58, 59)
+
     def test_one_dns_name_on_both_primaries_is_asked_once(self, api, librenms_server):
         device = _dual_stack_device("match-dual-dns", dns_names=("same.example.net", "same.example.net"))
 
@@ -242,6 +255,7 @@ class TestARefusedDevice:
 
         assert isinstance(result, Match)
         assert (result.librenms_id, result.candidate, result.verdict.allowed) == (59, Candidate.PRIMARY_IP6, True)
+        assert [other.librenms_id for other in result.refused] == [58]
 
     def test_a_refused_id_stays_refused_and_another_id_is_a_new_candidate(self, api, librenms_server):
         """The address finds a controller; the DNS name answers with less about the same ID, the name with the host."""

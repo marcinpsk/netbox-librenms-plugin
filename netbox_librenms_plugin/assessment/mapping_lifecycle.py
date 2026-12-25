@@ -5,8 +5,9 @@ Link stores the LibreNMS device that the object matches. Unlink, relink and chan
 replace a host ID, and clear that server's port IDs on the interfaces of the object's scope.
 """
 
+import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
@@ -98,11 +99,25 @@ class LinkFacts:
 
 @dataclass(frozen=True)
 class LinkChoices:
-    """The LibreNMS device that the operator confirms, the lookup candidate that matched it, and its facts."""
+    """The LibreNMS device that the operator confirms, the lookup candidate that matched it, and what the lookup read."""
 
     librenms_id: int
     matched_by: str
     facts: LinkFacts
+    # JSON of the facts of each other device that the lookup found and refused, by LibreNMS ID.
+    refused: str
+
+    @classmethod
+    def of(cls, match):
+        """Return the choices that confirm *match*."""
+        refused = {other.librenms_id: asdict(LinkFacts.of(other.facts)) for other in match.refused}
+        return cls(match.librenms_id, match.candidate.value, LinkFacts.of(match.facts), json.dumps(refused))
+
+    def refused_facts(self):
+        """Return the :class:`RowFacts` of each refused device."""
+        return [
+            LinkFacts(**facts).row_facts(int(librenms_id)) for librenms_id, facts in json.loads(self.refused).items()
+        ]
 
 
 @dataclass(frozen=True)
@@ -141,6 +156,8 @@ class LinkAssumptions:
     migrated: bool
     # The first reason of the identity rule, None when it accepts the match as the host of the object.
     refusal: str | None
+    # Why the rule refuses each other device that the lookup found: another reason can change the match.
+    refused: str
     chassis: LinkChassis | None
     inputs: LinkInputs
     # The URL of the LibreNMS instance that matched: the same server key can name another instance later.
@@ -203,7 +220,12 @@ def _chassis(obj):
     return LinkChassis(chassis_id, owner is not None and owner.pk == obj.pk)
 
 
-def build_link(obj, server, *, choices, inputs, verdict):
+def _refused_reasons(verdicts):
+    """Return the reasons of each refused device, by LibreNMS ID, as one text."""
+    return "; ".join(f"{verdict.device_id}: {', '.join(sorted(verdict.reasons))}" for verdict in verdicts)
+
+
+def build_link(obj, server, *, choices, inputs, verdict, refused):
     """
     Return the link operation of *obj* for the confirmed *choices*, from the state that the caller read.
 
@@ -216,6 +238,7 @@ def build_link(obj, server, *, choices, inputs, verdict):
         choices (LinkChoices): The matched LibreNMS ID, its candidate and its facts.
         inputs (LookupInputs): The lookup inputs of *obj*.
         verdict (Verdict): The decision of the identity rule on the ID as the host of *obj*.
+        refused (Iterable[Verdict]): The decision on each other device of the *choices*, in their order.
 
     """
     server_key = server.server_key
@@ -228,6 +251,7 @@ def build_link(obj, server, *, choices, inputs, verdict):
             own_id=mapping.own_id(server_key),
             migrated=_merged(mapping, server_key),
             refusal=verdict.reason.value if verdict.reason is not None else None,
+            refused=_refused_reasons(refused),
             chassis=_chassis(obj),
             inputs=bound_inputs(inputs, choices.matched_by),
             instance=server.librenms_url,
@@ -316,9 +340,10 @@ def read_link_assessment(obj, server, context, *, deadline=None):
     operation = build_link(
         obj,
         server,
-        choices=LinkChoices(result.librenms_id, result.candidate.value, LinkFacts.of(result.facts)),
+        choices=LinkChoices.of(result),
         inputs=result.inputs,
         verdict=result.verdict,
+        refused=[other.verdict for other in result.refused],
     )
     return LinkAssessment(
         LinkState.MATCH,
