@@ -12,6 +12,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_interface,
     make_ip,
     make_superuser,
+    make_virtual_chassis,
     make_virtual_chassis_members,
     make_vm,
 )
@@ -3117,6 +3118,22 @@ class TestDualStackDiscovery:
         assert response.context["librenms_device_id"] is None
         assert response.context["librenms_lookup_error"] is not None
         assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
+
+    @pytest.mark.parametrize("viewed", ["the sync member", "another member"])
+    def test_the_page_of_a_chassis_member_shows_why_the_discovery_stored_no_id(
+        self, logged_in_client, librenms_server, viewed
+    ):
+        master = _dual_stack_device("dual-stack-chassis", None)
+        member = make_device("dual-stack-chassis-member")
+        make_virtual_chassis("dual-stack-chassis", master, member)
+        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6683}]})
+        librenms_server.register("/api/v0/devices/2001:db8::8", {"status": "ok", "devices": [{"device_id": 6684}]})
+
+        response = logged_in_client.get(_sync_url(master if viewed == "the sync member" else member))
+
+        error = response.context["librenms_lookup_error"]
+        alert = re.search(r"<div[^>]*data-discovery-refused>.*?</div>\s*</div>", response.content.decode(), re.S)
+        assert alert is not None and error.message in alert.group(0)
 
     def test_primaries_that_name_one_librenms_device_store_its_id(self, logged_in_client, librenms_server):
         from netbox_librenms_plugin.server_mappings import read_mapping
