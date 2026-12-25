@@ -86,7 +86,8 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
         move = move_to_master(ownership.master, ownership.holders)
 
         def write():
-            for row in rows:
+            # The holders come first: the master takes a new link only when no other member holds one.
+            for row in (*ownership.holders, ownership.master):
                 row.snapshot()
                 persist_mapping(row, move.change_for(row), write=save_mapping_fields)
             # A change constraint can read the mapping, so a moved value can take a row out of the scope.
