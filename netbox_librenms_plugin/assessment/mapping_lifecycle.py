@@ -5,10 +5,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
+from netbox_librenms_plugin.identity_rule import RowFacts, Slots, named_verdict
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
+    MappingRole,
     ServerState,
     device_identity_owner,
     host_change_scope,
@@ -18,6 +20,32 @@ from netbox_librenms_plugin.server_mappings import (
 )
 
 _LINKABLE = frozenset({ContainerStatus.ABSENT, ContainerStatus.SCOPED})
+
+
+@dataclass(frozen=True)
+class LinkFacts:
+    """What LibreNMS told about the device of a new link: the writer decides the identity from these facts again."""
+
+    # A token field holds no list, and no address or name holds a line break.
+    addresses: str
+    names: str
+    os: str
+    hardware: str
+
+    @classmethod
+    def of(cls, facts):
+        """Return the token form of the :class:`RowFacts` *facts*."""
+        return cls("\n".join(sorted(facts.addresses)), "\n".join(facts.names), facts.os, facts.hardware)
+
+    def row_facts(self, librenms_id):
+        """Return the :class:`RowFacts` of the LibreNMS device *librenms_id*."""
+        return RowFacts(
+            device_id=librenms_id,
+            addresses=frozenset(self.addresses.split("\n")) - {""},
+            names=tuple(name for name in self.names.split("\n") if name),
+            os=self.os,
+            hardware=self.hardware,
+        )
 
 
 @dataclass(frozen=True)
@@ -60,16 +88,17 @@ class HostChangeAssumptions:
 
 @dataclass(frozen=True)
 class ClaimingHostChangeAssumptions(HostChangeAssumptions):
-    """The assumptions of a change that stores a new ID, and whether another object owns that ID."""
+    """The assumptions of a change that can store a new ID, and why the identity rule refuses that ID, or None."""
 
-    owned: bool
+    refusal: str | None
 
 
 @dataclass(frozen=True)
 class RelinkChoices:
-    """The own ID that replaces the stored one; None clears it."""
+    """The own ID that replaces the stored one, with the facts of its LibreNMS device; None clears it."""
 
     own_id: int | None
+    facts: LinkFacts | None
 
 
 @dataclass(frozen=True)
@@ -82,10 +111,11 @@ class RelinkEffects:
 
 @dataclass(frozen=True)
 class ChangeOOBChoices:
-    """The OOB controller ID and type that replace the stored ones; a None ID clears them."""
+    """The OOB controller ID and type that replace the stored ones, with its facts; a None ID clears them."""
 
     oob_id: int | None
     oob_type: str | None
+    facts: LinkFacts | None
 
 
 @dataclass(frozen=True)
@@ -112,6 +142,7 @@ class Relink:
 
     RESOURCE = intent.Resource.MAPPING_LIFECYCLE
     ACTION = "relink"
+    ROLE = MappingRole.OWN
 
     identity: HostChangeIdentity
     choices: RelinkChoices
@@ -141,6 +172,7 @@ class ChangeOOB:
 
     RESOURCE = intent.Resource.MAPPING_LIFECYCLE
     ACTION = "change_oob"
+    ROLE = MappingRole.OOB
 
     identity: HostChangeIdentity
     choices: ChangeOOBChoices
@@ -171,30 +203,35 @@ def _text(value):
     return value if value is None or isinstance(value, str) else str(value)
 
 
-def build_host_change(cls, obj, server_key, choices, *, owned=False, lock=False):
+def build_host_change(cls, obj, server_key, choices, *, lock=False):
     """
-    Return the host change operation of *obj* for the signed *choices*, and its interface scope.
+    Return the host change operation of *obj* for the signed *choices*, its interface scope, and its verdict.
 
     The assessment and the rebuild both call this, so an operation compares equal only when the
-    stored entry, the chassis membership, the refused interface values and the cascade are the
-    same. With *lock*, the caller locked the owner rows, and the scope's interface rows are locked.
+    stored entry, the identity verdict, the chassis membership, the refused interface values and the
+    cascade are the same. With *lock*, the caller locked the owner rows, and the scope's interface rows are locked.
 
     Args:
         cls (type): ``Relink`` or ``ChangeOOB``.
         obj (Device | VirtualMachine): The object, as the caller read it.
         server_key (str): The server.
         choices: The choices of *cls*.
-        owned (bool): Whether another object owns the ID that the change stores.
         lock (bool): Lock the scope's interface rows.
 
     Returns:
-        tuple: The operation and its ``HostChangeScope``.
+        tuple: The operation, its ``HostChangeScope``, and the ``Verdict`` on the ID that it stores (None without one).
 
     """
     mapping = read_mapping(obj)
     entry = host_entry(obj, server_key)
     stored = mapping.server(server_key)
-    scope = host_change_scope(obj, server_key, cls.target(entry, choices), lock=lock)
+    target = cls.target(entry, choices)
+    scope = host_change_scope(obj, server_key, target, lock=lock)
+    verdict = None
+    if (claimed := cls.claimed_id(choices)) is not None:
+        slots = Slots(host=target.own_id, oob=target.oob_id)
+        verdict = named_verdict(obj, server_key, cls.ROLE, choices.facts.row_facts(claimed), slots)
+    refusal = verdict.reason.value if verdict is not None and verdict.reason is not None else None
     fields = {
         "scoped": mapping.container in _LINKABLE,
         "migrated": stored is not None and stored.migration.recorded,
@@ -206,14 +243,12 @@ def build_host_change(cls, obj, server_key, choices, *, owned=False, lock=False)
     }
     cascade = SetBinding(len(scope.interfaces), scope.digest)
     identity = HostChangeIdentity(obj._meta.label_lower, obj.pk, server_key)
+    assumptions = ClaimingHostChangeAssumptions(**fields, refusal=refusal)
     if cls is Relink:
-        assumptions = ClaimingHostChangeAssumptions(**fields, owned=owned)
         operation = Relink(identity, choices, assumptions, RelinkEffects(choices.own_id, cascade))
     else:
-        assumptions = ClaimingHostChangeAssumptions(**fields, owned=owned)
-        target = cls.target(entry, choices)
         operation = ChangeOOB(identity, choices, assumptions, ChangeOOBEffects(target.oob_id, target.oob_type, cascade))
-    return operation, scope
+    return operation, scope, verdict
 
 
 def _permitted(required, user):
@@ -252,11 +287,12 @@ class HostChangeState(StrEnum):
     INTERFACES = "interfaces"
     SCOPE = "scope"
     OWNED = "owned"
+    IDENTITY = "identity"
 
 
 @dataclass(frozen=True)
 class HostChangeAssessment:
-    """The state of one host change, the entry it replaces, its interface scope, and its offer."""
+    """The state of one host change, the entry it replaces, its interface scope, its identity refusal, and its offer."""
 
     state: HostChangeState
     action: str
@@ -265,12 +301,15 @@ class HostChangeAssessment:
     choices: object
     scope: object = None
     owner: object = None
+    refusal: str | None = None
     offer: intent.Offer | None = None
 
 
-def host_change_action(entry, own_id, oob_id, oob_type):
+def host_change_action(entry, own_id, oob_id, oob_type, facts):
     """
     Return the host change that turns *entry* into the IDs an operator named, as ``(action, choices)``.
+
+    *facts* maps each new ID to the :class:`RowFacts` of its LibreNMS device.
 
     Return None when the IDs remove or replace no host ID: the editor writes that change itself.
     Return ``("mixed", None)`` when they replace or clear both IDs, clear one while they change the
@@ -284,9 +323,11 @@ def host_change_action(entry, own_id, oob_id, oob_type):
     if oob_changes and own_id != entry.own_id:
         return "mixed", None
     if own_changes:
-        return Relink.ACTION, RelinkChoices(own_id)
+        return Relink.ACTION, RelinkChoices(own_id, LinkFacts.of(facts[own_id]) if own_id is not None else None)
     if oob_changes:
-        return ChangeOOB.ACTION, ChangeOOBChoices(oob_id, oob_type if oob_id is not None else None)
+        if oob_id is None:
+            return ChangeOOB.ACTION, ChangeOOBChoices(None, None, None)
+        return ChangeOOB.ACTION, ChangeOOBChoices(oob_id, oob_type, LinkFacts.of(facts[oob_id]))
     return None
 
 
@@ -296,7 +337,7 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
 
     It writes nothing and locks nothing. The offer needs the stored value to be absent or
     server-scoped, a readable entry and no migration marker on the server, no legacy or invalid
-    interface value in the scope, a free ID to store, the view or change of every scope object, and
+    interface value in the scope, an ID that the identity rule accepts, the view or change of every scope object, and
     the change of every interface that the change clears.
 
     Args:
@@ -333,9 +374,11 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
             return answer(HostChangeState.OWNED)
         if owner is not None:
             return answer(HostChangeState.OWNED, owner=owner)
-    operation, scope = build_host_change(cls, obj, server_key, choices)
+    operation, scope, verdict = build_host_change(cls, obj, server_key, choices)
     if not scope.changes_host:
         return answer(HostChangeState.UNCHANGED)
+    if verdict is not None and not verdict.allowed:
+        return answer(HostChangeState.IDENTITY, refusal=verdict.refusal)
     # The refusal names the parent of each refused interface, so a hidden member refuses first.
     if not _may_see(scope.members, user):
         return answer(HostChangeState.SCOPE)

@@ -10,9 +10,11 @@ import pytest
 from django.contrib.messages import get_messages
 from django.urls import reverse
 
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.models import LibreNMSSettings
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
+    ip_on,
     make_device,
     make_interface,
     make_superuser,
@@ -52,6 +54,10 @@ def servers(settings, monkeypatch):
             },
         )
         LibreNMSSettings.objects.update_or_create(pk=1, defaults={"selected_server": "primary"})
+        # LibreNMS knows each ID that a test types into the editor.
+        for server in (primary, secondary):
+            for device_id in range(14000, 14610):
+                _register_device(server, device_id, f"librenms-{device_id}")
         yield SimpleNamespace(primary=primary, secondary=secondary)
 
 
@@ -149,6 +155,73 @@ def test_the_form_creates_a_mapping_on_a_server_with_none(client, servers, make_
     target.refresh_from_db()
     assert mapping_summary(target) == {"secondary": {"own": 14001}}
     assert _change_records(target) == records + 1
+
+
+def _set_oob_ip(device, address="192.0.2.77"):
+    device.oob_ip = ip_on(device, f"{address}/32", "mgmt-oob")
+    device.save()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("own", [None, 14002], ids=["create", "relink"])
+def test_an_id_that_answers_at_the_oob_address_of_a_chassis_member_is_no_host(client, servers, own):
+    """The new ID is the controller of another member; a stored link would be trusted from then on."""
+    _chassis, (master, member) = make_virtual_chassis_members(f"edit-controller-{own}")
+    _set_oob_ip(member)
+    if own is not None:
+        seed_mapping(master, "primary", own=own)
+    servers.primary.register_device_row(14003, 14003, ip="192.0.2.77")
+    client.force_login(make_superuser("edit-controller-writer"))
+
+    response = _submit(client, master, "primary", own_id="14003")
+
+    assert _messages(response) == [REFUSALS[Reason.OWN_CONTROLLER_ADDRESS]]
+    master.refresh_from_db()
+    assert mapping_summary(master) == ({"primary": {"own": own}} if own is not None else {})
+
+
+@pytest.mark.django_db
+def test_an_id_that_answers_at_the_oob_address_of_another_device_is_no_controller(client, servers):
+    target = seed_mapping(make_device("edit-foreign-controller"), "primary", own=14005)
+    _set_oob_ip(make_device("edit-foreign-controller-owner"))
+    servers.primary.register_device_row(14006, 14006, ip="192.0.2.77")
+    client.force_login(make_superuser("edit-foreign-controller-writer"))
+
+    response = _submit(client, target, "primary", oob_id="14006", oob_type="idrac")
+
+    assert _messages(response) == [REFUSALS[Reason.FOREIGN_CONTROLLER_ADDRESS]]
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14005}}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("answer", ["absent", "unreachable"])
+def test_an_id_that_librenms_does_not_confirm_is_refused(client, servers, answer):
+    target = make_device(f"edit-unconfirmed-{answer}")
+    if answer == "unreachable":
+        servers.primary.register_disconnect("/api/v0/devices/99001")
+    client.force_login(make_superuser("edit-unconfirmed-writer"))
+
+    response = _submit(client, target, "primary", own_id="99001")
+
+    [text] = _messages(response)
+    assert ("no device with the ID 99001" in text) is (answer == "absent")
+    target.refresh_from_db()
+    assert mapping_summary(target) == {}
+
+
+@pytest.mark.django_db
+def test_a_relink_keeps_an_oob_type_in_another_spelling(client, servers):
+    """The unchanged type is no second change, so only the LibreNMS ID needs the confirmation."""
+    stored = {"id": 14037, "oob": {"id": 14039, "type": "iLO"}}
+    target = seed_malformed_entry(make_device("edit-oob-type-spelling"), "primary", stored)
+    client.force_login(make_superuser("edit-oob-type-spelling-writer"))
+
+    response = _apply_confirmation(client, _submit(client, target, "primary", own_id="14038"))
+
+    assert response.status_code == 302, _messages(response)
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14038, "oob": 14039, "oob_type": "iLO"}}
 
 
 @pytest.mark.django_db

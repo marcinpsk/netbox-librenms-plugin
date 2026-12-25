@@ -14,13 +14,13 @@ from django.views import View
 from utilities.exceptions import PermissionsViolation
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import Discovery, log_refusal, recheck
+from netbox_librenms_plugin.identity_rule import Discovery, RowFacts, Signal, log_refusal, named_verdict, recheck
 from netbox_librenms_plugin.assessment.mapping_lifecycle import host_change_action
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
 from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name, stack_rows_refusal
-from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.mapping_owner import (
     ensure_locked_mapping_owner,
@@ -67,6 +67,7 @@ from netbox_librenms_plugin.server_mappings import (
     IdentityOwned,
     ServerState,
     convert_legacy,
+    device_identity_owner,
     edit_server,
     host_entry,
     persist_mapping,
@@ -129,6 +130,7 @@ _REFUSAL_LEVELS = {
 VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
 VC_SERIALS_NO_CHASSIS = "Device is not part of a virtual chassis"
+VC_SERIALS_NO_LINK = "The virtual chassis stores no LibreNMS ID on this server."
 VC_INVENTORY_UNREADABLE = "Could not read the LibreNMS inventory."
 # The refusals that only a stale page or a hand-made post meets; format them with the names in braces.
 DEVICE_GONE = "Device no longer exists."
@@ -1048,6 +1050,8 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         checked = self.live_host_row(source, discovery=Discovery.NONE)
         if refusal := self.host_row_refusal(source, checked):
             return refusal, None
+        if checked.signal is not Signal.STORED:
+            return VC_SERIALS_NO_LINK, None
         success, inventory = self.librenms_api.get_device_inventory(checked.device_id, missing_is_empty=True)
         if not success:
             return VC_INVENTORY_UNREADABLE, None
@@ -1468,14 +1472,43 @@ class _NeedsConfirmation(Exception):
         self.owner, self.action, self.choices = owner, action, choices
 
 
-def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown):
+def _read_named_rows(server_key, identities):
+    """Read each LibreNMS ID of *identities* live; return its RowFacts, or the text why it has none, by ID."""
+    api = build_librenms_api(server_key)
+    rows = {}
+    for identity in identities:
+        if api is None:
+            rows[identity] = LIBRENMS_SERVER_UNCONFIGURED
+            continue
+        found, row = api.get_device_info(identity, use_cache=False)
+        if found:
+            rows[identity] = RowFacts.from_row(row, requested_id=identity)
+        elif row is not None:
+            rows[identity] = row.message
+        else:
+            rows[identity] = f"LibreNMS server '{server_key}' has no device with the ID {identity}."
+    return rows
+
+
+def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows):
     """
     Return the mapping change that the editor writes, or raise _NeedsConfirmation for a host change.
+
+    *rows* holds what :func:`_read_named_rows` read for each new ID.
 
     A change that replaces an own ID or removes or replaces an OOB ID needs a confirmation.
     Two host changes at once are refused: each one has its own confirmation.
     """
     entry = host_entry(owner, server_key)
+
+    def verdict_for(role, identity, slots):
+        holder = device_identity_owner(server_key, identity, exclude_model=type(owner), exclude_pk=owner.pk)
+        if holder is not None:
+            raise IdentityOwned(holder, identity, server_key)
+        if isinstance(rows[identity], str):
+            raise _WriteRefused(rows[identity])
+        return named_verdict(owner, server_key, role, rows[identity], slots)
+
     try:
         change = edit_server(
             owner,
@@ -1485,11 +1518,14 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown):
             oob_type=oob_type,
             shown=shown,
             configured_servers=LibreNMSAPI.get_available_servers(),
+            verdict_for=verdict_for,
         )
+    except IdentityOwned:
+        raise
     except ValueError as exc:
         raise _WriteRefused(str(exc)) from None
     after = change.after.server(server_key)
-    confirmation = host_change_action(entry, after.own_id, after.oob_id, after.oob_type)
+    confirmation = host_change_action(entry, after.own_id, after.oob_id, after.oob_type, rows)
     if confirmation is None:
         return change
     action, choices = confirmation
@@ -1539,6 +1575,12 @@ class EditServerMappingView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
             oob_id=coerce_librenms_id(shown_ids["shown_oob_id"]),
             oob_type=_posted_value(request, "shown_oob_type"),
         )
+        # The chassis has a mapping owner before any request goes to LibreNMS.
+        ensure_mapping_owner(self.restrict_object_or_404(model, "change", pk=pk))
+        named = ((coerce_librenms_id(_posted_value(request, "own_id")), shown.own_id),)
+        named += ((coerce_librenms_id(_posted_value(request, "oob_id")), shown.oob_id),)
+        # Read before the locks: no LibreNMS request runs inside the transaction.
+        rows = _read_named_rows(server_key, {new for new, old in named if new not in (None, old)})
         try:
             with atomic_with_events():
                 chassis_id = lock_owner_chassis(model, pk)
@@ -1553,6 +1595,7 @@ class EditServerMappingView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
                     _posted_value(request, "oob_id"),
                     _posted_value(request, "oob_type"),
                     shown,
+                    rows,
                 )
                 if change.changed:
                     owner.snapshot()

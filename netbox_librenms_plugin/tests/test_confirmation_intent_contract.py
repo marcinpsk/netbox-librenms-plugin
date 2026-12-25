@@ -243,7 +243,11 @@ class _HostChangeScenario:
     def __init__(self, tag, client, settings, librenms_server):
         self.tag = tag
         self.client = client
+        configure_librenms_servers(
+            settings, {key: {"librenms_url": librenms_server.url, "api_token": "test-token"} for key in SERVERS}
+        )
         self.device = self.linked(f"contract-{tag}")
+        librenms_server.register_device_row(self.claimed, self.claimed)
         self.interface = make_interface(self.device, "eth0")
         seed_mapping(self.interface, "default", own=7400)
         self.user = make_user_with_perms(f"contract-{tag}", self.permissions)
@@ -314,7 +318,7 @@ class _RelinkScenario(_HostChangeScenario):
 
     action = "relink"
     claimed = 7210
-    relevant = {**_HostChangeScenario.relevant, "another_object_took_the_id": "assumptions.owned"}
+    relevant = {**_HostChangeScenario.relevant, "another_object_took_the_id": "assumptions.refusal"}
 
     def mint(self):
         return links.offered_token(links.edit_mapping(self.client, self.device, own_id=str(self.claimed)))
@@ -328,7 +332,7 @@ class _ChangeOOBScenario(_HostChangeScenario):
 
     action = "change_oob"
     claimed = 7211
-    relevant = {**_HostChangeScenario.relevant, "another_object_took_the_id": "assumptions.owned"}
+    relevant = {**_HostChangeScenario.relevant, "another_object_took_the_id": "assumptions.refusal"}
 
     def mint(self):
         typed = {"oob_id": str(self.claimed), "oob_type": "ilo"}

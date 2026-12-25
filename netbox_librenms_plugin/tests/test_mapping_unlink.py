@@ -13,6 +13,7 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
+    ip_on,
     make_cluster,
     make_device,
     make_interface,
@@ -55,6 +56,9 @@ def server(settings, librenms_server):
             for key in ("default", "other")
         },
     )
+    # The IDs that the tests type into the editor.
+    for device_id in (4110, 4111, 4799):
+        librenms_server.register_device_row(device_id, device_id)
     return librenms_server
 
 
@@ -236,6 +240,40 @@ class TestStale:
         }
         assert mapping_summary(_fresh(interfaces["both"])) == {"other": {"own": 5299}}
 
+    def test_a_server_removed_after_the_offer_is_stale(self, writer, server, settings):
+        """The editor changes only a configured server, and its confirmation follows the same rule."""
+        owner, _interfaces = _linked("device", "stale-server-removed")
+        token = offered_token(edit_mapping(writer, owner, own_id="4110"))
+        configure_librenms_servers(
+            settings, {"other": {"display_name": "Other LibreNMS", "librenms_url": server.url, "api_token": "t"}}
+        )
+        before = domain_state()
+
+        response = _confirm(writer, owner, token)
+
+        assert domain_state() == before
+        assert "server.configured" in stale_paths(response, owner.name)
+
+    @pytest.mark.parametrize(
+        ("typed", "fact"),
+        [({"own_id": "4110"}, "own_oob_ip"), ({"oob_id": "4111", "oob_type": "ilo"}, "foreign_oob_ip")],
+        ids=["relink", "change-oob"],
+    )
+    def test_a_new_id_that_the_identity_rule_refuses_after_the_offer_is_stale(self, writer, server, typed, fact):
+        """The signed facts of the LibreNMS device decide again: its address became the OOB IP of a Device."""
+        owner, _interfaces = _linked("device", f"stale-identity-{fact}")
+        token = offered_token(edit_mapping(writer, owner, **typed))
+        holder = owner if fact == "own_oob_ip" else make_device("stale-identity-holder")
+        holder = _fresh(holder)
+        holder.oob_ip = ip_on(holder, "192.0.2.200/32", "mgmt-oob")
+        holder.save()
+        before = domain_state()
+
+        response = _confirm(writer, owner, token)
+
+        assert domain_state() == before
+        assert "assumptions.refusal" in stale_paths(response, owner.name)
+
     def test_a_malformed_change_of_the_object_entry_is_stale(self, writer, server):
         """The decoded IDs stay the same, so only the digest of the exact stored entry sees the change."""
         owner = seed_mapping(make_device("stale-entry-malformed"), "default", own=4120)
@@ -287,14 +325,26 @@ class TestRefusals:
             ({"id": 5110, "oob": {"id": "abc"}}, "port-with-unreadable-oob"),
             ({"id": 5110, "oob": {"id": 5111}}, "port-with-oob"),
             ({"id": 5110, "note": "hand edit"}, "port-with-unknown-key"),
+            (None, "no-json-object"),
         ],
-        ids=["bool", "text", "zero-id", "port-with-unreadable-oob", "port-with-oob", "port-with-unknown-key"],
+        ids=[
+            "bool",
+            "text",
+            "zero-id",
+            "port-with-unreadable-oob",
+            "port-with-oob",
+            "port-with-unknown-key",
+            "no-json-object",
+        ],
     )
     def test_a_malformed_interface_entry_in_the_scope_refuses_and_names_it(
         self, writer, server, flushed_events, entry, tag
     ):
         owner, interfaces = _linked("device", f"refuse-entry-{tag}")
-        seed_malformed_entry(interfaces["none"], "default", entry)
+        if tag == "no-json-object":
+            Interface.objects.filter(pk=interfaces["none"].pk).update(custom_field_data=[])
+        else:
+            seed_malformed_entry(interfaces["none"], "default", entry)
         before = domain_state()
 
         response = edit_mapping(writer, owner, own_id="4110")
@@ -303,6 +353,15 @@ class TestRefusals:
         assert domain_state() == before
         assert flushed_events == []
         [text] = message_texts(response)
+        assert f"{owner.name} eth2" in text
+
+    def test_a_refused_interface_is_named_to_a_writer_who_may_only_change_it(self, client, server):
+        owner, interfaces = _linked("chassis", "refuse-change-only")
+        seed_legacy(interfaces["none"], 80)
+        client.force_login(make_user_with_perms("refuse-change-only", [p for p in PERMISSIONS if p[0] == "change"]))
+
+        [text] = message_texts(edit_mapping(client, owner, own_id="4110"))
+
         assert f"{owner.name} eth2" in text
 
     def test_a_refused_interface_on_a_hidden_member_does_not_name_the_member(self, client, server):
@@ -521,14 +580,14 @@ def test_a_lock_conflict_of_the_host_change_write_gives_the_try_again_answer(cli
 class TestTheHostChangeRoute:
     """The route answers that the removed RemoveServerMappingView answered, through the host_change confirmation."""
 
-    @pytest.mark.parametrize("failure", ["validation", "unexpected"])
+    @pytest.mark.parametrize("failure", ["validation", RuntimeError, ValueError])
     def test_a_save_failure_rolls_back_the_whole_host_change(self, writer, server, failure):
         """A validation error is reported; any other error propagates; both leave every row as it was."""
         from dcim.models import Interface
         from django.core.exceptions import ValidationError
         from django.db.models.signals import pre_save
 
-        owner, interfaces = _linked("device", f"host_change-failure-{failure}")
+        owner, interfaces = _linked("device", "host_change-failure")
         token = offered_token(edit_mapping(writer, owner, own_id="4110"))
         before = domain_state()
 
@@ -537,7 +596,7 @@ class TestTheHostChangeRoute:
             if instance.pk == interfaces["default"].pk:
                 if failure == "validation":
                     raise ValidationError({"custom_field_data": ["mapping rejected"]})
-                raise RuntimeError("database write failed")
+                raise failure("database write failed")
 
         pre_save.connect(reject_save, sender=Interface, weak=False)
         try:
@@ -545,7 +604,7 @@ class TestTheHostChangeRoute:
                 response = _confirm(writer, owner, token)
                 assert any("was not saved" in text for text in message_texts(response))
             else:
-                with pytest.raises(RuntimeError, match="database write failed"):
+                with pytest.raises(failure, match="database write failed"):
                     _confirm(writer, owner, token)
         finally:
             pre_save.disconnect(reject_save, sender=Interface)
