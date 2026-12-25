@@ -33,10 +33,11 @@ class _StatusCell(NamedTuple):
 
 
 # The marker of a selected row whose evidence changed since the user selected it.
-_CHANGED_MARKER = format_html(
-    '<i class="mdi mdi-alert-circle-outline text-warning ms-1" role="img" title="{0}" aria-label="{0}"></i>',
-    "Changed since you selected it: select it again",
-)
+_SELECTION_PROBLEMS = {
+    "pending": "Not approved yet: select it again",
+    "changed": "Changed since you selected it: select it again",
+    "expired": "You selected it too long ago: select it again",
+}
 
 
 def _row_read_attribute(value):
@@ -95,7 +96,7 @@ class IPAddressTable(tables.Table):
             "data-mgmt-ip": lambda record: "true" if record.get("is_mgmt_ip") else "",
             "data-row-key": lambda record: record["row_id"],
             "data-evidence": lambda record: record.get("evidence_token") or None,
-            "data-evidence-changed": lambda record: "true" if record.get("evidence_changed") else None,
+            "data-evidence-changed": lambda record: "true" if record.get("selection_problem") else None,
             # sync_draft.js reads the row again with this request; the attributes stop the form's hx-* from applying.
             "hx-get": lambda record: record.get("row_read_url") or None,
             "hx-trigger": _row_read_attribute("librenms:row-read"),
@@ -134,7 +135,7 @@ class IPAddressTable(tables.Table):
     interface_name = tables.Column(
         accessor="interface_name",
         verbose_name="Interface",
-        linkify=lambda record: record.get("interface_url"),
+        linkify=lambda record: record.get("interface_url") or record.get("taken_interface_url"),
         attrs={"td": {"data-col": "interface"}},
     )
     vrf = tables.TemplateColumn(
@@ -238,9 +239,14 @@ class IPAddressTable(tables.Table):
         )
 
     def render_selection(self, value, bound_column, record):
-        """Render the row checkbox, with a marker when the row changed after the user selected it."""
+        """Render the row checkbox, with a marker when the submit would refuse the user's selection of the row."""
         checkbox = bound_column.column.render(value, bound_column, record)
-        return format_html("{}{}", checkbox, _CHANGED_MARKER) if record.get("evidence_changed") else checkbox
+        if (problem := record.get("selection_problem")) is None:
+            return checkbox
+        marker = (
+            '{0}<i class="mdi mdi-alert-circle-outline text-warning ms-1" role="img" title="{1}" aria-label="{1}"></i>'
+        )
+        return format_html(marker, checkbox, _SELECTION_PROBLEMS[problem])
 
     def text_status(self, record):
         """Return the visible text of the status cell: the action, the rule pill or the row state."""
@@ -297,7 +303,7 @@ class IPAddressTable(tables.Table):
 
     def render_interface_name(self, value, record):
         """Render the interface column with a link if available."""
-        if url := record.get("interface_url"):
+        if url := record.get("interface_url") or record.get("taken_interface_url"):
             return format_html('<a href="{}">{}</a>', url, value)
         return value
 

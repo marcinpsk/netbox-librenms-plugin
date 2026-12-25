@@ -12,6 +12,7 @@ the draft keeps the token the user checked, and the submit verifies it against t
 import json
 from dataclasses import dataclass, replace
 
+from dcim.models import Interface
 from django.template.loader import render_to_string
 from django.urls import reverse
 
@@ -83,6 +84,9 @@ def read_ip_assessment(request, obj, snapshot, server_key, vrf_choices=None):
         if interface := row.pop("netbox_interface", None):
             row["interface_url"] = interface.get_absolute_url()
             row["interface_id"] = interface.pk
+        elif taken := row.get("taken_interface_id"):
+            # Only the interface cell links it: the sync takes it only when it may create missing interfaces.
+            row["taken_interface_url"] = Interface(pk=taken).get_absolute_url()
         if row.get("can_create_vrf"):
             row["vrf_create_url"] = create_vrf_url
     return replace(result, rows=rows)
@@ -220,19 +224,24 @@ def selectable(row):
     return row.get("operation") is not None
 
 
-def selection_problem(entry, row):
+def selection_problem(request, obj, server_key, entry, row):
     """
     Return why a selected draft entry cannot be submitted as approved, or None when it can.
 
+    The submit verifies the token in the same way, so the tab shows a row as selected only while the submit
+    takes it.
+
     Returns:
-        str | None: ``"pending"`` when the entry approves no evidence, ``"changed"`` when the row is gone,
-            cannot be selected now, or its token signs another operation than the one the row offers.
+        str | None: ``"pending"`` when the entry approves no evidence, ``"expired"`` when its token is too old,
+            ``"changed"`` when its token signs another operation than the one the row offers.
 
     """
     if entry.evidence is None:
         return "pending"
-    if row is None or not selectable(row) or signed_operation(entry.evidence) != row["operation"]:
+    if signed_operation(entry.evidence) != row["operation"]:
         return "changed"
+    if authentic_operation(request, obj, server_key, entry.evidence) is None:
+        return "expired"
     return None
 
 
@@ -288,9 +297,8 @@ def _show_selection(request, obj, server_key, rows, entries):
             row["vrf_create_action"] = query.url(row["vrf_create_url"], {"server_key": server_key})
         entry = entries.get(row["row_id"])
         on = entry is not None and entry.intent == Intent.ON and selectable(row)
-        changed = on and selection_problem(entry, row) is not None
-        row["selected"] = on and not changed
-        row["evidence_changed"] = changed
+        row["selection_problem"] = selection_problem(request, obj, server_key, entry, row) if on else None
+        row["selected"] = on and row["selection_problem"] is None
         row["row_read_url"] = _row_url(query, obj, server_key, row["row_id"]) if row["row_id"] else ""
 
 

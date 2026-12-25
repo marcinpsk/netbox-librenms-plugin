@@ -28,6 +28,7 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _ip_row, _serve_librenms_ip_rows
 from netbox_librenms_plugin.tests import test_ip_row_vrf_create
+from netbox_librenms_plugin.views.sync.ip_addresses import SELECTION_CHANGED
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     ip_tab,
@@ -402,6 +403,19 @@ class TestTheRowAction:
         assert answers_in_place(response)
         assert IPAddress.objects.get(address=CREATE_ROW).vrf == blue
         assert _checked(ip_tab(client, tab), NO_INTERFACE_ROW)
+
+    def test_a_row_action_takes_its_row_out_of_the_draft_and_names_the_revision(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+        shown = ip_tab(client, tab)
+
+        response = _row_action(client, tab, shown, CREATE_ROW)
+
+        assert IPAddress.objects.filter(address=CREATE_ROW).exists()
+        after = ip_tab(client, tab)
+        assert "data-evidence-changed" not in after.rows[CREATE_ROW]
+        assert _checked(after, NO_INTERFACE_ROW)
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+        assert after.table["data-draft-revision"] != shown.table["data-draft-revision"]
 
     def test_a_row_action_of_a_page_that_shows_another_vrf_writes_nothing(self, client, tab):
         blue = VRF.objects.create(name="sync-one-other-window")
@@ -865,10 +879,15 @@ def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkey
             return time.time() + confirmation_intent.MAX_AGE_SECONDS + 1
 
     monkeypatch.setattr(signing, "time", _Later)
+    # The tab shows what the submit does: the row is not selected, and it says that the user must select it again.
+    shown = ip_tab(client, tab)
+    assert not _checked(shown, CREATE_ROW)
+    assert shown.rows[CREATE_ROW]["data-evidence-changed"] == "true"
     response = _submit(client, tab, draft)
 
     assert not IPAddress.objects.filter(address=CREATE_ROW).exists()
     assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
+    assert not _checked(ip_tab(client, tab), CREATE_ROW)
 
 
 def test_an_expired_approval_still_counts_for_the_management_ambiguity(client, monkeypatch):
@@ -1036,6 +1055,54 @@ def test_an_approval_of_one_chassis_member_creates_no_interface_on_another(clien
     assert not Interface.objects.filter(device__in=[page, second]).exists()
     assert not IPAddress.objects.filter(address=row).exists()
     assert any("assumptions.owner" in text for text in _messages(response))
+
+
+@pytest.mark.parametrize("page_name_bound", [False, True])
+def test_a_row_whose_name_two_members_have_takes_the_interface_of_the_member_it_names(client, page_name_bound):
+    """The page signs the unbound interface that the sync takes, so the sync does not refuse it as a new one."""
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser(f"ip-draft-taken-{page_name_bound}-user"))
+    _vc, (page, second, third) = make_virtual_chassis_members(f"ip-draft-taken-{page_name_bound}", count=3)
+    seed_mapping(page, SERVER_KEY, own=68)
+    row = "198.18.68.10/24"
+    target = make_interface(second, "Ethernet2/1", iface_type="1000base-t")
+    if page_name_bound:
+        seed_mapping(make_interface(page, "Ethernet2/1", iface_type="1000base-t"), SERVER_KEY, own=9999)
+    else:
+        make_interface(third, "Ethernet2/1", iface_type="1000base-t")
+    _seed_ip_rows(page, [_ip_row("198.18.68.10", 7680, "Ethernet2/1", ifType="ethernetCsmacd")])
+
+    draft = select_ip_rows(client, page, [row])
+    response = _submit(client, page, draft, **{"create-missing-interfaces-toggle": "on"})
+
+    assert IPAddress.objects.filter(address=row).exists(), _messages(response)
+    assert IPAddress.objects.get(address=row).assigned_object == target
+    assert Interface.objects.filter(device__in=[page, second, third]).count() == 2
+
+
+def test_an_interface_of_the_member_that_comes_after_the_check_is_not_taken(client):
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _seed_ip_rows
+
+    client.force_login(make_superuser("ip-draft-taken-late-user"))
+    _vc, (page, second, third) = make_virtual_chassis_members("ip-draft-taken-late", count=3)
+    seed_mapping(page, SERVER_KEY, own=68)
+    row = "198.18.68.20/24"
+    # Two members that the name does not mean have it, so the page shows that the sync creates it on member 2.
+    for member in (page, third):
+        seed_mapping(make_interface(member, "Ethernet2/1", iface_type="1000base-t"), SERVER_KEY, own=9000 + member.pk)
+    _seed_ip_rows(page, [_ip_row("198.18.68.20", 7681, "Ethernet2/1", ifType="ethernetCsmacd")])
+    draft = select_ip_rows(client, page, [row])
+    make_interface(second, "Ethernet2/1", iface_type="1000base-t")
+
+    response = _submit(client, page, draft, **{"create-missing-interfaces-toggle": "on"})
+
+    assert not IPAddress.objects.filter(address=row).exists()
+    assert any("assumptions.taken_interface" in text for text in _messages(response))
 
 
 def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
@@ -1332,3 +1399,66 @@ def test_a_failure_after_the_claim_and_before_the_writer_puts_the_selection_back
 
     after = ip_tab(client, tab)
     assert _checked(after, CREATE_ROW) and _checked(after, NO_INTERFACE_ROW)
+
+
+class TestTheConfirmation:
+    """The dialog writes its signed rows and takes them out of the draft, and leaves the other rows of the draft."""
+
+    @pytest.fixture
+    def conflicts(self, client, tab):
+        """Submit two rows whose addresses are on another interface, so that both ask for a confirmation."""
+        other = make_interface(tab, "eth99", iface_type="1000base-t")
+        for address in (CREATE_ROW, MANAGEMENT_ROW):
+            make_ip(address, assigned_object=other)
+        draft = select_ip_rows(client, tab, [CREATE_ROW, MANAGEMENT_ROW])
+        return _submit(client, tab, draft)
+
+    @staticmethod
+    def _confirm(client, owner, response, **fields):
+        state = ip_tab(client, owner)
+        return client.post(
+            reverse("plugins:netbox_librenms_plugin:sync_device_ip_addresses", args=["device", owner.pk]),
+            {
+                "server_key": SERVER_KEY,
+                "conflict_intent": [conflict["intent"] for conflict in response.context["conflicts"]],
+                "draft_id": state.table["data-draft-id"],
+                "expected_revision": state.table["data-draft-revision"],
+                **fields,
+            },
+            **HTMX,
+        )
+
+    def test_a_confirmed_row_leaves_the_draft_and_the_other_row_stays(self, client, tab, conflicts):
+        response = self._confirm(client, tab, conflicts, force_selected="1", force_conflict=CREATE_ROW)
+
+        assert IPAddress.objects.get(address=CREATE_ROW).assigned_object.name == "eth10"
+        after = ip_tab(client, tab)
+        assert "data-evidence-changed" not in after.rows[CREATE_ROW]
+        assert _checked(after, MANAGEMENT_ROW)
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+
+    def test_a_confirmation_after_a_change_of_another_window_names_no_revision(self, client, tab, conflicts):
+        shown = ip_tab(client, tab)
+        assert _select(client, shown, [NO_INTERFACE_ROW]).status_code == 204
+
+        response = self._confirm(
+            client, tab, conflicts, force_all="1", expected_revision=shown.table["data-draft-revision"]
+        )
+
+        assert "X-Draft-Revision" not in response
+        after = ip_tab(client, tab)
+        assert _checked(after, NO_INTERFACE_ROW)
+        assert not any("data-evidence-changed" in attrs for attrs in after.rows.values())
+
+    def test_a_confirmation_with_no_change_checked_writes_nothing_and_says_so(self, client, tab, conflicts):
+        before = ip_tab(client, tab)
+
+        response = self._confirm(client, tab, conflicts, force_selected="1")
+
+        assert IPAddress.objects.get(address=CREATE_ROW).assigned_object.name == "eth99"
+        # The dialog stays open, and the draft did not change.
+        assert "closeModal" not in response.get("HX-Trigger", "")
+        assert _messages(response) and SELECTION_CHANGED not in _messages(response)
+        after = ip_tab(client, tab)
+        assert after.table["data-draft-revision"] == before.table["data-draft-revision"]
+        assert _checked(after, CREATE_ROW) and _checked(after, MANAGEMENT_ROW)

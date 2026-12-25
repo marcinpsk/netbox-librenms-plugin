@@ -128,6 +128,7 @@ class IPRowAssumptions:
     ``port`` is the LibreNMS port of the row and ``interface_name`` the name that the row shows: an
     interface that the sync creates takes that name and binds that port. ``owner`` is the chassis member
     of the interface, or the member that a created interface gets; None on a standalone subject.
+    ``taken_interface`` is the unbound interface of that member that the sync binds instead of creating one.
     """
 
     status: str
@@ -136,6 +137,7 @@ class IPRowAssumptions:
     port: int | None
     interface_name: str | None
     owner: int | None
+    taken_interface: int | None
 
 
 @dataclass(frozen=True)
@@ -186,6 +188,7 @@ def ip_row_operation(row):
             normalize_librenms_port_id(row.get("port_id")),
             row["interface_name"] if isinstance(row.get("interface_name"), str) else None,
             row.get("owner_id"),
+            row.get("taken_interface_id"),
         ),
         IPRowEffects(row["ip_with_mask"]),
     )
@@ -579,7 +582,8 @@ class _Assessment:
         """
         Stamp ``owner_id`` on each row of a chassis: the member of its interface, or the member that a created interface gets.
 
-        The writer resolves the member of a created interface the same way, so the row signs that member.
+        The writer resolves the member of a created interface the same way, so the row signs that member,
+        and in ``taken_interface_id`` the unbound interface of that member that the writer takes instead.
         A member that the actor cannot view, or no member, signs None. A standalone subject signs None: the
         token's context names it.
         """
@@ -591,11 +595,12 @@ class _Assessment:
             for (row, target), port_key in zip(enriched, row_port_keys, strict=True)
             if row.get("view_block") is None and target is None
         ]
-        owners = scope.created_interface_owners(
+        targets = scope.created_interface_targets(
             (ports_by_id.get(port_key) for _row, port_key in open_rows), interface_name_field
         )
-        for (row, _port_key_value), owner_id in zip(open_rows, owners, strict=True):
+        for (row, _port_key_value), (owner_id, interface_id) in zip(open_rows, targets, strict=True):
             row["owner_id"] = owner_id
+            row["taken_interface_id"] = interface_id
         visible_ids = scope.chassis.visible_ids
         for row, target in enriched:
             if target is not None:

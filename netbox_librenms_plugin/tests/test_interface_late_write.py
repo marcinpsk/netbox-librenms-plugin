@@ -52,7 +52,13 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     seed_mapping,
 )
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_vlans, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on, submit_ip_selection
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    grant,
+    ip_tab,
+    make_user_with_perms,
+    messages_on,
+    submit_ip_selection,
+)
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
@@ -628,28 +634,27 @@ def _ip_tab_chassis(tag, names):
 
 
 @pytest.mark.django_db
-def test_the_ip_tab_never_adopts_a_member_interface_that_its_rows_did_not_show(client):
-    """The rows show no interface (the name is ambiguous), so the create-missing writer adopts no member-2 interface."""
+def test_the_ip_tab_adopts_the_member_interfaces_that_its_rows_show(client):
+    """The name alone is ambiguous, but each row links the member-2 interface that the port name means."""
     device, (first, second) = _ip_tab_chassis("late-write-ip", ["Ethernet2/1", "Ethernet2/2"])
     seed_ip_rows(device, [("198.18.20.10", 7020, "Ethernet2/1"), ("198.18.21.10", 7021, "Ethernet2/2")])
     client.force_login(make_superuser("late-write-ip-user"))
+    page = ip_tab(client, device, server_key=SERVER_KEY).html
+    assert all(f'href="{interface.get_absolute_url()}"' in page for interface in (first, second))
 
     response = post_ip_sync(client, device, ["198.18.20.10", "198.18.21.10"])
 
     assert response.status_code == 302
-    warnings = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
-    for address in ("198.18.20.10/24", "198.18.21.10/24"):
-        assert any(address in text and "assumptions.interface" in text for text in warnings), warnings
-        assert not IPAddress.objects.filter(address=address).exists()
-    for interface in (first, second):
+    for address, port_id, interface in (("198.18.20.10/24", 7020, first), ("198.18.21.10/24", 7021, second)):
         interface.refresh_from_db()
-        assert read_mapping(interface).own_id(SERVER_KEY) is None
+        assert read_mapping(interface).own_id(SERVER_KEY) == port_id
+        assert IPAddress.objects.get(address=address).assigned_object == interface
 
 
 @transactional_db_with_all_apps()
 @COMMIT_POINTS
 def test_a_row_that_leaves_the_change_scope_in_the_ip_tab_is_never_written(client, monkeypatch, commit_point):
-    """The retry finds no interface of the port's name, so it creates one; the renamed row keeps its values."""
+    """The user approved the interface that then lost the port's name, so the retry writes nothing at all."""
     device, (interface,) = _ip_tab_chassis(f"late-write-ip-scope-{commit_point}", ["eth2/1"])
     seed_ip_rows(device, [("198.18.22.10", 7022, "eth2/1")])
     client.force_login(
@@ -669,13 +674,13 @@ def test_a_row_that_leaves_the_change_scope_in_the_ip_tab_is_never_written(clien
 
     assert commits.commits == 1
     assert response.status_code == 302
-    assert messages_on(response.wsgi_request) == [("success", "Created IP addresses: 198.18.22.10/24")]
+    ((level, text),) = messages_on(response.wsgi_request)
+    assert level == "warning" and "198.18.22.10/24" in text and "assumptions.taken_interface" in text
     interface.refresh_from_db()
     assert (interface.name, interface.description) == ("private-link", "")
     assert read_mapping(interface).own_id(SERVER_KEY) is None
-    created = Interface.objects.get(device=interface.device, name="eth2/1")
-    assert read_mapping(created).own_id(SERVER_KEY) == 7022
-    assert IPAddress.objects.get(address="198.18.22.10/24").assigned_object == created
+    assert not Interface.objects.filter(device=interface.device, name="eth2/1").exists()
+    assert not IPAddress.objects.filter(address="198.18.22.10/24").exists()
 
 
 # ---------------------------------------------------------------------------
