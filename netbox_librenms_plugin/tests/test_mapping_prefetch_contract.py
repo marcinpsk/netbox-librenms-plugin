@@ -760,7 +760,11 @@ def test_the_sync_page_of_a_chassis_member_prefetches_the_members(superuser_clie
     _chassis, members = make_virtual_chassis_members("prefetch-page-vc", count=4)
     for position, member in enumerate(members):
         _seed_device_mapping(member, position + 2, HOST_ID + position)
-    producers = [(server_selection, "get_librenms_sync_device"), (server_mappings, "mapped_device_servers")]
+    producers = [
+        (server_selection, "get_librenms_sync_device"),
+        (server_mappings, "mapped_device_servers"),
+        (server_mappings, "link_holders"),
+    ]
 
     with spy_mapping_reads(*producers) as spy:
         response = superuser_client.get(
@@ -900,6 +904,12 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_a_sync_m
     assert content.count("data-delegated-sync") == 2
     assert content.count("data-sync-member-unknown") == 3
     assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
+    status = {row.record.name: row.record.librenms_status for row in response.context["table"].rows}
+    linked = {
+        device.name for device in Device.objects.filter(name__in=status) if read_mapping(device).own_id(SERVER_KEY)
+    }
+    assert len(linked) == 3
+    assert {name for name, found in status.items() if found} == linked
 
 
 @pytest.mark.django_db

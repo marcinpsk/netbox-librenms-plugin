@@ -16,6 +16,7 @@ import copy
 import itertools
 import logging
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -628,7 +629,12 @@ def chassis_links(obj, server: str) -> ChassisLinks:
 
 
 def merged_pks(objs, server: str) -> frozenset:
-    """Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members."""
+    """
+    Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members.
+
+    A member with malformed custom fields records no merge here. The identity rule reads the chassis again before
+    it links a member, and refuses it there.
+    """
     server = require_server_key(server)
     objs = list(objs)
     members = {}
@@ -637,7 +643,11 @@ def merged_pks(objs, server: str) -> frozenset:
         for member in found.only("pk", "virtual_chassis_id", _STORAGE_FIELD):
             members.setdefault(member.virtual_chassis_id, []).append(member)
     rows = prefetch_mappings([*objs, *(member for group in members.values() for member in group)])
-    retired = {row.pk for row in rows if _records_migration(read_mapping(row), server)}
+    retired = set()
+    for row in rows:
+        with suppress(MalformedCustomFieldData):
+            if _records_migration(read_mapping(row), server):
+                retired.add(row.pk)
     return frozenset(
         obj.pk
         for obj in objs

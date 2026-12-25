@@ -16,6 +16,7 @@ import pytest
 from django.db import connection, transaction
 from django.test.utils import CaptureQueriesContext
 
+from netbox_librenms_plugin import server_mappings
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ChangeOutcome,
@@ -50,6 +51,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
     transactional_db_with_all_apps,
 )
+from netbox_librenms_plugin.tests.mapping_prefetch_spy import spy_mapping_reads
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     accepted,
     apply_mapping_change,
@@ -1068,8 +1070,6 @@ class TestLegacyClassification:
         import ast
         import inspect
 
-        from netbox_librenms_plugin import server_mappings
-
         defs = [
             node
             for node in ast.parse(inspect.getsource(server_mappings)).body
@@ -2039,7 +2039,13 @@ class TestIdentityOwners:
             _dev(f"9_{number}")
         owner = _dev("4_2")
 
-        assert identity_owners("default", 42) == [owner]
+        # The scan is a generator, so the spy watches the whole search.
+        with spy_mapping_reads() as spy:
+            assert identity_owners("default", 42) == [owner]
+
+        # Six rows in batches of two.
+        assert (len(spy.saved_reads()), spy.prefetch_calls) == (6, 3)
+        assert spy.unprefetched() == []
 
     def test_the_legacy_scan_reads_no_text_that_the_lookup_finds(self):
         """A plain number costs no decode in each search."""
