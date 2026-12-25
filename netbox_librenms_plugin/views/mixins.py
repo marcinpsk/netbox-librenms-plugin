@@ -13,8 +13,6 @@ from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.identity_rule import (
-    REFUSALS,
-    Reason,
     Signal,
     can_store,
     checked_host_row,
@@ -31,7 +29,7 @@ from netbox_librenms_plugin.librenms_api import (
     stored_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import MappingRole, can_store_device_mapping, chassis_links
+from netbox_librenms_plugin.server_mappings import MappingRole, can_store_device_mapping
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode
 
 logger = logging.getLogger(__name__)
@@ -644,15 +642,7 @@ class LibreNMSAPIMixin:
         return "Failed to retrieve device info from LibreNMS"
 
     def identity_banners(self, holder, read_rows) -> list[dict]:
-        """
-        Return the banners for the stored links of *holder*: one for each refused row that *read_rows* gives.
-
-        A chassis with links on several members gets one banner, for all of them. The database alone decides that,
-        so it needs no answer of LibreNMS.
-        """
-        if chassis_links(holder, self.librenms_api.server_key).is_split:
-            split = Reason.CHASSIS_SPLIT
-            return [{"role": "chassis", "reason": split.value, "text": REFUSALS[split]}]
+        """Return the banners for the stored links of *holder*: one for each refused row that *read_rows* gives."""
         return [
             {
                 "role": "controller" if row.role is MappingRole.OOB else "host",

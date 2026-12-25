@@ -174,7 +174,6 @@ class Reason(StrEnum):
     """Why a row is not the host, or not the OOB controller, of an object."""
 
     MERGED = "merged"
-    CHASSIS_SPLIT = "chassis_split"
     NO_MASTER = "no_master"
     MISPLACED = "misplaced"
     NOT_MAPPING_OWNER = "not_mapping_owner"
@@ -195,7 +194,6 @@ CONTROLLER_REASONS = frozenset({Reason.OWN_CONTROLLER_ID, Reason.OWN_CONTROLLER_
 PRECEDENCE = (
     Reason.IDENTITY_CHANGED,
     Reason.MERGED,
-    Reason.CHASSIS_SPLIT,
     Reason.NO_MASTER,
     Reason.MISPLACED,
     Reason.NOT_MAPPING_OWNER,
@@ -215,10 +213,6 @@ REFUSALS: Mapping[Reason, str] = MappingProxyType(
         Reason.MERGED: (
             "This device, or a member of its virtual chassis, was merged into another NetBox device on this LibreNMS "
             "server, so it gets no LibreNMS link."
-        ),
-        Reason.CHASSIS_SPLIT: (
-            "More than one member of this virtual chassis holds a LibreNMS link. An administrator must remove the "
-            "extra link in the LibreNMS custom field of that member."
         ),
         Reason.NO_MASTER: NO_MASTER_MESSAGE,
         Reason.MISPLACED: MISPLACED_MESSAGE,
@@ -495,14 +489,11 @@ def host_verdict(
     declared = None if declared is None else Declared(declared)
     mapping = read_mapping(obj)
     slots_after = slots_after or replace(slots_of(mapping, server), host=facts.device_id)
-    links = chassis_links(obj, server)
     ownership = mapping_ownership(obj)
 
     reasons, evidence = set(), set()
-    if links.is_merged:
+    if chassis_links(obj, server).is_merged:
         reasons.add(Reason.MERGED)
-    if links.is_split:
-        reasons.add(Reason.CHASSIS_SPLIT)
     if not_owner := _not_owner_reason(ownership, obj):
         reasons.add(not_owner)
     if _owned_elsewhere(obj, server, facts.device_id, transfer):
@@ -572,13 +563,10 @@ def oob_verdict(
     declared = None if declared is None else Declared(declared)
     mapping = read_mapping(owner)
     slots_after = slots_after or replace(slots_of(mapping, server), oob=facts.device_id)
-    links = chassis_links(owner, server)
 
     reasons = set()
-    if links.is_merged:
+    if chassis_links(owner, server).is_merged:
         reasons.add(Reason.MERGED)
-    if links.is_split:
-        reasons.add(Reason.CHASSIS_SPLIT)
     if not_owner := _not_owner_reason(mapping_ownership(owner), owner):
         reasons.add(not_owner)
     if mapping.has_oob(server) and mapping.oob_id(server) != facts.device_id:
@@ -622,16 +610,13 @@ def merge_trigger_verdict(
     Decide whether the row of *facts* may suggest the merge of the Devices *candidates*.
 
     The merge does not bind this row, so no builder accepts the result. The controller of another Device proves
-    nothing about the pair, and neither does a row without an address, unless the user *declared* what it is. No
-    link of a split chassis is the one of the chassis, so such a chassis takes and gives none. The donor of an
+    nothing about the pair, and neither does a row without an address, unless the user *declared* what it is. A
+    chassis without a mapping owner takes and gives no link. The donor of an
     earlier merge takes part in no other one.
     """
     candidates, reasons = tuple(candidates), set()
-    links = [chassis_links(candidate, server) for candidate in candidates]
-    if any(side.is_merged for side in links):
+    if any(chassis_links(candidate, server).is_merged for candidate in candidates):
         reasons.add(Reason.MERGED)
-    if any(side.is_split for side in links):
-        reasons.add(Reason.CHASSIS_SPLIT)
     problems = (mapping_ownership(candidate).problem for candidate in candidates)
     reasons.update(_OWNER_PROBLEM_REASONS[problem] for problem in problems if problem is not None)
     if not facts.addresses and declared is None:
