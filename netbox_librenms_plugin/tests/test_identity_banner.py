@@ -248,7 +248,7 @@ class TestTheSyncPage:
         serve(stub, hostname=winner.name, serial=donor.serial)
         post(client, MERGE, winner_pk=str(winner.pk))
 
-        assert stored(winner)[SERVER]["oob"]["id"] == OOB_ID
+        assert stored(winner)[SERVER]["oob"] == OOB_ID
         assert Device.objects.get(pk=donor.pk).oob_ip_id is not None
         for html in (_sync_page(client, winner), _get(client, _fragment_url(winner))):
             assert _banners(html) == set()

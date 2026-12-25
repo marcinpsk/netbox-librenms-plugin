@@ -123,7 +123,7 @@ class TestRealDialog:
         html = open_dialog(client).html
 
         assert "currently linked to LibreNMS as OOB #77" in html
-        assert "(iDRAC)" in html
+        assert "(idrac)" in html
         assert "not linked to LibreNMS" not in html
 
     def test_promote_modal_labelledby_targets_its_title_id(self, client, librenms_server):
