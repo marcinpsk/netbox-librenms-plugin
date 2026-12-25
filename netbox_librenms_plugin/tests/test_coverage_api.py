@@ -775,6 +775,7 @@ def test_a_confirmed_link_and_a_vm_import_serialize_one_librenms_id_claim(settin
                 {
                     "device_id": librenms_id,
                     "hostname": "linked-claim-race-vm",
+                    "ip": "198.18.61.3",
                     "_computed_name": "linked-claim-race-vm",
                 },
                 validation,
