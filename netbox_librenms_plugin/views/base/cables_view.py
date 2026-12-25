@@ -2151,9 +2151,10 @@ class BaseCableTableView(
             coordinator = SyncCacheConsistency.for_refresh(plan)
             owner = plan.owner(Resource.CABLES)
             librenms_id, lookup_error = self.resolve_librenms_id(owner)
-            has_oob = read_mapping(owner).has_oob(server_key)
+            mapping = read_mapping(owner)
+            has_oob = mapping.has_oob(server_key)
             # A device that links only its OOB controller has cable rows for every user.
-            if has_oob and isinstance(lookup_error, NotLinkedError):
+            if mapping.oob_id(server_key) is not None and isinstance(lookup_error, NotLinkedError):
                 lookup_error = None
             # A refused discovery is a device without a host ID: its OOB rows stay, and post() shows the refusal.
             self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
