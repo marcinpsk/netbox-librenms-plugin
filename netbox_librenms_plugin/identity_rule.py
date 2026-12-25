@@ -839,10 +839,9 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
     if chassis_links(obj, server).is_merged if merged is None else merged:
         return _not_found(obj, server, Signal.NEW)
     evidence: dict[int, RowFacts] = {}
-    first_refusal, refused, asked = None, set(), set()
+    first_refusal, refused, answers = None, set(), {}
     for source, values in _lookup_sources(obj):
-        rows = _discovered_rows(api, [value for value in dict.fromkeys(values) if value not in asked], evidence)
-        asked.update(values)
+        rows = _discovered_rows(api, values, evidence, answers)
         checks = [
             _checked(obj, server, row, evidence[device_id], signal=Signal.NEW, kind=Kind.RESOLVE)
             for device_id, row in rows.items()
@@ -879,11 +878,17 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
     return _not_found(obj, server, Signal.NEW, verdict=first_refusal, message=first_refusal.refusal)
 
 
-def _discovered_rows(api, values, evidence: dict[int, RowFacts]) -> dict[int, dict]:
-    """Return the row of each device that LibreNMS finds by *values*, and add its facts to *evidence*."""
+def _discovered_rows(api, values, evidence: dict[int, RowFacts], answers: dict[str, dict | None]) -> dict[int, dict]:
+    """
+    Return the row of each device that LibreNMS finds by *values*, and add its facts to *evidence*.
+
+    *answers* holds the row of each value of the discovery, so a value that two sources share gets one request.
+    """
     rows = {}
     for value in values:
-        row = api._device_row(value)
+        if value not in answers:
+            answers[value] = api._device_row(value)
+        row = answers[value]
         if row is None:
             continue
         try:
