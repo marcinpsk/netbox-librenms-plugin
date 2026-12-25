@@ -334,13 +334,15 @@
                         <tr>
                             <th scope="row" style="width: 40%; padding-left: 1rem;">Status</th>
                             <td>
-                                <span class="{% if device_info_unavailable %}text-warning{% elif found_in_librenms %}text-success{% elif link %}text-secondary{% else %}text-danger{% endif %}">
+                                <span class="{% if device_info_unavailable %}text-warning{% elif found_in_librenms %}text-success{% elif link %}text-secondary{% elif host_not_read %}text-warning{% else %}text-danger{% endif %}">
                                     {% if device_info_unavailable %}
                                     <i class="mdi mdi-alert-circle-outline"></i> Details unavailable
                                     {% elif found_in_librenms %}
                                     <i class="mdi mdi-check-circle"></i> Found
                                     {% elif link %}
                                     <i class="mdi mdi-link-variant-off"></i> Not linked
+                                    {% elif host_not_read %}
+                                    <i class="mdi mdi-alert-circle-outline"></i> Link refused
                                     {% else %}
                                     <i class="mdi mdi-close-circle"></i> Not found
                                     {% endif %}
@@ -969,12 +971,12 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
 </div>
 
 
-{% else %}
+{% elif not host_not_read %}{# The identity banner tells why a refused link was not read. #}
 <div>
     <div class="alert alert-warning d-flex align-items-center">
         <i class="mdi mdi-alert me-2"></i>
         <div>
-            <strong>Device not found:</strong>
+            <strong data-device-not-found>Device not found:</strong>
             {% if librenms_device_id %}
             Device has custom field <code>librenms_id</code> set to <code>{{ librenms_device_id }}</code> but was not found in LibreNMS.
             {% else %}

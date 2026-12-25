@@ -341,6 +341,11 @@ class BaseLibreNMSSyncView(
         return None if verdict is None or verdict.allowed else verdict
 
     @property
+    def _host_not_read(self):
+        """Whether NetBox alone refuses the stored link, so the page asked LibreNMS for no host row."""
+        return self._refused_verdict is not None and self._host_row.row is None
+
+    @property
     def _controller_rows_only(self):
         """Whether only a stored controller supplies rows, which it does for every user."""
         return self._host_row is not None and shows_controller_rows_only(
@@ -353,6 +358,7 @@ class BaseLibreNMSSyncView(
         rows = (self._host_row, self._oob_row)
         banners = self.identity_banners(lookup_device, lambda: rows) if None not in rows else []
         return {
+            "host_not_read": self._host_not_read,
             "controller_rows_only": self._controller_rows_only,
             "identity_banners": banners,
         }
@@ -677,6 +683,7 @@ class BaseLibreNMSSyncView(
             (_lookup_device is None or _lookup_device.pk == obj.pk)
             and not librenms_info["found_in_librenms"]
             and not device_info_unavailable
+            and not self._host_not_read
             and not read_mapping(_lookup_device or obj).merged(render_server_key)
             and (link is None or link["state"] == LinkState.NO_MATCH.value)
         )
