@@ -840,9 +840,8 @@ def test_cable_refresh_reports_a_host_discovery_conflict_when_the_snapshot_is_no
 
     oob_id = 1290
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("cable-uncached-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-uncached-target.example.test", librenms_cf=oob_link)
+    owner = seed_mapping(make_device("cable-uncached-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = seed_mapping(make_device("cable-uncached-target.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -884,8 +883,7 @@ def test_cable_refresh_of_an_oob_only_device_stores_its_discovered_host_and_read
 
     host_id, oob_id = 1292, 1293
     server_key = _point_plugin_at(settings, librenms_server.url)
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-discovered-host.example.test", librenms_cf=oob_link)
+    target = seed_mapping(make_device("cable-discovered-host.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register_device_row(target.name, host_id, hostname=target.name, ip="198.18.36.10", os="ios")
     _serve_one_cable(librenms_server, host_id, port_id=101, name="eth0")
     _serve_one_cable(librenms_server, oob_id, port_id=102, name="bmc0")
