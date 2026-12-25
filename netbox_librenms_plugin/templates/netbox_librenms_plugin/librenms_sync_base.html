@@ -867,7 +867,7 @@ banner above directs the user to the per-row "Move to winner" actions that live 
 Render the tabs in migrated mode too, or those interface/IP move controls are unreachable.
 {% endcomment %}
 {% if controller_rows_only and not found_in_librenms and not librenms_lookup_error %}
-{% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
+{% include "netbox_librenms_plugin/inc/_not_linked.html" %}
 {% endif %}
 
 {% if found_in_librenms or migrated_to_marker or controller_rows_only or device_info_unavailable and has_librenms_id %}
@@ -999,47 +999,7 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
 </div>
 {% endif %}
 {% elif not librenms_lookup_error %}
-<div class="alert alert-warning" id="librenms-not-linked">
-    <div>
-        <strong>Not linked to {{ link.server_name|default:"this LibreNMS server" }}.</strong>
-        {% if link.state == "match" and link.token %}
-        <span data-link-instruction>LibreNMS has a device that matches this object. Check the match under LibreNMS Status, then click <strong>Link</strong> to store it.</span>
-        {% elif link.state == "match" %}
-        <span data-link-ask>LibreNMS has a device that matches this object. Ask a user who has the plugin write permission and can change this object to link it.</span>
-        {% elif link.state == "owned" %}
-        The matching LibreNMS device is already linked to another object. Fix that link first.
-        {% elif link.state == "own_oob" %}
-        <span data-link-branch="own_oob">{{ link.refusal }}</span>
-        {% elif link.state == "unreachable" or link.state == "not_checked" %}
-        LibreNMS could not be reached, so no match was checked. Reload the page to try again.
-        {% elif link.state == "conflict" %}
-        <span data-link-branch="conflict">
-            The IPv4 and IPv6 lookups of this object, by primary IP address or by DNS name, match different
-            LibreNMS devices ({{ link.conflict_ids|join:", " }}), so none is proposed. Correct the primary IP
-            addresses or their DNS names in NetBox, or the duplicate devices in LibreNMS, then reload the page.
-        </span>
-        {% elif link.state == "refused" %}
-        <span data-link-branch="refused">
-            The stored LibreNMS mapping of this object cannot be read, so no match was looked up. Ask a NetBox
-            administrator to repair the entry of this server in the <code>librenms_id</code> custom field. Do not
-            clear the whole field: that also removes the mappings of the other servers and the OOB controller.
-        </span>
-        {% elif link.state == "merged" %}
-        <span data-link-branch="merged">
-            This device was merged into another NetBox device on this server, so no match is looked up.
-        </span>
-        {% else %}
-        <span data-link-branch="no_match">
-            No LibreNMS device matches the primary IP address, its DNS name or the name of this object.
-            {% if mapping_editor and not mapping_editor.blocked and link.server_key in mapping_editor.editable_keys %}
-            <span data-no-match-edit-mapping>Add the device to LibreNMS, or enter its LibreNMS ID in <strong>Edit server mappings</strong>.</span>
-            {% else %}
-            <span data-no-match-ask-for-mapping-edit>Add the device to LibreNMS, or ask a user who has the plugin write permission and can change this object to enter its LibreNMS ID.</span>
-            {% endif %}
-        </span>
-        {% endif %}
-    </div>
-</div>
+{% include "netbox_librenms_plugin/inc/_not_linked.html" %}
 {% endif %}
 <!-- End Tab Content -->
 

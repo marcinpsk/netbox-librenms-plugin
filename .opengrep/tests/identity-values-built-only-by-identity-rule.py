@@ -2,7 +2,7 @@ import dataclasses
 from dataclasses import replace
 
 from netbox_librenms_plugin import identity_rule
-from netbox_librenms_plugin.identity_rule import CheckedRow, Discovery, Verdict, checked_host_row
+from netbox_librenms_plugin.identity_rule import CheckedRow, Verdict, checked_host_row
 
 
 def forged_verdict(obj, server, device_id):
@@ -32,7 +32,7 @@ def swapped_verdict(checked, verdict):
 
 def checked_by_the_rule(api, obj):
     # ok: identity-values-built-only-by-identity-rule
-    return checked_host_row(api, obj, live=True, discovery=Discovery.READ)
+    return checked_host_row(api, obj, live=True)
 
 
 def expected_binding_only(checked):

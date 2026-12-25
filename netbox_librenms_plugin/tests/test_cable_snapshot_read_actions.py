@@ -463,51 +463,6 @@ def test_create_far_end_of_a_hostname_only_link_refuses_a_moved_neighbour_mappin
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("stored", ["before-refresh", "after-refresh"])
-def test_a_hostname_neighbour_that_stores_its_oob_id_as_its_own_id_is_no_far_end_host(client, live_librenms, stored):
-    """Older code stored the controller ID in both slots; that ID names no host to fetch ports from or cable to."""
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
-
-    subject = map_device_to_librenms(make_device(f"source-own-oob-owner-{stored}"), HOST_ID, server_key=SERVER_KEY)
-    neighbour = map_device_to_librenms(
-        make_device(f"source-own-oob-neighbour-{stored}"), NEIGHBOUR_ID, server_key=SERVER_KEY
-    )
-    corrupt = {"id": NEIGHBOUR_ID, "oob": {"id": NEIGHBOUR_ID, "type": "idrac"}}
-    local = seed_mapping(make_interface(subject, "eth1"), SERVER_KEY, own=LOCAL_PORT_ID)
-    link = link_row(
-        LOCAL_PORT_ID, "eth2", local_port="eth1", remote_port_id=REMOTE_PORT_ID, remote_hostname=neighbour.name
-    )
-    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/links", {"status": "ok", "links": [link]})
-    live_librenms.server.register(
-        f"/api/v0/devices/{HOST_ID}/ports",
-        {"status": "ok", "ports": [port_row(LOCAL_PORT_ID, "eth1", device_id=HOST_ID)]},
-    )
-    live_librenms.server.register(
-        f"/api/v0/devices/{NEIGHBOUR_ID}/ports",
-        {"status": "ok", "ports": [port_row(REMOTE_PORT_ID, "eth2", device_id=NEIGHBOUR_ID)]},
-    )
-    if stored == "before-refresh":
-        seed_malformed_entry(neighbour, SERVER_KEY, corrupt)
-    client.force_login(make_superuser(f"source-own-oob-{stored}"))
-    (row,) = _rows(_refresh(client, subject))
-    neighbour_ports_read = f"/api/v0/devices/{NEIGHBOUR_ID}/ports" in [r["path"] for r in live_librenms.server.requests]
-    assert neighbour_ports_read is (stored == "after-refresh")
-    assert bool(row.get("remote_create_url")) is (stored == "after-refresh")
-    if stored == "after-refresh":
-        seed_malformed_entry(neighbour, SERVER_KEY, corrupt)
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[subject.pk]),
-        {"server_key": SERVER_KEY, "row_id": str(LOCAL_PORT_ID), "expected_local_id": local.pk},
-    )
-
-    assert not Interface.objects.filter(device=neighbour).exists()
-    assert not Cable.objects.exists()
-    # A row with no resolved neighbour offers no far end; a resolved one fails the neighbour check.
-    assert response.status_code == (409 if stored == "after-refresh" else 404)
-
-
-@pytest.mark.django_db
 def test_create_far_end_rechecks_a_hostname_neighbour_mapping_under_the_lock(client, live_librenms, monkeypatch):
     """A mapping that moves after the proposal check and before the device lock still refuses the create."""
     from netbox_librenms_plugin.views.sync.cables import CableRemoteCreateView

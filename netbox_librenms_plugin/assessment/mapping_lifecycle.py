@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
-from netbox_librenms_plugin.identity_rule import RowFacts, Slots, named_verdict
+from netbox_librenms_plugin.identity_rule import Reason, RowFacts, Slots, named_verdict
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.mapping_owner import mapping_ownership
 from netbox_librenms_plugin.matching import (
@@ -29,11 +29,12 @@ from netbox_librenms_plugin.server_mappings import (
     MalformedCustomFieldData,
     MappingRole,
     ServerState,
+    chassis_links,
     device_identity_owner,
     host_change_scope,
     host_entry,
+    identity_owners,
     is_writable,
-    own_id_refusal,
     read_mapping,
     stored_entry_digest,
 )
@@ -51,8 +52,8 @@ class LinkState(StrEnum):
     MERGED = "merged"
     MATCH = "match"
     OWNED = "owned"
-    # The match is the OOB controller of the object, which cannot also be its own ID.
-    OWN_OOB = "own_oob"
+    # The identity rule refuses the match as the host of the object, for example because it is a controller.
+    NOT_HOST = "not_host"
     # The two probes of one candidate pair found two different devices.
     CONFLICT = "conflict"
     NO_MATCH = "no_match"
@@ -70,11 +71,38 @@ class LinkIdentity:
 
 
 @dataclass(frozen=True)
+class LinkFacts:
+    """What LibreNMS told about the matched device: the facts that the writer decides the identity from again."""
+
+    # A token field holds no list, and no address or name holds a line break.
+    addresses: str
+    names: str
+    os: str
+    hardware: str
+
+    @classmethod
+    def of(cls, facts):
+        """Return the token form of the :class:`RowFacts` *facts*."""
+        return cls("\n".join(sorted(facts.addresses)), "\n".join(facts.names), facts.os, facts.hardware)
+
+    def row_facts(self, librenms_id):
+        """Return the :class:`RowFacts` of the LibreNMS device *librenms_id*."""
+        return RowFacts(
+            device_id=librenms_id,
+            addresses=frozenset(self.addresses.split("\n")) - {""},
+            names=tuple(name for name in self.names.split("\n") if name),
+            os=self.os,
+            hardware=self.hardware,
+        )
+
+
+@dataclass(frozen=True)
 class LinkChoices:
-    """The LibreNMS device that the operator confirms, and the lookup candidate that matched it."""
+    """The LibreNMS device that the operator confirms, the lookup candidate that matched it, and its facts."""
 
     librenms_id: int
     matched_by: str
+    facts: LinkFacts
 
 
 @dataclass(frozen=True)
@@ -106,12 +134,13 @@ class LinkChassis:
 
 @dataclass(frozen=True)
 class LinkAssumptions:
-    """The stored mapping and ownership the link writes over, the chassis, the inputs and the instance of the match."""
+    """The stored mapping that the link writes over, the refusal of the identity rule, the chassis, and the match."""
 
     linkable: bool
     own_id: int | None
     migrated: bool
-    owned: bool
+    # The first reason of the identity rule, None when it accepts the match as the host of the object.
+    refusal: str | None
     chassis: LinkChassis | None
     inputs: LinkInputs
     # The URL of the LibreNMS instance that matched: the same server key can name another instance later.
@@ -174,19 +203,19 @@ def _chassis(obj):
     return LinkChassis(chassis_id, owner is not None and owner.pk == obj.pk)
 
 
-def build_link(obj, server, *, choices, inputs, owned):
+def build_link(obj, server, *, choices, inputs, verdict):
     """
     Return the link operation of *obj* for the confirmed *choices*, from the state that the caller read.
 
     The assessment and the rebuild both call this, so an operation compares equal only when the
-    stored mapping, the ownership of the ID, the chassis owner and the lookup inputs are the same.
+    stored mapping, the identity verdict, the chassis owner and the lookup inputs are the same.
 
     Args:
         obj (Device | VirtualMachine): The object, as the caller read it.
         server (LibreNMSAPI): A client bound to the server.
-        choices (LinkChoices): The matched LibreNMS ID and its candidate.
+        choices (LinkChoices): The matched LibreNMS ID, its candidate and its facts.
         inputs (LookupInputs): The lookup inputs of *obj*.
-        owned (bool): Whether another object owns the ID on the server.
+        verdict (Verdict): The decision of the identity rule on the ID as the host of *obj*.
 
     """
     server_key = server.server_key
@@ -198,7 +227,7 @@ def build_link(obj, server, *, choices, inputs, owned):
             linkable=_linkable(mapping, server_key),
             own_id=mapping.own_id(server_key),
             migrated=_merged(mapping, server_key),
-            owned=owned,
+            refusal=verdict.reason.value if verdict.reason is not None else None,
             chassis=_chassis(obj),
             inputs=bound_inputs(inputs, choices.matched_by),
             instance=server.librenms_url,
@@ -252,10 +281,10 @@ def link_state_without_matching(obj, server_key):
 
 def read_link_assessment(obj, server, context, *, deadline=None):
     """
-    Match *obj* on the server of the client *server* and offer the link of a match that no object owns.
+    Match *obj* on the server of the client *server* and offer the link of a match that the identity rule accepts.
 
     It writes nothing. An object with an own ID, or whose stored value or merge marker refuses a link,
-    gets no match.
+    gets no match, and neither does a member of a chassis that a merge retired.
 
     Args:
         obj (Device | VirtualMachine): The object.
@@ -270,37 +299,32 @@ def read_link_assessment(obj, server, context, *, deadline=None):
     server_key = server.server_key
     if (state := link_state_without_matching(obj, server_key)) is not None:
         return LinkAssessment(state, server_key)
-    mapping = read_mapping(obj)
-    result = find_librenms_match(obj, server, deadline=deadline, oob_id=mapping.oob_id(server_key))
+    if chassis_links(obj, server_key).is_merged:
+        return LinkAssessment(LinkState.MERGED, server_key)
+    result = find_librenms_match(obj, server, deadline=deadline)
     if isinstance(result, Conflict):
         return LinkAssessment(LinkState.CONFLICT, server_key, conflict_ids=result.librenms_ids)
     if not isinstance(result, Match):
         return LinkAssessment(_UNMATCHED_STATES[type(result)], server_key)
-    # Only the own OOB ID matched; the writer refuses it, so the page offers no Link for it.
-    if (refusal := own_id_refusal(mapping, server_key, result.librenms_id)) is not None:
-        return LinkAssessment(LinkState.OWN_OOB, server_key, match=result, refusal=refusal)
-    try:
-        owner = device_identity_owner(server_key, result.librenms_id, exclude_model=type(obj), exclude_pk=obj.pk)
-    except AmbiguousLibreNMSIdError:
-        # Several objects hold the ID already; none of them is named.
-        return LinkAssessment(LinkState.OWNED, server_key, match=result)
-    if owner is not None:
+    if result.verdict.reason is Reason.IDENTITY_OWNED:
+        owners = identity_owners(server_key, result.librenms_id, exclude=[(type(obj), obj.pk)])
+        # Several objects can hold the ID already; none of them is named.
+        owner = owners[0] if len(owners) == 1 else None
         return LinkAssessment(LinkState.OWNED, server_key, match=result, owner=owner)
+    if not result.verdict.allowed:
+        return LinkAssessment(LinkState.NOT_HOST, server_key, match=result, refusal=result.verdict.refusal)
     operation = build_link(
         obj,
         server,
-        choices=LinkChoices(result.librenms_id, result.candidate.value),
+        choices=LinkChoices(result.librenms_id, result.candidate.value, LinkFacts.of(result.facts)),
         inputs=result.inputs,
-        owned=False,
+        verdict=result.verdict,
     )
-    # Only the chassis master links a chassis; another member can get mapping data while the probe runs.
-    chassis = operation.assumptions.chassis
-    offered = context is not None and (chassis is None or chassis.owner)
     return LinkAssessment(
         LinkState.MATCH,
         server_key,
         match=result,
-        offer=intent.offer(operation, context) if offered else None,
+        offer=intent.offer(operation, context) if context is not None else None,
     )
 
 

@@ -10,6 +10,7 @@ from html import unescape
 
 import pytest
 from django.contrib.messages import get_messages
+from django.core.cache import cache
 from django.urls import reverse
 
 from netbox_librenms_plugin.tests.conftest import (
@@ -186,35 +187,6 @@ def test_the_sync_page_names_the_owner_of_a_matched_id_and_offers_no_link(client
     assert f"device '{owner.name}'" in body
     target.refresh_from_db()
     assert mapping_summary(target) == {}
-
-
-@pytest.mark.django_db
-def test_the_name_sync_ignores_a_stored_host_id_that_is_the_oob_controller_id(client, librenms_server, settings):
-    """Older discovery could store the controller ID in both slots; the name sync must not copy the controller name."""
-    server_key = _point_plugin_at(settings, librenms_server.url)
-    both_slots = {server_key: {"id": CONFLICTING_DEVICE_ID, "oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
-    # The writers refuse this shape, so only a raw seed stores it.
-    target = seed_stored_mapping(make_device("librenms-own-is-oob-host"), both_slots, save=True)
-    librenms_server.register(
-        f"/api/v0/devices/{CONFLICTING_DEVICE_ID}",
-        {
-            "status": "ok",
-            "devices": [{"device_id": CONFLICTING_DEVICE_ID, "hostname": "idrac-ctl", "sysName": "idrac-ctl"}],
-        },
-        method="GET",
-    )
-    client.force_login(make_superuser("librenms-own-is-oob-user"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:update_device_name", args=[target.pk]),
-        {"server_key": server_key, "use_sysname": "on"},
-    )
-    target.refresh_from_db()
-
-    assert response.status_code == 302
-    assert target.name == "librenms-own-is-oob-host"
-    assert stored_mapping_for_test(target) == both_slots
-    assert f"/api/v0/devices/{CONFLICTING_DEVICE_ID}" not in {request["path"] for request in librenms_server.requests}
 
 
 @pytest.mark.django_db
@@ -541,8 +513,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
     assert response.status_code == 200
     assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["bmc0"]
     assert "oob-switch.example.test" in response.content.decode()
-    assert stored_own_id(target, server_key) is None
-    assert stored_mapping_for_test(target) == {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
+    assert mapping_summary(target) == {server_key: {"oob": oob_id, "oob_type": "bmc"}}
 
 
 @pytest.mark.django_db

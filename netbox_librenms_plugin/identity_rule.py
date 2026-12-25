@@ -825,13 +825,21 @@ def checked_oob_row(api, owner, *, live: bool) -> CheckedRow:
     return _bound_row(api, owner, device_id, signal=Signal.STORED, role=MappingRole.OOB, live=live)
 
 
+# NetBox alone gives these reasons, and no LibreNMS row can end them.
+_NO_LOOKUP_REASONS = frozenset({Reason.MERGED, Reason.NOT_MAPPING_OWNER, *_OWNER_PROBLEM_REASONS.values()})
+
+
 def _bound_row(api, obj, device_id, *, signal, role, live) -> CheckedRow:
-    """Read the row of *device_id*, which *obj* holds in *role*, and check it."""
+    """Read the row of *device_id*, which *obj* holds in *role*, and check it; a chassis refusal needs no request."""
+    options = {"signal": signal, "kind": Kind.RESOLVE, "role": role, "requested_id": device_id}
+    unread = check_row(obj, api.server_key, {"device_id": device_id}, **options)
+    if unread.verdict.reasons & _NO_LOOKUP_REASONS:
+        return replace(unread, row=None)
     found, row = api.get_device_info(device_id, use_cache=not live)
     if not found:
         message = row.message if isinstance(row, LibreNMSLookupError) else None
         return _not_found(obj, api.server_key, signal, role=role, message=message)
-    return check_row(obj, api.server_key, row, signal=signal, kind=Kind.RESOLVE, role=role, requested_id=device_id)
+    return check_row(obj, api.server_key, row, **options)
 
 
 def storable_pks(user, model, pks: Iterable[int]) -> set[int]:

@@ -351,7 +351,7 @@ class _LinkScenario:
     librenms_id = 7100
     relevant = {
         "primary_ip_changed": "assumptions.inputs.primary_ip4.address",
-        "another_object_took_the_id": "assumptions.owned",
+        "another_object_took_the_id": "assumptions.refusal",
         "linked_meanwhile": "assumptions.own_id",
         "stored_value_invalid": "assumptions.linkable",
         "server_url_changed": "assumptions.instance",

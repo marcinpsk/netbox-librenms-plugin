@@ -18,7 +18,6 @@ import itertools
 import json
 import logging
 from collections.abc import Callable, Iterable
-from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -639,33 +638,6 @@ def link_holders(rows, server: str) -> ChassisLinks:
 def chassis_links(obj, server: str) -> ChassisLinks:
     """Return the link holders of the virtual chassis of *obj*, or of *obj* alone outside a chassis."""
     return link_holders(_chassis_rows(obj), server)
-
-
-def merged_pks(objs, server: str) -> frozenset:
-    """
-    Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members.
-
-    A member with malformed custom fields records no merge here. The identity rule reads the chassis again before
-    it links a member, and refuses it there.
-    """
-    server = require_server_key(server)
-    objs = list(objs)
-    members = {}
-    if chassis := {obj.virtual_chassis_id for obj in objs if getattr(obj, "virtual_chassis_id", None) is not None}:
-        found = type(objs[0]).objects.filter(virtual_chassis_id__in=chassis)
-        for member in found.only("pk", "virtual_chassis_id", _STORAGE_FIELD):
-            members.setdefault(member.virtual_chassis_id, []).append(member)
-    rows = prefetch_mappings([*objs, *(member for group in members.values() for member in group)])
-    retired = set()
-    for row in rows:
-        with suppress(MalformedCustomFieldData):
-            if _records_migration(read_mapping(row), server):
-                retired.add(row.pk)
-    return frozenset(
-        obj.pk
-        for obj in objs
-        if any(row.pk in retired for row in (obj, *members.get(getattr(obj, "virtual_chassis_id", None), ())))
-    )
 
 
 # It names no device, because the viewer may not see the member that holds the link.
@@ -1399,7 +1371,7 @@ def edit_server(
         )
     own = _named_id(own_id, "LibreNMS ID")
     oob = _named_id(oob_id, "OOB controller ID")
-    # Discovery on the next page load stores a found own ID again, so a removal would not last.
+    # An edit replaces the own ID of a server; it does not remove one.
     if own is None and entry is not None and entry.own_id is not None:
         raise ValueError("The LibreNMS ID cannot be removed here. Enter another ID to replace it.")
     if own is None and oob is None:

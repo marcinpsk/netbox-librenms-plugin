@@ -6,9 +6,11 @@ import time
 import pytest
 
 from netbox_librenms_plugin import matching
+from netbox_librenms_plugin.identity_rule import Reason
 from netbox_librenms_plugin.matching import Candidate, Conflict, Match, NoMatch, NotChecked, ProbeResult, Unreachable
 from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_device
 from netbox_librenms_plugin.tests.link_intent_helpers import give_primary_ip
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import domain_state
 
 IP_PATH = "/api/v0/devices/192.0.2.1"
@@ -69,8 +71,9 @@ def _device(name="match-device", *, dns_name=""):
     return type(device).objects.get(pk=device.pk)
 
 
-def _found(device_id, hostname="matched"):
-    return {"status": "ok", "devices": [{"device_id": device_id, "hostname": hostname, "sysName": "sys"}]}
+def _found(device_id, hostname="matched", **facts):
+    row = {"device_id": device_id, "hostname": hostname, "sysName": "sys", "ip": "192.0.2.200"}
+    return {"status": "ok", "devices": [row | facts]}
 
 
 def _paths(server):
@@ -223,6 +226,58 @@ class TestDualStackLookupOrder:
             "same.example.net",
             "match-dual-dns",
         ]
+
+
+@pytest.mark.django_db
+class TestARefusedDevice:
+    """The identity rule decides whether a found device can be the host; a refused one names no device."""
+
+    def test_the_own_controller_on_one_address_is_no_conflict(self, api, librenms_server):
+        device = _dual_stack_device("match-own-controller")
+        seed_mapping(device, "default", oob=58, oob_type="idrac")
+        librenms_server.register(IP_PATH, _found(58))
+        librenms_server.register(IP6_PATH, _found(59))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert isinstance(result, Match)
+        assert (result.librenms_id, result.candidate, result.verdict.allowed) == (59, Candidate.PRIMARY_IP6, True)
+
+    def test_a_refused_id_stays_refused_and_another_id_is_a_new_candidate(self, api, librenms_server):
+        """The address finds a controller; the DNS name answers with less about the same ID, the name with the host."""
+        device = _device(dns_name="match-dns.example.net")
+        librenms_server.register(IP_PATH, _found(58, os="drac"))
+        librenms_server.register(DNS_PATH, _found(58))
+        librenms_server.register(f"/api/v0/devices/{device.name}", _found(59))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert (result.librenms_id, result.candidate, result.verdict.allowed) == (59, Candidate.NAME, True)
+
+    def test_the_first_refused_device_is_the_match_when_no_lookup_finds_a_host(self, api, librenms_server):
+        device = _device()
+        librenms_server.register(IP_PATH, _found(58, os="drac"))
+        librenms_server.register(f"/api/v0/devices/{device.name}", _found(59, os="drac"))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert (result.librenms_id, result.candidate) == (58, Candidate.PRIMARY_IP4)
+        assert result.verdict.reasons == {Reason.CONTROLLER_TYPE}
+        assert [probe.candidate for probe in result.probes] == [Candidate.PRIMARY_IP4, Candidate.NAME]
+
+    def test_a_name_match_without_an_address_is_no_host(self, api, librenms_server):
+        """Without an address nothing tells that the row is no controller, so the page offers no link."""
+        device = make_device("match-no-address")
+        librenms_server.register(f"/api/v0/devices/{device.name}", _found(58, ip=""))
+
+        assert matching.find_librenms_match(device, api).verdict.reasons == {Reason.ADDRESS_UNKNOWN}
+
+    @pytest.mark.parametrize("name", ["58", ".."])
+    def test_a_name_that_librenms_does_not_read_as_a_name_is_not_asked(self, api, librenms_server, name):
+        device = make_device(name)
+
+        assert isinstance(matching.find_librenms_match(device, api), NoMatch)
+        assert librenms_server.requests == []
 
 
 @pytest.mark.django_db

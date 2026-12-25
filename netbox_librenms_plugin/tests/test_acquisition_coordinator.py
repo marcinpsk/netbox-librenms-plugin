@@ -453,9 +453,7 @@ def test_an_optional_mapping_field_cannot_refresh_an_unlinked_source(client, liv
 
     CustomField.objects.filter(name="librenms_id").delete()
     subject = make_device("optional-source.example.invalid")
-    # The identity rule accepts a discovered row only when it names an address.
-    row = {"device_id": 501, "ip": "198.18.7.1"}
-    live_librenms.server.register(f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [row]})
+    live_librenms.server.register(f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [{"device_id": 501}]})
     _serve_ip_and_vlans(live_librenms.server, 501)
     client.force_login(make_superuser("optional-source"))
     response = client.post(

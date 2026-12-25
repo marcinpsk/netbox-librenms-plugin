@@ -7,6 +7,7 @@ import pytest
 from django.core.cache import cache
 from django.urls import reverse
 
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.middleware import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
@@ -196,22 +197,6 @@ class TestUpdateDeviceNameView:
         assert any(text.startswith("Not linked to ") for text in _messages(response, "error"))
         assert librenms_server.requests == []
 
-    @pytest.mark.parametrize("cached", [6508, 6511], ids=["winner-id", "unclaimed-id"])
-    def test_merged_donor_ignores_an_id_cached_before_the_merge(self, logged_in_client, librenms_server, cached):
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-        winner = _linked_device(f"merge-winner-{cached}", 6508)
-        donor = seed_mapping(make_device(f"merged-donor-{cached}"), SERVER_KEY, migrated_to=winner.pk)
-        cache.set(librenms_id_cache_key(donor, SERVER_KEY), cached, 300)
-        librenms_server.device_info_response(device_id=cached, hostname="name-of-the-cached-host")
-
-        response = _post(logged_in_client, "update_device_name", donor)
-
-        donor.refresh_from_db()
-        assert response.status_code == 302
-        assert donor.name == "merged-donor"
-        assert not _messages(response, "success")
-
     def test_a_merged_donor_with_an_oob_link_takes_no_name_from_the_winner_host(
         self, logged_in_client, librenms_server
     ):
@@ -247,7 +232,7 @@ class TestUpdateDeviceNameView:
         """A hand edit can keep an own ID beside the merge marker; the field syncs refuse the donor before a lookup."""
         from dcim.models import DeviceType
 
-        from netbox_librenms_plugin.server_mappings import MERGED_OBJECT, MIGRATED_TO_FIELD
+        from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
         winner = _linked_device(f"own-id-merge-winner-{action}", 6511)
@@ -271,7 +256,7 @@ class TestUpdateDeviceNameView:
         donor.refresh_from_db()
         assert response.status_code == 302
         assert (donor.name, donor.serial, donor.device_type_id, donor.platform_id) == before
-        assert _messages(response, "error") == [MERGED_OBJECT.format(server=SERVER_KEY)]
+        assert _messages(response, "error") == [REFUSALS[Reason.MERGED]]
         assert librenms_server.requests == []
 
     def test_live_response_without_a_name_is_informational(self, logged_in_client, librenms_server):
@@ -985,11 +970,12 @@ class TestAssignVCSerialView:
         member.refresh_from_db()
         assert mapping_summary(master) == {}
         assert member.serial == ""
-        assert _messages(response, "error") == ["Device not found in LibreNMS"]
+        errors = _messages(response, "error")
+        assert len(errors) == 1 and errors[0].startswith("Not linked to "), errors
 
     def test_a_merged_master_with_an_own_id_assigns_no_serial(self, logged_in_client, librenms_server):
         """A hand edit can keep an own ID beside the merge marker of the master; the writer reads no inventory."""
-        from netbox_librenms_plugin.server_mappings import MERGED_OBJECT, MIGRATED_TO_FIELD
+        from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
         first = make_device("vc-serial-merged-first")
@@ -1008,7 +994,7 @@ class TestAssignVCSerialView:
 
         second.refresh_from_db()
         assert second.serial == ""
-        assert _messages(response, "error") == [MERGED_OBJECT.format(server=SERVER_KEY)]
+        assert _messages(response, "error") == [REFUSALS[Reason.MERGED]]
         assert librenms_server.requests == []
 
     def test_an_unreadable_inventory_assigns_no_serial(self, logged_in_client, librenms_server):

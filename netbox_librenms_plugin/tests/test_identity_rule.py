@@ -9,7 +9,6 @@ from netbox_librenms_plugin.identity_rule import (
     PRECEDENCE,
     REFUSALS,
     Declared,
-    Discovery,
     Kind,
     Reason,
     RowFacts,
@@ -26,7 +25,7 @@ from netbox_librenms_plugin.identity_rule import (
     recheck,
     slots_of,
 )
-from netbox_librenms_plugin.server_mappings import MappingRole, assign_own, read_mapping
+from netbox_librenms_plugin.server_mappings import MappingRole, assign_own
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     ip_on,
@@ -37,7 +36,6 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
-    mapping_summary,
     retire_into,
     seed_stored_mapping,
     seed_stored_mapping_row,
@@ -247,13 +245,12 @@ class TestAddressRules:
         with pytest.raises(ValueError):
             host_verdict(device, SERVER, facts, signal=Signal.NEW, declared="switch")
 
-    @pytest.mark.parametrize("signal", [Signal.STORED, Signal.CACHED])
-    def test_a_link_is_not_refused_for_a_missing_address(self, signal):
+    def test_a_link_is_not_refused_for_a_missing_address(self):
         """A missing address contradicts nothing; a controller type does."""
         device = make_device("rule-linked-no-address")
 
-        assert _verdict(device, signal, ip=None).allowed
-        assert _verdict(device, signal, ip=None, os="drac").reasons == {Reason.CONTROLLER_TYPE}
+        assert _verdict(device, Signal.STORED, ip=None).allowed
+        assert _verdict(device, Signal.STORED, ip=None, os="drac").reasons == {Reason.CONTROLLER_TYPE}
 
 
 @pytest.mark.django_db
@@ -261,7 +258,7 @@ class TestARetiredChassis:
     """A merge moved the links of the chassis to another device, so no member takes a new link."""
 
     @pytest.mark.parametrize("decide", [host_verdict, oob_verdict])
-    @pytest.mark.parametrize("signal", [Signal.NEW, Signal.CACHED, Signal.STORED])
+    @pytest.mark.parametrize("signal", [Signal.NEW, Signal.STORED])
     def test_the_donor_and_its_chassis_get_no_link(self, decide, signal):
         _chassis, (donor, member) = make_virtual_chassis_members("rule-retired")
         winner = make_device("rule-retired-winner")
@@ -695,29 +692,22 @@ class TestCheckedHostRow:
     def test_a_stored_id_gives_its_live_row(self, api, librenms_server):
         device = _link(make_device("reader-stored"), HOST_ID)
         self._answer(librenms_server, HOST_ID, _row(hostname="old"))
-        checked_host_row(api, device, live=False, discovery=Discovery.NONE)
+        checked_host_row(api, device, live=False)
         self._answer(librenms_server, HOST_ID, _row(hostname="new"))
 
-        assert checked_host_row(api, device, live=False, discovery=Discovery.NONE).row["hostname"] == "old"
-        checked = checked_host_row(api, device, live=True, discovery=Discovery.NONE)
+        assert checked_host_row(api, device, live=False).row["hostname"] == "old"
+        checked = checked_host_row(api, device, live=True)
 
         assert checked.row["hostname"] == "new"
         assert (checked.host_id, checked.signal, checked.expected_binding) == (HOST_ID, Signal.STORED, HOST_ID)
 
-    @pytest.mark.parametrize("held_by", ["mapping", "cache"])
-    def test_a_refused_held_id_is_final(self, api, librenms_server, held_by):
+    def test_a_refused_held_id_is_final(self, api, librenms_server):
         """The name of the object finds an allowed row, and the reader never asks for it."""
-        from django.core.cache import cache
-
-        device = make_device("reader-refused")
-        if held_by == "mapping":
-            _link(device, HOST_ID)
-        else:
-            cache.set(api._get_cache_key(device), HOST_ID)
+        device = _link(make_device("reader-refused"), HOST_ID)
         self._answer(librenms_server, HOST_ID, _row(os="drac"))
         self._answer(librenms_server, device.name, _row(OOB_ID))
 
-        checked = checked_host_row(api, device, live=True, discovery=Discovery.STORE)
+        checked = checked_host_row(api, device, live=True)
 
         assert (checked.host_id, checked.device_id) == (None, HOST_ID)
         assert checked.message == REFUSALS[Reason.CONTROLLER_TYPE]
@@ -726,9 +716,9 @@ class TestCheckedHostRow:
     def test_a_failed_lookup_differs_from_a_missing_device(self, api, librenms_server):
         device = _link(make_device("reader-failed"), HOST_ID)
         self._answer(librenms_server, HOST_ID, status=500)
-        failed = checked_host_row(api, device, live=True, discovery=Discovery.READ)
+        failed = checked_host_row(api, device, live=True)
         self._answer(librenms_server, HOST_ID, status=404)
-        missing = checked_host_row(api, device, live=True, discovery=Discovery.READ)
+        missing = checked_host_row(api, device, live=True)
 
         assert failed.host_id is None and failed.message
         assert missing.host_id is None and missing.message is None
@@ -737,43 +727,9 @@ class TestCheckedHostRow:
         device = _link(make_device("reader-mismatch"), HOST_ID)
         self._answer(librenms_server, HOST_ID, _row(OOB_ID))
 
-        checked = checked_host_row(api, device, live=True, discovery=Discovery.READ)
+        checked = checked_host_row(api, device, live=True)
 
         assert checked.device_id is None and checked.message
-
-    def test_the_discovery_mode_decides_what_an_unlinked_object_gets(self, api, librenms_server):
-        device = make_device("reader-discovery")
-        self._answer(librenms_server, device.name, _row())
-
-        assert checked_host_row(api, device, live=True, discovery=Discovery.NONE).device_id is None
-        assert librenms_server.requests == []
-
-        read = checked_host_row(api, device, live=True, discovery=Discovery.READ)
-        assert (read.host_id, read.expected_binding) == (HOST_ID, None)
-        assert api.get_stored_librenms_id(Device.objects.get(pk=device.pk)) is None
-
-        stored = checked_host_row(api, device, live=True, discovery=Discovery.STORE)
-        assert (stored.host_id, stored.expected_binding, stored.signal) == (HOST_ID, HOST_ID, Signal.NEW)
-        locked = Device.objects.get(pk=device.pk)
-        assert read_mapping(locked).own_id(SERVER) == HOST_ID
-        # A field write in the same request passes its own check of the new link.
-        assert recheck(stored, locked).allowed
-        # The read-only result assumed no link, so it no longer holds.
-        assert recheck(read, locked).reasons == {Reason.IDENTITY_CHANGED}
-
-    def test_a_refused_id_stays_refused_and_another_id_is_a_new_candidate(self, api, librenms_server):
-        """The address lookup proves a foreign controller; the name lookup finds the real device."""
-        _set_oob_ip(make_device("reader-foreign"))
-        device = make_device("reader-candidates")
-        device.primary_ip4 = ip_on(device, f"{ADDRESS}/32", "eth0")
-        device.save()
-        self._answer(librenms_server, ADDRESS, {"device_id": OOB_ID})
-        self._answer(librenms_server, device.name, _row(ip=OTHER_ADDRESS))
-
-        checked = checked_host_row(api, device, live=True, discovery=Discovery.STORE)
-
-        assert checked.host_id == HOST_ID
-        assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}
 
 
 @pytest.mark.django_db

@@ -27,6 +27,7 @@ from netbox_librenms_plugin.assessment.mapping_lifecycle import (
     read_host_change_assessment,
     scope_permitted,
 )
+from netbox_librenms_plugin.identity_rule import Signal, host_verdict
 from netbox_librenms_plugin.import_utils.disclosure import visible_object_label, visible_pks
 from netbox_librenms_plugin.ip_addressing import primary_ips
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
@@ -207,20 +208,18 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         server = build_librenms_api(server_key) if server_key in LibreNMSAPI.get_available_servers() else None
         if server is None:
             return intent.Unavailable("server.configured")
-        owned = False
         # The chassis and its members first, so the mapping owner that the link binds cannot change meanwhile.
         try:
             lock_host_change_owner(model, identity.pk, retry_on_chassis_change=False)
         except ChassisChanged:
             return intent.Unavailable("assumptions.chassis")
         try:
-            row, conflict = lock_librenms_id_assignment(
+            row, _conflict = lock_librenms_id_assignment(
                 operation.effects.own_id, server_key, owner_queryset=changeable, owner_pk=identity.pk
             )
-            owned = conflict is not None
         except AmbiguousLibreNMSIdError:
             # The claim locked the row before the owner search found several owners.
-            row, owned = changeable.filter(pk=identity.pk).select_for_update(of=("self",)).first(), True
+            row = changeable.filter(pk=identity.pk).select_for_update(of=("self",)).first()
         except model.DoesNotExist:
             row = None
         # The row comes from the change scope, so the user may see the object that the outcome line names.
@@ -228,9 +227,11 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
             return intent.Unavailable("subject.available")
         # Each address is a lookup input of the locked row, and the row's change scope admitted it.
         relocked = (self.relock_scoped_row(IPAddress, pk=ip.pk) for ip in primary_ips(row))
-        locked[identity.pk] = row
         inputs = LookupInputs.of(row, tuple(ip for ip in relocked if ip is not None))
-        return build_link(row, server, choices=operation.choices, inputs=inputs, owned=owned)
+        facts = operation.choices.facts.row_facts(operation.effects.own_id)
+        verdict = host_verdict(row, server_key, facts, signal=Signal.NEW)
+        locked[identity.pk] = (row, verdict)
+        return build_link(row, server, choices=operation.choices, inputs=inputs, verdict=verdict)
 
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
@@ -313,15 +314,20 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
             return messages.ERROR, f"'{row.name}': the {noun} was not saved: {exc}"
         return messages.SUCCESS, _success_text(operation, row, len(scope.interfaces), server_name)
 
-    def _write_link(self, request, operation, row, server_name):
+    def _write_link(self, request, operation, locked, server_name):
         """Store the verified own ID on the locked row in one savepoint, and return its outcome line."""
         own_id = operation.effects.own_id
+        row, verdict = locked
         try:
             with row_savepoint():
                 row.snapshot()
                 # A second usable mapping keeps the first server preferred, as the import Link does.
                 change = link_import(
-                    row, operation.identity.server, own_id, configured_servers=LibreNMSAPI.get_available_servers()
+                    row,
+                    operation.identity.server,
+                    own_id,
+                    configured_servers=LibreNMSAPI.get_available_servers(),
+                    verdict=verdict,
                 )
                 persist_mapping(row, change, write=save_mapping_fields)
                 # A change constraint can read the mapping, so the stored link can move the row out of the scope.

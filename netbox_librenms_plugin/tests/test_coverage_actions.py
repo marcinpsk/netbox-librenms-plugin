@@ -8827,7 +8827,7 @@ class TestAddAsOOBViewPost:
         assert mapping_summary(Device.objects.get(pk=donor.pk)) == {self.server_key: {"migrated_to": winner.pk}}
 
     def test_a_malformed_entry_gets_no_add_as_oob_and_stays(self):
-        """The decoder quarantines the stored OOB value 23: the preview offers no attach and the POST writes nothing."""
+        """The decoder quarantines the stored OOB value 23: the POST refuses the attach and writes nothing."""
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
         from netbox_librenms_plugin.tests.view_test_helpers import domain_state
 
@@ -8844,7 +8844,7 @@ class TestAddAsOOBViewPost:
 
         response = post_view(view, request, device_id=17)
 
-        assert b"No OOB candidate" in response.content
+        assert b"has an invalid format" in response.content
         assert domain_state() == before
 
     def test_a_malformed_entry_written_after_the_preview_refuses_the_attach(self):
@@ -8870,7 +8870,7 @@ class TestAddAsOOBViewPost:
             seed_mapping_row(host, malformed)
             before.update(domain_state())
 
-        response = self._post_after_validation(view, request, 17, quarantine_the_oob_value)
+        response = _post_after_step(view, request, 17, quarantine_the_oob_value, step="get_live_validated_device")
 
         assert response["HX-Reswap"] == "none"
         assert b"has an invalid format" in response.content
@@ -8878,7 +8878,7 @@ class TestAddAsOOBViewPost:
 
     @pytest.mark.parametrize("invalid", [0, [], "not-a-mapping"], ids=["zero", "list", "text"])
     def test_an_invalid_stored_value_gets_no_add_as_oob_and_stays(self, invalid):
-        """A stored value that is not a mapping has no server entry: the preview offers no attach and the POST writes nothing."""
+        """A stored value that is not a mapping has no server entry: the POST refuses the attach and writes nothing."""
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_quarantined
         from netbox_librenms_plugin.tests.view_test_helpers import domain_state
 
@@ -8895,7 +8895,7 @@ class TestAddAsOOBViewPost:
 
         response = post_view(view, request, device_id=17)
 
-        assert b"No OOB candidate" in response.content
+        assert b"has an invalid format" in response.content
         assert domain_state() == before
 
     @pytest.mark.parametrize("invalid", [0, [], "not-a-mapping"], ids=["zero", "list", "text"])
@@ -8921,10 +8921,10 @@ class TestAddAsOOBViewPost:
             seed_mapping_row(host, seed_quarantined(Device(), value=invalid, save=False))
             before.update(domain_state())
 
-        response = self._post_after_validation(view, request, 17, store_an_invalid_value)
+        response = _post_after_step(view, request, 17, store_an_invalid_value, step="get_live_validated_device")
 
         assert response["HX-Reswap"] == "none"
-        assert b"has an invalid format" in response.content
+        assert b"link of this object changed. Refresh" in response.content
         assert domain_state() == before
 
     def test_aborts_when_locked_oob_type_changed_concurrently(self):
@@ -9844,81 +9844,21 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
         # The raw selected member (m2) never held a link; nothing is planted on it.
         assert "own" not in self._entry(m2)
 
-    def _merged_chassis(self, name):
-        """Return the winner, the master and the member of a chassis whose member was the master at the merge."""
-        vc, m1, m2 = _two_member_vc(name)
-        seed_mapping(m2, self.server_key, own=31)
-        m1.primary_ip4 = make_ip("198.18.61.1/32", assigned_object=make_interface(m1, "mgmt0"))
-        m1.save()
-        vc.master = m2
-        vc.save()
-        winner = seed_mapping(make_device(f"{name}-winner"), self.server_key, own=51)
-        self._run_merge(winner=winner, donor=m2)
-        vc.master = m1
-        vc.save()
-        assert self._entry(m2).get("migrated_to") == winner.pk
-        assert self._entry(m1) == {}
-        return winner, m1, m2
-
-    def test_a_cached_id_does_not_relink_the_master_of_a_chassis_with_a_marked_member(self, client):
-        """A discovery ID cached before the merge: the master's Sync page must not read the retired chassis."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-        _winner, m1, _m2 = self._merged_chassis("mrg-vc-cached")
-        cache.set(librenms_id_cache_key(m1, self.server_key), 78)
-        client.force_login(make_superuser("mrg-vc-cached-user"))
-
-        response = client.get(url_for("plugins:netbox_librenms_plugin:device_librenms_sync", args=[m1.pk]))
-
-        assert response.status_code == 200
-        assert response.context["has_librenms_id"] is False
-        assert self._entry(m1) == {}
-
-    def test_a_cached_id_does_not_drive_vc_serials_on_a_chassis_with_a_marked_member(self, client):
-        """A discovery ID cached before the merge: VC Serials must not write member serials from its inventory."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-        _winner, m1, _m2 = self._merged_chassis("mrg-vc-serials")
-        cache.set(librenms_id_cache_key(m1, self.server_key), 78)
-        self.librenms_server.device_info_response(device_id=78, hostname="mrg-vc-serials-row", ip="198.18.61.1")
-        self.librenms_server.inventory_response(78, [])
-        client.force_login(make_superuser("mrg-vc-serials-user"))
-
-        response = client.post(
-            url_for("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": m1.pk}),
-            {"server_key": self.server_key, "librenms_serial_1": "RETIRED-SERIAL", "member_id_1": str(m1.pk)},
-        )
-
-        m1.refresh_from_db()
-        assert m1.serial != "RETIRED-SERIAL"
-        assert view_message_texts(response.wsgi_request, level="error") == [REFUSALS[Reason.MISPLACED]]
-        assert not any("/inventory/78" in request["path"] for request in self.librenms_server.requests)
-
     def test_vc_serials_needs_a_stored_id_of_the_master(self, client):
-        """A discovery cached the ID of the master; without a stored link the inventory assigns no serial."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+        """Without a stored link of the master the inventory assigns no serial."""
         from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_NO_LINK
 
-        _vc, m1, _m2 = _two_member_vc("vc-serials-cached")
-        cache.set(librenms_id_cache_key(m1, self.server_key), 79)
-        self.librenms_server.device_info_response(device_id=79, hostname="vc-serials-cached-row", ip="198.18.61.2")
-        self.librenms_server.inventory_response(79, [])
-        client.force_login(make_superuser("vc-serials-cached-user"))
+        _vc, m1, _m2 = _two_member_vc("vc-serials-unlinked")
+        client.force_login(make_superuser("vc-serials-unlinked-user"))
 
         response = client.post(
             url_for("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": m1.pk}),
-            {"server_key": self.server_key, "librenms_serial_1": "CACHED-SERIAL", "member_id_1": str(m1.pk)},
+            {"server_key": self.server_key, "librenms_serial_1": "UNLINKED-SERIAL", "member_id_1": str(m1.pk)},
         )
 
         assert view_message_texts(response.wsgi_request, level="error") == [VC_SERIALS_NO_LINK]
         m1.refresh_from_db()
-        assert m1.serial != "CACHED-SERIAL"
+        assert m1.serial != "UNLINKED-SERIAL"
 
     def test_legacy_id_on_donor_sync_sibling_gets_convert_first_message(self):
         """A legacy link on the donor's sync sibling gets the friendly convert-first message."""
