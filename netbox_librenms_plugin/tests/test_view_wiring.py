@@ -3665,6 +3665,7 @@ class TestGatedViewsRefuseOutOfScopeObjects:
         sibling.save()
         # The post reads a LibreNMS stack before it looks up a member.
         seed_mapping(page_member, "default", own=5401, save=True)
+        live_librenms.server.register_device_row(5401, 5401, hostname=page_member.name)
         root = {"entPhysicalIndex": 1, "entPhysicalClass": "stack", "entPhysicalContainedIn": 0}
         rows = [
             {"entPhysicalIndex": 100 + index, "entPhysicalClass": "chassis", "entPhysicalContainedIn": 1}
