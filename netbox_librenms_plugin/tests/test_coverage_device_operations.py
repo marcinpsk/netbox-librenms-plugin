@@ -601,7 +601,7 @@ class TestSerialRoleDecision:
 
         assert result["serial_action"] == "link"
         assert result["oob_candidate"] is None
-        assert any("not linked" in warning for warning in result["warnings"])
+        assert any("serial and hostname already exists" in warning for warning in result["warnings"])
 
     def test_incoming_controller_is_an_oob_candidate(self):
         device = make_device("serial-host")

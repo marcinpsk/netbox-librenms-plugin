@@ -270,7 +270,7 @@ class TestGetLibreNMSIdDictServerKey:
 
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        device = seed_mapping(make_device("stored-zero-device"), "default", own=0)
+        device = seed_stored_mapping(make_device("stored-zero-device"), {"default": 0}, save=True)
         librenms_server.register_device_row(device.name, 31)
 
         result = api_for(settings, librenms_server.url).get_librenms_id(device, store=True)
