@@ -2982,15 +2982,6 @@ class AddAsOOBView(
             # The rule compares the ID; the stored type of the same controller can still differ.
             if locked_mapping.has_oob(server_key) and (locked_mapping.server(server_key).oob_type or "") != oob_type:
                 return _htmx_error_response("OOB link was modified concurrently; refresh and retry.")
-            if refusal := _host_change_refusal(
-                sync_device,
-                server_key,
-                own_id=locked_mapping.own_id(server_key),
-                oob_id=librenms_id,
-                oob_type=oob_type,
-                user=request.user,
-            ):
-                return refusal
             if matched_pk == sync_device.pk:
                 matched = sync_device
             else:

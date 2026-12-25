@@ -26,8 +26,8 @@ EXEMPT = {
     ("import_utils/bulk_import.py", "_serial_rules_unreadable"): 1,
     # The search cache stamp reads serial rules in a savepoint. The read writes no rows.
     ("import_utils/cache.py", "serial_rules_version"): 1,
-    # The OOB controller decision reads IP addresses in a savepoint. The read writes no rows.
-    ("import_utils/device_operations.py", "validate_device_for_import"): 1,
+    # The validation of an import row reads in a savepoint. The read writes no rows.
+    ("import_utils/device_operations.py", "_recorded_errors"): 1,
     # The import preload resolves serials in a savepoint. The read writes no rows.
     ("import_utils/device_operations.py", "preload_import_objects"): 1,
 }
@@ -84,7 +84,7 @@ def test_no_package_module_opens_a_plain_atomic_block():
     assert excess_plain_atomic_uses(sources, EXEMPT) == {}
 
 
-_VALIDATOR = ("import_utils/device_operations.py", "validate_device_for_import")
+_VALIDATOR = ("import_utils/device_operations.py", "_recorded_errors")
 
 
 @pytest.mark.parametrize(
