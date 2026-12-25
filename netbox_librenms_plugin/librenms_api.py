@@ -18,7 +18,7 @@ from netbox_librenms_plugin.constants import (
     LIBRENMS_PORTS_COLUMNS,
 )
 from netbox_librenms_plugin.inventory_tree import entity_number
-from netbox_librenms_plugin.librenms_ids import row_identity_matches
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     assign_own,
@@ -83,14 +83,14 @@ def stored_librenms_id(obj, server_key):
         server_key (str): The LibreNMS server key.
 
     Returns:
-        object: The stored ID, the cached value as stored, or None. A Device or VM gets no cached ID that the
+        int | None: The stored ID, a usable cached ID, or None. A Device or VM gets no cached ID that the
             identity rule refuses, for example one that another object linked later.
 
     """
     from netbox_librenms_plugin.identity_rule import checked_cached_id
 
     checked = checked_cached_id(obj, server_key)
-    return bound_librenms_id(obj, server_key) if checked is None or checked.allowed else None
+    return coerce_librenms_id(bound_librenms_id(obj, server_key)) if checked is None or checked.allowed else None
 
 
 def with_location_name(row):
@@ -587,8 +587,6 @@ class LibreNMSAPI:
             int | None: The coerced id, or None if it can't be coerced.
 
         """
-        from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-
         return coerce_librenms_id(value)
 
     def _get_cache_key(self, obj, server_key=None):

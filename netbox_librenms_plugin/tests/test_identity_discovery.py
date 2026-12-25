@@ -14,7 +14,7 @@ from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+from netbox_librenms_plugin.librenms_api import librenms_id_cache_key, stored_librenms_id
 from netbox_librenms_plugin.sync_cache import TAB_SPECS, sync_snapshot_key
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
@@ -458,3 +458,15 @@ class TestAUserWhoMayNotLinkTheObject:
         # A tab link replaces this region, so the contract must be in it.
         assert page.index('id="librenms-sync-tabs"') < page.index('id="librenms-sync-cache-contract"')
         assert f'hx-post="{reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk])}"' in page
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("cached", "read"), [(True, None), (0, None), ("7/ports", None), ({}, None), ("501", 501)])
+def test_only_a_usable_cached_id_is_read_as_the_id_of_an_unlinked_device(cached, read):
+    device = make_device("unlinked-cached-value")
+    cache.set(librenms_id_cache_key(device, SERVER), cached, timeout=300)
+
+    try:
+        assert stored_librenms_id(device, SERVER) == read
+    finally:
+        cache.delete(librenms_id_cache_key(device, SERVER))
