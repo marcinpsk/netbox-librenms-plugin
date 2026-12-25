@@ -172,6 +172,15 @@ def _seed_oob(obj, server, identity, oob_type):
     return attach_oob(obj, server, identity, oob_type=oob_type, verdict=verdict)
 
 
+def _store_port_oob(obj, server, identity, oob_type):
+    """Store an OOB link beside the port binding of *obj*, as a hand edit does: no builder writes one on a port."""
+    stored = copy.deepcopy(_stored_value(obj)) or {}
+    entry = stored.get(server)
+    entry = entry if isinstance(entry, dict) else {} if entry is None else {"id": entry}
+    stored[server] = {**entry, "oob": {"id": identity, "type": oob_type}}
+    _put_stored_value(obj, stored)
+
+
 def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", preferred=False, save=True):
     """
     Seed the mapping of *obj* on *server* through the real builders; return *obj*.
@@ -182,10 +191,13 @@ def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", p
     """
     if own is None and oob is None and not preferred:
         raise ValueError("seed_mapping() needs own, oob or preferred.")
+    is_port = _space_of(type(obj)) is IdentitySpace.PORT
     if own is not None:
-        assign = assign_port if _space_of(type(obj)) is IdentitySpace.PORT else _seed_own_id
+        assign = assign_port if is_port else _seed_own_id
         _seed(obj, assign(obj, server, own))
-    if oob is not None:
+    if oob is not None and is_port:
+        _store_port_oob(obj, server, oob, oob_type)
+    elif oob is not None:
         _seed(obj, _seed_oob(obj, server, oob, oob_type))
     if preferred:
         # A preference with no server mapping is a state of its own.
