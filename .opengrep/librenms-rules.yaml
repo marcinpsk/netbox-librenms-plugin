@@ -2603,7 +2603,7 @@ rules:
                 - metavariable-regex:
                     metavariable: $BUILDER
                     regex: "^(_assign_id|link_import|attach_oob|clear_oob|convert_legacy|release_server\
-                      |set_preference|promote_to_host|mark_migrated|merge_links)$"
+                      |set_preference|promote_to_host|mark_migrated|merge_links|edit_server|move_to_master)$"
 
   - id: librenms-serial-read-as-text
     languages: [python]
