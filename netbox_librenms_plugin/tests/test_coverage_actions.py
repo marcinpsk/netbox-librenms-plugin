@@ -9532,7 +9532,7 @@ class TestPromoteToHostViewPost:
         assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
         assert flushed_events == []
 
-    def test_a_promotion_with_an_interface_cascade_is_sent_to_the_sync_page(self):
+    def test_a_promotion_with_an_interface_cascade_is_sent_to_the_sync_page(self, client):
         """The promotion replaces the host ID, so the ports of the old host on its interfaces need the sync page."""
         from dcim.models import Device
 
@@ -9547,6 +9547,17 @@ class TestPromoteToHostViewPost:
             {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
             user=self._device_writer("promote-cascade-user"),
             HTTP_HX_REQUEST="true",
+        )
+        client.force_login(request.user)
+
+        dialog = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 17}),
+            {"server_key": self.server_key},
+        )
+        assert b"Change it on the sync page" in dialog.content
+        assert (
+            url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 17}).encode()
+            not in dialog.content
         )
 
         response = post_view(view, request, device_id=17)

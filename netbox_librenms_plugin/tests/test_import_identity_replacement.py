@@ -649,33 +649,43 @@ def test_replacement_is_scoped_by_a_constrained_change_grant(client, secondary_s
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("value", ["port", "legacy"])
+@pytest.mark.parametrize("value", ["port", "legacy", "no-json-object"])
 def test_a_replacement_with_an_interface_cascade_is_sent_to_the_sync_page(client, secondary_server, value):
     """The interfaces hold ports of the replaced host, which only the sync page confirmation clears."""
+    from django.urls import reverse
     from django.utils.html import escape
 
     from netbox_librenms_plugin.tests.conftest import make_interface
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+    from netbox_librenms_plugin.views.imports.offers import HOST_CHANGE_ON_SYNC_PAGE
     from netbox_librenms_plugin.views.sync.mapping_lifecycle import refused_interfaces_message
 
     device = seed_mapping(make_device(f"replace-cascade-{value}"), "secondary", own=52301)
     interface = make_interface(device, "eth0")
     if value == "port":
         seed_mapping(interface, "secondary", own=52302)
-    else:
+    elif value == "legacy":
         seed_legacy(interface, 52302)
+    else:
+        type(interface).objects.filter(pk=interface.pk).update(custom_field_data=[])
     user = make_superuser("identity-replacement-cascade")
     client.force_login(user)
+    server = _serve_secondary(secondary_server, 52401, device.name)
 
-    response = _post_action(
-        client, 52401, device, "link", server=_serve_secondary(secondary_server, 52401, device.name)
-    )
+    dialog = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[52401]), {"server_key": "secondary"}
+    ).content
+    response = _post_action(client, 52401, device, "link", server=server)
+
+    # The dialog and the POST give the same refusal, so the dialog offers no action that the POST refuses.
+    assert b'name="action" value="link"' not in dialog
 
     assert response.status_code == 200
     # The sync page refuses a legacy port value too, so the import gives the sync page's repair refusal.
     repair = escape(refused_interfaces_message([interface], user)).encode()
-    assert (b"Change it on the sync page" in response.content) is (value == "port")
-    assert (repair in response.content) is (value == "legacy")
+    for content in (dialog, response.content):
+        assert (escape(HOST_CHANGE_ON_SYNC_PAGE).encode() in content) is (value == "port")
+        assert (repair in content) is (value != "port")
     assert _INTENT_PATTERN.search(response.content.decode()) is None
     device.refresh_from_db()
     assert mapping_summary(device) == {"secondary": {"own": 52301}}
