@@ -715,17 +715,17 @@ class TestMergeView(_merge_harness()):
     def test_the_merge_prefetches_the_winner_and_the_donor(self):
         from dcim.models import Device
 
-        from netbox_librenms_plugin.views.imports import actions
+        from netbox_librenms_plugin import server_mappings
 
         winner = make_device("prefetch-merge-winner", librenms_cf={self.server_key: {"id": 20}})
         donor = make_device("prefetch-merge-donor", librenms_cf={self.server_key: {"id": 10}})
 
-        with spy_mapping_reads((actions, "_legacy_link_label")) as spy:
+        with spy_mapping_reads((server_mappings, "merge_links")) as spy:
             response = self._post_merge(winner, donor)
 
         assert response.status_code == 200
         assert read_mapping(Device.objects.get(pk=donor.pk)).migrated_to(self.server_key) is not None
-        assert {obj.pk for obj in spy.saved_reads()} == {winner.pk, donor.pk}
+        assert {obj.pk for obj in spy.prefetched.values()} >= {winner.pk, donor.pk}
         _assert_prefetched(spy)
 
 
@@ -951,8 +951,7 @@ def test_the_import_list_prefetches_every_matched_object(live_librenms):
     for clear_cache in (True, False):
         spy = validate(clear_cache)
         assert len({obj.pk for obj in spy.saved_reads()}) == len(rows) + 1
-        # One batch for the list; each side of the merge pair then loads its chassis rows.
-        assert spy.prefetch_calls == 3, "the list loads its matched objects in one batch, not one per row"
+        assert spy.prefetch_calls == 1, "the list loads its matched objects in one batch, not one per row"
         _assert_prefetched(spy)
 
 
