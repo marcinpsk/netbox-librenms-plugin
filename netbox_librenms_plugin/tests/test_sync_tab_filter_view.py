@@ -98,7 +98,9 @@ def test_a_filter_of_a_controller_only_device_links_only_the_cables_tab(client, 
     response = _filter(client, device, tab="cables", query={**QUERY, "tab": "cables"})
 
     assert response.status_code == 200
-    links = re.findall(r'hx-get="([^"]+)"', _out_of_band(response.content.decode(), "librenmsSync"))
+    links = re.findall(
+        r'<a [^>]*href="([^"]+)"[^>]*data-sync-nav', _out_of_band(response.content.decode(), "librenmsSync")
+    )
     assert [_query(link)["tab"][0] for link in links] == ["cables"]
 
 
