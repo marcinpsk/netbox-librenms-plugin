@@ -607,11 +607,6 @@ class ChassisLinks:
         return self.host | self.oob | self.unreadable
 
     @property
-    def is_split(self) -> bool:
-        """Return whether more than one row holds a link: no link is then the one of the chassis."""
-        return len(self.holders) > 1
-
-    @property
     def is_merged(self) -> bool:
         """
         Return whether a merge moved the links of the chassis to another device.
@@ -1395,7 +1390,7 @@ def edit_server(
     value = copy.deepcopy(stored) if isinstance(stored, dict) else {}
     value[server] = {}
     if oob is not None:
-        value = _with_oob(value, server, oob, oob_type, obj)
+        value = _with_oob(value, server, oob, oob_type)
     elif entry is not None and entry.oob_recorded and entry.oob_id is None:
         # The form shows an OOB entry without an ID as its type only, so a save keeps the entry with the named type.
         stored_type, named_type = _edited_fields(entry)[2], oob_type or None
