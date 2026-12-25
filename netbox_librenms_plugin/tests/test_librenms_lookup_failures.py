@@ -931,6 +931,7 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
     from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
     from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, post_interface_sync
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.mixins import NOT_LINKED_MESSAGE
 
     ipv4_id, ipv6_id = 1350, 1351
     server_key = _point_plugin_at(settings, librenms_server.url)
@@ -966,6 +967,8 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
 
     # The writer runs no discovery for the hidden master, so LibreNMS gets no lookup of its IPs.
     assert librenms_server.requests == []
+    # The refusal is the one of a missing snapshot; it does not tell whether the hidden master has a link.
+    assert NOT_LINKED_MESSAGE not in shown
     assert response.status_code in (302, 409)
     assert str(ipv4_id) not in shown
     assert str(ipv6_id) not in shown
