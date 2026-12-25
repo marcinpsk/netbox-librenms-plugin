@@ -584,7 +584,7 @@ class TestRefusals:
         vm_type = ContentType.objects.get_for_model(VirtualMachine)
         CustomField.objects.get(name="librenms_id").object_types.remove(vm_type)
         cache.set(librenms_id_cache_key(VirtualMachine.objects.get(pk=owner.pk), SERVER_KEY), _DEVICE_ID, timeout=300)
-        claimer = make_device("vrf-claimer", librenms_cf={SERVER_KEY: {"oob": {"id": _DEVICE_ID, "type": "idrac"}}})
+        claimer = seed_mapping(make_device("vrf-claimer"), SERVER_KEY, oob=_DEVICE_ID, oob_type="idrac")
 
         response = _create(_superuser_client(client), owner, RD_ROWS[0], object_type="virtualmachine")
 

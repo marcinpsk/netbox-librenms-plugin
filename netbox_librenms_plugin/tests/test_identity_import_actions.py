@@ -13,7 +13,6 @@ from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
 from netbox_librenms_plugin.server_mappings import (
     MERGE_PREVIOUS_WINNER,
-    MIGRATED_TO_FIELD,
     ChassisLinksChanged,
     persist_mapping,
 )
@@ -48,11 +47,11 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     stored,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
-    migration_marker,
     own_id_change,
     retire_into,
     seed_mapping,
-    seed_stored_mapping,
+    seed_unmapped,
+    stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
@@ -144,7 +143,7 @@ class TestEachAction:
     def test_a_merge_does_not_make_a_controller_the_host(self, client, server):
         """The winner has no link, so the donor's ID becomes its host ID."""
         case = MergeCase(server)
-        seed_stored_mapping(case.target, {}, save=True)
+        seed_unmapped(case.target, SERVER)
         serve(server, **case.row)
         serve(server, DONOR_ID, hostname=case.donor.name, os="ilo", ip="198.51.100.73")
 
@@ -159,7 +158,7 @@ class TestEachAction:
 
         refused(client, case, Reason.CHASSIS_SPLIT)
 
-        assert stored(sibling) == {SERVER: {"oob": {"id": DONOR_ID + 1, "type": "oob"}}}
+        assert stored(sibling) == {SERVER: {"oob": DONOR_ID + 1, "oob_type": "oob"}}
 
     @pytest.mark.parametrize("side", ["target", "donor"])
     def test_a_merge_of_a_chassis_that_another_request_splits_is_refused(self, client, server, side):
@@ -207,13 +206,13 @@ class TestEachAction:
                 refused(client, case, Reason.MERGED)
             assert marked
 
-        assert stored(sibling) == {SERVER: {MIGRATED_TO_FIELD: migration_marker(winner, SERVER)}}
+        assert stored(sibling) == {SERVER: {"migrated_to": winner.pk}}
 
     def test_a_retry_of_a_merge_writes_nothing(self, client, server):
         case = MergeCase(server)
         serve(server, **case.row)
         post(client, case.view, **case.data)
-        assert stored(case.donor)[SERVER][MIGRATED_TO_FIELD]["device_id"] == case.target.pk
+        assert stored(case.donor)[SERVER]["migrated_to"] == case.target.pk
 
         refused(client, case, Reason.MERGED)
 
@@ -233,7 +232,7 @@ class TestEachAction:
 
         assert MERGE_PREVIOUS_WINNER in text
         assert [stored(obj) for obj in case.objects] == before
-        assert stored(first_donor)[SERVER][MIGRATED_TO_FIELD]["device_id"] == winner.pk
+        assert stored(first_donor)[SERVER]["migrated_to"] == winner.pk
 
     @pytest.mark.parametrize("build", [LinkCase, AttachCase, PromoteCase])
     def test_an_id_that_another_object_got_after_the_match_is_refused(self, client, server, build, monkeypatch):
@@ -257,7 +256,7 @@ class TestEachAction:
         text = refused(client, case, Reason.IDENTITY_OWNED, **shown)
 
         assert owner.name not in text
-        assert stored(owner) == {SERVER: ROW_ID}
+        assert stored(owner) == {SERVER: {"own": ROW_ID}}
 
     @pytest.mark.parametrize("build", CASES)
     def test_a_row_without_an_address_needs_the_answer_of_the_user(self, client, server, build):
@@ -361,7 +360,7 @@ class TestTheTargetComesFromTheLiveRow:
         text = post(client, LINK, action="migrate_librenms_id", existing_device_id=str(device.pk))
 
         assert REFUSALS[Reason.FOREIGN_CONTROLLER_ADDRESS] in text
-        assert stored(device) == ROW_ID
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == ROW_ID
 
 
 @pytest.mark.django_db
@@ -375,8 +374,8 @@ class TestAChassisHasOneLinkHolder:
 
         post(client, OOB, existing_device_id=str(member.pk))
 
-        assert stored(holder) == {SERVER: {"id": HOST_ID, "oob": {"id": ROW_ID, "type": "idrac"}}}
-        assert stored(member) is None
+        assert stored(holder) == {SERVER: {"own": HOST_ID, "oob": ROW_ID, "oob_type": "idrac"}}
+        assert stored(member) == {}
 
     @pytest.mark.parametrize(
         ("row", "refusal"),
@@ -398,7 +397,7 @@ class TestAChassisHasOneLinkHolder:
 
         assert refusal in text
         assert holder.name not in text
-        assert (stored(member), Device.objects.get(pk=member.pk).serial) == (None, "MEMBER-SERIAL")
+        assert (stored(member), Device.objects.get(pk=member.pk).serial) == ({}, "MEMBER-SERIAL")
 
 
 def _link(device, device_id, *, server=SERVER):
@@ -437,10 +436,10 @@ class TestTwoFirstLinksInOneChassis:
             during = _in_another_session(lambda: post(client, LINK, **data))
 
         assert TRY_AGAIN_MESSAGE in during
-        assert stored(second) is None
+        assert stored(second) == {}
         assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in post(client, LINK, **data)
-        assert stored(second) is None
-        assert stored(first) == {SERVER: HOST_ID}
+        assert stored(second) == {}
+        assert stored(first) == {SERVER: {"own": HOST_ID}}
 
     def test_a_verdict_from_before_the_other_link_is_no_permission(self, members):
         first, second = members
@@ -450,7 +449,7 @@ class TestTwoFirstLinksInOneChassis:
             _in_another_session(lambda: _commit_link(first, HOST_ID))
             persist_mapping(second, change, write=_write)
 
-        assert stored(second) is None
+        assert stored(second) == {}
 
     def test_a_link_on_another_server_does_not_wait(self, members):
         first, second = members
@@ -459,7 +458,7 @@ class TestTwoFirstLinksInOneChassis:
             _link(first, HOST_ID, server="other")
             _in_another_session(lambda: _commit_link(second, ROW_ID))
 
-        assert stored(second) == {SERVER: ROW_ID}
+        assert stored(second) == {SERVER: {"own": ROW_ID}}
 
     def test_a_change_of_the_id_of_the_holder_does_not_wait(self, members):
         first, _second = members
@@ -470,7 +469,7 @@ class TestTwoFirstLinksInOneChassis:
             cursor.execute("SELECT pg_advisory_xact_lock(%s)", [advisory_lock_key(identity)])
             _in_another_session(lambda: _commit_link(first, ROW_ID))
 
-        assert stored(first) == {SERVER: ROW_ID}
+        assert stored(first) == {SERVER: {"own": ROW_ID}}
 
 
 def _commit_link(device, device_id):
