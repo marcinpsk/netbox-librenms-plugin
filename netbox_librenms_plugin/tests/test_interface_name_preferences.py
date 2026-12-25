@@ -146,7 +146,7 @@ def test_sync_tab_links_are_page_links_that_the_navigation_scheduler_loads(clien
     # The link sends no request of its own, so it never writes the history.
     assert not [name for name in link if name.startswith("hx-")]
     assert (set(link["class"].split()), link["aria-selected"]) == ({"nav-link", "active"}, "true")
-    # The page loader sends every READ of the tabs, replaces the tab region and keeps no htmx snapshot.
+    # The page loader sends every READ of the tabs, replaces the tab region and the merge banner, and keeps no snapshot.
     loader = _opening_tag(html, 'id="librenms-sync-nav"', "span")
     assert {name: loader[name] for name in loader if name.startswith("hx-")} == {
         "hx-get": "",
@@ -154,6 +154,7 @@ def test_sync_tab_links_are_page_links_that_the_navigation_scheduler_loads(clien
         "hx-sync": "this:replace",
         "hx-target": "#librenms-sync-tabs",
         "hx-select": "#librenms-sync-tabs",
+        "hx-select-oob": "#librenms-merge-banner",
         "hx-swap": "outerHTML",
         "hx-history": "false",
     }
