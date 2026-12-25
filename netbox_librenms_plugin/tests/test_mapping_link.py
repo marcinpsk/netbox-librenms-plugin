@@ -14,6 +14,7 @@ from django.test import Client
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.confirmation_intent import FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE, NO_MASTER_MESSAGE
 
@@ -894,8 +895,6 @@ class TestStatusLists:
 
         from dcim.models import DeviceRole
 
-        from netbox_librenms_plugin.confirmation_intent import FIELD
-
         role = DeviceRole.objects.create(name="htmx-pages", slug="htmx-pages", color="00ff00")
         # NetBox folds up to five orphans into the last page, so page one holds one linked row of seven.
         linked = [make_device(f"htmx-pages-a{index}") for index in range(6)]
@@ -931,8 +930,6 @@ class TestStatusLists:
     def test_a_quick_search_row_links_through_the_forms_of_the_unfiltered_first_page(self, linker, server):
         """NetBox quick search swaps its result in as a table fragment, so its Link uses the forms of the empty list."""
         import re
-
-        from netbox_librenms_plugin.confirmation_intent import FIELD
 
         unlinked = _matched("device", "quick-search-b", server, "198.18.9.3", 9963)
         list_url = reverse("plugins:netbox_librenms_plugin:device_status_list")
