@@ -3096,6 +3096,28 @@ class TestDualStackDiscovery:
         assert response.context["librenms_lookup_error"] is not None
         assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
 
+    def test_a_refused_primary_still_contradicts_the_other_dns_name(self, logged_in_client, librenms_server):
+        """The IPv4 primary finds a device of another object, and the DNS names find that one and a free one."""
+        from netbox_librenms_plugin.server_mappings import read_mapping
+
+        seed_mapping(make_device("dual-stack-owner"), SERVER_KEY, own=6681)
+        device = _dual_stack_device(
+            "dual-stack-refused", None, dns_names=("node-v4.example.test", "node-v6.example.test")
+        )
+        for value, librenms_id in (
+            ("192.0.2.8", 6681),
+            ("node-v4.example.test", 6681),
+            ("node-v6.example.test", 6682),
+        ):
+            row = {"device_id": librenms_id, "ip": "192.0.2.8"}
+            librenms_server.register(f"/api/v0/devices/{value}", {"status": "ok", "devices": [row]})
+
+        response = logged_in_client.get(_sync_url(device))
+
+        assert response.context["librenms_device_id"] is None
+        assert response.context["librenms_lookup_error"] is not None
+        assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
+
     def test_primaries_that_name_one_librenms_device_store_its_id(self, logged_in_client, librenms_server):
         from netbox_librenms_plugin.server_mappings import read_mapping
 
