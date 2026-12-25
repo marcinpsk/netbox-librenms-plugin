@@ -32,6 +32,10 @@ MISPLACED_MESSAGE = (
     "A member of this virtual chassis that is not the master holds LibreNMS mapping data. "
     "Move the data to the master on the LibreNMS sync page first."
 )
+# The text names no object: the viewer may not see the chassis master.
+HIDDEN_MAPPING_OWNER_MESSAGE = (
+    "The master of this virtual chassis holds its LibreNMS mappings, and you cannot view the master."
+)
 MALFORMED_MESSAGE = (
     "A member of this virtual chassis has custom fields that are not a JSON object, so the LibreNMS mappings "
     "of the chassis cannot be read. Repair the custom fields of that member first."

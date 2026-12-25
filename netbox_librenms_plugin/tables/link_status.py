@@ -45,7 +45,7 @@ def render_link_status(table, value, record, sync_url):
         detail = format_html("Already linked to {}", row.owner_label or "another object")
     elif state == "ambiguous":
         detail = "Matches more than one object on this page"
-    elif state == "own_oob":
+    elif state == "not_host":
         detail = row.refusal
     else:
         detail = format_html("Matched by {}", row.matched_by)

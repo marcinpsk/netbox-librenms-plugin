@@ -58,9 +58,7 @@ LIBRENMS_ID_OWNED_MESSAGE = "This LibreNMS device is already assigned to another
 ANOTHER_DEVICE_ROW = "LibreNMS did not answer with the requested device."
 
 
-dataclass(frozen=True)
-
-
+@dataclass(frozen=True)
 class LibreNMSLookupError:
     """
     Why a LibreNMS lookup failed, when the object being absent is not the reason.

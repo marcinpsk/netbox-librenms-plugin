@@ -1361,13 +1361,15 @@ class TestOOBHelpers:
     @pytest.mark.parametrize("writer", ["attach_oob", "link_import", "promote_to_host"])
     def test_a_writer_refuses_a_stored_value_that_is_not_a_mapping(self, writer, invalid):
         """A stored value that is not a mapping has no server entry; each writer refuses it and does not replace it."""
-        from netbox_librenms_plugin.server_mappings import link_import, promote_to_host
+        from netbox_librenms_plugin.server_mappings import attach_oob, link_import, promote_to_host
 
         dev = _dev(invalid)
         build = {
-            "attach_oob": lambda: attach_oob(dev, "primary", 17, oob_type="idrac"),
-            "link_import": lambda: link_import(dev, "primary", 17, configured_servers=["primary"]),
-            "promote_to_host": lambda: promote_to_host(dev, "primary", 17, expected_host=10, oob_type="idrac"),
+            "attach_oob": lambda: attach_oob(dev, "primary", 17, oob_type="idrac", verdict=None),
+            "link_import": lambda: link_import(dev, "primary", 17, configured_servers=["primary"], verdict=None),
+            "promote_to_host": lambda: promote_to_host(
+                dev, "primary", 17, expected_host=10, oob_type="idrac", verdicts=()
+            ),
         }[writer]
 
         with pytest.raises(ValueError, match="existing LibreNMS mapping has an invalid format"):

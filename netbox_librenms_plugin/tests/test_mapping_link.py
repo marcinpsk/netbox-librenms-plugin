@@ -14,6 +14,7 @@ from django.test import Client
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE, NO_MASTER_MESSAGE
 
 from netbox_librenms_plugin.tests.claim_race_helpers import run_librenms_id_claim_race
@@ -144,7 +145,7 @@ class TestLinkOnTheSyncPage:
         [
             ("primary_ip_changed", "assumptions.inputs.primary_ip4.address"),
             ("primary_ip_replaced", "assumptions.inputs.primary_ip4.pk"),
-            ("another_object_took_the_id", "assumptions.owned"),
+            ("another_object_took_the_id", "assumptions.refusal"),
             ("linked_meanwhile", "assumptions.own_id"),
         ],
     )
@@ -367,7 +368,8 @@ class TestLinkWritesOnTheStoredMapping:
         response = link(linker, device, [token])
 
         assert (proposal["state"], proposal["token"]) == ("refused", None)
-        assert server.requests == []
+        # The page reads a stored controller for its banner; it asks for no match.
+        assert {request["path"] for request in server.requests} <= {"/api/v0/devices/9990"}
         assert domain_state() == before
         assert "assumptions.linkable" in stale_paths(response, device.name)
 
@@ -543,21 +545,19 @@ class TestSyncPageAnswers:
 
     @KINDS
     def test_a_match_of_the_own_oob_controller_is_refused_and_offers_no_link(self, linker, server, kind):
-        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID
-
         obj = _matched(kind, f"link-own-oob-{kind}", server, "203.0.113.141", 9960)
         seed_mapping(_fresh(obj), "default", oob=9960, oob_type="idrac")
-        refusal = OWN_ID_IS_THE_OOB_ID.format(identity=9960)
+        refusal = REFUSALS[Reason.OWN_CONTROLLER_ID]
 
         page = sync_page(linker, obj)
 
         proposal = page.context["link"]
-        assert (proposal["state"], proposal["token"], proposal["refusal"]) == ("own_oob", None, refusal)
+        assert (proposal["state"], proposal["token"], proposal["refusal"]) == ("not_host", None, refusal)
         assert rendered_link_form(linker, obj) is None
         assert refusal in unescape(page.content.decode())
         if kind == "device":
             row = _status_rows(status_list(linker, "device", q=obj.name))[obj.pk]
-            assert (row.state, row.token, row.refusal) == ("own_oob", None, refusal)
+            assert (row.state, row.token, row.refusal) == ("not_host", None, refusal)
         assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9960, "oob_type": "idrac"}}
 
     @KINDS
@@ -578,23 +578,6 @@ class TestSyncPageAnswers:
         assert mapping_summary(_fresh(obj)) == {"default": {"own": 9967, "oob": 9966, "oob_type": "idrac"}}
 
     @KINDS
-    def test_the_status_list_shows_no_link_for_an_own_id_that_is_the_oob_id(self, linker, server, kind):
-        """Older code stored the controller ID in both slots; the list must not show that ID as the host link."""
-        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID, read_mapping
-
-        obj = _matched(kind, f"status-own-is-oob-{kind}", server, "203.0.113.142", 9961)
-        seed_malformed_entry(_fresh(obj), "default", {"id": 9961, "oob": {"id": 9961, "type": "idrac"}})
-
-        response = status_list(linker, kind, q=obj.name)
-
-        listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
-        assert listed[obj.pk] != "linked"
-        row = _status_rows(response)[obj.pk]
-        assert (row.state, row.token, row.refusal) == ("own_oob", None, OWN_ID_IS_THE_OOB_ID.format(identity=9961))
-        assert mapping_summary(_fresh(obj)) == {"default": {"oob": 9961, "oob_type": "idrac"}}
-        assert read_mapping(_fresh(obj)).server("default").raw_own_id == 9961
-
-    @KINDS
     def test_a_status_row_opens_the_sync_page_on_the_server_that_the_list_checked(self, linker, server, kind):
         """The object prefers the other server, so a sync page link without the checked server opens that one."""
         from urllib.parse import parse_qs, urlsplit
@@ -607,7 +590,7 @@ class TestSyncPageAnswers:
 
         response = status_list(linker, kind, q=obj.name)
 
-        assert _status_rows(response)[obj.pk].state == "own_oob"
+        assert _status_rows(response)[obj.pk].state == "not_host"
         name = "device_librenms_sync" if kind == "device" else "vm_librenms_sync"
         sync_path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs={"pk": obj.pk})
         links = [urlsplit(tag["href"]) for tag in open_tags(response.content.decode(), "a") if tag.get("href")]
@@ -658,7 +641,7 @@ class TestSyncPageAnswers:
         assert server.requests == []
 
     @UNREADABLE_ENTRIES
-    def test_an_unreadable_entry_asks_for_repair_and_makes_no_lookup(self, linker, server, entry):
+    def test_an_unreadable_entry_asks_for_repair_and_proposes_no_match(self, linker, server, entry):
         device = _matched("device", "link-unreadable-page", server, "203.0.113.143", 9954)
         seed_malformed_entry(_fresh(device), "default", entry)
         server.requests.clear()
@@ -671,7 +654,8 @@ class TestSyncPageAnswers:
         assert page.context["show_add_device"] is False
         assert body.count('data-link-branch="refused"') == 2
         assert [record.librenms_status for record in listed.context["table"].data.data] == ["refused"]
-        assert server.requests == []
+        # The page reads a stored controller for its banner; it asks for no match.
+        assert {request["path"] for request in server.requests} <= {"/api/v0/devices/9990"}
 
     def test_a_merged_donor_with_an_oob_link_is_merged_and_makes_no_lookup(self, linker, server):
         """The marker beside a live OOB link is no unreadable value, so the page does not ask for a repair."""
@@ -1016,14 +1000,12 @@ class TestLinkSelected:
         assert f"Linked '{third.name}' to LibreNMS ID 9201 on Default LibreNMS." in message_texts(response)
 
     def test_the_own_oob_controller_id_refuses_its_row_and_the_other_row_links(self, linker, server, kind):
-        from netbox_librenms_plugin.server_mappings import OWN_ID_IS_THE_OOB_ID
-
         cluster = make_cluster(f"own-oob-{kind}")
         alone = _matched(kind, f"own-oob-alone-{kind}", server, "198.18.7.1", 9500, cluster=cluster)
         first = _matched(kind, f"own-oob-first-{kind}", server, "198.18.7.2", 9501, cluster=cluster)
         second = _matched(kind, f"own-oob-second-{kind}", server, "198.18.7.3", 9502, cluster=cluster)
         tokens = [page_token(linker, obj) for obj in (alone, first, second)]
-        # The OOB link that arrives after the offer is not a link assumption, so only the writer refuses it.
+        # The OOB link arrives after the offer, so the identity rule now refuses the ID.
         for obj, oob in ((alone, 9500), (first, 9501)):
             seed_mapping(_fresh(obj), "default", oob=oob, oob_type="idrac")
 
@@ -1032,8 +1014,7 @@ class TestLinkSelected:
 
         assert (single.status_code, bulk.status_code) == (302, 302)
         for response, obj, oob in ((single, alone, 9500), (bulk, first, 9501)):
-            refusal = f"'{obj.name}': the link was not saved: {OWN_ID_IS_THE_OOB_ID.format(identity=oob)}"
-            assert refusal in message_texts(response)
+            assert "assumptions.refusal" in stale_paths(response, obj.name)
             assert mapping_summary(_fresh(obj)) == {"default": {"oob": oob, "oob_type": "idrac"}}
         assert f"Linked '{second.name}' to LibreNMS ID 9502 on Default LibreNMS." in message_texts(bulk)
         assert mapping_summary(_fresh(second)) == {"default": {"own": 9502}}
@@ -1115,7 +1096,7 @@ def test_two_links_of_one_id_never_make_two_owners(server):
     loser = (first, second)[1 - (first, second).index(owners[0])]
     assert mapping_summary(_fresh(loser)) == {}
     loser_texts = message_texts(responses[(first, second).index(loser)])
-    assert "assumptions.owned" in stale_paths(responses[(first, second).index(loser)], loser.name) or (
+    assert "assumptions.refusal" in stale_paths(responses[(first, second).index(loser)], loser.name) or (
         TRY_AGAIN_MESSAGE in loser_texts
     )
 
@@ -1240,7 +1221,7 @@ class TestLinkOfAChassisMember:
 
         html = response.content.decode()
         rows = response.context["all_server_mappings"]
-        assert {row.server_key for row in rows} == ({"default", "other", "gone"} if sees_master else set())
+        assert {row.server_key for row in rows} == {"default", "other", "gone"}
         for librenms_id in (9711, 9712, 9713):
             assert (f"ID {librenms_id}" in html) is sees_master
         for librenms_id in (9711, 9712):
@@ -1429,7 +1410,7 @@ def test_a_member_linked_while_the_page_probes_gets_no_link_offer_and_the_page_r
     seed_mapping_row(_fresh(member), Device())
     response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[master.pk]))
 
-    assert (assessment.state.value, assessment.match.librenms_id, assessment.offer) == ("match", 9740, None)
+    assert (assessment.state.value, assessment.match.librenms_id, assessment.offer) == ("not_host", 9740, None)
     # The page load makes the member a holder again, so the chassis has no owner and the page refuses.
     assert response.status_code == 409
     assert MISPLACED_MESSAGE in unescape(response.content.decode())

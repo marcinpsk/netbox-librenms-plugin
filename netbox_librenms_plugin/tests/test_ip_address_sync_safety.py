@@ -1602,32 +1602,6 @@ def test_direct_ip_sync_post_does_not_mutate_a_migrated_donor(client, settings, 
 
 
 @pytest.mark.django_db
-def test_ip_sync_post_refuses_a_snapshot_of_a_host_id_that_is_now_the_oob_id(client, settings):
-    """Older code stored the controller ID in both slots; a snapshot of that ID as the host writes nothing."""
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
-
-    _configure_test_server(settings)
-    device = seed_mapping(make_device("ip-host-id-is-the-oob-id"), "default", own=505)
-    interface = seed_mapping(make_interface(device, "Ethernet1", iface_type="1000base-t"), "default", own=7020)
-    _seed_ip_rows(device, [_ip_row("198.18.20.10", 7020, "Ethernet1")])
-    seed_malformed_entry(device, "default", {"id": 505, "oob": {"id": 505, "type": "idrac"}})
-    client.force_login(make_superuser("ip-host-id-is-the-oob-id-user"))
-
-    response = client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
-        ),
-        {"server_key": "default", "select": "198.18.20.10/24", "vrf_198.18.20.10/24": ""},
-    )
-
-    assert response.status_code == 302
-    assert not IPAddress.objects.filter(address="198.18.20.10/24").exists()
-    assert interface.ip_addresses.count() == 0
-    assert "Cache has expired. Please refresh the IP data." in _message_texts(response)
-    assert source_cache.read(device, Resource.IP_ADDRESSES, "default") is None
-
-
-@pytest.mark.django_db
 def test_a_merged_donor_with_an_own_id_syncs_no_cached_ip(client, settings):
     """A hand edit can keep an own ID beside a merge marker; the cached snapshot then binds the donor no more."""
     from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD

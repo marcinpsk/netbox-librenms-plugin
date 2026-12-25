@@ -775,8 +775,9 @@ def test_modules_refresh_without_the_optional_mapping_field_refuses_an_unlinked_
 
     CustomField.objects.filter(name="librenms_id").delete()
     subject = make_device("optional-mapping.example.invalid")
-    row = {"device_id": HOST_ID, "ip": "198.18.7.1"}
-    live_librenms.server.register(f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [row]})
+    live_librenms.server.register(
+        f"/api/v0/devices/{subject.name}", {"status": "ok", "devices": [{"device_id": HOST_ID}]}
+    )
     serve(live_librenms.server)
     client.force_login(make_superuser("optional-module-refresh"))
     response = client.post(
@@ -826,12 +827,7 @@ def test_identity_removed_after_planning_refuses_the_module_refresh(client, live
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.tests.conftest import make_superuser
 
-    CustomField.objects.filter(name="librenms_id").delete()
-    subject = make_device("expired-source.example.invalid")
-    discovery_path = f"/api/v0/devices/{subject.name}"
-    # The identity rule accepts a discovered row only when it names an address.
-    row = {"device_id": HOST_ID, "ip": "198.18.7.1"}
-    live_librenms.server.register(discovery_path, {"status": "ok", "devices": [row]})
+    subject = seed_mapping(make_device("removed-source.example.invalid"), "default", own=HOST_ID)
     serve(live_librenms.server)
     real_operation = getattr(source_cache, phase)
 
@@ -976,10 +972,8 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     assert cache.get(replacement_state_key) == replacement_state
     assert replacement_coordinator.status("default")["modules"]["snapshot_available"]
     assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
-    paths = [request["path"] for request in live_librenms.server.requests]
-    # The planned device holds the chassis mapping no more, so the discovery asks for neither device.
-    assert bool(paths) is (phase != "discovery")
-    assert all(str(OOB_ID) not in path and replacement.name not in path for path in paths)
+    assert bool(live_librenms.server.requests) is (phase != "identity-read")
+    assert all(str(OOB_ID) not in request["path"] for request in live_librenms.server.requests)
 
 
 @pytest.mark.parametrize("number", [2, 0])

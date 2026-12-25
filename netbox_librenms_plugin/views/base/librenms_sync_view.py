@@ -548,7 +548,7 @@ class BaseLibreNMSSyncView(
                 # The marker lives on the mapping owner, as on a resolved page; an unreadable owner shows none.
                 # Without an active server the page has no marker scope, so it shows no merge banner.
                 **(
-                    build_migrated_context(mapping_owner, selection.active_key, user=request.user)
+                    build_migrated_context(selection.mapping_owner, selection.active_key, user=request.user)
                     if selection.active_key
                     else {"migrated_to_marker": None, "migrated_to_winner": None}
                 ),
@@ -608,7 +608,7 @@ class BaseLibreNMSSyncView(
                     # The page object's own mapping, not the owner's.
                     "object_has_recorded_mapping": read_mapping(obj).has_recorded_state,
                     "sync_device_has_primary_ip": not owner_hidden and bool(primary_ips(librenms_sync_device)),
-                    # The header resolved the ID of the master, stored or cached, so the banner says the same.
+                    # The header read the stored ID of the master, so the banner says the same.
                     "sync_device_has_librenms_id": self.librenms_id is not None,
                     # A merge marks the master, so the member banner reads the marker of the master.
                     "sync_device_migrated": not owner_hidden

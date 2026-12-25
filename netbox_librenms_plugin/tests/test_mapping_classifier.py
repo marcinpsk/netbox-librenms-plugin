@@ -124,7 +124,7 @@ CONVERTING = (
         "marker beside an own id that is the oob id",
         {"primary": {"id": 7, "oob": {"id": 7, "type": "ilo"}, "_migrated_to": MARKER}},
         links=(link("primary", oob_recorded=True, oob_type="ilo", migrated_to_pk=9, migrated_at=MARKER["at"]),),
-        identities=(oob("primary", 7),),
+        identities=(own("primary", 7, oob=True),),
     ),
     Shape(
         "marker beside an own id",

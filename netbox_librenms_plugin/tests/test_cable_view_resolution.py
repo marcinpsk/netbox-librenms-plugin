@@ -598,26 +598,17 @@ def _point_at(settings, url, server_key=SERVER_KEY):
 class TestPrepareContextIncompleteRefresh:
     """A refresh that misses a source must not hide it."""
 
-    def test_a_refused_host_discovery_without_oob_rows_is_a_failed_refresh(self, librenms_server, settings):
-        """Two owners hold the found ID; the skipped serial source of this viewer does not make it a success."""
+    def test_a_refresh_of_an_unlinked_device_without_oob_rows_is_a_failed_refresh(self, librenms_server, settings):
+        """The skipped serial source of this viewer does not make a refresh without a link a success."""
         from dcim.models import Device
         from django.core.cache import cache
 
         from netbox_librenms_plugin.tests.conftest import make_serial_device
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
-        from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
-
         server_key = _point_at(settings, librenms_server.url)
-        seed_mapping(make_device("ctx-ambiguous-owner-a"), server_key, own=8801)
-        seed_mapping(make_device("ctx-ambiguous-owner-b"), server_key, own=8801)
         target, _csps, _ = make_serial_device("ctx-ambiguous-target", csp_names=["ttyS0"])
         seed_unmapped(target, server_key)
-        librenms_server.register(
-            f"/api/v0/devices/{target.name}",
-            {"status": "ok", "devices": [{"device_id": 8801}]},
-            method="GET",
-        )
         user = make_user_with_perms("ctx-ambiguous-user", [("change", Device)], plugin_write=True)
         user = grant(user, "view", Device)
         view = _api_view(user, server_key)
@@ -629,7 +620,7 @@ class TestPrepareContextIncompleteRefresh:
         context = view._prepare_context(view.request, target, fetch_fresh=True, server_key=server_key)
 
         assert context is None
-        assert view._host_refusal == LIBRENMS_ID_OWNED_MESSAGE
+        assert view._cable_refresh_error.startswith("Not linked to ")
         assert cache.get(cache_key) is None, "the stale snapshot must not survive an unresolved refresh"
 
     def test_a_skipped_serial_source_removes_the_previous_serial_rows(self, librenms_server, settings):
@@ -665,13 +656,10 @@ class TestPrepareContextIncompleteRefresh:
         assert context["table"] is not None
         assert all(request["path"] != "/api/v0/resources/sensors" for request in librenms_server.requests)
 
-    @pytest.mark.parametrize("cached_id", [None, True, 0])
-    def test_a_device_with_only_a_controller_shows_no_row_of_a_former_host(self, librenms_server, settings, cached_id):
-        """The snapshot of the former host is not read, and an unusable cached ID is no host link."""
+    def test_a_device_with_only_a_controller_shows_no_row_of_a_former_host(self, librenms_server, settings):
+        """The snapshot of the former host is not read."""
         from dcim.models import Device
-        from django.core.cache import cache
 
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
         from netbox_librenms_plugin.tests.conftest import make_serial_device
         from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
@@ -689,7 +677,6 @@ class TestPrepareContextIncompleteRefresh:
         link |= {"remote_hostname": "leaf-1", "remote_port": "Ethernet9", "remote_port_id": 9, "remote_device_id": 0}
         librenms_server.register("/api/v0/devices/8803/links", {"status": "ok", "links": [link]})
         librenms_server.register("/api/v0/devices/8803/ports", {"status": "ok", "ports": [port]})
-        cache.set(librenms_id_cache_key(device, server_key), cached_id, timeout=300)
 
         assert view._prepare_context(view.request, device, fetch_fresh=False, server_key=server_key) is None
         context = view._prepare_context(view.request, device, fetch_fresh=True, server_key=server_key)
