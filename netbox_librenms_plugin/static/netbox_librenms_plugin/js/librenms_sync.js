@@ -4333,11 +4333,12 @@ document.addEventListener('submit', function (event) {
     if (event.target.matches('.sync-filter-form')) pendingFilterApplies.add(event.target);
 }, true);
 
-// A filter typed before a request in the tabs started must not replace that request's result.
+// A filter typed before a request in the tabs started must not replace that request's result. A row read shows
+// one row of the same page, which the filter's answer shows too.
 let lastSyncTabRequestAt = -Infinity;
 document.addEventListener('htmx:beforeRequest', function (event) {
     const tabs = document.getElementById('librenms-sync-tabs');
-    if (event.detail.elt.matches?.('.sync-filter-form') || !tabs) return;
+    if (event.detail.elt.matches?.('.sync-filter-form, tr[data-row-key]') || !tabs) return;
     if (tabs.contains(event.detail.elt) || tabs.contains(event.detail.target)) lastSyncTabRequestAt = performance.now();
 });
 
