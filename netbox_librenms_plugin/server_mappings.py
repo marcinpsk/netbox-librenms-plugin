@@ -626,11 +626,17 @@ def _records_migration(mapping: MappingState, server: str) -> bool:
 def link_holders(rows, server: str) -> ChassisLinks:
     """Return which of *rows* hold a link or a migration marker on *server*; the one reader of the chassis links."""
     server = require_server_key(server)
-    mappings = [(row.pk, read_mapping(row)) for row in prefetch_mappings(rows)]
+    mappings, malformed = [], set()
+    for row in prefetch_mappings(rows):
+        try:
+            mappings.append((row.pk, read_mapping(row)))
+        except MalformedCustomFieldData:
+            # Custom fields that are not an object can hold any link, and one such row must not end the read of all.
+            malformed.add(row.pk)
     return ChassisLinks(
         host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
         oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
-        unreadable=frozenset(pk for pk, mapping in mappings if _holds_unreadable_link(mapping, server)),
+        unreadable=frozenset(pk for pk, mapping in mappings if _holds_unreadable_link(mapping, server)) | malformed,
         retired=frozenset(pk for pk, mapping in mappings if _records_migration(mapping, server)),
     )
 

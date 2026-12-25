@@ -37,6 +37,7 @@ from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ChassisChanged,
     IdentityOwned,
+    MalformedCustomFieldData,
     edit_server,
     host_entry,
     link_import,
@@ -228,10 +229,15 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         # Each address is a lookup input of the locked row, and the row's change scope admitted it.
         relocked = (self.relock_scoped_row(IPAddress, pk=ip.pk) for ip in primary_ips(row))
         inputs = LookupInputs.of(row, tuple(ip for ip in relocked if ip is not None))
-        facts = operation.choices.facts.row_facts(operation.effects.own_id)
-        verdict = host_verdict(row, server_key, facts, signal=Signal.NEW)
+        choices = operation.choices
+        decide = partial(host_verdict, row, server_key, signal=Signal.NEW)
+        try:
+            verdict = decide(choices.facts.row_facts(operation.effects.own_id))
+            refused = [decide(facts) for facts in choices.refused_facts()]
+        except MalformedCustomFieldData:
+            return intent.Unavailable("assumptions.linkable")
         locked[identity.pk] = (row, verdict)
-        return build_link(row, server, choices=operation.choices, inputs=inputs, verdict=verdict)
+        return build_link(row, server, choices=choices, inputs=inputs, verdict=verdict, refused=refused)
 
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
@@ -412,6 +418,14 @@ def _success_text(operation, row, cleared, server_name):
     return f"'{row.name}' on {server_name}: {change}, and cleared {ports}."
 
 
+def _is_linked(row, server_key):
+    """Return whether *row* holds a LibreNMS ID on the server; custom fields that are not an object hold none."""
+    try:
+        return host_entry(row, server_key).display_id is not None
+    except MalformedCustomFieldData:
+        return False
+
+
 def posted_tab(data):
     """Return the sync tab that *data* names, or None when it names no tab."""
     tab = data.get("tab")
@@ -450,7 +464,7 @@ class MappingLifecycleView(_LifecycleWriter):
             server_key=server_key,
         )
         row = model.objects.filter(pk__in=visible_pks(model, [obj.pk], request.user)).first()
-        mapped = row is not None and host_entry(row, server_key).display_id is not None
+        mapped = row is not None and _is_linked(row, server_key)
         configured = server_key in LibreNMSAPI.get_available_servers()
         return redirect(sync_page_url(obj, server_key=server_key if configured and mapped else None, tab=tab))
 

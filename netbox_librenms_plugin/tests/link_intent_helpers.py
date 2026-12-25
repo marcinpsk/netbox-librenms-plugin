@@ -34,7 +34,7 @@ def give_primary_ip(obj, address):
     return ip
 
 
-def register_match(server, value, device_id, hostname="matched-host"):
+def register_match(server, value, device_id, hostname="matched-host", **facts):
     """Make the LibreNMS fake answer a lookup of *value* with device *device_id*."""
     # A match without an address of the device is no host, so the row names one.
     record = {
@@ -42,6 +42,7 @@ def register_match(server, value, device_id, hostname="matched-host"):
         "hostname": hostname,
         "sysName": hostname,
         "ip": f"198.18.99.{device_id % 250 + 1}",
+        **facts,
     }
     server.register(f"/api/v0/devices/{value}", {"status": "ok", "devices": [record]})
     server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [record]})

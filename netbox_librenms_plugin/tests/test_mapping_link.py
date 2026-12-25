@@ -978,6 +978,105 @@ class TestStatusLists:
         assert server.requests == []
 
 
+def _model_as_controller(device, slug="idrac-platform"):
+    """Give *device* a platform that marks it as a controller."""
+    from dcim.models import Platform
+
+    device.platform = Platform.objects.create(name=f"iDRAC {slug}", slug=slug)
+    device.save()
+
+
+@pytest.mark.django_db
+class TestLinkFacts:
+    """Link decides the identity again from the facts of the offer, on the current NetBox object."""
+
+    def test_a_controller_match_is_stale_when_the_device_is_no_controller_any_more(self, linker, server):
+        device = _object("device", "facts-controller")
+        _model_as_controller(device)
+        give_primary_ip(device, "198.18.12.1/24")
+        register_match(server, "198.18.12.1", 9801, hostname=device.name, os="drac")
+        token = page_token(linker, device)
+        Device.objects.filter(pk=device.pk).update(platform=None)
+
+        response = link(linker, _fresh(device), [token])
+
+        assert mapping_summary(_fresh(device)) == {}
+        assert stale_paths(response, device.name) == {"assumptions.refusal"}
+
+    def test_a_refused_second_address_that_becomes_a_host_makes_the_link_stale(self, linker, server):
+        """The controller on one address contradicts nothing, until the device itself is a controller."""
+        device = _object("device", "facts-refused")
+        give_primary_ip(device, "198.18.12.2/24")
+        give_primary_ip(_fresh(device), "2001:db8:12::2/64")
+        register_match(server, "198.18.12.2", 9802, hostname="facts-refused-bmc", os="drac")
+        register_match(server, "2001%3Adb8%3A12%3A%3A2", 9803, hostname=device.name)
+        token = page_token(linker, device)
+        _model_as_controller(_fresh(device), slug="idrac-refused")
+
+        response = link(linker, _fresh(device), [token])
+
+        assert mapping_summary(_fresh(device)) == {}
+        assert stale_paths(response, device.name) == {"assumptions.refused"}
+        assert page_link(linker, _fresh(device))["state"] == "conflict"
+
+    def test_a_match_beside_a_refused_controller_links(self, linker, server):
+        device = _object("device", "facts-unchanged")
+        give_primary_ip(device, "198.18.12.3/24")
+        give_primary_ip(_fresh(device), "2001:db8:12::3/64")
+        register_match(server, "198.18.12.3", 9804, hostname="facts-unchanged-bmc", os="drac")
+        register_match(server, "2001%3Adb8%3A12%3A%3A3", 9805, hostname=device.name)
+
+        link(linker, device, [page_token(linker, device)])
+
+        assert mapping_summary(_fresh(device)) == {"default": {"own": 9805}}
+
+
+@pytest.mark.django_db
+def test_a_selected_master_with_an_unreadable_member_is_stale_and_the_other_row_links(linker, server):
+    master, member = _chassis_master("bulk-unreadable", server, "198.18.12.4", 9806)
+    other = _matched("device", "bulk-unreadable-other", server, "198.18.12.5", 9807)
+    tokens = [page_token(linker, obj) for obj in (master, other)]
+    Device.objects.filter(pk=member.pk).update(custom_field_data=[])
+
+    response = link_selected(linker, "device", tokens)
+
+    assert mapping_summary(_fresh(master)) == {}
+    assert "assumptions.refusal" in stale_paths(response, master.name)
+    assert mapping_summary(_fresh(other)) == {"default": {"own": 9807}}
+
+
+@pytest.mark.django_db
+@KINDS
+def test_a_selected_object_with_unreadable_custom_fields_is_stale_and_the_other_row_links(linker, server, kind):
+    cluster = make_cluster(f"unreadable-{kind}")
+    broken = _matched(kind, f"unreadable-{kind}", server, "198.18.12.6", 9808, cluster=cluster)
+    other = _matched(kind, f"unreadable-other-{kind}", server, "198.18.12.7", 9809, cluster=cluster)
+    tokens = [page_token(linker, obj) for obj in (broken, other)]
+    type(broken).objects.filter(pk=broken.pk).update(custom_field_data=[])
+
+    response = link_selected(linker, kind, tokens)
+
+    assert "assumptions.linkable" in stale_paths(response, broken.name)
+    assert mapping_summary(_fresh(other)) == {"default": {"own": 9809}}
+
+
+@pytest.mark.django_db
+def test_a_marker_beside_a_stored_host_id_is_a_refused_link_and_no_missing_device(linker, server):
+    winner = make_device("winner-beside-an-own-id")
+    device = make_device("marker-beside-an-own-id")
+    marker = _merged_with_oob(winner, 9811)["_migrated_to"]
+    seed_malformed_entry(device, "default", {"id": 9810, "_migrated_to": marker})
+
+    page = sync_page(linker, _fresh(device))
+
+    body = page.content.decode()
+    assert 'data-identity-refusal="merged"' in body
+    assert page.context["host_not_read"] is True
+    assert "data-device-not-found" not in body
+    assert page.context["show_add_device"] is False
+    assert server.requests == []
+
+
 @pytest.mark.django_db
 @KINDS
 class TestLinkSelected:
