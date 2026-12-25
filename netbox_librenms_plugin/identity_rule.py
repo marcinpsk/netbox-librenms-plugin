@@ -550,11 +550,13 @@ def oob_verdict(
     slots_after: Slots | None = None,
     transfer: Transfer | None = None,
     declared: Declared | None = None,
+    replaces: bool = False,
 ) -> Verdict:
     """
     Decide whether the LibreNMS device of *facts* may be the OOB controller of *owner* on *server*.
 
     *owner* is the mapping owner: the master of a chassis. The arguments are those of :func:`host_verdict`.
+    *replaces* says that the same change removes the stored controller, so a taken slot refuses nothing.
     The verdict does not say that the row is a controller: an attach needs its own evidence for that.
     """
     _require_device_or_vm(owner)
@@ -569,7 +571,7 @@ def oob_verdict(
         reasons.add(Reason.MERGED)
     if not_owner := _not_owner_reason(mapping_ownership(owner), owner):
         reasons.add(not_owner)
-    if mapping.has_oob(server) and mapping.oob_id(server) != facts.device_id:
+    if not replaces and mapping.has_oob(server) and mapping.oob_id(server) != facts.device_id:
         reasons.add(Reason.OOB_SLOT_TAKEN)
     if facts.device_id == slots_after.host:
         reasons.add(Reason.OWN_HOST_ID)
@@ -598,6 +600,14 @@ def oob_verdict(
         controller_evidence=False,
         declared=declared,
     )
+
+
+def named_verdict(obj, server: str, role: MappingRole, facts: RowFacts, slots_after: Slots) -> Verdict:
+    """Decide whether *obj* may take the LibreNMS device that a user names for *role*; it replaces a stored one."""
+    options = {"signal": Signal.NEW, "slots_after": slots_after}
+    if role is MappingRole.OWN:
+        return host_verdict(obj, server, facts, declared=Declared.HOST, **options)
+    return oob_verdict(obj, server, facts, declared=Declared.CONTROLLER, replaces=True, **options)
 
 
 _VERDICTS = MappingProxyType({MappingRole.OWN: host_verdict, MappingRole.OOB: oob_verdict})

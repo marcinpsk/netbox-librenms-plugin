@@ -1337,11 +1337,49 @@ def _entry_is_malformed(obj, server: str, entry) -> bool:
     return bool(result.reasons)
 
 
+def _with_edited_oob(stored, server: str, entry, oob: int | None, oob_type) -> dict:
+    """Return the *stored* value with only the OOB part of the edited entry on *server*."""
+    value = copy.deepcopy(stored) if isinstance(stored, dict) else {}
+    value[server] = {}
+    _own_id, stored_oob, stored_type = _edited_fields(entry)
+    named_type = oob_type or None
+    if entry is None or not entry.oob_recorded or oob != stored_oob:
+        return value if oob is None else _with_oob(value, server, oob, oob_type)
+    # The form shows an OOB entry without an ID as its type only, so a save keeps that entry with the named type.
+    if named_type is not None or stored_type is None:
+        value[server]["oob"] = copy.deepcopy(stored[server]["oob"])
+        # An unchanged type keeps its stored spelling: another one would look like a change of the type.
+        if named_type != stored_type:
+            value[server]["oob"]["type"] = _normalized_oob_type(named_type)
+    return value
+
+
+def _require_named_verdicts(change, obj, server: str, entry, verdict_for: Callable) -> None:
+    """Require an allowed verdict for each ID that *change* adds to *entry* on *server*."""
+    from netbox_librenms_plugin.identity_rule import slots_of
+
+    slots, (stored_own, stored_oob, _type) = slots_of(change.after, server), _edited_fields(entry)
+    for role, identity, stored_id in (
+        (MappingRole.OWN, slots.host, stored_own),
+        (MappingRole.OOB, slots.oob, stored_oob),
+    ):
+        if identity not in (None, stored_id):
+            _require_verdict([verdict_for(role, identity, slots)], obj, server, identity, role, change.after)
+
+
 ONE_ID_IN_BOTH_SLOTS = "One LibreNMS device cannot be both this object and its OOB controller."
 
 
 def edit_server(
-    obj, server: str, *, own_id, oob_id, oob_type, shown: ServerState, configured_servers: Iterable[str]
+    obj,
+    server: str,
+    *,
+    own_id,
+    oob_id,
+    oob_type,
+    shown: ServerState,
+    configured_servers: Iterable[str],
+    verdict_for: Callable,
 ) -> MappingChange:
     """
     Build the change that sets the own ID and the OOB controller that an operator named on *server*.
@@ -1351,12 +1389,14 @@ def edit_server(
     stored. A stored OOB entry without an OOB ID stays with *oob_type* as its type; a blank
     *oob_type* in place of a stored type removes it. The entry must keep an own ID or an OOB ID. Each named ID is claimed, so an owner of either model refuses it at persistence.
     A second usable mapping on *configured_servers* keeps the first one as preferred, as :func:`link_import` does.
+    ``verdict_for(role, identity, slots_after)`` returns the :func:`~netbox_librenms_plugin.identity_rule.named_verdict`
+    of each ID that the entry does not hold yet.
 
     Raises:
         MappingChanged: The stored entry is not *shown*.
         ValueError: The stored value is legacy or invalid, the server records a migration marker or
             a malformed entry, the stored own ID is removed, no ID is named, an ID is not a positive
-            integer, the OOB type is missing or unknown, or one ID is in both slots.
+            integer, the OOB type is missing or unknown, one ID is in both slots, or a verdict refuses an ID.
 
     """
     server = require_server_key(server)
@@ -1387,22 +1427,14 @@ def edit_server(
         raise ValueError(ONE_ID_IN_BOTH_SLOTS)
     if oob is not None and not oob_type:
         raise ValueError("Select the type of the OOB controller.")
-    value = copy.deepcopy(stored) if isinstance(stored, dict) else {}
-    value[server] = {}
-    if oob is not None:
-        value = _with_oob(value, server, oob, oob_type)
-    elif entry is not None and entry.oob_recorded and entry.oob_id is None:
-        # The form shows an OOB entry without an ID as its type only, so a save keeps the entry with the named type.
-        stored_type, named_type = _edited_fields(entry)[2], oob_type or None
-        if named_type == stored_type:
-            value[server]["oob"] = copy.deepcopy(stored[server]["oob"])
-        elif named_type is not None:
-            value[server]["oob"] = {**copy.deepcopy(stored[server]["oob"]), "type": _normalized_oob_type(named_type)}
+    value = _with_edited_oob(stored, server, entry, oob, oob_type)
     if own is not None:
         value, _outcome = _with_own_id(value, server, own, obj)
     _keep_established_choice(current, value, server, configured_servers)
     claims = dict.fromkeys(_claim_for(obj, server, own) + _claim_for(obj, server, oob))
-    return _change(obj, value, claims=tuple(claims))
+    change = _change(obj, value, claims=tuple(claims))
+    _require_named_verdicts(change, obj, server, entry, verdict_for)
+    return change
 
 
 def release_server(obj, server: str, *, clear_preference: bool) -> MappingChange:
@@ -2021,7 +2053,11 @@ def host_change_scope(obj, server: str, new_entry: ServerState | None, *, lock: 
         rows = rows.select_for_update(of=("self",))
     cascade, refused = [], []
     for interface in rows:
-        stored = _stored_value(interface)
+        try:
+            stored = _stored_value(interface)
+        except MalformedCustomFieldData:
+            refused.append(interface)
+            continue
         mapping = _decode_stored_mapping(stored)
         if mapping.container in (ContainerStatus.LEGACY, ContainerStatus.INVALID):
             refused.append(interface)

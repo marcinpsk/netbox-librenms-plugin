@@ -1,5 +1,6 @@
 """Apply the confirmed host changes of a NetBox device or VM and clear their interface cascade."""
 
+from contextlib import suppress
 from functools import partial
 from urllib.parse import urlencode
 
@@ -82,11 +83,10 @@ def sync_page_url(obj, *, server_key=None, tab=None):
 
 
 def _refused_interfaces_text(refused, user):
-    """Name the refused interfaces that *user* may view, and count the others."""
-    model = type(refused[0])
-    visible = set(
-        model.objects.restrict(user, "view").filter(pk__in=[row.pk for row in refused]).values_list("pk", flat=True)
-    )
+    """Name the refused interfaces that *user* may see, and count the others."""
+    rows = type(refused[0]).objects.filter(pk__in=[row.pk for row in refused])
+    # A user who may only change an interface may see its name too.
+    visible = {pk for action in ("view", "change") for pk in rows.restrict(user, action).values_list("pk", flat=True)}
     names = [f"{row.parent_object.name} {row.name}" for row in refused if row.pk in visible]
     if hidden := len(refused) - len(names):
         names.append(f"{hidden} outside your view scope")
@@ -106,6 +106,8 @@ def _refusal_text(assessment, obj, user):
     if state is HostChangeState.OWNED:
         claimed = HOST_CHANGES[assessment.action].claimed_id(assessment.choices)
         return f"LibreNMS ID {claimed} is already assigned to {_owner_text(assessment.owner, user)}."
+    if state is HostChangeState.IDENTITY:
+        return assessment.refusal
     if state is HostChangeState.INTERFACES:
         refused = assessment.scope.refused
         return (
@@ -156,6 +158,10 @@ def render_host_change(request, obj, server_key, action, choices, *, tab=None, r
     )
 
 
+class _ChangeRefused(Exception):
+    """The mapping builder refuses a verified change; the message is for the user."""
+
+
 class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, View):
     """Verify the submitted lifecycle tokens under the locks, and write each verified operation."""
 
@@ -185,6 +191,8 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
         cls = type(operation)
+        if server_key not in LibreNMSAPI.get_available_servers():
+            return intent.Unavailable("server.configured")
         row = lock_host_change_owner(model, operation.identity.pk)
         if row is None or not changeable.filter(pk=row.pk).exists():
             return intent.Unavailable("subject.available")
@@ -192,19 +200,14 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         owner = mapping_ownership(row).owner
         if owner is None or owner.pk != row.pk:
             return intent.Unavailable("assumptions.chassis")
-        owned = False
         if (claimed := cls.claimed_id(operation.choices)) is not None:
-            try:
-                _row, conflict = lock_librenms_id_assignment(
-                    claimed, server_key, owner_queryset=model.objects.all(), owner_pk=row.pk
-                )
-                owned = conflict is not None
-            except AmbiguousLibreNMSIdError:
-                owned = True
-        rebuilt, scope = build_host_change(cls, row, server_key, operation.choices, owned=owned, lock=True)
+            # The claim stays with several owners too, and the verdict of the rebuild refuses an owned ID.
+            with suppress(AmbiguousLibreNMSIdError):
+                lock_librenms_id_assignment(claimed, server_key, owner_queryset=model.objects.all(), owner_pk=row.pk)
+        rebuilt, scope, verdict = build_host_change(cls, row, server_key, operation.choices, lock=True)
         if not scope_permitted(scope, self.request.user):
             return intent.Unavailable("scope.permission")
-        locked[row.pk] = (row, scope)
+        locked[row.pk] = (row, scope, verdict)
         return rebuilt
 
     def _label(self, identity):
@@ -228,12 +231,12 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
 
     def _write(self, request, operation, locked, server_name):
         """Write one verified operation on its locked rows in one savepoint, and return its outcome line."""
-        row, scope = locked
+        row, scope, verdict = locked
         noun = _NOUNS[operation.ACTION]
         try:
             with row_savepoint():
                 row.snapshot()
-                persist_mapping(row, _entry_change(operation, row), write=save_mapping_fields)
+                persist_mapping(row, _entry_change(operation, row, verdict), write=save_mapping_fields)
                 interfaces = [cascade.interface for cascade in scope.interfaces]
                 for interface in interfaces:
                     interface.snapshot()
@@ -260,7 +263,7 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
                 messages.ERROR,
                 f"'{row.name}': the {noun} was not saved: {exception_text_for(exc, type(row), request.user)}",
             )
-        except ValueError as exc:
+        except _ChangeRefused as exc:
             return messages.ERROR, f"'{row.name}': the {noun} was not saved: {exc}"
         return messages.SUCCESS, _success_text(operation, row, len(scope.interfaces), server_name)
 
@@ -290,23 +293,28 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
             messages.add_message(request, level, text)
 
 
-def _entry_change(operation, row):
-    """Return the change of the object's mapping that a verified host change writes."""
+def _entry_change(operation, row, verdict):
+    """Return the change of the object's mapping that a verified host change writes; *verdict* accepts its new ID."""
     server = operation.identity.server
     entry = read_mapping(row).server(server)
     if isinstance(operation, Relink):
         own_id, oob_id, oob_type = operation.effects.own_id, entry.oob_id, entry.oob_type
     else:
         own_id, oob_id, oob_type = entry.own_id, operation.effects.oob_id, operation.effects.oob_type
-    return edit_server(
-        row,
-        server,
-        own_id=own_id,
-        oob_id=oob_id,
-        oob_type=oob_type,
-        shown=entry,
-        configured_servers=LibreNMSAPI.get_available_servers(),
-    )
+    try:
+        return edit_server(
+            row,
+            server,
+            own_id=own_id,
+            oob_id=oob_id,
+            oob_type=oob_type,
+            shown=entry,
+            configured_servers=LibreNMSAPI.get_available_servers(),
+            verdict_for=lambda _role, _identity, _slots: verdict,
+        )
+    except ValueError as exc:
+        # Only the builder: a ValueError of a row save is no refusal, and it propagates.
+        raise _ChangeRefused(str(exc)) from None
 
 
 def _success_text(operation, row, cleared, server_name):

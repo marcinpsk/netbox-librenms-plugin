@@ -9772,6 +9772,28 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
         assert view_message_texts(response.wsgi_request, level="error") == [REFUSALS[Reason.MISPLACED]]
         assert not any("/inventory/78" in request["path"] for request in self.librenms_server.requests)
 
+    def test_vc_serials_needs_a_stored_id_of_the_master(self, client):
+        """A discovery cached the ID of the master; without a stored link the inventory assigns no serial."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_NO_LINK
+
+        _vc, m1, _m2 = _two_member_vc("vc-serials-cached")
+        cache.set(librenms_id_cache_key(m1, self.server_key), 79)
+        self.librenms_server.device_info_response(device_id=79, hostname="vc-serials-cached-row", ip="198.18.61.2")
+        self.librenms_server.inventory_response(79, [])
+        client.force_login(make_superuser("vc-serials-cached-user"))
+
+        response = client.post(
+            url_for("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": m1.pk}),
+            {"server_key": self.server_key, "librenms_serial_1": "CACHED-SERIAL", "member_id_1": str(m1.pk)},
+        )
+
+        assert view_message_texts(response.wsgi_request, level="error") == [VC_SERIALS_NO_LINK]
+        m1.refresh_from_db()
+        assert m1.serial != "CACHED-SERIAL"
+
     def test_legacy_id_on_donor_sync_sibling_gets_convert_first_message(self):
         """A legacy link on the donor's sync sibling gets the friendly convert-first message."""
         _vc, _sync_member, selected_member = _two_member_vc("mrg-vc-legacy", m1_cf=30)

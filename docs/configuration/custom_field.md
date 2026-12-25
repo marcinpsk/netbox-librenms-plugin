@@ -117,6 +117,9 @@ JSON value of the custom field by hand.
     - Change the LibreNMS ID and the OOB controller one at a time. Each change has its own confirmation.
     - The plugin refuses an ID that another NetBox device or virtual machine already holds on that
       server. It names that object only when you have permission to view it.
+    - The plugin reads each new ID from LibreNMS before it saves the ID. It refuses an ID that
+      LibreNMS does not know, or that it cannot read. It also refuses a device that cannot have the
+      role: for example, a host whose IP address is the out-of-band address of another NetBox device.
     - When another user changed the mapping after the page loaded, the plugin refuses the save.
       Reload the page and enter the values again.
 
@@ -143,6 +146,8 @@ the other members. The sync page of each member shows and edits the mappings of 
 - **Move to master** also moves nothing when a legacy value (a bare integer) meets other mapping
   data, or when a member that is not the master holds a merge marker. Ask a NetBox administrator to
   repair the `librenms_id` custom field so that only the master holds the mappings of the chassis.
+- **Move to master** also moves nothing when the device joined another chassis, or when the chassis
+  got another master, after the page loaded. Reload the page and check the names again.
 - When the master has no primary IP and no LibreNMS ID, the plugin looks up the chassis in
   LibreNMS only by the name of the master. It does not use the primary IP of another member.
 
