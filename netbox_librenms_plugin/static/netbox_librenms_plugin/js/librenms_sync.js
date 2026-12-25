@@ -5274,6 +5274,8 @@ function updateHtmxModalLabel() {
 // Listen at document level so the handler fires regardless of which element
 // HTMX dispatches afterSettle on (swap target or ancestor).
 document.addEventListener('htmx:afterSettle', function (event) {
+    // htmx settles the target of an answer that swaps nothing too, and that answer can have closed the dialog.
+    if (event.detail.xhr?.getResponseHeader('HX-Reswap') === 'none') return;
     const htmxModal = document.getElementById('htmx-modal');
     if (htmxModal && (htmxModal === event.target || htmxModal.contains(event.target))) {
         updateHtmxModalLabel();

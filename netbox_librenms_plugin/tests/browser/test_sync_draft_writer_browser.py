@@ -1182,10 +1182,18 @@ def test_a_confirmation_in_the_dialog_closes_it_and_reads_the_tab_again(page):
     server.conflicts.add(ROWS[1])
     server.open()
     _row_action(page, ROWS[1])
-    expect(page.locator("#htmx-modal")).to_be_visible()
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.evaluate(
+        """() => document.addEventListener('htmx:afterSettle', (event) => {
+            if (event.target.id === 'htmx-modal-content') window.__dialogSettled = true;
+        })"""
+    )
 
     page.click("#confirm-change")
 
+    # htmx settles the target of the form after the answer closed the dialog.
+    page.wait_for_function("window.__dialogSettled === true")
     expect(page.locator("#htmx-modal")).to_be_hidden()
     expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
     assert page.url == f"{PAGE_URL}?tab=ipaddresses"
