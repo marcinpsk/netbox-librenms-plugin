@@ -252,11 +252,12 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
 def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
     from ipam.models import VLAN
 
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 
     device, conflict = _device_whose_cached_id_a_vm_claims(settings, librenms_server, "claimed-vlans")
-    snapshot = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
-    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), snapshot, timeout=300)
+    vlans = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
+    seed_source_snapshot(device, Resource.VLANS, source_id=CONFLICTING_DEVICE_ID, vlans=vlans)
     client.force_login(make_superuser("librenms-claimed-vlans-user"))
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_vlans", kwargs={"object_type": "device", "object_id": device.pk}
@@ -365,29 +366,16 @@ def test_the_vm_ip_sync_refuses_the_addresses_of_an_id_that_a_device_claims_late
     """The IP snapshot of the VM came from the same ID, so the IP sync must refuse it the same way."""
     from virtualization.models import VMInterface
 
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY
-    from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, sync_port
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 
     vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ips")
     interface = VMInterface(virtual_machine=vm, name="eth0")
     seed_mapping(interface, SERVER_KEY, own=8351, save=False)
     interface.save()
     row_id = "198.18.125.10/24"
-    snapshot = {
-        "ip_addresses": [
-            {
-                "ip_address": "198.18.125.10",
-                "prefix_length": 24,
-                "ip_with_mask": row_id,
-                "port_id": 8351,
-                "interface_name": interface.name,
-            }
-        ],
-        "mgmt_ip": "",
-        "ports_by_id": {8351: {"port_id": 8351, "ifName": "eth0", "ifDescr": "eth0", "ifType": "ethernetCsmacd"}},
-        "interface_name_field": "ifName",
-    }
-    cache.set(SyncIPAddressesView().get_cache_key(vm, "ip_addresses", SERVER_KEY), snapshot, timeout=300)
+    addresses = [ip_address_row("198.18.125.10", 8351)]
+    seed_ip_snapshot(vm, addresses, [sync_port(8351, "eth0")], source_id=CONFLICTING_DEVICE_ID)
     client.force_login(make_superuser("librenms-vm-ips-user"))
 
     response = client.post(
