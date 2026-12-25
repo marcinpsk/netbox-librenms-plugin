@@ -387,4 +387,8 @@ def test_capture_uses_the_owners_the_request_authorized_before_a_chassis_change(
     )
     assert response.status_code == 200
     assert response.context["recording_json"]
-    assert all("5503" not in request["path"] for request in live_librenms.server.requests)
+    paths = [request["path"] for request in live_librenms.server.requests]
+    assert all("5503" not in path for path in paths)
+    # Cables and modules come from the planned owner, also after the subject became the first linked member.
+    for resource in ("links", "inventory", "transceivers"):
+        assert {re.search(r"550\d", path).group() for path in paths if resource in path} == {"5501"}
