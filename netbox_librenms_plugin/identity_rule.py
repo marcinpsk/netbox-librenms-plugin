@@ -846,8 +846,8 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
         checks = [
             _checked(obj, server, row, evidence[device_id], signal=Signal.NEW, kind=Kind.RESOLVE)
             for device_id, row in rows.items()
-            if device_id not in refused
         ]
+        # A refused host still contradicts another one.
         hosts = [checked for checked in checks if not checked.verdict.refused_as_controller]
         if len(hosts) > 1:
             found = sorted(checked.device_id for checked in hosts)
@@ -856,6 +856,8 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
                 obj, server, Signal.NEW, message=f"The {source} of this object find different LibreNMS devices."
             )
         for checked in checks:
+            if checked.device_id in refused:
+                continue
             if checked.verdict.allowed and store:
                 try:
                     verdict = api._store_librenms_id(obj, checked)
