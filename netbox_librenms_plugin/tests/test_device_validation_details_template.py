@@ -15,7 +15,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     open_dialog,
     serve,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_unmapped
 
 
 @pytest.mark.django_db
@@ -116,7 +116,8 @@ class TestRealDialog:
 
     def test_a_merge_candidate_with_only_a_controller_link_is_not_shown_as_unlinked(self, client, librenms_server):
         case = MergeCase(librenms_server)
-        seed_stored_mapping(case.target, {SERVER: {"oob": {"id": 77, "type": "iDRAC"}}}, save=True)
+        seed_unmapped(case.target, SERVER, save=False)
+        seed_mapping(case.target, SERVER, oob=77, oob_type="iDRAC")
         serve(librenms_server, **case.row)
 
         html = open_dialog(client).html
