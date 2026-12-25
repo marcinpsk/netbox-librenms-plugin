@@ -5,6 +5,7 @@ Each test drives the real sync page, the real action routes or the real status l
 real database. The LibreNMS servers are loopback HTTP fakes that record each request.
 """
 
+import re
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -36,6 +37,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     with_shown,
 )
 from netbox_librenms_plugin.transactions import outside_change_scope
+from netbox_librenms_plugin.views.imports import actions
 from netbox_librenms_plugin.views.imports.actions import _IDENTITY_CHANGED
 from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
@@ -85,7 +87,10 @@ def _move_url(obj):
 
 
 def _move(client, page):
-    return client.post(_move_url(page), {"tab": "interfaces"})
+    """Post the recovery form of the sync page of *page* as the page shows it now."""
+    chassis = _fresh(page).virtual_chassis
+    shown = {"shown_chassis": chassis.pk, "shown_master": chassis.master_id or ""}
+    return client.post(_move_url(page), {"tab": "interfaces", **shown})
 
 
 def _fresh(obj):
@@ -262,6 +267,33 @@ def test_move_refuses_a_legacy_value_on_the_master_and_writes_nothing(client, se
     assert error.startswith(LEGACY_MOVE_REFUSAL)
     assert MISPLACED_MESSAGE in _errors(converted)
     assert _requests(servers) == []
+    assert domain_state() == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("change", ["other-chassis", "other-master"])
+def test_move_refuses_another_chassis_or_master_than_the_page_showed(client, servers, change):
+    from netbox_librenms_plugin.views.sync.chassis_mappings import CHASSIS_CHANGED_MESSAGE
+
+    chassis, (_master, holder, third) = _chassis(f"owner-move-shown-{change}", count=3)
+    seed_mapping(holder, PRIMARY, own=7086)
+    client.force_login(make_superuser(f"owner-move-shown-{change}"))
+    html = client.get(_sync_url(holder)).content.decode()
+    form = html[html.index('id="librenms-move-to-master"') :]
+    names = ("tab", "shown_chassis", "shown_master")
+    fields = {name: re.search(rf'name="{name}" value="([^"]*)"', form).group(1) for name in names}
+    if change == "other-master":
+        chassis.master = third
+        chassis.save()
+    else:
+        _other, (_other_master, other_holder) = _chassis("owner-move-shown-target")
+        seed_mapping(other_holder, PRIMARY, own=7087)
+        Device.objects.filter(pk=holder.pk).update(virtual_chassis=_other, vc_position=9)
+    before = domain_state()
+
+    response = client.post(_move_url(holder), fields)
+
+    assert _errors(response) == [CHASSIS_CHANGED_MESSAGE]
     assert domain_state() == before
 
 
@@ -552,7 +584,7 @@ def test_split_mappings_move_to_the_master_and_the_member_page_then_works_on_the
 
     blocked = client.get(_sync_url(member, server_key=SECONDARY))
     assert blocked.context["chassis_owner_problem"]["problem"] == "misplaced"
-    assert client.post(_move_url(member)).status_code == 302
+    assert _move(client, member).status_code == 302
 
     page = client.get(_sync_url(member, server_key=SECONDARY))
     assert page.status_code == 200
@@ -573,6 +605,7 @@ def test_split_mappings_move_to_the_master_and_the_member_page_then_works_on_the
     assert forms[PRIMARY][1]["own_id"] == "7080"
 
     # The editor of the member page replaces the master's ID through the lifecycle confirmation.
+    servers.secondary.register_device_row(7083, 7083)
     action, fields = forms[SECONDARY]
     confirmation = client.post(action, {**fields, "own_id": "7083"})
     assert confirmation.status_code == 200, message_texts(confirmation)
@@ -853,15 +886,18 @@ def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_own
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[7141]),
         with_shown(
-            client, 7141, {"server_key": PRIMARY, "action": "sync_device_type", "existing_device_id": master.pk}
+            client,
+            7141,
+            {"server_key": PRIMARY, "action": "update_type", "existing_device_id": master.pk, "force": "on"},
         ),
         HTTP_HX_REQUEST="true",
     )
 
     assert _fresh(master).device_type_id == original_type_id
     assert response["HX-Reswap"] == "none"
-    assert 'value="sync_device_type"' not in dialog
+    assert 'value="update_type"' not in dialog
     assert escape(MISPLACED_MESSAGE) in dialog
+    assert escape(MISPLACED_MESSAGE) in response.content.decode()
     assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7139}}
     assert mapping_summary(_fresh(holder)) == {PRIMARY: {"oob": 7140, "oob_type": "oob"}}
 
@@ -908,6 +944,49 @@ def test_a_merge_waits_for_a_master_change_of_the_donor_chassis_and_merges_nothi
     assert mapping_summary(_fresh(winner)) == {PRIMARY: {"own": 7201}}
     assert mapping_summary(_fresh(donor)) == {PRIMARY: {"own": 7200}}
     assert mapping_summary(_fresh(member)) == {}
+
+
+@pytest.mark.django_db
+def test_a_merge_refuses_a_donor_that_leaves_its_chassis_before_its_row_lock(client, servers, monkeypatch):
+    """The donor keeps its own mapping, so only the check of its chassis sees that the locked chassis is not its own."""
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    winner = seed_mapping(make_device("owner-detach-winner"), PRIMARY, own=7204)
+    _vc, (donor, _member) = _chassis("owner-detach")
+    donor.serial = "OWNER-DETACH-SERIAL"
+    donor.save()
+    seed_mapping(donor, PRIMARY, own=7203)
+    servers.primary.device_info_response(
+        device_id=7205,
+        hostname=winner.name,
+        hardware=winner.device_type.model,
+        os="ios",
+        serial=donor.serial,
+        ip="198.18.79.11",
+    )
+    servers.primary.vc_inventory_callable(7205, [], {})
+    servers.primary.device_info_response(device_id=7203, hostname=donor.name, ip="198.18.79.12")
+    lock = actions.lock_owner_chassis
+
+    def lock_then_detach_the_donor(model, pk):
+        chassis_id = lock(model, pk)
+        if pk == donor.pk:
+            Device.objects.filter(pk=pk).update(virtual_chassis=None, vc_position=None)
+        return chassis_id
+
+    client.force_login(make_superuser("owner-detach-user"))
+    shown = with_shown(client, 7205, {"server_key": PRIMARY, "winner_pk": str(winner.pk)})
+    monkeypatch.setattr(actions, "lock_owner_chassis", lock_then_detach_the_donor)
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_merge_netbox_devices", args=[7205]),
+        shown,
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert "membership changed during the merge" in response.content.decode()
+    assert mapping_summary(_fresh(winner)) == {PRIMARY: {"own": 7204}}
+    assert mapping_summary(_fresh(donor)) == {PRIMARY: {"own": 7203}}
 
 
 @pytest.mark.django_db
@@ -1155,6 +1234,7 @@ def test_a_confirmed_host_change_that_waits_for_a_master_change_writes_nothing_o
         _write_during_a_chassis_change,
     )
 
+    servers.primary.register_device_row(7191, 7191)
     chassis, (master, successor) = _chassis("owner-wait-lifecycle")
     seed_mapping(master, PRIMARY, own=7190)
     user = make_superuser("owner-wait-lifecycle")

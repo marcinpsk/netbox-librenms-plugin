@@ -460,6 +460,8 @@ class BaseLibreNMSSyncView(
             "holders": [holder for holder in holders if holder is not None],
             "hidden_holders": holders.count(None),
             "can_move": can_move,
+            "chassis_pk": obj.virtual_chassis_id,
+            "master_pk": ownership.master.pk if ownership.master is not None else None,
             "move_url": reverse("plugins:netbox_librenms_plugin:move_chassis_mappings", kwargs={"pk": obj.pk}),
             "chassis_url": obj.virtual_chassis.get_absolute_url() if chassis_visible else None,
         }
