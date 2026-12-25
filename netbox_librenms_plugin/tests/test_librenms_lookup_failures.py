@@ -19,7 +19,6 @@ from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
     make_serial_device,
-    make_serial_row,
     make_superuser,
     make_virtual_chassis,
     make_vm,
@@ -243,7 +242,7 @@ def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_
     return vm, _claim_the_vm_id_as_an_oob_controller(vm, server_key, tag, warm_id=warm_id)
 
 
-def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=make_device):
+def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=make_device, before_claim=lambda _: None):
     """Return a Device that cannot store a mapping, whose discovered ID a VM linked later, and the text of the refusal."""
     from dcim.models import Device
     from django.contrib.contenttypes.models import ContentType
@@ -257,6 +256,7 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
     made = make(name)
     device = Device.objects.get(name=name)
     cache.set(librenms_id_cache_key(device, server_key), CONFLICTING_DEVICE_ID, timeout=300)
+    before_claim(device)
     owner = seed_stored_mapping(make_vm(f"{name}-owner"), {server_key: {"id": CONFLICTING_DEVICE_ID}}, save=True)
     return made, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to VM '{owner.name}'"
 
@@ -286,26 +286,47 @@ def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client,
 
 @pytest.mark.django_db
 def test_the_cable_writers_refuse_the_links_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
-    from netbox_librenms_plugin.views.sync.cables import SyncCablesView
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import sensor_row
+
+    remote, _, _ = make_serial_device("claimed-cables-remote", cp_names=["console"])
+    client.force_login(make_superuser("librenms-claimed-cables-user"))
+    shown = {}
+
+    def refresh_cables(device):
+        sensor = sensor_row(1, 1, device_id=CONFLICTING_DEVICE_ID, sensor_descr=remote.name)
+        for path, part, rows in (
+            (f"devices/{CONFLICTING_DEVICE_ID}/links", "links", []),
+            (f"devices/{CONFLICTING_DEVICE_ID}/ports", "ports", []),
+            ("resources/sensors", "sensors", [sensor]),
+        ):
+            librenms_server.register(f"/api/v0/{path}", {"status": "ok", part: rows}, method="GET")
+        page = client.post(
+            reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[device.pk]),
+            {"server_key": "default"},
+            headers={"HX-Request": "true"},
+        )
+        (row,) = page.context["cable_sync"]["table"].rows
+        shown.update(row.record)
 
     (local, (server_port,), _), conflict = _device_whose_cached_id_a_vm_claims(
-        settings, librenms_server, "claimed-cables", make=lambda name: make_serial_device(name, csp_names=["ttyS1"])
+        settings,
+        librenms_server,
+        "claimed-cables",
+        make=lambda name: make_serial_device(name, csp_names=["ttyS1"]),
+        before_claim=refresh_cables,
     )
-    remote, _, (console,) = make_serial_device("claimed-cables-remote", cp_names=["console"])
-    row = make_serial_row(server_port, remote.name, local)
-    row_id = row["local_port_id"]
-    cache.set(SyncCablesView().get_cache_key(local, "links", "default"), {"links": [row]}, timeout=300)
-    client.force_login(make_superuser("librenms-claimed-cables-user"))
+    row_id = shown["row_id"]
+    assert shown["can_create_cable"]
 
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:sync_device_cables", args=[local.pk]),
         {
             "server_key": "default",
             "sync_one": row_id,
-            f"expected_local_id_{row_id}": server_port.pk,
-            f"expected_local_device_id_{row_id}": local.pk,
-            f"expected_remote_id_{row_id}": console.pk,
-            f"expected_remote_device_id_{row_id}": remote.pk,
+            f"expected_local_id_{row_id}": shown["netbox_local_interface_id"],
+            f"expected_local_device_id_{row_id}": shown["netbox_local_device_id"],
+            f"expected_remote_id_{row_id}": shown["netbox_remote_interface_id"],
+            f"expected_remote_device_id_{row_id}": shown["netbox_remote_device_id"],
         },
     )
 
@@ -799,6 +820,101 @@ def test_cable_refresh_reports_a_host_discovery_conflict_and_a_controller_failur
 
     assert [message for message in rendered_messages if owner.name in message], rendered_messages
     assert [message for message in rendered_messages if f"devices/{oob_id}/links" in message], rendered_messages
+
+
+def _serve_one_cable(librenms_server, device_id, *, port_id, name):
+    """Serve one link of *device_id* from its port *port_id*, called *name*, to a device that LibreNMS polls."""
+    peer_id, peer_port_id = device_id + 1000, port_id + 1000
+    link = {
+        "local_port_id": port_id,
+        "local_port": name,
+        "remote_port": f"peer-{name}",
+        "remote_hostname": "peer.example.test",
+        "remote_port_id": peer_port_id,
+        "remote_device_id": peer_id,
+    }
+    librenms_server.register(f"/api/v0/devices/{device_id}/links", {"status": "ok", "links": [link]}, method="GET")
+    for owner_id, port, port_name in ((device_id, port_id, name), (peer_id, peer_port_id, f"peer-{name}")):
+        librenms_server.register(
+            f"/api/v0/devices/{owner_id}/ports",
+            {"status": "ok", "ports": [{"port_id": port, "ifName": port_name, "ifDescr": port_name}]},
+            method="GET",
+        )
+
+
+@pytest.mark.django_db
+def test_cable_refresh_reports_a_host_discovery_conflict_when_the_snapshot_is_not_stored(
+    client, librenms_server, settings, monkeypatch
+):
+    """The cache drops the snapshot of the controller rows; the user still learns why the host has no link."""
+    from django.core.cache import caches
+
+    from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab
+
+    oob_id = 1290
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    owner = make_device("cable-uncached-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
+    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
+    target = make_device("cable-uncached-target.example.test", librenms_cf=oob_link)
+    librenms_server.register(
+        f"/api/v0/devices/{target.name}",
+        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
+        method="GET",
+    )
+    _serve_one_cable(librenms_server, oob_id, port_id=91, name="bmc0")
+    client.force_login(make_superuser("cable-uncached-user"))
+    snapshot_key = SyncCacheConsistency(target).snapshot_key(SyncTab.CABLES, server_key)
+    real_set, dropped = cache.set, []
+
+    def drop_the_snapshot(key, *args, **kwargs):
+        if key == snapshot_key:
+            dropped.append(key)
+            return
+        real_set(key, *args, **kwargs)
+
+    monkeypatch.setattr(caches["default"], "set", drop_the_snapshot)
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
+        {"server_key": server_key},
+        headers={"HX-Request": "true"},
+    )
+    rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
+
+    assert dropped == [snapshot_key]
+    assert response.context["cable_sync"]["table"] is None
+    # The refusal, and the error of the snapshot.
+    assert len(rendered_messages) == 2
+    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
+
+
+@pytest.mark.django_db
+def test_cable_refresh_of_an_oob_only_device_stores_its_discovered_host_and_reads_both_rows(
+    client, librenms_server, settings
+):
+    """A refresh discovers the host of a device that links only its controller, and reads the cables of both."""
+    from netbox_librenms_plugin.server_mappings import read_mapping
+
+    host_id, oob_id = 1292, 1293
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
+    target = make_device("cable-discovered-host.example.test", librenms_cf=oob_link)
+    librenms_server.register_device_row(target.name, host_id, hostname=target.name, ip="198.18.36.10", os="ios")
+    _serve_one_cable(librenms_server, host_id, port_id=101, name="eth0")
+    _serve_one_cable(librenms_server, oob_id, port_id=102, name="bmc0")
+    client.force_login(make_superuser("cable-discovered-host-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
+        {"server_key": server_key},
+        headers={"HX-Request": "true"},
+    )
+
+    target.refresh_from_db()
+    mapping = read_mapping(target)
+    assert response.status_code == 200
+    assert (mapping.own_id(server_key), mapping.oob_id(server_key)) == (host_id, oob_id)
+    assert {row.record["local_port"] for row in response.context["cable_sync"]["table"].rows} == {"eth0", "bmc0"}
 
 
 @pytest.mark.django_db

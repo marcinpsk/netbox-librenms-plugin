@@ -2131,8 +2131,9 @@ class BaseCableTableView(
         """Return the cable table for *data*; concrete subclasses choose the table class."""
         raise NotImplementedError
 
-    # The refusal of the host discovery in the last refresh, for post() to show.
+    # The refusal of the host discovery and the error of the last refresh, for post() to show.
     _host_refusal = None
+    _cable_refresh_error = None
 
     def _prepare_context(self, request, obj, fetch_fresh=False, server_key=None):
         """Assess the bound source snapshot, then compare its rows with visible NetBox objects."""
@@ -2160,12 +2161,12 @@ class BaseCableTableView(
             self._host_refusal = self.scoped_lookup_message(lookup_error) if lookup_error is not None else None
             if librenms_id is None and not has_oob:
                 source_cache.delete_planned(plan)
-                self._cable_refresh_error = self._host_refusal or "Device not found in LibreNMS."
+                self._cable_refresh_error = None if self._host_refusal else "Device not found in LibreNMS."
                 coordinator.mark_refresh_failure(SyncTab.CABLES, server_key, actor_id=request_actor_id(request))
                 return None
             result = source_cache.refresh(request, plan)
             if result.error is not None:
-                self._cable_refresh_error = "; ".join(filter(None, (self._host_refusal, result.error)))
+                self._cable_refresh_error = result.error
                 coordinator.mark_refresh_failure(SyncTab.CABLES, server_key, actor_id=request_actor_id(request))
                 return None
             # Publish with the write: a later failure, such as the TTL read, must not leave the old state.
@@ -2320,16 +2321,16 @@ class BaseCableTableView(
             )
         context = self._prepare_context(request, obj, fetch_fresh=True, server_key=server_key)
 
+        if self._host_refusal:
+            messages.error(request, self._host_refusal)
         if context is None:
-            messages.error(request, getattr(self, "_cable_refresh_error", None) or "No cable source was obtained.")
+            if self._cable_refresh_error or not self._host_refusal:
+                messages.error(request, self._cable_refresh_error or "No cable source was obtained.")
             context = {"object": obj, "table": None, "cache_expiry": None, "server_key": server_key}
+        elif context["snapshot_cached"]:
+            messages.success(request, "Cable data refreshed successfully.")
         else:
-            if self._host_refusal:
-                messages.error(request, self._host_refusal)
-            if context["snapshot_cached"]:
-                messages.success(request, "Cable data refreshed successfully.")
-            else:
-                messages.error(request, "Cable data could not be cached. Refresh again before syncing.")
+            messages.error(request, "Cable data could not be cached. Refresh again before syncing.")
         return self.render_sync_partial(request, obj, server_key, {"cable_sync": context})
 
 

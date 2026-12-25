@@ -629,7 +629,7 @@ class TestPrepareContextIncompleteRefresh:
         context = view._prepare_context(view.request, target, fetch_fresh=True, server_key=server_key)
 
         assert context is None
-        assert view._cable_refresh_error == LIBRENMS_ID_OWNED_MESSAGE
+        assert view._host_refusal == LIBRENMS_ID_OWNED_MESSAGE
         assert cache.get(cache_key) is None, "the stale snapshot must not survive an unresolved refresh"
 
     def test_a_skipped_serial_source_removes_the_previous_serial_rows(self, librenms_server, settings):
