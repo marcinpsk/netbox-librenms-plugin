@@ -911,8 +911,11 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     planned_state_key = planned_coordinator.state_key(SyncTab.MODULES, "default")
     replacement_state_key = replacement_coordinator.state_key(SyncTab.MODULES, "default")
     replacement_state = cache.get(replacement_state_key)
+    # The user may store a link, so the refresh of a member without one runs a discovery.
     user = make_user_with_perms(
-        "refresh-planned-snapshot", [("view", Device)], constraints={"pk__in": [planned.pk, subject.pk]}
+        "refresh-planned-snapshot",
+        [("view", Device), ("change", Device)],
+        constraints={"pk__in": [planned.pk, subject.pk]},
     )
 
     def change_owner():
@@ -963,9 +966,11 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     assert cache.get(replacement_state_key) == replacement_state
     assert replacement_coordinator.status("default")["modules"]["snapshot_available"]
     assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
-    # The new master holds the link, so the identity rule sends no lookup for the old one.
-    assert bool(live_librenms.server.requests) is (phase != "discovery")
-    assert all(str(OOB_ID) not in request["path"] for request in live_librenms.server.requests)
+    paths = [request["path"] for request in live_librenms.server.requests]
+    assert paths
+    # The discovery looks for the planned owner, not for the member that took its place.
+    assert (f"/api/v0/devices/{planned.name}" in paths) is (phase == "discovery")
+    assert all(str(OOB_ID) not in path and replacement.name not in path for path in paths)
 
 
 @pytest.mark.parametrize("number", [2, 0])
