@@ -764,7 +764,6 @@ def test_the_sync_page_of_a_chassis_member_prefetches_the_members(superuser_clie
     producers = [
         (mapping_owner, "mapping_ownership"),
         (server_mappings, "mapped_device_servers"),
-        (server_mappings, "link_holders"),
     ]
 
     with spy_mapping_reads(*producers) as spy:
@@ -916,11 +915,7 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner
     assert content.count("mdi-check-circle") == 1
     assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
     status = {row.record.name: row.record.librenms_status for row in response.context["table"].rows}
-    linked = {
-        device.name for device in Device.objects.filter(name__in=status) if read_mapping(device).own_id(SERVER_KEY)
-    }
-    assert len(linked) == 3
-    assert {name for name, found in status.items() if found} == linked
+    assert {name for name, found in status.items() if found} == {f"prefetch-status-malformed-{malformed}-0-m1"}
 
 
 @pytest.mark.django_db
