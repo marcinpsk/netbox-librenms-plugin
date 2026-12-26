@@ -38,6 +38,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     merge_change,
     merge_verdicts,
     own_id_change,
+    seed_mapping,
     stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import (
@@ -344,7 +345,7 @@ def test_a_mapping_change_saves_with_the_other_columns_in_one_record():
     from netbox_librenms_plugin.tests.mapping_fixtures import import_change
     from netbox_librenms_plugin.views.imports.actions import _save_device
 
-    device = make_device("partial-save-mapping", librenms_cf={"other": 7301})
+    device = seed_mapping(make_device("partial-save-mapping"), "other", own=7301)
 
     with _change_logging("partial-save-mapping-user"), transaction.atomic():
         locked = type(device).objects.select_for_update().get(pk=device.pk)
@@ -418,8 +419,8 @@ def test_a_merge_saves_each_side_once_and_a_refusal_rolls_the_group_back():
     """The donor saves first; a refusal of the winner's row rolls back the donor's marker too."""
     from netbox_librenms_plugin.views.imports.actions import _MergeRefused
 
-    winner = make_device("partial-save-merge-winner", librenms_cf={SERVER_KEY: {"id": 7304}})
-    donor = make_device("partial-save-merge-donor", librenms_cf={SERVER_KEY: {"id": 7305}})
+    winner = seed_mapping(make_device("partial-save-merge-winner"), SERVER_KEY, own=7304)
+    donor = seed_mapping(make_device("partial-save-merge-donor"), SERVER_KEY, own=7305)
     holder = make_device("partial-save-merge-ip-holder")
     holder.oob_ip = ip_on(holder, "198.18.40.20/24", "mgmt0")
     holder.save()

@@ -25,7 +25,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 from netbox_librenms_plugin.views.mixins import NOT_LINKED_MESSAGE
 
@@ -66,7 +66,7 @@ def _status_list(client, obj, user):
 
 
 def _stored(obj):
-    return (stored_mapping_for_test(type(obj).objects.get(pk=obj.pk)) or {}).get(SERVER)
+    return mapping_summary(type(obj).objects.get(pk=obj.pk)).get(SERVER)
 
 
 @pytest.mark.django_db
@@ -111,7 +111,7 @@ class TestDiscoveryLookups:
 
         assert _status_list(client, device, make_superuser("discovery-switch-user")) == []
 
-        assert _stored(device) == FOUND_ID
+        assert _stored(device) == {"own": FOUND_ID}
 
     def test_a_vendor_word_in_a_management_name_still_refuses(self, client, stub):
         device = make_device("srv1.example.com")
@@ -129,13 +129,13 @@ class TestDiscoveryRefusesARowThatIsNotTheObject:
     def test_a_chassis_gets_no_second_link_holder(self, client, stub):
         """Another member holds the link of the chassis, so the list stores nothing on this member."""
         _chassis, (linked, unlinked) = make_virtual_chassis_members("discovery-chassis")
-        seed_stored_mapping(linked, {SERVER: 41}, save=True)
+        seed_mapping(linked, SERVER, own=41)
         _answer(stub, unlinked.name, ip=ADDRESS)
 
         texts = _status_list(client, unlinked, make_superuser("discovery-chassis-user"))
 
         assert _stored(unlinked) is None
-        assert _stored(linked) == 41
+        assert _stored(linked) == {"own": 41}
         assert texts
 
     @pytest.mark.parametrize("held", [{"oob": {"id": 42, "type": "idrac"}}, {"oob": {"type": "idrac"}}])
@@ -151,12 +151,12 @@ class TestDiscoveryRefusesARowThatIsNotTheObject:
 
     def test_the_own_controller_id_is_no_host_id(self, client, stub):
         """The hostname finds the linked controller of the device itself."""
-        device = make_device("discovery-own-controller", librenms_cf={SERVER: {"oob": {"id": FOUND_ID, "type": "bmc"}}})
+        device = seed_mapping(make_device("discovery-own-controller"), SERVER, oob=FOUND_ID, oob_type="bmc")
         _answer(stub, device.name, ip=ADDRESS)
 
         texts = _status_list(client, device, make_superuser("discovery-own-controller-user"))
 
-        assert _stored(device) == {"oob": {"id": FOUND_ID, "type": "bmc"}}
+        assert _stored(device) == {"oob": FOUND_ID, "oob_type": "bmc"}
         assert texts
 
     def test_a_row_at_the_own_oob_ip_is_the_controller(self, client, stub):
@@ -234,7 +234,7 @@ class TestDiscoveryStoresAValidRow:
 
         assert _status_list(client, obj, make_superuser("discovery-valid-user")) == []
 
-        assert _stored(obj) == FOUND_ID
+        assert _stored(obj) == {"own": FOUND_ID}
 
     def test_the_management_port_that_is_also_the_primary_ip_links(self, client, stub):
         """NetBox takes one address as OOB IP and primary IP of one Device, so no other controller answers there."""
@@ -247,7 +247,7 @@ class TestDiscoveryStoresAValidRow:
 
         assert _status_list(client, device, make_superuser("discovery-management-user")) == []
 
-        assert _stored(device) == FOUND_ID
+        assert _stored(device) == {"own": FOUND_ID}
 
     @pytest.mark.parametrize("kind", ["device", "vm"])
     @pytest.mark.parametrize("missing", ["plugin_write", "object_change"])
@@ -412,7 +412,7 @@ class TestAUserWhoMayNotLinkTheObject:
         assert [text for text in texts if NOT_LINKED_MESSAGE in text]
 
     def test_a_device_with_only_a_controller_link_keeps_the_cables_of_the_controller(self, client, stub, login):
-        device = make_device("unlinked-controller", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        device = seed_mapping(make_device("unlinked-controller"), SERVER, oob=CONTROLLER_ID, oob_type="bmc")
         _answer(stub, device.name, ip=ADDRESS)
         stub.ports_response(CONTROLLER_ID, [{"port_id": 55020, "ifName": "bmc0", "ifDescr": "bmc0"}])
         link = {"id": 1, "local_port_id": 55020, "local_device_id": CONTROLLER_ID, "protocol": "lldp"}
@@ -427,10 +427,10 @@ class TestAUserWhoMayNotLinkTheObject:
         assert "data-librenms-not-linked" in page
         assert 'id="librenms-sync-tabs"' in page
         assert "leaf-1" in page
-        assert _stored(device) == {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}
+        assert _stored(device) == {"oob": CONTROLLER_ID, "oob_type": "bmc"}
 
     def test_a_failed_refresh_of_a_controller_names_the_controller(self, client, stub, login):
-        device = make_device("controller-fails", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        device = seed_mapping(make_device("controller-fails"), SERVER, oob=CONTROLLER_ID, oob_type="bmc")
         ConsoleServerPort.objects.create(device=device, name="console 1")
         stub.register(f"/api/v0/devices/{CONTROLLER_ID}/links", {"status": "error"}, status=500)
 
@@ -441,7 +441,7 @@ class TestAUserWhoMayNotLinkTheObject:
 
     @pytest.mark.parametrize("finds", ["its own controller", "nothing"])
     def test_a_device_with_only_a_controller_link_keeps_its_tabs_without_a_host(self, client, stub, login, finds):
-        device = make_device("controller-only", librenms_cf={SERVER: {"oob": {"id": CONTROLLER_ID, "type": "bmc"}}})
+        device = seed_mapping(make_device("controller-only"), SERVER, oob=CONTROLLER_ID, oob_type="bmc")
         if finds == "its own controller":
             _answer(stub, device.name, device_id=CONTROLLER_ID, ip=ADDRESS)
 

@@ -23,12 +23,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import (
-    retire_into,
-    seed_mapping,
-    seed_stored_mapping,
-    stored_mapping_for_test,
-)
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, retire_into, seed_mapping
 
 ABSENT_DEVICE_ID = 4041
 ERRORING_DEVICE_ID = 1255
@@ -108,7 +103,7 @@ def test_the_sync_page_does_not_tell_the_user_to_clear_a_correct_custom_field(cl
         {"message": "Server Error"},
         status=500,
     )
-    device = make_device("librenms-500-device", librenms_cf={server_key: ERRORING_DEVICE_ID})
+    device = seed_mapping(make_device("librenms-500-device"), server_key, own=ERRORING_DEVICE_ID)
     client.force_login(make_superuser("librenms-500-user"))
 
     response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
@@ -135,7 +130,7 @@ def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms
         {"status": "error", "message": "Device does not exist"},
         status=404,
     )
-    device = make_device("librenms-404-device", librenms_cf={server_key: ABSENT_DEVICE_ID})
+    device = seed_mapping(make_device("librenms-404-device"), server_key, own=ABSENT_DEVICE_ID)
     client.force_login(make_superuser("librenms-404-user"))
 
     response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
@@ -150,8 +145,8 @@ def test_the_sync_page_still_reports_a_genuinely_missing_device(client, librenms
 def test_the_sync_page_reports_a_discovered_id_conflict(client, librenms_server, settings):
     """A discovery conflict must render its owner instead of raising a server error."""
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-conflict-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-conflict-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -231,8 +226,7 @@ def _claim_the_vm_id_as_an_oob_controller(vm, server_key, tag, *, warm_id=True):
 
     if not warm_id:
         cache.delete(librenms_id_cache_key(vm, server_key))
-    oob_link = {server_key: {"oob": {"id": CONFLICTING_DEVICE_ID, "type": "idrac"}}}
-    owner = make_device(f"{tag}-oob-owner", librenms_cf=oob_link)
+    owner = seed_mapping(make_device(f"{tag}-oob-owner"), server_key, oob=CONFLICTING_DEVICE_ID, oob_type="idrac")
     return f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'"
 
 
@@ -257,7 +251,7 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
     device = Device.objects.get(name=name)
     cache.set(librenms_id_cache_key(device, server_key), CONFLICTING_DEVICE_ID, timeout=300)
     before_claim(device)
-    owner = seed_stored_mapping(make_vm(f"{name}-owner"), {server_key: {"id": CONFLICTING_DEVICE_ID}}, save=True)
+    owner = seed_mapping(make_vm(f"{name}-owner"), server_key, own=CONFLICTING_DEVICE_ID)
     return made, f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to VM '{owner.name}'"
 
 
@@ -440,8 +434,8 @@ def test_the_device_field_handlers_name_a_conflict_owner_the_caller_may_view(
 ):
     """These four rendered the generic message even for a caller who may view the owner."""
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-field-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-field-conflict-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-field-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-field-conflict-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -472,8 +466,8 @@ def test_the_device_field_handlers_withhold_an_owner_outside_the_view_scope(
     from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-field-hidden-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-field-hidden-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-field-hidden-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-field-hidden-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -505,8 +499,8 @@ def test_a_conflict_owner_outside_the_view_scope_is_not_named(client, librenms_s
     from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-hidden-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-hidden-conflict-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-hidden-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-hidden-conflict-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -530,9 +524,9 @@ def test_the_sync_page_reports_an_ambiguous_id_claim(client, librenms_server, se
     # lock_librenms_id_assignment raises AmbiguousLibreNMSIdError for this state, and
     # resolve_librenms_id converts only LibreNMSIDConflictError, so the page used to 500.
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner_a = make_device("librenms-ambiguous-owner-a", librenms_cf={server_key: AMBIGUOUS_DEVICE_ID})
-    owner_b = make_device("librenms-ambiguous-owner-b", librenms_cf={server_key: AMBIGUOUS_DEVICE_ID})
-    target = make_device("librenms-ambiguous-target.example.com", librenms_cf={server_key: None})
+    owner_a = seed_mapping(make_device("librenms-ambiguous-owner-a"), server_key, own=AMBIGUOUS_DEVICE_ID)
+    owner_b = seed_mapping(make_device("librenms-ambiguous-owner-b"), server_key, own=AMBIGUOUS_DEVICE_ID)
+    target = make_device("librenms-ambiguous-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": AMBIGUOUS_DEVICE_ID}]},
@@ -556,8 +550,8 @@ def test_the_sync_page_reports_an_ambiguous_id_claim(client, librenms_server, se
 def test_ip_refresh_reports_a_discovered_id_conflict(client, librenms_server, settings):
     """An IP refresh must render the discovered LibreNMS ID conflict."""
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-ip-refresh-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-ip-refresh-target.example.test", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-ip-refresh-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-ip-refresh-target.example.test")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -580,8 +574,8 @@ def test_ip_refresh_reports_a_discovered_id_conflict(client, librenms_server, se
 def test_location_update_reports_a_discovered_id_conflict(client, librenms_server, settings):
     """A POST action must redirect with the discovery conflict and make no LibreNMS write."""
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-action-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-action-conflict-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-action-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-action-conflict-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -610,7 +604,7 @@ def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, sett
     from netbox_librenms_plugin.tests.claim_race_helpers import held_device_claim
 
     server_key = _point_plugin_at(settings, librenms_server.url)
-    target = make_device("librenms-busy-claim-target.example.com", librenms_cf={server_key: None})
+    target = make_device("librenms-busy-claim-target.example.com")
     librenms_server.register_device_row(target.name, CONFLICTING_DEVICE_ID)
     client.force_login(make_superuser("librenms-busy-claim-user"))
 
@@ -622,9 +616,9 @@ def test_a_name_sync_answers_a_busy_identity_claim(client, librenms_server, sett
 
     assert response.status_code == 302
     assert [str(message) for message in get_messages(response.wsgi_request)] == [TRY_AGAIN_MESSAGE]
-    before = (target.name, stored_mapping_for_test(target))
+    before = (target.name, mapping_summary(target))
     target.refresh_from_db()
-    assert (target.name, stored_mapping_for_test(target)) == before
+    assert (target.name, mapping_summary(target)) == before
 
 
 @pytest.mark.django_db
@@ -665,8 +659,8 @@ def test_the_batch_reader_gives_a_device_the_same_id_as_the_single_reader(libren
 def test_device_status_reports_a_discovered_id_conflict(client, librenms_server, settings):
     """A status lookup must identify the conflicting owner instead of only showing unlinked."""
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-status-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-status-conflict-target.example.com", librenms_cf={server_key: None})
+    owner = seed_mapping(make_device("librenms-status-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = make_device("librenms-status-conflict-target.example.com")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -705,16 +699,13 @@ def test_status_lists_report_each_discovery_conflict_once(
     server_key = _point_plugin_at(settings, librenms_server.url)
     prefix = f"duplicate-{object_type}-conflict"
     if object_type == "device":
-        owner = make_device("duplicate-device-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-        targets = [make_device(f"{prefix}-{suffix}", librenms_cf={server_key: None}) for suffix in ("a", "b")]
+        owner = seed_mapping(make_device("duplicate-device-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+        targets = [make_device(f"{prefix}-{suffix}") for suffix in ("a", "b")]
     else:
         owner = make_vm("duplicate-vm-owner")
         seed_mapping(owner, server_key, own=CONFLICTING_DEVICE_ID, save=False)
         owner.save()
         targets = [make_vm(f"{prefix}-{suffix}") for suffix in ("a", "b")]
-        for target in targets:
-            seed_stored_mapping(target, {server_key: None})
-            target.save()
 
     for target in targets:
         librenms_server.register(
@@ -741,11 +732,8 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     """Another object holds the found host ID: no host rows, the linked controller's rows stay, and a message says why."""
     oob_id = 1277
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("cable-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device(
-        "cable-conflict-target.example.test",
-        librenms_cf={server_key: {"oob": {"id": oob_id, "type": "bmc"}}},
-    )
+    owner = seed_mapping(make_device("cable-conflict-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = seed_mapping(make_device("cable-conflict-target.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -800,11 +788,8 @@ def test_cable_refresh_reports_a_host_discovery_conflict_and_a_controller_failur
     """Another object holds the found host ID and the controller fails: the user gets both causes."""
     oob_id = 1277
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("cable-both-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device(
-        "cable-both-target.example.test",
-        librenms_cf={server_key: {"oob": {"id": oob_id, "type": "bmc"}}},
-    )
+    owner = seed_mapping(make_device("cable-both-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = seed_mapping(make_device("cable-both-target.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -855,9 +840,8 @@ def test_cable_refresh_reports_a_host_discovery_conflict_when_the_snapshot_is_no
 
     oob_id = 1290
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("cable-uncached-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-uncached-target.example.test", librenms_cf=oob_link)
+    owner = seed_mapping(make_device("cable-uncached-owner"), server_key, own=CONFLICTING_DEVICE_ID)
+    target = seed_mapping(make_device("cable-uncached-target.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register(
         f"/api/v0/devices/{target.name}",
         {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
@@ -899,8 +883,7 @@ def test_cable_refresh_of_an_oob_only_device_stores_its_discovered_host_and_read
 
     host_id, oob_id = 1292, 1293
     server_key = _point_plugin_at(settings, librenms_server.url)
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-discovered-host.example.test", librenms_cf=oob_link)
+    target = seed_mapping(make_device("cable-discovered-host.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register_device_row(target.name, host_id, hostname=target.name, ip="198.18.36.10", os="ios")
     _serve_one_cable(librenms_server, host_id, port_id=101, name="eth0")
     _serve_one_cable(librenms_server, oob_id, port_id=102, name="bmc0")
@@ -928,8 +911,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
 
     oob_id = 1288
     server_key = _point_plugin_at(settings, librenms_server.url)
-    oob_link = {server_key: {"oob": {"id": oob_id, "type": "bmc"}}}
-    target = make_device("cable-own-controller.example.test", librenms_cf=oob_link)
+    target = seed_mapping(make_device("cable-own-controller.example.test"), server_key, oob=oob_id, oob_type="bmc")
     librenms_server.register_device_row(target.name, oob_id)
     librenms_server.register(
         f"/api/v0/devices/{oob_id}/links",
@@ -971,7 +953,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
     assert [row.record["local_port"] for row in response.context["cable_sync"]["table"].rows] == ["bmc0"]
     assert "oob-switch.example.test" in response.content.decode()
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
-    assert stored_mapping_for_test(target) == oob_link
+    assert mapping_summary(target) == {server_key: {"oob": oob_id, "oob_type": "bmc"}}
 
 
 def _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, tag):

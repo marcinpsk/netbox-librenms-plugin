@@ -68,7 +68,7 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     serve,
     stored,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, seed_unmapped
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, with_shown
 from netbox_librenms_plugin.views.imports.offers import DEVICE_GONE, NOT_CHANGEABLE
 from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED, SHOWN_FACTS, SHOWN_FIELD
@@ -375,7 +375,7 @@ def merge_with_full_slots(server):
 
 def merge_inside_one_chassis(server):
     case = MergeCase(server)
-    seed_stored_mapping(case.donor, {}, save=True)
+    seed_unmapped(case.donor, SERVER)
     make_virtual_chassis("offer-vc", case.target, case.donor)
     serve(server, **case.row)
 
@@ -406,12 +406,20 @@ def merge_with_a_split_donor(server):
     _merge_of_a_split_chassis(server, "donor")
 
 
+def _move_the_link(source, target):
+    """Move the mapping of *source* to the unlinked *target*."""
+    link = stored(source).get(SERVER)
+    if link:
+        seed_mapping(target, SERVER, **link)
+        seed_unmapped(source, SERVER)
+
+
 def _merge_with_a_link_on_a_sibling(server, side):
     """The other member of the chassis of one candidate holds its link."""
     case = MergeCase(server)
     device = getattr(case, side)
-    holder = seed_stored_mapping(make_device("chassis-holder"), stored(device), save=True)
-    seed_stored_mapping(device, {}, save=True)
+    holder = make_device("chassis-holder")
+    _move_the_link(device, holder)
     make_virtual_chassis("merge-chassis", holder, device)
     serve(server, HOST_ID, hostname="winner.example.net", ip="198.51.100.74")
     serve(server, **case.row)
@@ -727,7 +735,7 @@ def test_a_serial_match_with_an_oob_sysname_is_offered_only_as_the_controller(cl
 
     post(client, OOB, **dialog.form(OOB).fields)
 
-    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": oob_type}}}
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": ROW_ID, "oob_type": oob_type}}
 
 
 @pytest.mark.django_db
@@ -770,7 +778,7 @@ def test_the_domain_of_the_own_name_gives_the_controller_no_type(client, server)
 
     post(client, OOB, **open_dialog(client, **naming).form(OOB).fields)
 
-    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": "oob"}}}
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": ROW_ID, "oob_type": "oob"}}
 
 
 @pytest.mark.django_db
@@ -1333,8 +1341,7 @@ def _assert_each_edit_is_refused(client, submission):
 def _move_the_link_to_a_new_sibling(server, device):
     """Put *device* in a chassis whose first member stores its LibreNMS link, and has the name of the linked row."""
     sibling = make_device(f"{device.name}-sibling")
-    seed_stored_mapping(sibling, stored(device), save=True)
-    seed_stored_mapping(device, {}, save=True)
+    _move_the_link(device, sibling)
     make_virtual_chassis("shown-chassis", sibling, device)
     if read_mapping(sibling).own_id(SERVER) == DONOR_ID:
         serve(server, DONOR_ID, hostname=sibling.name, ip="198.51.100.73")
@@ -1557,7 +1564,7 @@ class TestTheFormsRepeatTheChoicesOfTheRow:
         written, refused, text = _submitted(client, LINK, form.fields)
 
         assert (written, refused) == (True, False), text
-        assert stored(VirtualMachine.objects.get()) == {SERVER: ROW_ID}
+        assert stored(VirtualMachine.objects.get()) == {SERVER: {"own": ROW_ID}}
 
     @pytest.mark.parametrize("as_vm", [False, True])
     @pytest.mark.parametrize("ip", [ADDRESS, ""])
@@ -1722,7 +1729,7 @@ class TestTheDialogHasTheChoicesOfTheRow:
         written, refused, text = _submitted(client, LINK, page.open_details().form(LINK, action="update").fields)
 
         assert (written, refused) == (True, False), text
-        assert stored(VirtualMachine.objects.get()) == {SERVER: ROW_ID}
+        assert stored(VirtualMachine.objects.get()) == {SERVER: {"own": ROW_ID}}
 
 
 NEW_INTERFACE = {"oob_interface_id": "__new__", "oob_new_interface_name": "new-bmc"}
@@ -1929,7 +1936,7 @@ class TestTheOobIpThatAnAttachSets:
         assert not Interface.objects.filter(device=holder).exists()
         assert "oob_interface_id" not in form.fields
         assert self._shown_reason(dialog) == "address_taken"
-        assert stored(holder)[SERVER]["oob"]["id"] == ROW_ID
+        assert stored(holder)[SERVER]["oob"] == ROW_ID
         assert Device.objects.get(pk=holder.pk).oob_ip is None
         assert IPAddress.objects.get().assigned_object.device == matched
 
@@ -2060,7 +2067,7 @@ def test_a_modelled_controller_in_a_linked_chassis_takes_no_own_link(client, ser
     post(client, OOB, **dialog.form(OOB).fields)
 
     assert read_mapping(Device.objects.get(pk=holder.pk)).oob_id(SERVER) == ROW_ID
-    assert stored(member) is None
+    assert stored(member) == {}
 
 
 @pytest.mark.django_db
@@ -2095,7 +2102,7 @@ class TestThePreviewsNameWhatTheRequestWrites:
 
         assert (f"#{HOST_ID}" in preview, f"#{ROW_ID}" in preview) == (True, True)
         assert pane.endswith(holder.name)
-        assert stored(holder)[SERVER]["oob"]["id"] == ROW_ID
+        assert stored(holder)[SERVER]["oob"] == ROW_ID
         assert Device.objects.get(pk=holder.pk).oob_ip.address.ip.format() == ADDRESS
         assert not stored(matched)
         assert Device.objects.get(pk=matched.pk).oob_ip is None
@@ -2116,8 +2123,8 @@ class TestThePreviewsNameWhatTheRequestWrites:
 
         assert [part for part in (f"#{DONOR_ID}", donor.name, winner.name) if part not in effect] == []
         assert f"#{HOST_ID}" not in effect
-        assert stored(winner)[SERVER] == {"id": HOST_ID, "oob": {"id": DONOR_ID, "type": "oob"}}
-        assert "id" not in stored(donor)[SERVER]
+        assert stored(winner)[SERVER] == {"own": HOST_ID, "oob": DONOR_ID, "oob_type": "oob"}
+        assert "own" not in stored(donor)[SERVER]
 
     @pytest.mark.usefixtures("user")
     def test_a_match_by_name_shows_the_link_of_its_chassis(self, client, server):
@@ -2219,4 +2226,4 @@ def test_a_legacy_vm_is_migrated_with_the_cluster_of_the_import_row(client, serv
     )
 
     assert (written, refused) == (True, False), text
-    assert stored(vm) == {SERVER: ROW_ID}
+    assert stored(vm) == {SERVER: {"own": ROW_ID}}

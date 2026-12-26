@@ -15,7 +15,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping
 from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _libre_device
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
@@ -310,7 +310,7 @@ class TestNetBoxChanges:
         row = _row(5525, "warm-imported-row", serial="-", ip="")
         _serve(librenms, row)
         assert _search(librenms, clear_cache=True)[5525]["existing_device"] is None
-        imported = make_device("warm-imported-other-name", librenms_cf={"default": {"id": 5525}})
+        imported = seed_mapping(make_device("warm-imported-other-name"), "default", own=5525)
         matched = _search(librenms)[5525]
         assert (matched["existing_device"], matched["existing_match_type"]) == (imported, "librenms_id")
         imported.delete()
@@ -430,7 +430,9 @@ class TestNameMatches:
     @pytest.mark.parametrize("holder", ["other", "named", "none", "shared"])
     def test_the_serial_wins_over_a_raw_name_that_names_another_device(self, librenms, holder):
         """A raw name binds only when the serial names no Device; a serial holder takes the serial match."""
-        named = make_device("192.0.2.15", serial="LEAF123" if holder == "named" else "", librenms_cf={"default": 9915})
+        named = seed_mapping(
+            make_device("192.0.2.15", serial="LEAF123" if holder == "named" else ""), "default", own=9915
+        )
         count = {"other": 1, "shared": 2}.get(holder, 0)
         holders = [make_device(f"a2-serial-holder-{index}", serial="LEAF123") for index in range(count)]
         _serve(librenms, _row(5543, "192.0.2.15", sysName="leaf-new", serial="LEAF123", ip=""))
@@ -515,9 +517,7 @@ class TestNameMatches:
         """The text of a JSON bool, list or object is no serial: the Device that stores that text is no match."""
         from django.urls import reverse
 
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-
-        named = make_device("192.0.2.16", librenms_cf={"default": 9916})
+        named = seed_mapping(make_device("192.0.2.16"), "default", own=9916)
         text_holder = make_device("b2-text-holder", serial=str(serial))
         _serve(librenms, _row(5544, "192.0.2.16", sysName="leaf-b2", serial=serial, ip=""))
 
@@ -533,7 +533,7 @@ class TestNameMatches:
             headers={"HX-Request": "true"},
         )
         text_holder.refresh_from_db()
-        assert (text_holder.name, stored_mapping_for_test(text_holder)) == ("b2-text-holder", None)
+        assert (text_holder.name, mapping_summary(text_holder)) == ("b2-text-holder", {})
 
 
 class TestHostSlotWrites:
@@ -585,10 +585,9 @@ class TestHostSlotWrites:
 
     @staticmethod
     def _host_state(host):
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
 
         host.refresh_from_db()
-        return (stored_mapping_for_test(host), host.name, host.serial, host.device_type_id, host.platform_id)
+        return (mapping_summary(host), host.name, host.serial, host.device_type_id, host.platform_id)
 
     @pytest.mark.parametrize(
         "action",
@@ -701,8 +700,6 @@ class TestHostSlotWrites:
         from dcim.models import Platform
         from django.urls import reverse
 
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-
         vm = seed_mapping(make_vm(f"a3-vm-{action}"), oob=5545, oob_type="idrac")
         Platform.objects.create(name="idrac", slug="idrac")
         _serve(librenms, _row(5545, "a3-vm-bmc", os="idrac", ip=""))
@@ -715,7 +712,7 @@ class TestHostSlotWrites:
 
         def vm_state():
             vm.refresh_from_db()
-            return (stored_mapping_for_test(vm), vm.name, vm.platform_id)
+            return (mapping_summary(vm), vm.name, vm.platform_id)
 
         before = vm_state()
         client.force_login(make_superuser(f"a3-vm-{action}"))
@@ -742,10 +739,8 @@ class TestHostSlotWrites:
         """A Device of the same name at another site is no merge peer of the controller row."""
         from dcim.models import Device, Site
 
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
-
         host = make_device("a5-server", serial="A5-CHASSIS")
-        peer = make_device("a5-server-peer", librenms_cf={"default": 9950})
+        peer = seed_mapping(make_device("a5-server-peer"), "default", own=9950)
         other_site = Site.objects.create(name="a5-other-site", slug="a5-other-site")
         Device.objects.filter(pk=peer.pk).update(name="a5-server", site=other_site)
         _serve(librenms, _row(5548, "a5-server", os="idrac", serial="A5-CHASSIS", ip=""))
@@ -758,10 +753,10 @@ class TestHostSlotWrites:
             "oob_candidate",
         )
         assert validation["merge_candidates"] is None
-        before = (stored_mapping_for_test(host), host.name, host.serial)
+        before = (mapping_summary(host), host.name, host.serial)
         response = self._post(client, 5548, host, "link", "a5-controller-link")
         host.refresh_from_db()
-        assert (stored_mapping_for_test(host), host.name, host.serial) == before
+        assert (mapping_summary(host), host.name, host.serial) == before
         _assert_refused_controller(response)
 
     @pytest.mark.parametrize(
@@ -1833,7 +1828,6 @@ class TestCachedLibreNMSInputs:
         from django.urls import reverse
 
         from netbox_librenms_plugin.import_utils import virtual_chassis as vc_module
-        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
         from netbox_librenms_plugin.tests.test_bulk_import_job_control import _register_stack
 
         row = _row(396, "warm-failed-write-stack", serial="SN-FAILED-WRITE-1")
@@ -1865,7 +1859,7 @@ class TestCachedLibreNMSInputs:
         assert Device.objects.filter(serial="SN-FAILED-WRITE-3").exists() is now_a_stack
         # A refusal redirects too, so the import itself must show: the device and its mapping, in a chassis or not.
         imported = Device.objects.get(serial="SN-FAILED-WRITE-1")
-        assert stored_mapping_for_test(imported) == {"default": 396}
+        assert mapping_summary(imported) == {"default": {"own": 396}}
         assert (imported.virtual_chassis_id is not None) is now_a_stack
 
     def test_a_detection_that_can_be_neither_written_nor_deleted_fails_the_device(self, librenms, monkeypatch):

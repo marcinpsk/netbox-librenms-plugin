@@ -15,6 +15,7 @@ from django.urls import reverse
 from extras.validators import CustomValidator
 
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser, make_virtual_chassis
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, message_texts
 
@@ -194,7 +195,7 @@ class TestADeviceFieldSyncShowsNetBoxsMessageOnlyToASuperuser:
 
     def test_the_virtual_chassis_serial_assignment(self, client, settings, librenms_server, superuser):
         tag = f"vetext-vcserial-{int(superuser)}"
-        first = make_device(f"{tag}-1", librenms_cf={SERVER_KEY: 7109})
+        first = seed_mapping(make_device(f"{tag}-1"), SERVER_KEY, own=7109)
         second, hidden = make_device(f"{tag}-2"), make_device(f"{tag}-hidden")
         make_virtual_chassis(tag, first, second)
         librenms_server.device_info_response(device_id=7109, hostname=first.name)

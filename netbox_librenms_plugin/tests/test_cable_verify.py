@@ -23,7 +23,6 @@ from django.conf import settings
 from django.core.cache import cache as real_cache
 from django.test import RequestFactory, override_settings
 from netbox_librenms_plugin.server_mappings import resolve_device_port
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
 
 SERVER_KEY = "default"
 
@@ -517,9 +516,9 @@ class TestRemoteDeviceResolutionExcludesOOB:
         from netbox_librenms_plugin.tests.conftest import make_device
         from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
 
-        host = make_device("remote-host", librenms_cf={"default": {"id": 42}})
+        host = seed_mapping(make_device("remote-host"), "default", own=42)
         # A DIFFERENT device references LibreNMS id 42 as its OOB controller (not its own id).
-        make_device("oob-referencer", librenms_cf={"default": {"oob": {"id": 42}}})
+        seed_mapping(make_device("oob-referencer"), "default", oob=42)
 
         view = object.__new__(BaseCableTableView)
         # Pass a hostname that matches NO device so the resolution can only succeed via the id-42
@@ -811,14 +810,18 @@ class TestResolveLocalInterfaceCore:
         device, _by_name = self._dev("core-id-ambiguous")
         for name in ("eth-dup-a", "eth-dup-b"):
             duplicate = Interface.objects.create(device=device, name=name, type="1000base-t")
-            seed_stored_mapping(duplicate, {"default": 4242}, save=True)
+            seed_mapping(duplicate, "default", own=4242)
 
         assert resolve_device_port(device, server="default", port_id=4242, name_candidates=["eth-by-name"]) is None
 
 
 _CONTROLLER_ID = 42
-_HOST_LINK = {"id": 10, "oob": {"id": _CONTROLLER_ID, "type": "idrac"}}
+_HOST_ID = 10
 _NEIGHBOURS = ["alone", "same-name-other-site", "short-name", "chassis-sibling", "host-not-named", "vm-holds-link"]
+
+
+def _link_host_and_controller(obj):
+    return seed_mapping(obj, SERVER_KEY, own=_HOST_ID, oob=_CONTROLLER_ID, oob_type="idrac")
 
 
 def _controller_advertises_its_host(tag, neighbour):
@@ -840,12 +843,12 @@ def _controller_advertises_its_host(tag, neighbour):
     if neighbour == "chassis-sibling":
         master, _mifaces = _cable_device(f"{tag}-master", [])
         make_virtual_chassis(f"{tag}-vc", master, host)
-        seed_stored_mapping(master, {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(master)
     elif neighbour == "vm-holds-link":
-        seed_stored_mapping(make_vm(f"{tag}-vm"), {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(make_vm(f"{tag}-vm"))
         seed_mapping(host, SERVER_KEY, own=99)
     else:
-        seed_stored_mapping(host, {SERVER_KEY: _HOST_LINK}, save=True)
+        _link_host_and_controller(host)
     if neighbour in ("same-name-other-site", "short-name", "host-not-named"):
         other, _oifaces = _cable_device(f"{tag}-other", [("eth1", None)], name=f"{tag}-host", site="CblSiteOther")
         seed_mapping(other, SERVER_KEY, own=99)
@@ -859,7 +862,7 @@ def _controller_advertises_its_host(tag, neighbour):
         remote_port_id=200,
     )
     # The snapshot reads the port table of every remote device ID, and of the owner of the bound host port.
-    neighbour_ports = {_HOST_LINK["id"]: [], _CONTROLLER_ID: [port_row(200, "eth1", device_id=_CONTROLLER_ID)]}
+    neighbour_ports = {_HOST_ID: [], _CONTROLLER_ID: [port_row(200, "eth1", device_id=_CONTROLLER_ID)]}
     # Without the fix, acquisition resolves the unrelated device and reads its port table too.
     neighbour_ports[99] = []
     snapshot = seed_cables_snapshot(local, [link], [], neighbour_ports, server_key=SERVER_KEY)
