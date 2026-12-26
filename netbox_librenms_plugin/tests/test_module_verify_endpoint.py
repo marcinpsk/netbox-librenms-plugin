@@ -414,6 +414,58 @@ class TestSingleModuleVerifyRow:
         assert client.post(url, fields).status_code == 302
         assert list(Module.objects.values_list("device", "module_bay__name")) == [(selected.pk, "Bay 1")]
 
+    def test_a_carrier_verify_keeps_the_branch_offer_of_a_daughter_whose_bay_exists(self, client, librenms_server):
+        """The user may not view the type of the installed carrier, which only holds the bay of the daughter."""
+        from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+        from netbox_librenms_plugin.tests.conftest import (
+            install_module,
+            make_device_with_module_bays,
+            make_module_type,
+            make_virtual_chassis,
+        )
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        page = make_device_with_module_bays("module-verify-held-bay", ["Bay 1"], serial="CHASSIS-21")
+        make_virtual_chassis("module-verify-held-bay-vc", page, make_device_with_module_bays("held-bay-member", []))
+        page.refresh_from_db()
+        seed_mapping(page, SERVER_KEY, own=LIBRENMS_ID)
+        install_module(page, "Bay 1", "HELD-BAY-CARRIER", serial="HELD-CARRIER-SN-1", child_bays=["Sub Bay 1"])
+        daughter = make_module_type("HELD-BAY-DAUGHTER")
+        row = {"entPhysicalClass": "module", "entPhysicalDescr": ""}
+        carrier = {"entPhysicalIndex": 1, "entPhysicalName": "Bay 1", "entPhysicalModelName": "HELD-BAY-CARRIER"}
+        card = {"entPhysicalIndex": 2, "entPhysicalName": "Sub Bay 1", "entPhysicalModelName": daughter.model}
+        _register_inventory(
+            librenms_server,
+            [
+                {
+                    **row,
+                    **carrier,
+                    "entPhysicalContainedIn": STACK_ROOT_INDEX,
+                    "entPhysicalSerialNum": "HELD-CARRIER-SN-1",
+                },
+                {**row, **card, "entPhysicalContainedIn": 1, "entPhysicalSerialNum": "HELD-DAUGHTER-SN-1"},
+            ],
+        )
+        user = make_user_with_perms("module-verify-held-bay-user", [("view", Module), ("view", ModuleBay)])
+        user = grant(user, "view", ModuleType, constraints={"pk": daughter.pk})
+        for action, model in (("view", Device), ("change", Device), ("add", Module)):
+            user = grant(user, action, model)
+        for action in ("add", "change", "delete"):
+            user = grant(user, action, Interface)
+        client.force_login(user)
+        refreshed = _refresh_modules(client, page)
+        rendered_module_form(refreshed.content.decode(), "install-branch", 1)
+
+        response = _verify_module(
+            client, refreshed, page, {"device_id": page.pk, "ent_physical_index": 1, "server_key": SERVER_KEY}
+        )
+
+        assert response.status_code == 200
+        url, fields = rendered_module_form(response.json()["formatted_row"]["actions"], "install-branch", 1)
+        client.post(url, fields)
+        assert Module.objects.get(module_type=daughter).module_bay.name == "Sub Bay 1"
+
     @pytest.mark.parametrize(
         ("serials", "installed"),
         [(("12", "34"), {"Slot 3"}), (("OPTIC-SN-0001", "OPTIC-SN-0002"), {"Slot 1", "Slot 2", "Slot 3"})],
