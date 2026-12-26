@@ -174,7 +174,7 @@ class TestDeviceStatusTable:
             )
 
         assert response.content.decode().count("data-delegated-sync") == 3
-        scoped = [query for query in queries if f'"dcim_device"."id" IN ({sync_member.pk})' in query["sql"]]
+        scoped = [query for query in queries if f'AND "dcim_device"."id" IN ({sync_member.pk})' in query["sql"]]
         # The user holds no change permission, so a hidden member costs no second query.
         assert len(scoped) == 1
 
