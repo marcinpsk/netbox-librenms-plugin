@@ -94,7 +94,7 @@ def test_an_id_claimed_by_another_object_leaves_the_status_unknown(client, setti
 
 @pytest.mark.django_db
 def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, settings, librenms_server):
-    """A merge moved the link away, so a discovery would link the donor again; one query reads every chassis."""
+    """A merge moved the link away, so a discovery would link the donor again."""
     bind_librenms_server(settings, librenms_server, server_key="default")
     winner = seed_mapping(make_device("status-winner"), "default", own=4403)
     retired = []
@@ -114,8 +114,9 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
         (device.pk for device in retired), False
     )
     assert not [request for request in librenms_server.requests if "status-retired" in request["path"]]
+    # One query finds the retired chassis, and one loads the members for the chassis links.
     member_reads = [query for query in queries if '"virtual_chassis_id" IN (' in query["sql"]]
-    assert len(member_reads) == 1
+    assert len(member_reads) == 2
     for device in retired[1::2]:
         device.refresh_from_db()
         assert stored_mapping_for_test(device) in (None, {})

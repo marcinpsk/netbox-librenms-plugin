@@ -12,7 +12,9 @@ from netbox_librenms_plugin.forms import (
     VirtualMachineStatusFilterForm,
 )
 from netbox_librenms_plugin.identity_rule import storable_pks
-from netbox_librenms_plugin.server_mappings import merged_pks
+from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, merged_pks, prefetch_mappings
+from netbox_librenms_plugin.server_selection import chassis_members_by_id, select_sync_member
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -23,6 +25,10 @@ logger = logging.getLogger(__name__)
 
 # A row whose discovery meets another operation's claim is Unknown (None), never "not found".
 BUSY_CLAIM_MESSAGE = "Another operation is linking some of these objects. Refresh to see their status."
+# A malformed member is not named: it can be a device that the viewer may not see.
+MALFORMED_CHASSIS_MESSAGE = (
+    "A virtual chassis member has malformed custom field data, so the sync member of its chassis is unknown."
+)
 
 
 class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
@@ -48,6 +54,9 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
 
     def get_queryset(self, request):
         """Override get_queryset to return filtered devices and check LibreNMS status."""
+        self.sync_by_chassis = {}
+        self.shown_sync_pks = frozenset()
+        self.unknown_sync_chassis = set()
         # Only get devices if filters are applied
         if self.request.GET:
             queryset = (
@@ -69,12 +78,13 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each device
-            storable, merged = storable_pks(request.user, Device, [device.pk for device in queryset]), None
-            for device in queryset:
+            devices = prefetch_mappings(queryset)
+            storable, merged = storable_pks(request.user, Device, [device.pk for device in devices]), None
+            for device in devices:
                 try:
                     # The client is built here, so a configuration error gets the answer of a failed lookup.
                     if merged is None:
-                        merged = merged_pks(queryset, self.librenms_api.server_key)
+                        merged = merged_pks(devices, self.librenms_api.server_key)
                     librenms_id, lookup_error = self.resolve_librenms_id(
                         device, store=device.pk in storable, merged=device.pk in merged
                     )
@@ -103,6 +113,21 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             for device_id, status in device_status_map.items():
                 case_when.append(When(pk=device_id, then=Value(status)))
 
+            # A chassis row links to its sync member; one member query serves every listed chassis.
+            for chassis_id, members in chassis_members_by_id(devices).items():
+                try:
+                    self.sync_by_chassis[chassis_id] = select_sync_member(members)
+                except MalformedCustomFieldData:
+                    # A malformed member leaves only its own chassis without a sync member.
+                    self.unknown_sync_chassis.add(chassis_id)
+            if self.unknown_sync_chassis:
+                messages.error(self.request, MALFORMED_CHASSIS_MESSAGE)
+            # A hidden sync member is not named; one query decides every listed member.
+            self.shown_sync_pks = visible_pks(
+                Device,
+                {sync_device.pk for sync_device in self.sync_by_chassis.values() if sync_device is not None},
+                request.user,
+            )
             queryset = queryset.annotate(
                 librenms_status=Case(*case_when, default=Value(None), output_field=BooleanField())
             )
@@ -110,6 +135,14 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             return queryset
 
         return Device.objects.none()
+
+    def get_table(self, data, request, bulk_actions=True):
+        """Return the status table with the sync member of each listed chassis."""
+        table = super().get_table(data, request, bulk_actions)
+        table.sync_by_chassis = self.sync_by_chassis
+        table.shown_sync_pks = self.shown_sync_pks
+        table.unknown_sync_chassis = self.unknown_sync_chassis
+        return table
 
 
 class VMStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
@@ -143,8 +176,9 @@ class VMStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic
             queryset = self.filterset(self.request.GET, queryset=queryset).qs
 
             # Check LibreNMS status for each VM
-            storable = storable_pks(request.user, VirtualMachine, [vm.pk for vm in queryset])
-            for vm in queryset:
+            vms = prefetch_mappings(queryset)
+            storable = storable_pks(request.user, VirtualMachine, [vm.pk for vm in vms])
+            for vm in vms:
                 try:
                     librenms_id, lookup_error = self.resolve_librenms_id(vm, store=vm.pk in storable)
                     if lookup_error is not None:

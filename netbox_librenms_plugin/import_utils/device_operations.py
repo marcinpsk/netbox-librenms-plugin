@@ -4,8 +4,9 @@ import functools
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager, nullcontext, suppress
+from typing import NamedTuple
 
-from dcim.models import Device, DeviceRole, DeviceType, Rack, Site, VirtualChassis
+from dcim.models import Device, DeviceRole, DeviceType, Interface, Rack, Site, VirtualChassis
 from django.core.cache import cache
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
@@ -13,6 +14,26 @@ from django.utils import timezone
 from redis.exceptions import RedisError
 from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
+
+from netbox_librenms_plugin.server_mappings import (
+    IDENTITY_BUSY_MESSAGE,
+    AmbiguousLibreNMSIdError,
+    IdentityBusy,
+    MalformedCustomFieldData,
+    MappingRole,
+    assign_own,
+    chassis_holder_refusal,
+    chassis_links,
+    find_mapping,
+    identity_q,
+    is_server_key,
+    lock_librenms_id_assignment,
+    persist_mapping,
+    prefetch_mappings,
+    read_mapping,
+    resolve_mapping_matches,
+)
+from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..identity_rule import (
@@ -44,6 +65,17 @@ from ..ip_addressing import parse_host_address
 from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
+from ..platform_versions import (
+    HIDDEN_PLATFORM,
+    PlatformFacts,
+    PlatformReason,
+    PlatformState,
+    assess_platform,
+    import_platform,
+    platform_label,
+    platform_version_tracking_enabled,
+    reason_text,
+)
 from ..serial_identity import (
     UNAVAILABLE_MASTER_LINK,
     UNCERTAIN_HOLDER,
@@ -57,27 +89,18 @@ from ..serial_identity import (
     is_identity,
     is_sole_holder,
     keeps_stored_serial,
+    lookup_refusal,
     message_text,
     other_device_holder,
     resolve_device,
     resolve_device_write,
+    resolve_devices,
     resolve_devices_write,
     stored_form,
     stored_form_refusal,
     write_refusal,
 )
 from ..transactions import atomic_with_events, classify_conflict
-from ..platform_versions import (
-    HIDDEN_PLATFORM,
-    PlatformFacts,
-    PlatformReason,
-    PlatformState,
-    assess_platform,
-    import_platform,
-    platform_label,
-    platform_version_tracking_enabled,
-    reason_text,
-)
 from ..utils import (
     exception_text_for,
     find_matching_location,
@@ -96,7 +119,7 @@ from .cache import (
     get_import_device_cache_key,
     store_device_rows,
 )
-from .naming import _name_candidates, _resolve_device_name
+from .naming import _name_candidates, _resolve_device_name, import_name_variants
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
     VCNumberingError,
@@ -114,22 +137,11 @@ from .virtual_chassis import (
     stack_refusal,
     unnumbered_virtual_chassis,
 )
-from netbox_librenms_plugin.server_mappings import (
-    IDENTITY_BUSY_MESSAGE,
-    AmbiguousLibreNMSIdError,
-    IdentityBusy,
-    MappingRole,
-    assign_own,
-    chassis_holder_refusal,
-    chassis_links,
-    find_mapping,
-    lock_librenms_id_assignment,
-    persist_mapping,
-    read_mapping,
-)
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 
 logger = logging.getLogger(__name__)
+
+# Each identity regex of the import preload holds at most this many identities; all regexes run in one query.
+PRELOAD_IDENTITY_CHUNK = 32
 
 # Prefix on the issue appended by validate_device_for_import()'s catch-all except branch when
 # validation aborts on an exception and returns only a PARTIAL result. Downstream fail-closed
@@ -260,11 +272,11 @@ def _ip_resolves_to_an_object(primary_ip) -> bool:
     return ambiguous or matched is not None
 
 
-def _discover_serial(incoming_serial, serial_discoveries, serial_rules):
-    """Return the serial lookup of one row: from the batch lookup of its search when there is one."""
+def _discover_serial(incoming_serial, serial_rules, known_objects=None):
+    """Return the serial lookup of one row: from the import preload when it holds the serial."""
     serial = display(incoming_serial)
-    if serial and serial_discoveries is not None:
-        return serial_discoveries()[serial]
+    if known_objects is not None and (preloaded := known_objects.serial_resolutions.get(serial)) is not None:
+        return preloaded
     return resolve_device(incoming_serial, rules=serial_rules)
 
 
@@ -345,6 +357,16 @@ def _describe_link_note(existing_link):
     return "not linked to LibreNMS"
 
 
+def host_address_ips(canonical_hosts):
+    """Return the ``IPAddress`` rows whose host address is one of *canonical_hosts*, in any prefix length."""
+    from ipam.models import IPAddress
+
+    # One OR node: each ``|=`` copies every earlier predicate. The empty pk set keeps an empty list a match of nothing.
+    return IPAddress.objects.filter(
+        Q(Q(pk__in=[]), *(Q(address__net_host=host) for host in canonical_hosts), _connector=Q.OR)
+    )
+
+
 def resolve_device_by_host_ip(primary_ip):
     """
     Resolve the unique NetBox Device or VirtualMachine that carries a host address.
@@ -374,13 +396,12 @@ def resolve_device_by_host_ip(primary_ip):
 
     """
     from dcim.models import Device
-    from ipam.models import IPAddress
 
     canonical_host = str(parse_host_address(primary_ip))
 
     # prefetch_related on the assigned_object GenericForeignKey resolves every duplicate net_host
     # row's interface in one bulk pass instead of a per-row content-type lookup (small N, but free).
-    matching_ips = IPAddress.objects.filter(address__net_host=canonical_host).prefetch_related("assigned_object")
+    matching_ips = host_address_ips([canonical_host]).prefetch_related("assigned_object")
     candidates = {}
     matching_exists = False
     for existing_ip in matching_ips:
@@ -986,6 +1007,145 @@ def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tup
     )
 
 
+def _storable_text(value) -> bool:
+    """Return whether *value* is a JSON scalar whose text a PostgreSQL text column can hold: no NUL, valid UTF-8."""
+    if not isinstance(value, (str, int, float)):
+        return False
+    text = str(value)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return "\x00" not in text
+
+
+class _ImportObjects(NamedTuple):
+    """The objects and mapping matches loaded for one batch of import rows."""
+
+    server_key: str
+    by_pk: dict[tuple[type, int], Device | VirtualMachine]
+    by_identity: dict[tuple[type, int, MappingRole], list[Device | VirtualMachine]]
+    serial_resolutions: dict[str, Resolution]
+
+    def find_identity(self, model, identity):
+        normalized_id = coerce_librenms_id(identity)
+        return resolve_mapping_matches(
+            model,
+            server=self.server_key,
+            identity=identity,
+            own_matches=self.by_identity.get((model, normalized_id, MappingRole.OWN), ()),
+            oob_matches=self.by_identity.get((model, normalized_id, MappingRole.OOB), ()),
+        )
+
+
+def _index_import_objects(objects, server_key, serial_resolutions) -> _ImportObjects:
+    objects = prefetch_mappings(objects)
+    by_pk = {(type(obj), obj.pk): obj for obj in objects}
+    matches = {}
+    if is_server_key(server_key):
+        for obj in objects:
+            try:
+                mapping = read_mapping(obj)
+            except MalformedCustomFieldData:
+                # The record holds no identity. Report the error only if a row matches it.
+                continue
+            own_id = mapping.legacy.queryable_id if mapping.legacy.is_legacy else mapping.own_id(server_key)
+            oob_id = mapping.oob_id(server_key)
+            if own_id is not None:
+                matches.setdefault((type(obj), own_id, MappingRole.OWN), []).append(obj)
+            if oob_id is not None:
+                matches.setdefault((type(obj), oob_id, MappingRole.OOB), []).append(obj)
+    return _ImportObjects(server_key, by_pk, matches, serial_resolutions)
+
+
+def preload_import_objects(
+    libre_devices, server_key: str, *, serial_rules: SerialRules | None = None
+) -> _ImportObjects:
+    """
+    Load the NetBox objects that the import rows can match, and prefetch their mappings.
+
+    The query is a superset of the matches that :func:`validate_device_for_import` makes, built from
+    the predicates of its own lookups: the LibreNMS identities, every name the importer can resolve
+    and the raw names, the Devices that the serials resolve to, and the owners of the management IP
+    addresses. Each model is one query, and the serials one more. The cascade of the validator still
+    chooses the match.
+
+    Args:
+        libre_devices (Iterable[dict]): The LibreNMS device rows of the import list.
+        server_key (str): The LibreNMS server key of the identities.
+        serial_rules (SerialRules | None): The batch's serial rules, which the validator resolves the
+            serials with; None reads them when a row has a serial.
+
+    Returns:
+        _ImportObjects: The loaded objects, mapping matches by identity, and serial resolutions.
+
+    """
+    from django.contrib.contenttypes.models import ContentType
+    from virtualization.models import VMInterface
+
+    libre_devices = list(libre_devices)
+    identities = sorted(
+        {librenms_id for row in libre_devices if (librenms_id := coerce_librenms_id(row.get("device_id"))) is not None}
+    )
+    names = set()
+    for row in libre_devices:
+        names.update(name for name in _name_candidates(row) if name)
+        names.update(variant["name"] for variant in import_name_variants(row).values() if variant["name"])
+    names = {name for name in names if _storable_text(name)}
+    # The validator resolves the LibreNMS text, so the preload resolves it too.
+    # A serial that no stored row can hold is an issue of its row in the validator, so the preload leaves it out.
+    serials = [
+        row["serial"] for row in libre_devices if row.get("serial") is not None and not lookup_refusal(row["serial"])
+    ]
+    try:
+        # A savepoint, as for a row: a failed lookup must not abort the later reads of the caller's transaction.
+        with transaction.atomic() if connection.in_atomic_block else nullcontext():
+            serial_resolutions = resolve_devices(serials, rules=serial_rules) if serials else {}
+    except RuleConfigurationError:
+        # The validator reports the broken rule on each row; the preload only leaves the serial matches out.
+        serial_resolutions = {}
+    except DatabaseError:
+        # A row that needs its serial reads it again, and its own savepoint records a failure of that read.
+        logger.warning("The import preload could not resolve the serials; each row resolves its own", exc_info=True)
+        serial_resolutions = {}
+    serial_pks = {device.pk for resolution in serial_resolutions.values() for device in resolution.matches}
+    hosts = set()
+    for row in libre_devices:
+        if row.get("ip"):
+            try:
+                hosts.add(str(parse_host_address(row["ip"])))
+            except ValueError:
+                # The row validator refuses an address it cannot parse.
+                continue
+    ips = host_address_ips(sorted(hosts))
+    objects = []
+    for model, interface_model, owner_field in (
+        (Device, Interface, "device_id"),
+        (VirtualMachine, VMInterface, "virtual_machine_id"),
+    ):
+        # One OR node: each ``|=`` copies every earlier predicate. The empty pk set keeps the node a match of nothing.
+        predicates = [Q(pk__in=[]), *(Q(name__iexact=name) for name in sorted(names))]
+        assigned = ips.filter(assigned_object_type=ContentType.objects.get_for_model(interface_model))
+        predicates.append(
+            Q(pk__in=interface_model.objects.filter(pk__in=assigned.values("assigned_object_id")).values(owner_field))
+        )
+        queryset = model.objects.all()
+        if model is Device:
+            queryset = queryset.select_related("device_type", "virtual_chassis__master__device_type")
+            predicates += [Q(oob_ip__in=ips), Q(pk__in=serial_pks)]
+        predicates.extend(
+            identity_q(
+                model,
+                server=server_key,
+                identities=identities[offset : offset + PRELOAD_IDENTITY_CHUNK],
+                roles=(MappingRole.OWN, MappingRole.OOB),
+            )
+            for offset in range(0, len(identities), PRELOAD_IDENTITY_CHUNK)
+        )
+        objects.extend(queryset.filter(Q(*predicates, _connector=Q.OR)))
+    return _index_import_objects(objects, server_key, serial_resolutions)
+
+
 def validate_device_for_import(  # noqa: C901
     libre_device: dict,
     import_as_vm: bool = False,
@@ -1000,10 +1160,10 @@ def validate_device_for_import(  # noqa: C901
     strip_domain: bool = False,
     preloaded_device_type_rules: dict | None = None,
     serial_rules: SerialRules | None = None,
-    serial_discoveries: Callable[[], dict[str, Resolution]] | None = None,
     chassis_models: Callable[[int], list[str] | None] | None = None,
     declared: Declared | None = None,
     numbering_rules: tuple | None = None,
+    known_objects=None,
 ) -> dict:
     """
     Validate if a LibreNMS device can be imported to NetBox.
@@ -1030,10 +1190,10 @@ def validate_device_for_import(  # noqa: C901
         strip_domain: If True, strip domain suffix from device name.
         preloaded_device_type_rules: Optional device-type normalization rules keyed for lookup.
         serial_rules: The batch's :class:`SerialRules`; None reads them once for this device.
-        serial_discoveries: Optional lazy batch of serial lookup results for search fallback.
         chassis_models: Optional function that gives the chassis model texts of a device in place of a LibreNMS read.
         declared: What the user says a row without an address is. None withholds the import of such a row.
         numbering_rules: The batch's VC member numbering rules; None reads them for a stack.
+        known_objects: The batch's preloaded objects and LibreNMS identity matches.
 
     Returns:
         dict: Validation result with structure (the key set is pinned by
@@ -1227,6 +1387,18 @@ def validate_device_for_import(  # noqa: C901
         "naming_criteria": None,  # Populated after resolved_name is set
     }
 
+    def known(obj):
+        # A batch reads the preloaded instance, whose mapping it prefetched; a row changed after the preload is live.
+        if obj is None or known_objects is None:
+            return obj
+        preloaded = known_objects.by_pk.get((type(obj), obj.pk))
+        if preloaded is None or any(
+            getattr(preloaded, field.attname) != getattr(obj, field.attname) for field in obj._meta.concrete_fields
+        ):
+            # A live match outside the preload, or changed after it, loads its own mapping before a read.
+            return prefetch_mappings([obj])[0]
+        return preloaded
+
     with _recorded_errors(result, libre_device):
         serial_rules = serial_rules or SerialRules.load()
         incoming_serial = libre_device.get("serial")
@@ -1256,17 +1428,19 @@ def validate_device_for_import(  # noqa: C901
 
         server_key = api.server_key if api is not None else server_key
 
-        # Check for existing VM first (by librenms_id custom field).
-        # find_mapping() covers both the new per-server JSON format
-        # and legacy bare-integer values so neither is missed. An ambiguous id
-        # (matching multiple records) blocks the import — see _flag_ambiguous_librenms_id.
-        try:
-            existing_vm = find_mapping(
-                VirtualMachine.objects.all(),
+        def mapped(model):
+            if known_objects is not None:
+                return known_objects.find_identity(model, librenms_id)
+            return find_mapping(
+                model.objects.all(),
                 server=server_key,
                 identity=librenms_id,
                 roles=(MappingRole.OWN, MappingRole.OOB),
             )
+
+        # Check both scoped and legacy mappings for a VM first.
+        try:
+            existing_vm = mapped(VirtualMachine)
         except AmbiguousLibreNMSIdError as exc:
             existing_vm = None
             _flag_ambiguous_librenms_id(result, librenms_id, exc)
@@ -1276,12 +1450,7 @@ def validate_device_for_import(  # noqa: C901
         # binding to the VM. Detect it and fail closed (the device block is gated on the flag).
         if existing_vm is not None:
             try:
-                _device_collision = find_mapping(
-                    Device.objects.all(),
-                    server=server_key,
-                    identity=librenms_id,
-                    roles=(MappingRole.OWN, MappingRole.OOB),
-                )
+                _device_collision = mapped(Device)
             except AmbiguousLibreNMSIdError as exc:
                 # An ambiguous device lookup is itself a fail-closed condition: drop the
                 # VM binding too so the block below cannot rebind it as a definitive
@@ -1321,18 +1490,10 @@ def validate_device_for_import(  # noqa: C901
                 result["name_sync_available"] = True
                 result["suggested_name"] = hostname
 
-        # Check for existing Device (by librenms_id custom field).
-        # find_mapping() covers both the new per-server JSON format
-        # and legacy bare-integer values so neither is missed. Skip when an ambiguity
-        # (intra-model or cross-model) was already flagged — binding must fail closed.
+        # Check Device mappings only when the VM check found no match or ambiguity.
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
             try:
-                existing_device = find_mapping(
-                    Device.objects.all(),
-                    server=server_key,
-                    identity=librenms_id,
-                    roles=(MappingRole.OWN, MappingRole.OOB),
-                )
+                existing_device = mapped(Device)
             except AmbiguousLibreNMSIdError as exc:
                 existing_device = None
                 _flag_ambiguous_librenms_id(result, librenms_id, exc)
@@ -1422,7 +1583,7 @@ def validate_device_for_import(  # noqa: C901
         serial = display(incoming_serial)
         # The raw name check and the serial match below share one lookup.
         serial_discovery = functools.cache(
-            functools.partial(_discover_serial, incoming_serial, serial_discoveries, serial_rules)
+            functools.partial(_discover_serial, incoming_serial, serial_rules, known_objects)
         )
 
         if not result["existing_device"] and not result["ambiguous_librenms_id"]:
@@ -1445,8 +1606,8 @@ def validate_device_for_import(  # noqa: C901
                 return result
             else:
                 # Check by hostname/name - Check both VMs and Devices for conflicts
-                existing_vm = VirtualMachine.objects.filter(name__iexact=matched_name).first()
-                existing_device = Device.objects.filter(name__iexact=matched_name).first()
+                existing_vm = known(VirtualMachine.objects.filter(name__iexact=matched_name).first())
+                existing_device = known(Device.objects.filter(name__iexact=matched_name).first())
 
             # If BOTH exist with same hostname, it's ambiguous - don't match either
             if existing_vm and existing_device:
@@ -1565,7 +1726,7 @@ def validate_device_for_import(  # noqa: C901
                             "serial before importing.",
                         )
                         return result
-                    existing_by_serial = discovery.object
+                    existing_by_serial = known(discovery.object)
                     if existing_by_serial:
                         # Capture existing device's current LibreNMS linkage so the UI can
                         # present accurate state (NOT just "not linked to LibreNMS").
@@ -1664,11 +1825,12 @@ def validate_device_for_import(  # noqa: C901
                 # A row that the role decision names as the OOB controller keeps that role.
                 and result["serial_action"] not in OOB_CONTROLLER_ROLES
             ):
+                # Stage 1 read the hostname match through known(), so both sides are the preloaded instances.
                 _hostname_match, _serial_match = result["existing_device"], None
                 # Serial isn't unique in NetBox, so pair only with exactly one other holder.
                 _peer = resolve_device(incoming_serial, rules=serial_rules, exclude_pks=[_hostname_match.pk])
                 if _peer.kind is ResolutionKind.UNIQUE:
-                    _serial_match = _peer.object
+                    _serial_match = known(_peer.object)
                 elif _peer.kind is ResolutionKind.AMBIGUOUS:
                     _refuse_match(
                         result,
@@ -1714,6 +1876,7 @@ def validate_device_for_import(  # noqa: C901
                     # Shared resolver: scans every net_host row across the interface-assignment and
                     # oob_ip-FK paths and fails closed on >1 distinct device.
                     matched_object, ip_ambiguous, matching_ips = resolve_device_by_host_ip(primary_ip)
+                    matched_object = known(matched_object)
                     if ip_ambiguous:
                         # Duplicate net_host rows point at >1 distinct NetBox device — binding to
                         # an arbitrary one could re-home the import to the wrong device, so fail
