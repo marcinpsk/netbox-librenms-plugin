@@ -5,7 +5,7 @@ import re
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import pytest
 from playwright.sync_api import expect
@@ -14,12 +14,15 @@ HTMX_PATH = Path(__file__).parent / "vendor" / "htmx.min.js"
 # NetBox exposes no `htmx` global, so a script that needs it must fail here too.
 HTMX_SCRIPT = f"window.htmxTest = (function () {{\n{HTMX_PATH.read_text()}\n; return htmx; }})();"
 PLUGIN_ROOT = Path(__file__).parents[2]
+IMPORT_SCRIPT = PLUGIN_ROOT / "static" / "netbox_librenms_plugin" / "js" / "librenms_import.js"
 UPDATE_URL = "https://plugin.example.com/import-choice"
 LABELS = {"host": "Host", "controller": "Controller"}
 COUNT_PENDING_REQUESTS = """() => {
     window.pendingRequests = 0;
+    window.sentRequests = 0;
     document.body.addEventListener("htmx:beforeSend", event => {
         window.pendingRequests += 1;
+        window.sentRequests += 1;
         // The browser reports the end also for a control that a response removed.
         event.detail.xhr.addEventListener("loadend", () => { window.pendingRequests -= 1; });
     });
@@ -76,7 +79,7 @@ def _definitions(path, names, namespace):
 
 
 def _import_row(declared, role=""):
-    """Render the production role and choice of the import table in a row that a response swaps out of band."""
+    """Render the production role, choice and details button of an import row that a response swaps out of band."""
     from django.forms.utils import flatatt
     from django.utils.html import format_html, format_html_join
     from django.utils.safestring import mark_safe
@@ -92,13 +95,15 @@ def _import_row(declared, role=""):
         "lacks_address": lambda record: True,
         "mark_safe": mark_safe,
         "reverse": lambda *args, **kwargs: UPDATE_URL,
+        "urlencode": urlencode,
     }
-    include = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS", "import_row_hx_include"}
-    _definitions("import_plan.py", include, namespace)
-    controls = {"render_netbox_role", "render_declared", "_row_update_attrs"}
-    _definitions("tables/device_status.py", controls, namespace)
+    selectors = {"_IMPORT_ROW_CONTROL_PREFIXES", "_IMPORT_NAMING_CONTROL_SELECTORS"}
+    _definitions("import_plan.py", selectors | {"import_row_hx_include"}, namespace)
+    controls = {"render_netbox_role", "render_declared", "_row_update_attrs", "_has_declared_control"}
+    _definitions("tables/device_status.py", controls | {"_details_button_attrs", "_details_url"}, namespace)
     roles = [SimpleNamespace(pk=pk, name=f"Role {pk}") for pk in (1, 2)]
     table = SimpleNamespace(server_key=None, _cached_roles=roles)
+    table._details_url = lambda *args: namespace["_details_url"](table, *args)
     table._row_update_attrs = lambda *args: namespace["_row_update_attrs"](table, *args)
     selected = next((item for item in roles if str(item.pk) == role), None)
     validation = {
@@ -107,7 +112,8 @@ def _import_row(declared, role=""):
     }
     record = {"device_id": 7, "_validation": validation}
     cells = [namespace[name](table, None, record) for name in ("render_netbox_role", "render_declared")]
-    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cells[0]}{cells[1]}</td></tr>'
+    details = f"<button{namespace['_details_button_attrs'](table, record)}>Details</button>"
+    return f'<tr id="device-row-7" hx-swap-oob="true"><td>{cells[0]}{cells[1]}{details}</td></tr>'
 
 
 @pytest.mark.parametrize(
@@ -188,6 +194,223 @@ def test_a_quick_second_change_of_an_import_row_keeps_every_choice(page, changes
     shown = {name: page.locator(f'[name="{name}"]').input_value() for name in expected}
     assert shown == expected
     assert posted[-1] == expected
+
+
+def test_the_dialog_opens_with_a_choice_that_has_no_answer_yet(page):
+    """The user opens the details before the plugin answered the change of the role."""
+    opened = []
+
+    def receive(route):
+        if route.request.method == "GET":
+            opened.append(parse_qs(urlsplit(route.request.url).query))
+            route.fulfill(content_type="text/html", body="The dialog")
+
+    page.route(f"{UPDATE_URL}**", receive)
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+
+    with page.expect_request(UPDATE_URL):
+        page.locator('[name="role_7"]').select_option("2")
+    page.get_by_role("button", name="Details").click()
+
+    expect(page.locator("#htmx-modal-content")).to_have_text("The dialog")
+    assert opened == [{"role_7": ["2"], "declared_7": ["host"]}]
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["same row", "row that an answer replaced"])
+def test_a_loading_dialog_is_loaded_again_after_a_new_choice(page, replaced):
+    """The user opens the details and changes the role before the dialog shows."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+    role = page.locator('[name="role_7"]')
+
+    if replaced:
+        role.select_option("1")
+        _wait_for_pending(page, held, 1, 1)
+    page.get_by_role("button", name="Details").click()
+    if replaced:
+        _wait_for_pending(page, held, 2, 2)
+        held[0].fulfill(content_type="text/html", body=_import_row("host", "1"))
+    _wait_for_pending(page, held, 1 + replaced, 1)
+    role.select_option("2")
+    # The new dialog request and the change of the row are open, and the first dialog request is not.
+    _wait_for_pending(page, held, 3 + replaced, 2)
+
+    opened = [route for route in held if route.request.method == "GET"]
+    choices = [parse_qs(urlsplit(route.request.url).query) for route in opened]
+    assert choices == [
+        {"declared_7": ["host"], **({"role_7": ["1"]} if replaced else {})},
+        {"declared_7": ["host"], "role_7": ["2"]},
+    ]
+    opened[1].fulfill(content_type="text/html", body="The new dialog")
+    expect(page.locator("#htmx-modal-content")).to_have_text("The new dialog")
+
+
+def test_the_last_of_two_opened_dialogs_shows(page):
+    """An answer replaces the row between the two clicks, and the first dialog answers last."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+    details = page.get_by_role("button", name="Details")
+
+    page.locator('[name="role_7"]').select_option("1")
+    details.click()
+    _wait_for_pending(page, held, 2, 2)
+    held[0].fulfill(content_type="text/html", body=_import_row("host", "1"))
+    _wait_for_pending(page, held, 2, 1)
+    details.click()
+
+    # Only the second dialog request stays open, also when the user clicks its button twice.
+    _wait_for_pending(page, held, 3, 1)
+    details.evaluate("button => { button.click(); button.click(); }")
+    # The page can end the first request of the double click before the route handler gets it.
+    page.wait_for_function("window.sentRequests === 5 && window.pendingRequests === 1")
+
+
+def _bulk_import_button():
+    """Return the production button that opens the confirmation of the selected devices."""
+    template = (PLUGIN_ROOT / "templates" / "netbox_librenms_plugin" / "librenms_import.html").read_text()
+    [button] = re.findall(r'<button [^>]*id="bulk-import-btn"[^>]*>', template)
+    return re.sub(r"{%.*?%}", UPDATE_URL, button) + '<span id="import-count"></span></button>'
+
+
+def test_the_import_confirmation_ends_the_request_of_a_details_dialog(page):
+    """The user opens the details, does not wait, and starts the import."""
+    held = []
+    button = _bulk_import_button().replace(" disabled", "")
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'{button}<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content"></div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.get_by_role("button", name="Details").click()
+    _wait_for_pending(page, held, 1, 1)
+    page.locator("#bulk-import-btn").click()
+    _wait_for_pending(page, held, 2, 1)
+
+    held[1].fulfill(content_type="text/html", body="The confirmation")
+    expect(page.locator("#htmx-modal-content")).to_have_text("The confirmation")
+
+
+def test_each_import_button_sends_its_own_devices_while_a_confirmation_loads(page):
+    """The user imports the selection, then one row, then a new selection, and does not wait between them."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    rows = "".join(
+        f'<input type="checkbox" name="select" value="{pk}" form="import-selection-form">'
+        f'<button type="button" class="device-import-btn device-ready" data-device-id="{pk}">Import {pk}</button>'
+        for pk in (7, 8, 9)
+    )
+    page.set_content(
+        f'<form id="import-selection-form"></form>{rows}{_bulk_import_button()}'
+        '<span id="selection-count"></span><div id="device-import-results"></div>'
+        # The user closed an earlier confirmation of the same device.
+        '<div id="htmx-modal-content"><input type="hidden" name="select" value="7" form="confirmed"></div>'
+    )
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.locator('[type="checkbox"][value="7"]').check()
+    page.locator("#bulk-import-btn").click()
+    _wait_for_pending(page, held, 1, 1)
+    page.get_by_role("button", name="Import 8").click()
+    _wait_for_pending(page, held, 2, 1)
+
+    # The import of one row does not change the selection of the user.
+    expect(page.locator('[type="checkbox"][value="7"]')).to_be_checked()
+    expect(page.locator('[type="checkbox"][value="8"]')).not_to_be_checked()
+
+    page.locator('[type="checkbox"][value="7"]').uncheck()
+    page.locator('[type="checkbox"][value="9"]').check()
+    page.locator("#bulk-import-btn").click()
+    _wait_for_pending(page, held, 3, 1)
+
+    assert [parse_qs(route.request.post_data)["select"] for route in held] == [["7"], ["8"], ["9"]]
+
+
+def _dialog_control(template, tag):
+    """Return the production control of a dialog that loads another dialog."""
+    source = (PLUGIN_ROOT / "templates" / "netbox_librenms_plugin" / "htmx" / template).read_text()
+    [control] = re.findall(rf'<{tag}[^>]*hx-get="[^>]*hx-target="#htmx-modal-content"[^>]*>', source)
+    return re.sub(r"{{.*?}}", UPDATE_URL, control).replace(f"<{tag}", f'<{tag} data-in-dialog="1"') + f"</{tag}>"
+
+
+@pytest.mark.parametrize(
+    ("template", "tag"),
+    [("device_validation_details.html", "select"), ("_platform_manage_icon.html", "button")],
+    ids=["choice of the dialog", "platform editor"],
+)
+def test_a_new_dialog_ends_the_request_of_a_control_in_the_old_dialog(page, template, tag):
+    """The user starts a request in the dialog, closes the dialog, and opens the details of a row."""
+    held = []
+    control = _dialog_control(template, tag)
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(f'<table><tbody>{_import_row("host")}</tbody></table><div id="htmx-modal-content">{control}</div>')
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.locator("[data-in-dialog]").dispatch_event("change" if tag == "select" else "click")
+    _wait_for_pending(page, held, 1, 1)
+    page.get_by_role("button", name="Details").click()
+
+    _wait_for_pending(page, held, 2, 1)
+
+
+def test_a_new_name_setting_loads_the_dialog_again(page):
+    """The dialog shows the name, and the user changes the name settings before the dialog shows."""
+    held = []
+    settings = "".join(
+        f'<span id="{name}"><input type="checkbox" id="{name}-cb" name="{name}"></span>'
+        for name in ("use-sysname-toggle", "strip-domain-toggle")
+    )
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(
+        f"{settings}<table><tbody>{_import_row('host')}</tbody></table>"
+        '<div id="device-import-results"></div><div id="htmx-modal-content"></div>'
+    )
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+
+    page.get_by_role("button", name="Details").click()
+    _wait_for_pending(page, held, 1, 1)
+    page.locator("#strip-domain-toggle-cb").check()
+    _wait_for_pending(page, held, 2, 1)
+
+    sent = [parse_qs(urlsplit(route.request.url).query).get("strip-domain-toggle") for route in held]
+    assert sent == [None, ["on"]]
+
+
+def test_a_dialog_that_the_user_closed_stays_closed(page):
+    """The user starts the platform editor, and closes the dialog before the editor shows."""
+    held = []
+    page.route(f"{UPDATE_URL}**", lambda route: held.append(route))
+    page.set_content(
+        '<div id="device-import-results"></div><div id="htmx-modal" class="modal"><div id="htmx-modal-content">'
+        f"{_dialog_control('_platform_manage_icon.html', 'button')}</div></div>"
+    )
+    page.add_script_tag(content=HTMX_SCRIPT)
+    page.add_script_tag(path=IMPORT_SCRIPT)
+    page.evaluate(COUNT_PENDING_REQUESTS)
+    page.evaluate("document.getElementById('htmx-modal').classList.add('show')")
+
+    page.locator("[data-in-dialog]").dispatch_event("click")
+    _wait_for_pending(page, held, 1, 1)
+    # The answer of an older write hides the dialog, but the user can load another one already.
+    page.evaluate("document.body.dispatchEvent(new CustomEvent('closeModal'))")
+    _wait_for_pending(page, held, 1, 1)
+    page.evaluate("document.getElementById('htmx-modal').classList.add('show')")
+    page.keyboard.press("Escape")
+
+    _wait_for_pending(page, held, 1, 0)
 
 
 @pytest.mark.parametrize("others", [(8,), ()], ids=["one of two devices", "the only device"])

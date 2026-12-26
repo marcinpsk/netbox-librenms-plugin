@@ -532,7 +532,7 @@ class TestDeviceImportTable:
         assert {control["name"] for control in controls} == {f"{name}_4101" for name in names}
         assert {control["hx-sync"] for control in controls} == {"closest tr:replace"}
         for control in controls:
-            assert {f"[name={name}_4101]" for name in names} <= set(control["hx-include"].split(", "))
+            assert {f"#device-row-4101 [name={name}_4101]" for name in names} <= set(control["hx-include"].split(", "))
 
     def test_existing_role_uses_the_real_role_color(self):
         from dcim.models import DeviceRole
@@ -641,13 +641,15 @@ class TestDeviceImportTable:
                 in html
             )
             assert "server_key=server+with+space" in html
+            # A newer dialog request must end this one.
+            assert 'hx-sync="#htmx-modal-content:replace"' in html
 
     def test_validation_url_preserves_vm_cluster_intent_and_request_scope(self):
         """Preserve VM cluster placement and server scope in validation URLs."""
         cluster = make_cluster("Validation URL cluster")
         table = self._table(server_key="secondary server")
 
-        url = table._build_validation_details_url(
+        url = table.validation_details_url(
             9,
             {
                 "import_as_vm": True,
@@ -676,7 +678,7 @@ class TestDeviceImportTable:
 
         source = make_device("validation-url-device")
         rack = Rack.objects.create(name="Validation URL rack", site=source.site, status="active")
-        url = self._table()._build_validation_details_url(
+        url = self._table().validation_details_url(
             10,
             {
                 "device_role": {"found": True, "role": source.role},
@@ -693,7 +695,7 @@ class TestDeviceImportTable:
     def test_validation_url_preserves_vm_host_intent(self):
         """Preserve VM host placement in validation URLs."""
         host = make_device("Validation URL host")
-        url = self._table()._build_validation_details_url(
+        url = self._table().validation_details_url(
             11,
             {
                 "import_as_vm": True,
@@ -707,25 +709,24 @@ class TestDeviceImportTable:
             "vm_placement_11": ["host"],
         }
 
-    def test_validation_details_button_does_not_duplicate_url_intent_fields(self):
-        """Keep validation intent in the details URL without duplicate controls."""
-        cluster = make_cluster("Validation details button cluster")
-        html = str(
-            self._table().render_actions(
-                None,
-                _import_record(
-                    import_as_vm=True,
-                    can_import=True,
-                    is_ready=True,
-                    vm_placement={"method": "cluster", "found": True, "host_device": None},
-                    cluster={"found": True, "cluster": cluster},
-                ),
-            )
-        )
+    @pytest.mark.parametrize("state", [{"is_ready": True}, {"can_import": True}, {}])
+    def test_the_details_button_takes_each_choice_from_the_controls_of_the_row(self, state):
+        """A choice in the URL too reaches the parser twice."""
+        from netbox_librenms_plugin.import_plan import import_row_hx_include
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
 
-        assert 'hx-include="#use-sysname-toggle, #strip-domain-toggle"' in html
-        assert f"object_type_{4101}=virtualmachine" in html
-        assert f"cluster_{4101}={cluster.pk}" in html
+        cluster = make_cluster("Validation details button cluster")
+        validation = {
+            "import_as_vm": True,
+            "vm_placement": {"method": "cluster", "found": True, "host_device": None},
+            "cluster": {"found": True, "cluster": cluster},
+        }
+
+        html = str(self._table(server_key="secondary").render_actions(None, _import_record(**validation, **state)))
+
+        (button,) = [tag for tag in open_tags(html, "button") if "hx-get" in tag]
+        assert button["hx-include"] == import_row_hx_include(4101)
+        assert parse_qs(urlparse(button["hx-get"]).query) == {"server_key": ["secondary"]}
 
     def test_actions_render_real_object_routes(self):
         device = make_device("actions-existing-device")
