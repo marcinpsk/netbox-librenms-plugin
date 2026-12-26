@@ -544,13 +544,14 @@ class SingleModuleVerifyView(
 
     @staticmethod
     def _signed_branch_rows(branch_rows, page_rows):
-        """Return the branch rows in *page_rows* whose provider and parent rows stay too, as the page table selects."""
+        """Return the branch rows in *page_rows* that have a matched bay, or whose provider and parent rows stay too."""
         kept = set()
         signed = []
         # The table lists a row after its provider and parent rows, so one pass sees each before it is needed.
         for entry in branch_rows:
-            index, _member, _bay, provider, parent = entry
-            if index in page_rows and all(row in kept for row in (provider, parent) if row is not None):
+            index, _member, bay, provider, parent = entry
+            # As in the table, a row with a matched bay needs no other row: its parent only holds that bay.
+            if index in page_rows and (bay or all(row in kept for row in (provider, parent) if row is not None)):
                 kept.add(index)
                 signed.append(entry)
         return signed
