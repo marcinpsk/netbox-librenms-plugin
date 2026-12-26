@@ -852,7 +852,7 @@ def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> Check
             found = sorted(checked.device_id for checked in hosts)
             logger.info("The %s of %s pk=%s find LibreNMS devices %s", source, type(obj).__name__, obj.pk, found)
             return _not_found(
-                obj, server, Signal.NEW, message=f"The {source} of this object find different LibreNMS devices."
+                obj, server, Signal.NEW, message=f"The {source} used for the lookup find different LibreNMS devices."
             )
         for checked in checks:
             if checked.device_id in refused:

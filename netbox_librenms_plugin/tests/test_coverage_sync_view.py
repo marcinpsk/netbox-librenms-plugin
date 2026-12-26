@@ -3179,6 +3179,27 @@ class TestDualStackDiscovery:
 
         assert _refused_discovery_alert(response) is not None
 
+    def test_an_outage_of_a_cached_id_that_a_vm_claimed_is_no_refused_discovery(
+        self, logged_in_client, librenms_server
+    ):
+        """The master of a chassis keeps a cached ID that a VM linked later, and LibreNMS does not answer for it."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+
+        master = _dual_stack_device("dual-stack-claimed", None)
+        make_virtual_chassis("dual-stack-claimed", master, make_device("dual-stack-claimed-member"))
+        cache.set(librenms_id_cache_key(master, SERVER_KEY), 6688)
+        seed_mapping(make_vm("dual-stack-claimer"), SERVER_KEY, own=6688)
+        librenms_server.register("/api/v0/devices/6688", {"status": "error"}, status=500)
+
+        response = logged_in_client.get(_sync_url(master))
+
+        assert response.context["librenms_lookup_error"] is not None
+        assert response.context["librenms_device_id"] is None
+        assert "data-lookup-outage" in response.content.decode()
+        assert "data-discovery-refused" not in response.content.decode()
+
     def test_primaries_that_name_one_librenms_device_store_its_id(self, logged_in_client, librenms_server):
         from netbox_librenms_plugin.server_mappings import read_mapping
 

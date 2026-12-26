@@ -12,7 +12,7 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
+from netbox_librenms_plugin.identity_rule import Signal, checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VCNumberingError,
@@ -586,6 +586,7 @@ class BaseLibreNMSSyncView(
                 "librenms_device_details": librenms_info.get("librenms_device_details"),
                 "mismatched_device": librenms_info.get("mismatched_device"),
                 "librenms_lookup_error": librenms_info.get("librenms_lookup_error"),
+                "discovery_refused": librenms_info["discovery_refused"],
                 **librenms_info["librenms_device_details"],
                 "interface_name_field": interface_name_field,
                 "platform_info": platform_info,
@@ -929,6 +930,10 @@ class BaseLibreNMSSyncView(
             "librenms_serial": librenms_serial,
             "mismatched_device": mismatched_device,
             "librenms_lookup_error": lookup_error,
+            # A failed read of a stored or cached ID is an outage, also when the page shows no ID.
+            "discovery_refused": lookup_error is not None
+            and self._host_row is not None
+            and self._host_row.signal is Signal.NEW,
         }
 
     def get_interface_context(self, request, obj):
