@@ -867,8 +867,8 @@ def queued_events(monkeypatch):
     real_enqueue = signals.enqueue_event
     queued = []
 
-    def recording_enqueue(queue, instance, request, event_type):
-        real_enqueue(queue, instance, request, event_type)
+    def recording_enqueue(queue, instance, request, event_type, **kwargs):
+        real_enqueue(queue, instance, request, event_type, **kwargs)
         if f"{instance._meta.label_lower}:{instance.pk}" in queue:
             queued.append((instance._meta.model_name, instance.pk))
 
