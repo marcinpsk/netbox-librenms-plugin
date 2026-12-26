@@ -273,3 +273,95 @@ def test_snapshot_binding_tracks_host_and_oob_mapping_changes(client, live_libre
     before = list(live_librenms.server.requests)
     assert _fragment(client, device).status_code == 404
     assert live_librenms.server.requests == before
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("second_row", "change"),
+    [
+        ("new", "host"),
+        ("new", "oob"),
+        ("new", "oob-unlink"),
+        ("serial", "host"),
+        ("overwrite", "host"),
+    ],
+)
+def test_a_relink_after_the_first_row_makes_the_next_row_stale(client, live_librenms, monkeypatch, second_row, change):
+    from dcim.models import Cable, ConsolePort, ConsoleServerPort, Device
+
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import cable_together
+    from netbox_librenms_plugin.tests.mapping_fixtures import (
+        seed_mapping,
+        seed_stored_mapping_row,
+        stored_mapping_for_test,
+    )
+    from netbox_librenms_plugin.tests.test_cable_overwrite import _confirmed_intent
+    from netbox_librenms_plugin.views.sync.cables import SyncCablesView
+
+    device = seed_mapping(_device("cable-relink-local"), SERVER_KEY, oob=OOB_ID, oob_type="idrac")
+    peer = make_device("cable-relink-peer")
+    first_ends = make_interface(device, "eth1"), make_interface(peer, "far1")
+    links = [_link(1, remote_hostname=peer.name, remote_port="far1")]
+    ports = [_port(1, "eth1")]
+    if second_row == "serial":
+        second_ends = (
+            ConsoleServerPort.objects.create(device=device, name="ttyS1"),
+            ConsolePort.objects.create(device=peer, name="console"),
+        )
+        sensor = {
+            "device_id": HOST_ID,
+            "sensor_id": 101,
+            "sensor_type": "acsSerialPortTable",
+            "sensor_index": "acsSerialPortTableStatus.1",
+            "sensor_descr": f"{peer.name} Status",
+            "sensor_deleted": 0,
+        }
+        live_librenms.server.register("/api/v0/resources/sensors", {"status": "ok", "sensors": [sensor]})
+    else:
+        second_ends = make_interface(device, "eth2"), make_interface(peer, "far2")
+        links.append(_link(2, remote_hostname=peer.name, remote_port="far2"))
+        ports.append(_port(2, "eth2"))
+    present = [cable_together(second_ends[0], make_interface(peer, "old"))] if second_row == "overwrite" else []
+    client.force_login(make_superuser("cable-relink-user"))
+    _serve(live_librenms.server, links=links, ports=ports)
+    _serve(live_librenms.server, device_id=OOB_ID, links=[], ports=[])
+    row_ids = {row["local_port"]: row["row_id"] for row in _rows(_refresh(client, device))}
+    first, second = row_ids[first_ends[0].name], row_ids[second_ends[0].name]
+
+    data = {"select": [first, second], "server_key": SERVER_KEY}
+    for row_id, (local, remote), cables in ((first, first_ends, ()), (second, second_ends, present)):
+        data |= {
+            f"expected_local_id_{row_id}": local.pk,
+            f"expected_local_device_id_{row_id}": device.pk,
+            f"expected_remote_id_{row_id}": remote.pk,
+            f"expected_remote_device_id_{row_id}": peer.pk,
+            f"expected_cable_intent_{row_id}": _confirmed_intent(local, remote, *cables),
+        }
+    if second_row == "overwrite":
+        data["force"] = "on"
+    own = HOST_ID + 10 if change == "host" else HOST_ID
+    oob = {"host": OOB_ID, "oob": OOB_ID + 10, "oob-unlink": None}[change]
+    relinked = seed_mapping(Device(), SERVER_KEY, own=own, oob=oob, oob_type="idrac", save=False)
+    results = []
+    real_row = SyncCablesView.process_single_interface
+
+    def relink_after_the_first_row(view, *args, **kwargs):
+        results.append(real_row(view, *args, **kwargs)["status"])
+        if len(results) == 1:
+            seed_stored_mapping_row(device, stored_mapping_for_test(relinked))
+        return {"status": results[-1], "interface": ""}
+
+    monkeypatch.setattr(SyncCablesView, "process_single_interface", relink_after_the_first_row)
+    response = client.post(reverse("plugins:netbox_librenms_plugin:sync_device_cables", args=[device.pk]), data)
+
+    assert response.status_code == 302
+    device.refresh_from_db()
+    assert (read_mapping(device).own_id(SERVER_KEY), read_mapping(device).oob_id(SERVER_KEY)) == (own, oob)
+    assert results == ["valid", "stale"]
+    for end in (*first_ends, *second_ends):
+        end.refresh_from_db()
+    assert first_ends[0].cable_id is not None and first_ends[0].cable_id == first_ends[1].cable_id
+    assert set(Cable.objects.values_list("pk", flat=True)) == {first_ends[0].cable_id, *(old.pk for old in present)}
+    assert second_ends[0].cable_id == (present[0].pk if present else None)
+    assert second_ends[1].cable_id is None

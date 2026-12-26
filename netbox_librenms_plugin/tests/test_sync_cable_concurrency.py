@@ -418,12 +418,16 @@ def test_an_origin_device_in_the_page_chassis_is_accepted():
     """The guard must admit a genuine sibling member, not just reject everything."""
     from django.db import transaction
 
-    page = make_device("cable-origin-ok-page")
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_cables_snapshot
+
+    page = seed_mapping(make_device("cable-origin-ok-page"), own=8)
     sibling = make_device("cable-origin-ok-sibling")
     make_virtual_chassis("cable-origin-ok-vc", page, sibling)
     local = make_interface(page, "Ethernet1")
     remote = make_interface(make_device("cable-origin-ok-remote"), "Ethernet9")
     sync = _lock_view("cable-origin-ok-user", initial_device=page, origin_device=sibling)
+    sync._cable_snapshot = seed_cables_snapshot(page)
 
     with transaction.atomic():
         locked = sync._lock_cable_terminations(local, remote)
