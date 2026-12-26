@@ -105,9 +105,7 @@
         {% elif migrated_to_winner_hidden %}
             Standard LibreNMS sync actions are disabled here. The winner is a NetBox device that you cannot view.
         {% else %}
-            {# A winner the user may not view and a deleted winner render the same text. #}
-            The device it was merged into is not available to you. If that device was deleted,
-            remove the marker <code>librenms_id.{{ migrated_to_marker.server_key }}._migrated_to</code>
+            The device it was merged into no longer exists. Remove the marker <code>librenms_id.{{ migrated_to_marker.server_key }}._migrated_to</code>
             to re-enable sync.
         {% endif %}
         <div class="text-muted small mt-1">

@@ -23,7 +23,7 @@
 - `import_validation_helpers.py` centralizes validation state mutation during import (role/cluster/rack assignment, issue removal, status recalculation).
 
 ## Data & Sync Conventions
-- Devices/VMs map to LibreNMS via the `librenms_id` custom field, then cached if absent. Always call `LibreNMSAPI.get_librenms_id` instead of touching the field directly.
+- Devices/VMs map to LibreNMS via the `librenms_id` custom field. Read it with `read_mapping(obj)` from `server_mappings.py`: `own_id(server_key)` gives the stored ID, and `host_id(server_key)` gives none for a merged entry or for an ID that is also the OOB controller. A page load stores no Device or VM ID. Change the field only through `persist_mapping`, never directly.
 - Matching is intentionally **exact-only** for site, platform, device type, and role. See `utils.py` (`find_matching_site`, `match_librenms_hardware_to_device_type`, `find_matching_platform`). Do not add fuzzy matching.
 - Sync pipelines acquire LibreNMS data through `acquisition/` (no request, no writes), store the snapshot through `source_cache.py`, assess it against NetBox for the current user, build comparison tables (`tables/`), and render HTMX fragments (`templates/netbox_librenms_plugin/htmx/`). Every tab works this way (`assessment/` holds its derivation). Modules assessment repairs parents, merges transceivers, fills port identities and offsets OOB indices on each read. The snapshot keeps raw inventory indices. Follow the acquisition flow for new resources.
 - Data-shape capture calls `acquire` with inventory probes. It exports response records, projects serial sensors and records OS-scoped name patterns. Compression changes references only for the device whose ports it compresses.
