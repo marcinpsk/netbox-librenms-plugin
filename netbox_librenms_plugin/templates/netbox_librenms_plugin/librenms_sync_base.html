@@ -773,8 +773,27 @@
 <span class="fs-5 mt-2 text-muted">Last data updated: {{ last_fetched|date:"Y-m-d H:i" }}</span>
 {% endif %}
 
-{% if librenms_lookup_error and not has_librenms_id %}
+{% comment %}
+A failed lookup is not an answer about the device, so it is shown before the branches below rather
+than as one of their outcomes. Saying "not found" here would send the user to clear a librenms_id
+that may well be correct.
+{% endcomment %}
+{% if discovery_refused %}
 {% include "netbox_librenms_plugin/inc/_discovery_refused.html" %}
+{% elif librenms_lookup_error %}
+<div class="alert alert-danger d-flex align-items-center" data-lookup-outage>
+    <i class="mdi mdi-alert-circle me-2"></i>
+    <div>
+        <strong>LibreNMS lookup failed:</strong>
+        {{ librenms_lookup_error.message }}
+        Whether LibreNMS has the device{% if librenms_device_id %} with <code>librenms_id</code> <code>{{ librenms_device_id }}</code>{% endif %} is unknown.
+        <hr class="my-2">
+        <span class="text-muted">
+            Leave the custom field as it is and retry once LibreNMS answers again. If this
+            continues, check the LibreNMS server and its logs for that device.
+        </span>
+    </div>
+</div>
 {% endif %}
 {% if is_vc_member and not object_has_recorded_mapping %}
 <!-- VC Member Message - Non-sync members redirect to the designated sync device -->
@@ -821,27 +840,6 @@ A migrated donor has its active librenms_id cleared (so it is never found_in_lib
 banner above directs the user to the per-row "Move to winner" actions that live in these tabs.
 Render the tabs in migrated mode too, or those interface/IP move controls are unreachable.
 {% endcomment %}
-{% comment %}
-A failed lookup is not an answer about the device, so it is shown before the branch below rather
-than as one of its outcomes. Saying "not found" here would send the user to clear a librenms_id
-that may well be correct.
-{% endcomment %}
-{% if librenms_lookup_error and has_librenms_id %}
-<div class="alert alert-danger d-flex align-items-center" data-lookup-outage>
-    <i class="mdi mdi-alert-circle me-2"></i>
-    <div>
-        <strong>LibreNMS lookup failed:</strong>
-        {{ librenms_lookup_error.message }}
-        Whether LibreNMS has the device{% if librenms_device_id %} with <code>librenms_id</code> <code>{{ librenms_device_id }}</code>{% endif %} is unknown.
-        <hr class="my-2">
-        <span class="text-muted">
-            Leave the custom field as it is and retry once LibreNMS answers again. If this
-            continues, check the LibreNMS server and its logs for that device.
-        </span>
-    </div>
-</div>
-{% endif %}
-
 {% if controller_rows_only and not found_in_librenms and not librenms_lookup_error and not host_row_refused and not found_but_not_linked %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
