@@ -20,7 +20,7 @@ The filters are part of the page URL. Paging, sorting, the page size, refreshing
 
 - A switch to another LibreNMS server removes the filters and pages of every tab. It keeps the page sizes and the sorts.
 - A change of the interface name field loads the page again with the same filters, at the first page of every tab.
-- A page load (paging, a filter change or a name field change) loses the changes in the table that you did not submit.
+- A page load (paging, a filter change or a name field change) loses the changes in the table that you did not submit. The IP Addresses and VLANs tabs keep the selected rows and the VRF or VLAN group of each row until the next refresh of the tab.
 
 A row that changes after the page loads, for example when you select another Virtual Chassis member, is marked **Changed since filtering**, because it can be outside the filter now. Change a filter or load the page again to filter again. A row selection belongs to the tab, so a filter change keeps the selected rows. Selected rows that the page does not show, on another page or outside the filter, stay selected: the notice above the table counts them, and **Sync Selected** includes them. A change of the interface name field or of the ignored toggle starts with no rows selected.
 
