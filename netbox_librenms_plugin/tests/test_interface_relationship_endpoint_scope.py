@@ -26,6 +26,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, seed_ports, sync_port
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 from netbox_librenms_plugin.transactions import row_changed
 from netbox_librenms_plugin.views.sync import interfaces as interfaces_view
@@ -88,10 +89,10 @@ def _link(client, owner, relation, port_id, related_port_id):
 
 def _lag_scenario(tag):
     """A member ``eth1`` (port 1) and an aggregate ``Po1`` (port 100) of type ``other``, which the link promotes."""
-    device = make_device(tag)
+    device = seed_mapping(make_device(tag), "default", own=501)
     member = _bound(device, "eth1", 1)
     aggregate = _bound(device, "Po1", 100)
-    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type="ieee8023adLag")], lag_members={1: 100})
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type="ieee8023adLag")], [port_pair(1, 100)])
     return device, member, aggregate
 
 
@@ -158,12 +159,18 @@ def test_a_parent_or_bridge_link_that_moves_the_source_out_of_the_change_scope_s
     client, flushed_events, write_logs, relation, owner_model, interface_model
 ):
     tag = f"relationship-scope-{relation}-{owner_model._meta.model_name}"
-    owner = make_device(tag) if owner_model is Device else make_vm(tag)
+    owner = (
+        seed_mapping(make_device(tag), "default", own=501)
+        if owner_model is Device
+        else seed_mapping(make_vm(tag), "default", own=501)
+    )
     related_fields = {"type": "bridge"} if relation == "bridge" and owner_model is Device else {}
     source = _bound(owner, "eth1.100", 11)
-    related = _bound(owner, "eth1", 10, **related_fields)
-    edges = {"sub_interfaces": {11: 10}} if relation == "parent" else {"bridge_members": {11: 10}}
-    seed_ports(owner, [sync_port(11, "eth1.100"), sync_port(10, "eth1")], **edges)
+    related_name = "eth1" if relation == "parent" else "br1"
+    related = _bound(owner, related_name, 10, **related_fields)
+    # The child name gives the parent edge; the stored linux rule names br1 a bridge.
+    ports = [sync_port(11, "eth1.100"), sync_port(10, related_name)]
+    seed_ports(owner, ports, [port_pair(11, 10)], device={"os": "linux"})
     client.force_login(_user(f"{tag}-user", owner_model, interface_model, change={f"{relation}__isnull": True}))
 
     response = _link(client, owner, relation, 11, 10)
@@ -351,3 +358,31 @@ def test_scope_refusal_separates_the_user_message_from_exception_details():
     refusal.args = ("internal diagnostic detail",)
 
     assert refusal.user_message == _refused("eth1 (change) and 1 interface you cannot view")["error"]
+
+
+@transactional_db_with_all_apps()
+def test_a_member_only_writer_cannot_link_from_the_snapshot_of_the_hidden_chassis_master(client, flushed_events):
+    """The snapshot belongs to the master that the user cannot view, so the user-scoped read refuses its edge."""
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    master = seed_mapping(make_device("relationship-hidden-master"), "default", own=502)
+    page_device = make_device("relationship-visible-member")
+    make_virtual_chassis("relationship-hidden-master-vc", master, page_device)
+    source = _bound(page_device, "eth1.100", 11, type="virtual")
+    _bound(page_device, "eth1", 10)
+    seed_ports(
+        page_device, [{**sync_port(11, "eth1.100"), "ifType": "ipForward"}, sync_port(10, "eth1")], [port_pair(11, 10)]
+    )
+    user = make_user_with_perms(
+        "relationship-hidden-master-user", [("view", Device)], constraints={"pk": page_device.pk}
+    )
+    user = grant(user, "view", Interface)
+    client.force_login(grant(user, "change", Interface))
+
+    response = _link(client, page_device, "parent", 11, 10)
+    source.refresh_from_db()
+
+    assert response.status_code == 409, response.content
+    assert source.parent_id is None
+    assert not _interface_change_records().exists()
+    assert flushed_events == []
