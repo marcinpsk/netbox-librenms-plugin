@@ -66,6 +66,22 @@ class TestInterfacePortBinding:
 
         return _bind_interface_librenms_id(device, item, module_pk, "default", Interface.objects.all())
 
+    def test_a_bind_refusal_of_a_written_module_reaches_the_writer(self):
+        """The module left the device of the interface, so the install or replace rolls back; it is no note."""
+        from dcim.models import Interface, InterfaceTemplate
+
+        from netbox_librenms_plugin.views.sync.modules import _bind_written_module, _ModuleActionRefused
+
+        device = make_device("bind-written-refusal")
+        make_interface(device, "c9/1")
+        elsewhere = make_device_with_module_bays("bind-written-elsewhere", ["Slot 1"])
+        module = install_module(elsewhere, "Slot 1", "BIND-WRITTEN-CARD")
+        InterfaceTemplate.objects.create(module_type=module.module_type, name="c9/1", type="other")
+        item = {"_librenms_port_id": 8890, "_librenms_ifname": "c9/1"}
+
+        with pytest.raises(_ModuleActionRefused):
+            _bind_written_module(device, item, module, "default", Interface.objects.all(), "installed")
+
     def test_coordinates_pick_the_module_interface_when_no_name_matches(self):
         device = make_device_with_module_bays("bind-coordinates", ["Slot 1"])
         module = _module_with_interfaces(device, "Slot 1", "BIND-COORD-CARD", ["Ethernet1/17", "Ethernet1/18"])

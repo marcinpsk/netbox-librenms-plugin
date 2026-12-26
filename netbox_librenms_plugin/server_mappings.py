@@ -22,7 +22,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 
-from django.db import DEFAULT_DB_ALIAS, connections, transaction
+from django.db import DEFAULT_DB_ALIAS, connections
 from django.db.models import Func, JSONField, Q, TextField
 from django.db.models.fields.json import KeyTextTransform, KeyTransform
 from django.db.models.lookups import Regex
@@ -35,7 +35,7 @@ from netbox_librenms_plugin.librenms_ids import (
     librenms_id_text_pattern,
     normalize_librenms_port_id,
 )
-from netbox_librenms_plugin.transactions import TransactionConflict, recorded_conflict
+from netbox_librenms_plugin.transactions import TransactionConflict, atomic_with_events, recorded_conflict
 
 logger = logging.getLogger(__name__)
 
@@ -1296,6 +1296,14 @@ def _edited_fields(entry) -> tuple:
     return (None, None, None) if entry is None else (entry.own_id, entry.oob_id, entry.oob_type or None)
 
 
+def require_shown_entry(entry, shown) -> None:
+    """Raise MappingChanged when *entry* is not the entry *shown* to the operator who edits it."""
+    if _edited_fields(entry) != _edited_fields(shown):
+        raise recorded_conflict(
+            MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
+        )
+
+
 def _named_id(raw, label):
     if raw is None:
         return None
@@ -1352,10 +1360,12 @@ def edit_server(
     """
     Build the change that sets the own ID and the OOB controller that an operator named on *server*.
 
-    *shown* is the entry the operator edited, as the form showed it. The named values replace it:
-    a None OOB ID removes the OOB entry, and a None own ID is allowed only where no own ID is
-    stored. A stored OOB entry without an OOB ID stays with *oob_type* as its type; a blank
-    *oob_type* in place of a stored type removes it. The entry must keep an own ID or an OOB ID. Each named ID is claimed, so an owner of either model refuses it at persistence.
+    *shown* is the entry the operator edited, as the form showed it. The named values replace it,
+    and a None ID removes that ID. A stored OOB entry without an OOB ID stays with *oob_type* as its
+    type; a blank *oob_type* in place of a stored type removes it. The entry must keep an own ID or
+    an OOB ID. Each named ID is claimed, so an owner of either model refuses it at persistence. A
+    change that removes or replaces a host ID is confirmed first, with its interface cascade
+    (:func:`host_change_scope`); this builder does not check that.
     A second usable mapping on *configured_servers* keeps the first one as preferred, as :func:`link_import` does.
     ``verdict_for(role, identity, slots_after)`` returns the :func:`~netbox_librenms_plugin.identity_rule.named_verdict`
     of each ID that the entry does not hold yet.
@@ -1363,8 +1373,8 @@ def edit_server(
     Raises:
         MappingChanged: The stored entry is not *shown*.
         ValueError: The stored value is legacy or invalid, the server records a migration marker or
-            a malformed entry, the stored own ID is removed, no ID is named, an ID is not a positive
-            integer, the OOB type is missing or unknown, one ID is in both slots, or a verdict refuses an ID.
+            a malformed entry, no ID is named, an ID is not a positive integer, the OOB type is missing
+            or unknown, one ID is in both slots, or a verdict refuses an ID.
 
     """
     server = require_server_key(server)
@@ -1376,15 +1386,9 @@ def edit_server(
     if current.merged(server):
         raise ValueError(f"This object was merged into another device on server '{server}'.")
     _refuse_unwritable(current, server)
-    if _edited_fields(entry) != _edited_fields(shown):
-        raise recorded_conflict(
-            MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
-        )
+    require_shown_entry(entry, shown)
     own = _named_id(own_id, "LibreNMS ID")
     oob = _named_id(oob_id, "OOB controller ID")
-    # An edit replaces the own ID of a server; it does not remove one.
-    if own is None and entry is not None and entry.own_id is not None:
-        raise ValueError("The LibreNMS ID cannot be removed here. Enter another ID to replace it.")
     if own is None and oob is None:
         raise ValueError("Enter a LibreNMS ID or an OOB controller ID.")
     if oob is not None and oob == own:
@@ -2292,7 +2296,7 @@ def persist_merge(change: MergeChange | ChassisMove, *, write: Callable[[], obje
         RuntimeError: ``write`` did not persist each side exactly once.
 
     """
-    with transaction.atomic():
+    with atomic_with_events():
         for side in change.sides:
             row = side._model.objects.select_for_update().get(pk=side._pk)
             if read_mapping(row) != side.before:

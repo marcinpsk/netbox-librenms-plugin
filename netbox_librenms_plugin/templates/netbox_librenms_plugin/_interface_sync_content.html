@@ -283,10 +283,14 @@
                         <strong>Migrated device:</strong> The following interfaces exist in NetBox but are not found in the
                         LibreNMS data. Use <em>Move</em> on a row to transfer that interface — together with its cables, IPs
                         and MACs — to {{ migrated_to_winner.name }}.
+                        {% elif migrated_to_winner_hidden %}
+                        <span data-migration-winner="hidden"><strong>Warning:</strong> The following interfaces exist on
+                        the migrated donor but are not found in the LibreNMS data. The device that received the merge is
+                        outside your view scope, so you cannot move these interfaces.</span>
                         {% else %}
-                        <strong>Warning:</strong> The following interfaces exist on the migrated donor but are not found in
-                        the LibreNMS data. The migration winner is unavailable, so these interfaces can't be moved until the
-                        stale marker is resolved.
+                        <span data-migration-winner="missing"><strong>Warning:</strong> The following interfaces exist on
+                        the migrated donor but are not found in the LibreNMS data. The migration winner is unavailable, so
+                        these interfaces can't be moved until the stale marker is resolved.</span>
                         {% endif %}
                         {% else %}
                         <strong>Warning:</strong> The following interfaces exist in NetBox but are not found in the LibreNMS

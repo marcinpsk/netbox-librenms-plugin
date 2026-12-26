@@ -13,7 +13,7 @@ Params (passed via {% include ... with %}):
   winner         - the migrated_to_winner device
   server_key     - resolved server_key for the hx-vals scope (may be empty)
   obj_interface_name - (IP only) the interface the IP is assigned to, for the title detail
-``has_write_permission`` and ``csrf_token`` come from the parent context.
+``has_write_permission``, ``migrated_to_winner_hidden`` and ``csrf_token`` come from the parent context.
 {% endcomment %}
 {% url move_url_name pk=obj_id as move_url %}
 {% if has_write_permission and winner and move_url %}
@@ -29,6 +29,8 @@ Params (passed via {% include ... with %}):
 </button>
 {% elif winner %}
 <span class="text-muted small">read-only</span>
+{% elif migrated_to_winner_hidden %}
+<span class="text-muted small" data-migration-winner="hidden">winner outside your view scope</span>
 {% else %}
-<span class="text-muted small">winner missing</span>
+<span class="text-muted small" data-migration-winner="missing">winner missing</span>
 {% endif %}

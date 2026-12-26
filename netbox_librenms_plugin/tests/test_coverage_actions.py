@@ -30,6 +30,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.lock_conflict_helpers import (
     commit_row_change,
+    commit_when_waited,
     first_row_lock,
     lock_row,
     lock_timeout,
@@ -8961,6 +8962,33 @@ class TestAddAsOOBViewPost:
             "oob_type": "ilo",
         }
 
+    @transactional_db_with_all_apps()
+    def test_a_conflict_at_the_commit_sends_no_event_of_the_attach(self, client, flushed_events, queued_events):
+        """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
+        from dcim.models import Device
+        from django.contrib.auth import get_user_model
+
+        existing_device = seed_mapping(make_device("oob-late", serial="OOB-LATE-SERIAL"), self.server_key, own=10)
+        self._register_oob_device(17, "controller-late", serial=existing_device.serial, generic=True)
+        user = make_superuser("oob-late-user")
+        client.force_login(user)
+        shown = with_shown(client, 17, {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)})
+        flushed_events.clear()
+
+        with second_connection() as other:
+            lock_row(other, get_user_model(), user.pk)
+            with lock_timeout(200):
+                response = client.post(
+                    url_for("plugins:netbox_librenms_plugin:device_add_as_oob", kwargs={"device_id": 17}),
+                    shown,
+                    headers={"HX-Request": "true"},
+                )
+
+        assert TRY_AGAIN_MESSAGE.encode() in response.content
+        assert ("device", existing_device.pk) in queued_events
+        assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
+        assert flushed_events == []
+
 
 @pytest.mark.django_db
 class TestPromoteToHostViewPost:
@@ -9474,6 +9502,100 @@ class TestPromoteToHostViewPost:
         # Nothing committed: the host slot is unchanged and no OOB slot was written.
         assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
         assert mapping_summary(Device.objects.get(pk=conflicting_device.pk))[self.server_key] == {"own": 17}
+
+    @transactional_db_with_all_apps()
+    def test_a_conflict_at_the_commit_sends_no_event_of_the_promotion(self, client, flushed_events, queued_events):
+        """The change record's user foreign key meets a real 55P03 at the commit, after the device event was queued."""
+        from dcim.models import Device
+        from django.contrib.auth import get_user_model
+
+        existing_device = seed_mapping(
+            make_device("promote-late", serial="PROMOTE-LATE-SERIAL"), self.server_key, own=10
+        )
+        self._register_host_device(17, "promote-late-host", serial=existing_device.serial)
+        user = make_superuser("promote-late-user")
+        client.force_login(user)
+        shown = with_shown(client, 17, {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)})
+        flushed_events.clear()
+
+        with second_connection() as other:
+            lock_row(other, get_user_model(), user.pk)
+            with lock_timeout(200):
+                response = client.post(
+                    url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 17}),
+                    shown,
+                    headers={"HX-Request": "true"},
+                )
+
+        assert TRY_AGAIN_MESSAGE.encode() in response.content
+        assert ("device", existing_device.pk) in queued_events
+        assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
+        assert flushed_events == []
+
+    def test_a_promotion_with_an_interface_cascade_is_sent_to_the_sync_page(self, client):
+        """The promotion replaces the host ID, so the ports of the old host on its interfaces need the sync page."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        existing_device = seed_mapping(
+            make_device("promote-cascade", serial="PROMOTE-CASCADE-SERIAL"), self.server_key, own=10
+        )
+        interface = seed_mapping(make_interface(existing_device, "eth0"), self.server_key, own=901)
+        self._register_host_device(17, "promote-cascade-host", serial=existing_device.serial)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
+            user=self._device_writer("promote-cascade-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        client.force_login(request.user)
+
+        dialog = client.get(
+            url_for("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": 17}),
+            {"server_key": self.server_key},
+        )
+        assert b"Change it on the sync page" in dialog.content
+        assert (
+            url_for("plugins:netbox_librenms_plugin:device_promote_to_host", kwargs={"device_id": 17}).encode()
+            not in dialog.content
+        )
+
+        response = post_view(view, request, device_id=17)
+
+        assert response.status_code == 200
+        assert b"Change it on the sync page" in response.content
+        assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
+        interface.refresh_from_db()
+        assert mapping_summary(interface) == {self.server_key: {"own": 901}}
+
+    @transactional_db_with_all_apps()
+    def test_a_promotion_waits_for_a_port_writer_on_a_scope_interface_and_then_refuses(self):
+        """The port writer holds the interface row: the promotion waits for its commit, then sees the port."""
+        from dcim.models import Device, Interface
+
+        view = self._make_view()
+        existing_device = seed_mapping(
+            make_device("promote-race", serial="PROMOTE-RACE-SERIAL"), self.server_key, own=10
+        )
+        interface = make_interface(existing_device, "eth0")
+        self._register_host_device(17, "promote-race-host", serial=existing_device.serial)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "existing_device_id": str(existing_device.pk)},
+            user=self._device_writer("promote-race-user"),
+            HTTP_HX_REQUEST="true",
+        )
+        port = seed_mapping(Interface(), self.server_key, own=902, save=False)
+
+        response = commit_when_waited(
+            lambda other: seed_mapping_row(interface, port, connection=other),
+            lambda: post_view(view, request, device_id=17),
+        )
+
+        assert b"Change it on the sync page" in response.content
+        assert mapping_summary(Device.objects.get(pk=existing_device.pk))[self.server_key] == {"own": 10}
+        interface.refresh_from_db()
+        assert mapping_summary(interface) == {self.server_key: {"own": 902}}
 
 
 @pytest.mark.django_db
