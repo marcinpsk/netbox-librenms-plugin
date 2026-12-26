@@ -16,7 +16,7 @@ from netbox_librenms_plugin.data_shapes.capture import capture_device_recording
 from netbox_librenms_plugin.data_shapes.recordings_store import SERIAL_SENSORS_META_KEY, SERIAL_SENSORS_UNAVAILABLE
 from netbox_librenms_plugin.models import PortStackLagPattern
 from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis_members
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
 
 RESOURCES = [Resource.INTERFACES, Resource.IP_ADDRESSES, Resource.CABLES, Resource.MODULES]
@@ -254,6 +254,19 @@ def test_capture_exports_no_underscore_field_of_the_inventory_rows(live_librenms
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("oob_id", [5501, "5501"])
+def test_capture_of_a_stored_host_id_that_is_the_oob_id_names_no_controller(live_librenms, oob_id):
+    stored = {"default": {"id": 5501, "oob": {"id": oob_id, "type": "oob"}}}
+    subject = seed_stored_mapping(make_device("capture-self-oob"), stored, save=True)
+    serve(live_librenms.server)
+
+    recording = capture(subject)
+
+    assert "oob_id" not in recording["meta"]
+    assert recording["responses"]["GET /api/v0/devices/5501/ports"]["ports"]
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("status", [200, 503])
 def test_capture_excludes_neighbour_port_tables(live_librenms, status):
     subject = seed_mapping(make_device("capture-neighbour-table"), "default", own=5501)
@@ -389,6 +402,6 @@ def test_capture_uses_the_owners_the_request_authorized_before_a_chassis_change(
     assert response.context["recording_json"]
     paths = [request["path"] for request in live_librenms.server.requests]
     assert all("5503" not in path for path in paths)
-    # Cables and modules come from the planned owner, also after the subject became the first linked member.
-    for resource in ("links", "inventory", "transceivers"):
+    # Interfaces, cables and modules come from the planned owner, also after the subject became the first linked member.
+    for resource in ("port_stack", "links", "inventory", "transceivers"):
         assert {re.search(r"550\d", path).group() for path in paths if resource in path} == {"5501"}
