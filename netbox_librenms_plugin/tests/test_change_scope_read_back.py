@@ -774,7 +774,7 @@ def test_a_merge_whose_winner_leaves_the_change_scope_rolls_back_the_donor_too(c
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("part_number", ["", "OTHER-PN"], ids=["modal", "rule-link"])
-@pytest.mark.parametrize("manufacturer_grant", [None, "change"])
+@pytest.mark.parametrize("manufacturer_grant", [None, "view", "change"])
 def test_the_built_in_mark_names_the_manufacturer_only_to_a_user_who_may_see_it(part_number, manufacturer_grant):
     from dcim.models import DeviceType, Manufacturer
 
@@ -797,8 +797,8 @@ def test_the_built_in_mark_names_the_manufacturer_only_to_a_user_who_may_see_it(
     control = controls(device, user=user).get(SLOT_1)
 
     if part_number:
-        # The link gives the manufacturer pk to the rule form.
-        assert (control is not None) is (manufacturer_grant is not None)
+        # The link gives the manufacturer pk to the rule form, which lists only the view scope.
+        assert (control is not None) is (manufacturer_grant == "view")
         return
     response = get(MarkBuiltInView(), make_request("get", control[2], user=user), pk=device.pk)
     assert response.status_code == 200

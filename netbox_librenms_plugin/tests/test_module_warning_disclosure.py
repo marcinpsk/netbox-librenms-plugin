@@ -98,8 +98,8 @@ def _fix_link_manufacturers(html, index, *paths):
 
 
 @pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
-def test_the_no_type_links_carry_the_device_manufacturer_only_with_view_or_change_on_it(client, c8300, maker_grant):  # noqa: F811
-    """No type matches the NIM; Add Type Mapping and Add Module Type carry the maker pk only when the user sees it."""
+def test_the_no_type_links_carry_the_device_manufacturer_only_with_view_on_it(client, c8300, maker_grant):  # noqa: F811
+    """No type matches the NIM; Add Type Mapping and Add Module Type carry the maker pk only when the add form lists it."""
     from dcim.models import ModuleType
 
     device, entities = c8300
@@ -108,7 +108,7 @@ def test_the_no_type_links_carry_the_device_manufacturer_only_with_view_or_chang
 
     html = render(client, device)
 
-    expected = [str(device.device_type.manufacturer_id)] if maker_grant in {"view", "change"} else []
+    expected = [str(device.device_type.manufacturer_id)] if maker_grant == "view" else []
     assert _fix_link_manufacturers(html, REAL_NIM, "module-type-mappings/add", "module-types/add") == [
         expected,
         expected,
@@ -116,8 +116,8 @@ def test_the_no_type_links_carry_the_device_manufacturer_only_with_view_or_chang
 
 
 @pytest.mark.parametrize("maker_grant", [None, "view", "change", "view-others"])
-def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_or_change_on_it(client, c8300, maker_grant):  # noqa: F811
-    """The NIM bay has another name; Add Bay Mapping carries the maker pk only when the user sees it."""
+def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_on_it(client, c8300, maker_grant):  # noqa: F811
+    """The NIM bay has another name; Add Bay Mapping carries the maker pk only when the add form lists it."""
     from dcim.models import ModuleBay
 
     device, entities = c8300
@@ -127,5 +127,5 @@ def test_the_no_bay_link_carries_the_device_manufacturer_only_with_view_or_chang
 
     html = render(client, device)
 
-    expected = [str(device.device_type.manufacturer_id)] if maker_grant in {"view", "change"} else []
+    expected = [str(device.device_type.manufacturer_id)] if maker_grant == "view" else []
     assert _fix_link_manufacturers(html, REAL_NIM, "module-bay-mappings/add") == [expected]

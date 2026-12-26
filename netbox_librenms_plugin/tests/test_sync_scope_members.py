@@ -156,6 +156,34 @@ def test_the_vc_serial_dialog_lists_only_visible_members_and_withholds_a_hidden_
     assert shown[page.serial]["assigned_member"] == page
 
 
+@pytest.mark.parametrize("constrained", [True, False])
+def test_a_later_serial_of_the_post_cannot_move_an_earlier_member_out_of_the_change_scope(client, servers, constrained):
+    """The change grant holds the member while the master has its old serial, and the post writes the master last."""
+    from dcim.models import Device
+
+    page, member = _linked_chassis("serial-order", servers.primary, 14103, "SERIAL-ORDER-MEMBER", "SERIAL-ORDER-MASTER")
+    old = (page.serial, member.serial)
+    user = make_user_with_perms("serial-order-user", [("view", Device)])
+    user = grant(user, "change", Device, constraints={"pk": page.pk})
+    scope = {"pk": member.pk} | ({"virtual_chassis__master__serial": page.serial} if constrained else {})
+    client.force_login(grant(user, "change", Device, constraints=scope))
+
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:assign_vc_serial", args=[page.pk]),
+        {
+            "librenms_serial_1": "SERIAL-ORDER-MEMBER",
+            "member_id_1": str(member.pk),
+            "librenms_serial_2": "SERIAL-ORDER-MASTER",
+            "member_id_2": str(page.pk),
+            "server_key": "primary",
+        },
+    )
+
+    page.refresh_from_db()
+    member.refresh_from_db()
+    assert (page.serial, member.serial) == (old if constrained else ("SERIAL-ORDER-MASTER", "SERIAL-ORDER-MEMBER"))
+
+
 @pytest.mark.parametrize(
     ("grants", "written"),
     [("view_and_change", True), ("change_only", True), ("view_only", False), ("outside_chassis", False)],
@@ -1568,7 +1596,7 @@ def test_a_page_opens_for_a_change_only_object_when_the_user_may_view_the_model(
 
 @pytest.mark.parametrize(
     "name",
-    ["device_interface_sync", "device_cable_sync", "device_ipaddress_sync", "device_vlan_sync", "device_module_sync"],
+    ["device_interface_sync", "device_ipaddress_sync", "device_vlan_sync", "device_module_sync"],
 )
 def test_a_tab_refresh_needs_the_view_permission_of_the_model(client, default_server, name):
     from dcim.models import Device

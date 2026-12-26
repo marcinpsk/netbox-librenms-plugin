@@ -1602,6 +1602,9 @@ class CableRemoteCreateView(SyncCablesView):
                             "conflict": "The local interface is already connected. Refresh the Cables tab.",
                         }.get(result["status"], "The cable row changed. Refresh the cable data and try again.")
                     )
+                # The cable can move the new interface out of the add scope.
+                if not saved_in_scope(interface, request.user, "add"):
+                    raise _RemoteCreateAborted(f"You may not add interfaces to {context['remote_device'].name}.")
         except LibreNMSPortBindingConflict as conflict:
             messages.error(request, str(conflict))
             return self._sync_response(request, obj, server_key, redirect_url, close_modal=True)

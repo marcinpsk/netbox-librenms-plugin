@@ -1437,6 +1437,32 @@ class TestCheckAndCreateTheRemoteEnd:
         assert local_interface.cable is not None
         assert created.cable_id == local_interface.cable_id
 
+    @pytest.mark.parametrize("constrained", [True, False])
+    def test_the_cable_does_not_move_the_new_interface_out_of_the_add_scope(
+        self, librenms_server, settings, constrained
+    ):
+        from dcim.models import Cable, Device, Interface
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        server_key, local_device, local_interface, remote_device, row_id = self._scenario(
+            "mk-scope", librenms_server, settings
+        )
+        user = make_user_with_perms(
+            "remote-create-mk-scope",
+            [("view", Device), ("view", Interface), ("change", Interface), ("view", Cable), ("add", Cable)],
+        )
+        user = grant(user, "change", Cable)
+        user = grant(user, "add", Interface, constraints={"cable__isnull": True} if constrained else None)
+
+        _logged_in(user).post(
+            _remote_create_url(local_device),
+            {"expected_local_id": local_interface.pk, "row_id": row_id, "server_key": server_key},
+        )
+
+        assert Interface.objects.filter(device=remote_device).exists() is not constrained
+        assert Cable.objects.exists() is not constrained
+
     def test_the_create_records_the_port_binding_with_its_before_state(self, librenms_server, settings):
         """The port is bound by a second, partial save of the new interface, and its change record has the before-state."""
         from core.models import ObjectChange

@@ -702,16 +702,21 @@ class TestTheWriterRefusesWhatTheActorCannotView:
         device.refresh_from_db()
         assert device.primary_ip4_id is None
 
+    @pytest.mark.parametrize("scope", ["device__primary_ip4__isnull", "ip_addresses__isnull"])
     @pytest.mark.parametrize("constrained", ["add", "change", None])
-    def test_a_primary_ip_that_moves_the_new_interface_out_of_the_scope_rolls_back(self, client, settings, constrained):
+    def test_a_new_interface_that_a_later_write_moves_out_of_the_scope_rolls_back(
+        self, client, settings, constrained, scope
+    ):
+        """The second row finds the interface that the first row created, and its address becomes the primary IP."""
         _servers(settings, SERVER_KEY)
         device, _interfaces = _device("ip-scope-new-interface")
+        addresses = ["198.18.116.9", "198.18.116.10"]
         port = {"port_id": 7116, "ifName": "eth1", "ifDescr": "eth1", "ifType": "ethernetCsmacd", "ifSpeed": 10**9}
         seed_ip_snapshot(
             device,
-            [ip_address_row("198.18.116.10", 7116, 24)],
+            [ip_address_row(address, 7116, 24) for address in addresses],
             [port],
-            device={"ip": "198.18.116.10"},
+            device={"ip": addresses[1]},
             server_key=SERVER_KEY,
         )
         user = make_user_with_perms(
@@ -719,22 +724,22 @@ class TestTheWriterRefusesWhatTheActorCannotView:
             [("view", Device), ("change", Device), ("view", Interface), ("add", IPAddress), ("change", IPAddress)],
         )
         for action in ("add", "change"):
-            constraints = {"device__primary_ip4__isnull": True} if action == constrained else None
-            user = grant(user, action, Interface, constraints=constraints)
+            user = grant(user, action, Interface, constraints={scope: True} if action == constrained else None)
         client.force_login(user)
 
         _sync(
             client,
             device,
-            ["198.18.116.10/24"],
+            [f"{address}/24" for address in addresses],
             **{"set-primary-ip-toggle": "on", "create-missing-interfaces-toggle": "on"},
         )
 
-        written = constrained is None
-        assert Interface.objects.filter(device=device).exists() is written
-        assert IPAddress.objects.filter(address="198.18.116.10/24").exists() is written
+        # The row that breaks the scope writes nothing: the row of the primary IP, or each row.
+        written = {None: 2, "device__primary_ip4__isnull": 1, "ip_addresses__isnull": 0}[constrained and scope]
+        assert IPAddress.objects.filter(address__in=[f"{address}/24" for address in addresses]).count() == written
+        assert Interface.objects.filter(device=device).count() == min(written, 1)
         device.refresh_from_db()
-        assert (device.primary_ip4_id is not None) is written
+        assert (device.primary_ip4_id is not None) is (constrained is None)
 
     def test_a_confirmed_vrf_move_out_of_the_view_scope_rolls_back(self, client, settings):
         _servers(settings, SERVER_KEY)
