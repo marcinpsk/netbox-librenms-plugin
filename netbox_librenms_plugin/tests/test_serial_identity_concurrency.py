@@ -1075,7 +1075,7 @@ def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_not
         make_superuser("demote-serial-user"), url, {"server_key": SERVER_KEY}, [_set_master(chassis, successor)]
     )
 
-    assert "40P01" not in sqlstates
+    assert {"40P01", "55P03"}.isdisjoint(sqlstates), sqlstates
     assert status == 302
     assert VirtualChassis.objects.get(pk=chassis.pk).master_id == successor.pk
     assert Device.objects.get(pk=demoted.pk).serial == "DEMOTE-OLD"
