@@ -1,5 +1,7 @@
 """A warm import search validates every row as a fresh search does; only LibreNMS data comes from the cache."""
 
+from html import unescape
+
 import pytest
 from django.core.cache import cache
 
@@ -17,6 +19,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _libre_device
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
 
 pytestmark = pytest.mark.django_db
 
@@ -370,22 +373,22 @@ class TestNameMatches:
         )
         assert RAW_NAMES_DISAGREE_ISSUE in validation["issues"]
         assert validation["can_import"] is False
+        assert validation["match_refusal"] == RAW_NAMES_DISAGREE_ISSUE
         client.force_login(make_superuser("b9-raw-names-linker"))
-        client.post(
+        data = {
+            "server_key": "default",
+            "action": "link",
+            "existing_device_id": str(other.pk),
+            "use-sysname-toggle": "on",
+            "strip-domain-toggle": "on",
+        }
+        response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", args=[5546]),
-            with_shown(
-                client,
-                5546,
-                {
-                    "server_key": "default",
-                    "action": "link",
-                    "existing_device_id": str(other.pk),
-                    "use-sysname-toggle": "on",
-                    "strip-domain-toggle": "on",
-                },
-            ),
+            with_shown(client, 5546, data),
             HTTP_HX_REQUEST="true",
         )
+        assert SHOWN_CHANGED not in unescape(response.content.decode())
+        assert response.headers.get("HX-Reswap") == "none"
         other.refresh_from_db()
         assert (other.name, read_mapping(other).own_id("default")) == ("b9-alternate-console", None)
 
@@ -604,6 +607,21 @@ class TestHostSlotWrites:
 
         assert self._host_state(host) == before
         assert not Platform.objects.filter(name="a3-idrac-os").exists()
+        _assert_refused_controller(response)
+
+    @pytest.mark.parametrize("controller", ["serial-role", "oob-mapping", "oob-linked"])
+    def test_the_platform_window_does_not_open_for_a_controller(self, librenms, client, controller):
+        from django.urls import reverse
+
+        self._controller_row(librenms, controller)
+        client.force_login(make_superuser(f"a3-{controller}-platform-window"))
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[5545]),
+            with_shown(client, 5545, {"server_key": "default"}),
+            HTTP_HX_REQUEST="true",
+        )
+
         _assert_refused_controller(response)
 
     def test_create_platform_never_assigns_the_controller_os_to_the_vm(self, librenms, client):

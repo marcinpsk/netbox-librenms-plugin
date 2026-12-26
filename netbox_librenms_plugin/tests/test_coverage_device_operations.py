@@ -42,6 +42,15 @@ def _broken_serial_rule(tag, *, manufacturer=None):
     return rule
 
 
+def _member_of_a_broken_rule_vendor(device, tag):
+    """Give *device* a type of the vendor whose broken serial rule refuses every decision."""
+    from dcim.models import Device, DeviceType
+
+    vendor = _broken_serial_rule(tag).manufacturer
+    device_type = DeviceType.objects.create(manufacturer=vendor, model=f"Broken {tag}", slug=f"broken-{tag}")
+    Device.objects.filter(pk=device.pk).update(device_type=device_type)
+
+
 def _stray_chassis_member(tag, serial):
     """Return a chassis member whose chassis names a master outside it, so its serial lookup is Unavailable."""
     from dcim.models import Device, VirtualChassis
@@ -686,6 +695,7 @@ class TestValidateDeviceForImport:
             "existing_device",
             "existing_match_type",
             "ambiguous_librenms_id",
+            "match_refusal",
             "serial_action",
             "serial_confirmed",
             "legacy_id_serial_confirmed",
@@ -1234,6 +1244,7 @@ class TestValidateDeviceForImport:
         assert (result["existing_device"], result["existing_match_type"]) == (None, None)
         assert (result["serial_duplicate"], result["serial_unavailable"]) == (False, UNCERTAIN_HOLDER)
         assert result["can_import"] is False
+        assert UNCERTAIN_HOLDER in result["match_refusal"]
         assert [issue for issue in result["issues"] if UNCERTAIN_HOLDER in issue]
         assert not [issue for issue in result["issues"] if "duplicate" in issue]
         imported = import_single_device(
@@ -1288,16 +1299,29 @@ class TestValidateDeviceForImport:
         assert collision["serial_duplicate"] is True
 
     def test_duplicate_serial_without_a_unique_owner_is_terminal(self):
-        make_device("validation-duplicate-serial-a", serial="DUPLICATE-ONLY-SERIAL")
-        make_device("validation-duplicate-serial-b", serial="DUPLICATE-ONLY-SERIAL")
+        owner = make_device("validation-duplicate-serial-a", serial="DUPLICATE-ONLY-SERIAL")
+        duplicate = make_device("validation-duplicate-serial-b", serial=owner.serial)
+        ip_owner = make_device("validation-duplicate-serial-ip")
+        ip_on(ip_owner, "198.18.20.7/24", "management")
+        payload = _device_payload(5427, hostname="unmatched-duplicate-serial", serial=owner.serial, ip="198.18.20.7")
 
-        result = self._validate(
-            _device_payload(5427, hostname="unmatched-duplicate-serial", serial="DUPLICATE-ONLY-SERIAL")
-        )
+        result = self._validate(payload)
 
         assert result["existing_device"] is None
+        assert result["existing_match_type"] is None
         assert result["serial_duplicate"] is True
-        assert any("Multiple NetBox devices share serial" in issue for issue in result["issues"])
+        assert result["can_import"] is False
+        assert result["is_ready"] is False
+        assert len(result["issues"]) == 1
+        assert "resolve the duplicate serial" in result["issues"][0]
+
+        duplicate.delete()
+        result = self._validate(payload)
+
+        assert result["existing_device"] == owner
+        assert result["existing_match_type"] == "serial"
+        assert result["serial_duplicate"] is False
+        assert result["issues"] == []
 
     def test_primary_ip_match_forces_device_mode(self):
         device = make_device("validation-primary-ip")
@@ -1362,6 +1386,37 @@ class TestValidateDeviceForImport:
         assert result["existing_match_type"] == "primary_ip"
         assert result["serial_action"] == "oob_candidate"
         assert result["oob_candidate"]["type"] == "idrac"
+
+    def test_the_serial_role_reads_the_oob_link_of_the_chassis_owner(self):
+        """The member's own name looks like a controller's; the chassis owner already holds an OOB link."""
+        owner = make_device("validation-role-owner-master")
+        member = make_device("validation-role-owner-idrac", serial="A175-SN")
+        make_virtual_chassis("validation-role-owner-chassis", owner, member)
+        seed_mapping(owner, SERVER_KEY, own=7175, oob=7176, oob_type="idrac")
+        payload = _device_payload(7177, hostname="validation-role-owner-row", serial="A175-SN", ip="")
+
+        result = self._validate(payload)
+
+        assert (result["existing_device"], result["existing_match_type"]) == (member, "serial")
+        assert result["oob_candidate"] is None
+        assert result["serial_action"] != "oob_candidate"
+
+    @pytest.mark.parametrize("owner_oob", [None, 7276], ids=["free", "taken"])
+    def test_an_oob_ip_match_reads_and_offers_the_link_owner_of_the_chassis(self, owner_oob):
+        owner = make_device("validation-ip-owner-master")
+        member = make_device("validation-ip-owner-member")
+        make_virtual_chassis("validation-ip-owner-chassis", owner, member)
+        seed_mapping(owner, SERVER_KEY, own=7275, oob=owner_oob, oob_type="idrac" if owner_oob else None)
+        member.oob_ip = make_ip("198.18.20.6/32")
+        member.save()
+
+        result = self._validate(
+            _device_payload(7277, hostname="validation-ip-owner-row", os="idrac", serial="-", ip="198.18.20.6")
+        )
+
+        assert (result["existing_device"], result["existing_match_type"]) == (member, "primary_ip")
+        candidate = result["oob_candidate"]
+        assert (candidate and candidate["device"]) == (None if owner_oob else owner)
 
     def test_linked_oob_ip_is_informational_instead_of_a_new_candidate(self):
         device = make_device(

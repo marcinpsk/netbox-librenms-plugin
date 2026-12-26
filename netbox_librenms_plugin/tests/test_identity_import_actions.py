@@ -11,7 +11,12 @@ from django.db import connection, transaction
 
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
-from netbox_librenms_plugin.server_mappings import ChassisLinksChanged, persist_mapping
+from netbox_librenms_plugin.server_mappings import (
+    MERGE_PREVIOUS_WINNER,
+    MIGRATED_TO_FIELD,
+    ChassisLinksChanged,
+    persist_mapping,
+)
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     make_device,
@@ -43,13 +48,16 @@ from netbox_librenms_plugin.tests.import_action_cases import (
     stored,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    migration_marker,
     own_id_change,
+    retire_into,
     seed_mapping,
     seed_stored_mapping,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.utils import advisory_lock_key
+from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
 
 @pytest.fixture
@@ -172,6 +180,60 @@ class TestEachAction:
             refused(client, case, Reason.CHASSIS_SPLIT)
 
         assert split
+
+    @pytest.mark.parametrize("when", ["before the preview", "before the lock"])
+    @pytest.mark.parametrize(
+        ("build", "side"), [*((build, "target") for build in CASES), (MergeCase, "donor")], ids=lambda value: str(value)
+    )
+    def test_a_chassis_that_a_merge_retired_takes_part_in_no_action(self, client, server, build, side, when):
+        """A merge marks the member that held the link, so the marker can be on a member that no action names."""
+        case = build(server)
+        winner, sibling = make_device("retired-winner"), make_device("retired-sibling")
+        make_virtual_chassis("retired-chassis", getattr(case, side), sibling)
+        serve(server, **case.row)
+        marked = []
+
+        def mark(execute, sql, params, many, context):
+            if "FOR UPDATE" in sql and not marked:
+                marked.append(True)
+                retire_into(sibling, winner, SERVER)
+            return execute(sql, params, many, context)
+
+        if when == "before the preview":
+            retire_into(sibling, winner, SERVER)
+            refused(client, case, Reason.MERGED)
+        else:
+            with connection.execute_wrapper(mark):
+                refused(client, case, Reason.MERGED)
+            assert marked
+
+        assert stored(sibling) == {SERVER: {MIGRATED_TO_FIELD: migration_marker(winner, SERVER)}}
+
+    def test_a_retry_of_a_merge_writes_nothing(self, client, server):
+        case = MergeCase(server)
+        serve(server, **case.row)
+        post(client, case.view, **case.data)
+        assert stored(case.donor)[SERVER][MIGRATED_TO_FIELD]["device_id"] == case.target.pk
+
+        refused(client, case, Reason.MERGED)
+
+    @pytest.mark.parametrize("member", [False, True], ids=["donor", "chassis member"])
+    def test_the_winner_of_an_earlier_merge_is_no_donor(self, client, server, member):
+        """The marker of the first donor would then name a retired device."""
+        case = MergeCase(server)
+        winner = case.donor
+        if member:
+            winner = make_device("chain-member")
+            make_virtual_chassis("chain-chassis", case.donor, winner)
+        first_donor = retire_into(make_device("chain-first-donor"), winner, SERVER)
+        serve(server, **case.row)
+        before = [stored(obj) for obj in case.objects]
+
+        text = post(client, case.view, **case.data)
+
+        assert MERGE_PREVIOUS_WINNER in text
+        assert [stored(obj) for obj in case.objects] == before
+        assert stored(first_donor)[SERVER][MIGRATED_TO_FIELD]["device_id"] == winner.pk
 
     @pytest.mark.parametrize("build", [LinkCase, AttachCase, PromoteCase])
     def test_an_id_that_another_object_got_after_the_match_is_refused(self, client, server, build, monkeypatch):
@@ -317,15 +379,16 @@ class TestAChassisHasOneLinkHolder:
         assert stored(member) is None
 
     @pytest.mark.parametrize(
-        "row",
+        ("row", "refusal"),
         [
-            {"hostname": "member.example.net"},
-            {"hostname": "member.example.net", "serial": SERIAL},
-            {"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"},
+            ({"hostname": "member.example.net"}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
+            ({"hostname": "member.example.net", "serial": SERIAL}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
+            # The chassis is linked to another ID, so this match offers only the controller role.
+            ({"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"}, NOT_OFFERED),
         ],
         ids=["same name", "other serial", "other name"],
     )
-    def test_a_member_beside_a_link_holder_is_refused(self, client, server, row):
+    def test_a_member_beside_a_link_holder_is_refused(self, client, server, row, refusal):
         holder = seed_mapping(make_device(HIDDEN), SERVER, own=HOST_ID)
         member = make_device("member.example.net", serial="MEMBER-SERIAL")
         make_virtual_chassis("identity-action-vc", holder, member)
@@ -333,7 +396,7 @@ class TestAChassisHasOneLinkHolder:
 
         text = post(client, LINK, action="link", existing_device_id=str(member.pk))
 
-        assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in text
+        assert refusal in text
         assert holder.name not in text
         assert (stored(member), Device.objects.get(pk=member.pk).serial) == (None, "MEMBER-SERIAL")
 

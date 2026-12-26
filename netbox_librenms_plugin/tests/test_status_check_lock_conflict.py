@@ -7,18 +7,22 @@ claims is also an unknown status.
 """
 
 import pytest
+from django.core.cache import cache
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 
-from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE
+from netbox_librenms_plugin.librenms_api import LIBRENMS_ID_OWNED_MESSAGE, librenms_id_cache_key
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     make_cluster,
     make_device,
     make_superuser,
+    make_virtual_chassis_members,
     make_vm,
     transactional_db_with_all_apps,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, stored_mapping_for_test
 from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_row, lock_timeout, second_connection
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
@@ -86,3 +90,32 @@ def test_an_id_claimed_by_another_object_leaves_the_status_unknown(client, setti
     assert statuses[obj.pk] is None
     obj.refresh_from_db()
     assert stored_mapping_for_test(obj) in (None, {})
+
+
+@pytest.mark.django_db
+def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, settings, librenms_server):
+    """A merge moved the link away, so a discovery would link the donor again; one query reads every chassis."""
+    bind_librenms_server(settings, librenms_server, server_key="default")
+    winner = seed_mapping(make_device("status-winner"), "default", own=4403)
+    retired = []
+    for number in range(3):
+        _chassis, (donor, member) = make_virtual_chassis_members(f"status-retired-{number}")
+        retired += [retire_into(donor, winner, "default"), member]
+        librenms_server.register_device_row(member.name, 4410 + number, hostname=member.name)
+    # A search before the merge can leave the ID of a donor in the cache.
+    cache.set(librenms_id_cache_key(retired[0], "default"), 4420, timeout=300)
+    client.force_login(make_superuser("status-retired-user"))
+
+    with CaptureQueriesContext(connection) as queries:
+        response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"site": winner.site_id})
+
+    statuses = {row.pk: row.librenms_status for row in response.context["table"].data.data}
+    assert {pk: statuses[pk] for pk in (device.pk for device in retired)} == dict.fromkeys(
+        (device.pk for device in retired), False
+    )
+    assert not [request for request in librenms_server.requests if "status-retired" in request["path"]]
+    member_reads = [query for query in queries if '"virtual_chassis_id" IN (' in query["sql"]]
+    assert len(member_reads) == 1
+    for device in retired[1::2]:
+        device.refresh_from_db()
+        assert stored_mapping_for_test(device) in (None, {})
