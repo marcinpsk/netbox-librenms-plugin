@@ -294,13 +294,13 @@ def link_state_without_matching(obj, server_key):
     except MalformedCustomFieldData:
         # Custom fields that are not an object hold no mapping, so the row asks for repair.
         return LinkState.REFUSED
-    if mapping.own_id(server_key) is not None:
-        return LinkState.LINKED
-    if not _linkable(mapping, server_key):
-        return LinkState.REFUSED
-    if _merged(mapping, server_key):
+    own_id = mapping.own_id(server_key)
+    linkable = _linkable(mapping, server_key)
+    if (own_id is not None or linkable) and _merged(mapping, server_key):
         return LinkState.MERGED
-    return None
+    if mapping.host_id(server_key) is not None:
+        return LinkState.LINKED
+    return None if linkable and own_id is None else LinkState.REFUSED
 
 
 def read_link_assessment(obj, server, context, *, deadline=None):

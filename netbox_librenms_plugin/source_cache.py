@@ -241,7 +241,7 @@ def _binding_holds(snapshot, resource, owner):
     # A merged donor binds no snapshot, as acquisition refuses it, also beside an own ID that a hand edit kept.
     if mapping.merged(snapshot.server_key):
         return False
-    host_id = mapping.own_id(snapshot.server_key)
+    host_id = mapping.host_id(snapshot.server_key)
     link = oob_link(mapping, snapshot.server_key) if resource in OOB_ACQUIRERS else None
     current = SourceBinding(
         snapshot.server_key,

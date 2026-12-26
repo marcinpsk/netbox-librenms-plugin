@@ -197,7 +197,7 @@ def _cable_parts(fetch, librenms_id):
             hostname_owners.append((owner, device_links))
     prefetch_mappings(owner for owner, _links in hostname_owners)
     for owner, device_links in hostname_owners:
-        neighbour_id = read_mapping(owner).own_id(fetch.server_key)
+        neighbour_id = read_mapping(owner).host_id(fetch.server_key)
         if neighbour_id is not None:
             neighbours[neighbour_id] = None
             for link in device_links:

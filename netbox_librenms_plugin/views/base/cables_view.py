@@ -443,7 +443,7 @@ class BaseCableTableView(
         for device in catalog_devices:
             if device.name:
                 devices_by_name[device.name.lower()].append(device)
-            device_librenms_id = read_mapping(device).own_id(server_key)
+            device_librenms_id = read_mapping(device).host_id(server_key)
             if device_librenms_id is not None:
                 devices_by_librenms_id[device_librenms_id].append(device)
         return devices_by_name, devices_by_librenms_id, visible_device_ids

@@ -882,3 +882,35 @@ def test_the_package_requires_an_urllib3_version_that_supports_probe_reads():
     assert len(urllib3) == 1
     assert "2.1.0" not in urllib3[0].specifier
     assert "2.2.0" in urllib3[0].specifier
+
+
+@pytest.mark.django_db
+def test_a_refused_id_keeps_the_facts_of_its_latest_answer(api, librenms_server):
+    """The confirmation signs these facts, so a first answer that a later one completes must not stay in the refusal."""
+    device = _device("later-evidence", dns_name="match-dns.example.net")
+    seed_mapping(make_device("later-evidence-owner"), "default", own=58)
+    librenms_server.register(IP_PATH, _found(58, "shared"))
+    librenms_server.register(DNS_PATH, _found(58, "shared", os="drac"))
+    librenms_server.register(f"/api/v0/devices/{device.name}", _found(59, "host", ip="192.0.2.59"))
+
+    result = matching.find_librenms_match(device, api)
+
+    assert result.librenms_id == 59
+    (refused,) = result.refused
+    assert refused.facts.os == "drac"
+    assert {Reason.IDENTITY_OWNED, Reason.CONTROLLER_TYPE} <= refused.verdict.reasons
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("answers", [("drac", ""), ("", "drac")])
+def test_a_second_answer_for_one_id_ends_no_controller_evidence(api, librenms_server, answers):
+    device = _device("same-id-twice")
+    device.primary_ip6 = give_primary_ip(device, "2001:db8::1/64")
+    first, second = answers
+    librenms_server.register(IP_PATH, _found(58, "shared", os=first))
+    librenms_server.register("/api/v0/devices/2001%3Adb8%3A%3A1", _found(58, "shared", os=second))
+
+    result = matching.find_librenms_match(type(device).objects.get(pk=device.pk), api)
+
+    assert result.librenms_id == 58
+    assert Reason.CONTROLLER_TYPE in result.verdict.reasons

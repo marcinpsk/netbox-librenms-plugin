@@ -250,7 +250,8 @@ def find_librenms_match(obj, api, *, deadline=None):
         if len(hosts) > 1:
             return Conflict(tuple(match.librenms_id for match in hosts), inputs, tuple(probes))
         candidates = [match for match in matches if match.librenms_id not in refused]
-        refused.update((match.librenms_id, match) for match in candidates if not match.verdict.allowed)
+        # The facts of a later answer also replace those of an ID that is refused already.
+        refused.update((match.librenms_id, match) for match in matches if not match.verdict.allowed)
         for match in candidates:
             if match.verdict.allowed:
                 return replace(match, probes=tuple(probes), refused=tuple(refused.values()))

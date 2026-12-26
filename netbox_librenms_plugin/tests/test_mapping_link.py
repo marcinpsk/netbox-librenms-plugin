@@ -1098,6 +1098,35 @@ def test_a_marker_beside_a_stored_host_id_is_a_refused_link_and_no_missing_devic
 
 
 @pytest.mark.django_db
+def test_the_status_list_shows_a_merged_donor_that_kept_its_host_id_as_merged(linker, server):
+    """Only a hand edit stores this entry; the sync page refuses it as merged, so the list must not say linked."""
+    winner = make_device("status-kept-id-winner")
+    device = make_device("status-kept-id-donor")
+    marker = _merged_with_oob(winner, 9813)["_migrated_to"]
+    seed_malformed_entry(device, "default", {"id": 9812, "_migrated_to": marker})
+
+    response = status_list(linker, "device", q=device.name)
+
+    listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
+    assert listed == {device.pk: "merged"}
+    assert server.requests == []
+
+
+@pytest.mark.django_db
+@KINDS
+def test_the_status_list_shows_a_host_id_that_is_the_oob_id_as_a_mapping_to_repair(linker, server, kind):
+    """Older code stored the controller ID in both slots; that ID is no host link."""
+    obj = _matched(kind, f"status-own-is-oob-{kind}", server, "203.0.113.142", 9961)
+    seed_malformed_entry(_fresh(obj), "default", {"id": 9961, "oob": {"id": 9961, "type": "idrac"}})
+
+    response = status_list(linker, kind, q=obj.name)
+
+    listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
+    assert listed == {obj.pk: "refused"}
+    assert server.requests == []
+
+
+@pytest.mark.django_db
 @KINDS
 class TestLinkSelected:
     def test_two_tokens_for_one_id_both_refuse_and_an_unrelated_row_applies(self, linker, server, kind):

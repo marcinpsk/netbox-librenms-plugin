@@ -143,7 +143,7 @@ def _resource_source(fetch, resource, owner, server_key, *, include_serial=False
     # A merged donor acquires no resource, also through an OOB link that a hand edit kept.
     if mapping.merged(server_key):
         raise SubjectNotMapped(owner, server_key)
-    librenms_id = mapping.own_id(server_key)
+    librenms_id = mapping.host_id(server_key)
     spec = RESOURCE_SPECS[resource]
     oob_only = spec.permits_oob_only and librenms_id is None and mapping.has_oob(server_key)
     if librenms_id is None and not oob_only:
@@ -242,11 +242,10 @@ def plan_acquisition(subject, *, server_key, resources):
 
 def acquire(plan, *, include_serial=False, inventory_probes=False):
     """
-    Acquire the planned owners' current stored or cached identities from one configured server.
+    Acquire the planned owners' current stored identities from one configured server.
 
-    The caller authorizes all planned owners before discovery or HTTP when acting for a user.
-    Acquisition needs no request, session or user. It reads the existing identity cache, but writes
-    neither NetBox nor the cache, and never discovers an identity or resolves an owner again.
+    The caller authorizes all planned owners before HTTP when acting for a user. Acquisition needs
+    no request, session or user. It writes neither NetBox nor the cache, and never resolves an owner again.
     """
     if not isinstance(plan, AcquisitionPlan):
         raise TypeError("Source acquisition needs an AcquisitionPlan.")

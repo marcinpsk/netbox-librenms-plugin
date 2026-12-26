@@ -338,8 +338,8 @@ class TestRefusals:
             "port-with-unreadable-oob",
             "port-with-oob",
             "port-with-unknown-key",
-            "port-with-marker",
             "no-json-object",
+            "port-with-marker",
         ],
     )
     def test_a_malformed_interface_entry_in_the_scope_refuses_and_names_it(
