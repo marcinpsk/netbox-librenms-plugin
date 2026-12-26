@@ -85,6 +85,8 @@ unchecked until that review.
 | `sync-script-reads-page-server-key` | error | A package script calls `document.querySelector`, `querySelectorAll` or `getElementsByName` for `server_key`. A lookup inside one form is allowed. Vendored and minified files are excluded. |
 | `librenms-number-through-helper` | error | Package code reads `entPhysicalIndex`, `entPhysicalContainedIn`, `entPhysicalParentRelPos`, `entity_physical_index`, `ifIndex` or `port_id` with `int()`, also of a local that a `.get()` of the field set earlier, or uses the raw `.get()` or `[...]` value as a dict or set key, lookup or membership test. Use `entity_number()`, `entity_index()`, `inventory_row_key()`, `normalize_librenms_port_id()` or `coerce_positive_int()`. Limits: a raw value copied into a local and used as a key later, a comprehension key, and a coercion inside another helper are not followed. Tests and migrations are excluded. |
 | `module-type-name-through-view-scope` | error | A template reads a related module type (`<object>.module_type`) in a `{{ }}` or `{% %}` tag. The view loads the type through `restricted_queryset(ModuleType)` and passes it as its own variable. This guard checks one case of the disclosure rule in `import_utils/disclosure.py`. Limits: templates only and the `module_type` relation only; Python code, other relations, and an unscoped type that a view passes under its own name are not checked. |
+| `primary-ip-through-helper` | error | A `.primary_ip` attribute read or a `getattr(obj, "primary_ip", ...)` call outside tests. NetBox returns `primary_ip6` there when both families are set, unless `PREFER_IPV4` is on. Read both rows with `ip_addressing.primary_ips()`, or name `primary_ip4` or `primary_ip6`. A `getattr` with a computed name is not followed. |
+| `primary-ip-through-helper-template` | error | A `.primary_ip` read inside a template `{{ }}` variable or `{% %}` tag, outside a `{# #}` comment. |
 
 The `sync-tab-attributes-through-parser` rule rejects a sync container regex that closes the tag
 immediately after `data-active-tab`. It checks direct `re.search` calls in tests. Other attribute
@@ -111,6 +113,7 @@ own conflict after the last attempt.
 `post-write-scope-through-helper` excludes tests and migrations. So does `change-scope-write-needs-read-back`.
 `titled-icon-needs-accessible-name` applies to `.py`, `.html` and `.js` files and excludes tests.
 `module-type-name-through-view-scope` applies to `.html` files.
+`primary-ip-through-helper` excludes tests. Its template rule applies to `.html` files.
 `sync-tab-url-through-sync-query` applies to `.py` and `.html` files. It excludes tests,
 `sync_query.py`, which builds the sync page URLs, and `views/sync/modules.py`: the Modules tab
 redirect keeps its own query and is outside the filter work.
@@ -381,3 +384,7 @@ The `module-writer-claims-released-identities` rule rejects incoming-only claims
 update and replacement views, and moved-only claims in the move view. Installation can claim one
 incoming serial. The rule covers these concrete omissions. It cannot infer which identities an
 arbitrary write set needs. Real PostgreSQL concurrency tests cover the writer protocol.
+
+The `recording-export-needs-response-keys` rule requires recording export helpers to keep
+response keys while selecting captured source responses. This lets an export exclude responses
+acquired only for neighbour matching. Other snapshot readers can still read response values.
