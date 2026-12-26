@@ -661,7 +661,10 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
 
     """
     cls = HOST_CHANGES[action]
-    entry = host_entry(obj, server_key)
+    try:
+        entry = host_entry(obj, server_key)
+    except MalformedCustomFieldData:
+        return HostChangeAssessment(HostChangeState.REFUSED, action, server_key, ServerState(server_key), choices)
     mapping = read_mapping(obj)
     stored = mapping.server(server_key)
 

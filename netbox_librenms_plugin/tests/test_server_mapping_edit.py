@@ -909,3 +909,24 @@ def test_an_oob_change_does_not_make_a_controller_id_the_host_id(client, servers
     _apply_confirmation(client, _submit(client, target, "primary", own_id="14052"))
     target.refresh_from_db()
     assert mapping_summary(target) == {"primary": {"own": 14052, "oob": 14051, "oob_type": "ilo"}}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("typed", [{"own_id": "14062"}, {"own_id": "", "oob_id": ""}], ids=["replaced", "cleared"])
+@pytest.mark.parametrize("model", ["device", "virtualmachine"])
+def test_an_edit_of_custom_fields_that_became_unreadable_is_refused(client, servers, model, typed):
+    from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+    name = f"edit-unreadable-{next(_names)}"
+    target = make_device(name) if model == "device" else make_vm(name)
+    seed_mapping(target, "primary", own=14061)
+    client.force_login(make_superuser(f"{name}-writer"))
+    action, fields = _editor_forms(client, target)["primary"]
+    type(target).objects.filter(pk=target.pk).update(custom_field_data=[])
+    before = domain_state()
+
+    response = client.post(action, {**fields, **typed})
+
+    assert response.status_code == 302
+    assert len(_messages(response)) == 1
+    assert domain_state() == before

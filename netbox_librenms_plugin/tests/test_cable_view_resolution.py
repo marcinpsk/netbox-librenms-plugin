@@ -859,6 +859,53 @@ def test_cable_name_resolution_work_is_bounded_by_rows(port_count, django_assert
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("stored", ["before-refresh", "after-refresh"])
+def test_a_merged_neighbour_that_kept_its_own_id_is_no_far_end_host(client, live_librenms, stored):
+    """A hand edit kept the ID beside the merge marker; the retired device gets no interface and no cable."""
+    from dcim.models import Cable, Interface
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    subject = seed_mapping(make_device(f"merged-source-{stored}"), SERVER_KEY, own=6411)
+    neighbour = seed_mapping(make_device(f"merged-neighbour-{stored}"), SERVER_KEY, own=6412)
+    winner = make_device(f"merged-winner-{stored}")
+    marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+    merged = {"id": 6412, MIGRATED_TO_FIELD: marker}
+    local = seed_mapping(make_interface(subject, "eth1"), SERVER_KEY, own=101)
+    server = live_librenms.server
+    link = link_row(101, "eth2", local_port="eth1", remote_port_id=201, remote_hostname=neighbour.name)
+    server.register("/api/v0/devices/6411/links", {"status": "ok", "links": [link]})
+    for device_id, port in (
+        (6411, port_row(101, "eth1", device_id=6411)),
+        (6412, port_row(201, "eth2", device_id=6412)),
+    ):
+        server.register(f"/api/v0/devices/{device_id}/ports", {"status": "ok", "ports": [port]})
+    if stored == "before-refresh":
+        seed_malformed_entry(neighbour, SERVER_KEY, merged)
+    client.force_login(make_superuser(f"merged-{stored}"))
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[subject.pk]),
+        {"server_key": SERVER_KEY},
+        HTTP_HX_REQUEST="true",
+    )
+    read = "/api/v0/devices/6412/ports" in {request["path"] for request in server.requests}
+    assert read is (stored == "after-refresh")
+    if stored == "after-refresh":
+        seed_malformed_entry(neighbour, SERVER_KEY, merged)
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[subject.pk]),
+        {"server_key": SERVER_KEY, "row_id": "101", "expected_local_id": local.pk},
+    )
+
+    assert response.status_code in (404, 409)
+    assert not Interface.objects.filter(device=neighbour).exists()
+    assert not Cable.objects.exists()
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("found_by", ["name", "id"])
 @pytest.mark.parametrize("stored", ["before-refresh", "after-refresh"])
 def test_a_neighbour_that_stores_its_oob_id_as_its_own_id_is_no_far_end_host(client, live_librenms, stored, found_by):

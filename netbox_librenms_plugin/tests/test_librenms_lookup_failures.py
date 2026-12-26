@@ -18,6 +18,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_superuser,
     make_vm,
+    transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping
 
@@ -525,3 +526,45 @@ def test_a_member_only_viewer_runs_no_discovery_for_the_hidden_master(client, li
     assert not [request for request in librenms_server.requests if request["path"].startswith("/api/v0/devices/")]
     assert mapping_summary(Device.objects.get(pk=master.pk)) == {}
     assert "1360" not in response.content.decode()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored", [2**63, "9300000000000000000"])
+def test_a_legacy_id_above_the_largest_id_opens_the_page(client, librenms_server, settings, stored):
+    """The database can store that integer, and LibreNMS cannot answer with it, so the page shows no device."""
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+
+    _point_plugin_at(settings, librenms_server.url)
+    device = seed_legacy(make_device("librenms-wide-legacy"), stored)
+    client.force_login(make_superuser("librenms-wide-legacy-user"))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
+
+    assert response.status_code == 200
+    assert not response.context["found_in_librenms"]
+    assert f"/api/v0/devices/{stored}" not in {request["path"] for request in librenms_server.requests}
+
+
+@transactional_db_with_all_apps()
+def test_custom_fields_that_become_unreadable_during_the_lookup_block_the_editor(client, librenms_server, settings):
+    from dcim.models import Device
+    from django.db import connection
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    device = seed_mapping(make_device("librenms-late-unreadable"), server_key, own=ABSENT_DEVICE_ID)
+
+    def corrupt(**_request):
+        # The fake answers in its own thread, with its own database connection.
+        try:
+            Device.objects.filter(pk=device.pk).update(custom_field_data=[])
+        finally:
+            connection.close()
+        return 404, {"status": "error", "message": "Device does not exist"}
+
+    librenms_server.register(f"/api/v0/devices/{ABSENT_DEVICE_ID}", corrupt)
+    client.force_login(make_superuser("librenms-late-unreadable-user"))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
+
+    assert response.status_code == 200
+    assert response.context["mapping_editor"] == {"blocked": True}
