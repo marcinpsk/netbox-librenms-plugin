@@ -20,11 +20,23 @@ from netbox_librenms_plugin.constants import (
 )
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     UNATTRIBUTED_SOURCE,
+    VC_NUMBERING_UNRECOGNIZED,
     VCNumberingError,
     attribute_inventory,
+    inventory_parents,
+    inventory_row_key,
+    numbering_refusal_text,
+    presentation_copy,
 )
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy, read_inventory_policy
-from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, repair_dangling_parents
+from netbox_librenms_plugin.inventory_tree import (
+    DANGLING_PARENT_KEY,
+    entity_index,
+    entity_number,
+    REPORTED_PARENT_KEY,
+    TRANSCEIVER_API_ROW_KEY,
+    repair_dangling_parents,
+)
 from netbox_librenms_plugin.librenms_ids import (
     normalize_librenms_port_id,
 )
@@ -113,6 +125,8 @@ _POSITION_UNCOUNTED_CLASSES = {"sensor", "backplane", "stack"}
 
 # Marks a top-level row that an include rule names by entPhysicalDescr.
 _PREFER_DESCRIPTION = "_prefer_description"
+# The inventory row that a table row shows; a walk from the table row starts here, not at an index lookup.
+_INVENTORY_ROW = "_inventory_row"
 
 # Bay name prefixes per hardware class: "<prefix><slot>" names the bay for that slot.
 _CLASS_BAY_PREFIXES = {
@@ -220,7 +234,7 @@ def _is_holder(item) -> bool:
         return True
     return (
         _normalize_librenms_text(item.get("entPhysicalClass")) in _SERIAL_HOLDER_CLASSES
-        and not item.get("_from_transceiver_api")
+        and not item.get(TRANSCEIVER_API_ROW_KEY)
         and not item.get(_TRANSCEIVER_API_MATCH)
         and not has_serial
     )
@@ -305,7 +319,7 @@ def install_refusal(
 def _unlinked_optic_refusal(item, serial, context) -> str:
     """Return why the table offers no install of a transceiver row that no entity links to, or ""."""
     # The merge links an optic only by index or ifIndex, and a serial without an identity can be another row's text.
-    if item.get("_from_transceiver_api") and serial and not is_identity(serial, context):
+    if item.get(TRANSCEIVER_API_ROW_KEY) and serial and not is_identity(serial, context):
         return UNLINKED_OPTIC_REFUSAL
     return ""
 
@@ -378,7 +392,7 @@ def _own_ignore_action(item, index_map, ignore_contexts, default_rules, default_
     )
     if not rules:
         return None
-    parent = index_map.get(item.get("entPhysicalContainedIn")) if index_map else None
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn"))) if index_map else None
     return _check_ignore_rules(item, parent, rules, index_map, identity)
 
 
@@ -402,17 +416,6 @@ def _inventory_item_offsettable(item: dict) -> bool:
     idx_ok = idx is None or (isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0)
     parent_ok = parent is None or (isinstance(parent, int) and not isinstance(parent, bool) and parent >= 0)
     return idx_ok and parent_ok
-
-
-def _inventory_item_key(item: dict):
-    """
-    Return the key an item's attributed ignore context is stored under.
-
-    The LibreNMS index is the item's identity everywhere else in this view, and it survives the
-    presentation copies _collect_top_items() makes, which object identity does not.
-    """
-    index = item.get("entPhysicalIndex")
-    return ("index", index) if index is not None else ("object", id(item))
 
 
 def _admitting_rules(item: dict, rules: list) -> list:
@@ -866,7 +869,7 @@ def _sits_at_chassis_level(item: dict, parent_item: dict | None, index_map: dict
         if index_map is None or index in seen:
             return False
         seen.add(index)
-        current = index_map.get(current.get("entPhysicalContainedIn"))
+        current = index_map.get(entity_index(current.get("entPhysicalContainedIn")))
     if current is None:
         # Only a top-level item may skip the chassis; a chain of passed ancestors must end at one.
         return not seen
@@ -942,12 +945,12 @@ def built_in_candidate(item: dict, index_map: dict, device_identity: DeviceIdent
     if has_bay or item.get("_source", MAIN_INVENTORY_SOURCE) != MAIN_INVENTORY_SOURCE:
         return None
     # A row that the transceiver API created or confirmed is an optic, never a chassis part.
-    if item.get("_from_transceiver_api") or item.get(_TRANSCEIVER_API_MATCH):
+    if item.get(TRANSCEIVER_API_ROW_KEY) or item.get(_TRANSCEIVER_API_MATCH):
         return None
     if _normalize_librenms_text(item.get("entPhysicalClass")) not in _BUILT_IN_CANDIDATE_CLASSES:
         return None
     model = _clean_librenms_value(item.get("entPhysicalModelName"))
-    parent = index_map.get(item.get("entPhysicalContainedIn"))
+    parent = index_map.get(entity_index(item.get("entPhysicalContainedIn")))
     records_part_number = model.casefold() not in device_identity.type_models
     # Below a built-in unit the device type already names the chassis, so another model is no chassis part number.
     passes = _passes_through_slot_containers if records_part_number else _passes_to_the_chassis(device_identity)
@@ -1358,15 +1361,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     def _attribute_to_members(obj, inventory_data, vc_members, policy):
         """Return ``{item key: (Device, source)}`` for the main inventory, with *obj* for an unowned row."""
         rows = [item for item in inventory_data if item.get("_source") != OOB_INVENTORY_SOURCE]
-        # Without members every row stays on the page, so the serial rules are not read.
+        # Without members every row stays on the page, so the serial and numbering rules are not read.
         owners = attribute_inventory(
             rows,
             vc_members,
             policy.chassis_serial_context() if vc_members else None,
+            policy.chassis_numbering_mode() if vc_members else None,
             member_context=policy.device_serial_context,
         )
         return {
-            _inventory_item_key(item): (member or obj, source)
+            inventory_row_key(item): (member or obj, source)
             for item, (member, source) in zip(rows, owners, strict=True)
         }
 
@@ -1541,12 +1545,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # entPhysicalIndex/entPhysicalContainedIn: a numeric string would crash the offset
             # loop below (TypeError on "5" + offset), so fail closed to a host-only snapshot.
             if oob_success and all(_inventory_item_offsettable(item) for item in oob_inventory):
+                # The offset clears every main index and every main parent index, so a parent
+                # lookup of a main row never reaches a controller row, and the reverse.
                 main_max_idx = max(
-                    (idx for item in inventory_data if (idx := item.get("entPhysicalIndex")) is not None),
+                    (
+                        value
+                        for item in inventory_data
+                        for value in (item.get("entPhysicalIndex"), item.get("entPhysicalContainedIn"))
+                        if value is not None
+                    ),
                     default=0,
                 )
-                # Round up to the next 1000-boundary for a clean namespace. Both ranges are
-                # non-negative, so the offset clears every main index.
+                # Round up to the next 1000-boundary for a clean namespace. Both ranges are non-negative.
                 _OOB_OFFSET = ((main_max_idx // 1000) + 1) * 1000
                 repair_dangling_parents(oob_inventory)
                 for item in oob_inventory:
@@ -1844,7 +1854,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 "object": obj,
                 "cache_expiry": None,
                 "server_key": self._active_server_key,
-                "vc_numbering_error": str(exc),
+                "vc_numbering_error": numbering_refusal_text(exc),
             }
 
     def _build_table_context(
@@ -1868,16 +1878,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         inventory_snapshot_digest = module_inventory_snapshot_digest(inventory_data)
         # One index on two rows makes every indexed action ambiguous, so the table issues no grant.
         index_ambiguous = bool(duplicate_inventory_indices(inventory_data))
-        # Build a lookup of all inventory items by index for parent resolution
-        # Skip items with missing entPhysicalIndex to avoid KeyError on malformed data.
-        index_map = {idx: item for item in inventory_data if (idx := item.get("entPhysicalIndex")) is not None}
+        # On a virtual chassis such a row, a controller row too, can also hide the member of another row.
+        if index_ambiguous and policy.vc_members:
+            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        # The rows that can hold another row, keyed by index: the one parent lookup of every walk in this table.
+        index_map = inventory_parents(inventory_data)
 
-        # Precompute parent→children map once so _get_sub_components runs in O(n) total.
-        children_by_parent: dict = {}
-        for item in inventory_data:
-            p = item.get("entPhysicalContainedIn")
-            if p is not None:
-                children_by_parent.setdefault(p, []).append(item)
+        # The rows below each parent, so _get_sub_components runs in O(n) total.
+        children_by_parent = index_map.children
 
         # Preload all ModuleBayMapping rows once to avoid N+1 queries in _match_module_bay.
         from netbox_librenms_plugin.utils import load_bay_mappings, preload_normalization_rules
@@ -1906,10 +1914,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # twice per item (once in _find_transparent_indices, once in _collect_top_items).
         ignore_cache = {}
         for item in inventory_data:
-            idx = item.get("entPhysicalIndex")
-            if idx is None:
-                continue
-            ignore_cache[idx] = _own_ignore_action(item, index_map, item_ignore_contexts, ignore_rules, device_identity)
+            ignore_cache[inventory_row_key(item)] = _own_ignore_action(
+                item, index_map, item_ignore_contexts, ignore_rules, device_identity
+            )
 
         module_types = self._get_module_types()
         self._module_type_ambiguities = self._get_module_type_ambiguities()
@@ -2142,7 +2149,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     )
                 )
             )
-            selectable_by_index[row.get("ent_physical_index")] = row["selectable"]
+            if (index := entity_index(row.get("ent_physical_index"))) is not None:
+                selectable_by_index[index] = row["selectable"]
             if row.get("depth", 0) == 0:
                 branch = row["branch_rows"] = []
                 # The bays of the children of a matched empty bay come with its module, which the holder refuses.
@@ -2206,11 +2214,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """Identify ENTITY-MIB items that should be treated as transparent parents."""
         transparent_indices: set = set()
         for item in inventory_data:
-            idx = item.get("entPhysicalIndex")
-            if idx is None:
-                continue
-            if ignore_cache.get(idx) == "transparent":
-                transparent_indices.add(idx)
+            key = inventory_row_key(item)
+            # Only a row with an index is an ancestor, so only its index is ever looked up here.
+            if key[0] == "index" and ignore_cache.get(key) == "transparent":
+                transparent_indices.add(key[1])
         return transparent_indices
 
     @classmethod
@@ -2254,7 +2261,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         default_context = policy_for(obj)
         item_contexts = {}
         for item in inventory_data:
-            item_key = _inventory_item_key(item)
+            item_key = inventory_row_key(item)
             if item.get("_source") == OOB_INVENTORY_SOURCE:
                 selected_device, resolution_source = obj, OOB_INVENTORY_SOURCE
             else:
@@ -2269,7 +2276,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
     @staticmethod
     def _ignore_policy_for_item(item, ignore_contexts, default_rules, default_device_identity):
         """Return one item's attributed policy, or the caller's default policy."""
-        context = ignore_contexts.get(_inventory_item_key(item)) if ignore_contexts is not None else None
+        context = ignore_contexts.get(inventory_row_key(item)) if ignore_contexts is not None else None
         if context is None:
             return default_rules, default_device_identity
         return context["ignore_rules"], context["device_identity"]
@@ -2337,7 +2344,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
 
         def cached_action(ancestor):
-            return ignore_cache.get(ancestor.get("entPhysicalIndex"))
+            return ignore_cache.get(inventory_row_key(ancestor))
 
         top_items = []
         for item in inventory_data:
@@ -2350,14 +2357,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 ignore_rules,
                 device_identity,
             )
-            if item.get("_from_transceiver_api"):
-                idx = item.get("entPhysicalIndex")
+            if item.get(TRANSCEIVER_API_ROW_KEY):
                 action = (
-                    ignore_cache.get(idx)
-                    if idx is not None
+                    ignore_cache[key]
+                    if (key := inventory_row_key(item)) in ignore_cache
                     else _check_ignore_rules(
                         item,
-                        index_map.get(item.get("entPhysicalContainedIn")),
+                        index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                         item_rules,
                         index_map,
                         item_device_identity,
@@ -2380,13 +2386,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             admitting_rules = _admitting_rules(item, item_rules)
             if not admitting_rules:
                 continue
-            idx = item.get("entPhysicalIndex")
             action = (
-                ignore_cache.get(idx)
-                if idx is not None
+                ignore_cache[key]
+                if (key := inventory_row_key(item)) in ignore_cache
                 else _check_ignore_rules(
                     item,
-                    index_map.get(item.get("entPhysicalContainedIn")),
+                    index_map.get(entity_index(item.get("entPhysicalContainedIn"))),
                     item_rules,
                     index_map,
                     item_device_identity,
@@ -2416,7 +2421,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Mark only rows that reach the table at top level. A Cisco converter is class
             # "other" too, but it hangs under a container and keeps its own name.
             if any(rule.prefer_description for rule in admitting_rules):
-                item = {**item, _PREFER_DESCRIPTION: True}
+                item = presentation_copy(item, **{_PREFER_DESCRIPTION: True})
             top_items.append(item)
         return top_items
 
@@ -2467,24 +2472,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         }
 
         table_data = []
-        owners = None  # read once, only when a row has no attributed context
 
         for item in top_items:
-            ignore_context = ignore_contexts.get(_inventory_item_key(item))
-            if ignore_context is None:
-                if owners is None:
-                    rows = [*index_map.values(), *(row for row in top_items if row.get("entPhysicalIndex") is None)]
-                    owners = self._attribute_to_members(obj, rows, vc_members, self._inventory_policy)
-                target_device, resolution_source = owners[_inventory_item_key(item)]
-                target_ignore_rules = ignore_rules
-                target_device_identity = device_identity
-                target_manufacturer = manufacturer
-            else:
-                target_device = ignore_context["selected_device"]
-                resolution_source = ignore_context["resolution_source"]
-                target_ignore_rules = ignore_context["ignore_rules"]
-                target_device_identity = ignore_context["device_identity"]
-                target_manufacturer = ignore_context["manufacturer"]
+            # Every row has a context, and a presentation copy keeps the key of its row.
+            ignore_context = ignore_contexts[inventory_row_key(item)]
+            target_device = ignore_context["selected_device"]
+            resolution_source = ignore_context["resolution_source"]
+            target_ignore_rules = ignore_context["ignore_rules"]
+            target_device_identity = ignore_context["device_identity"]
+            target_manufacturer = ignore_context["manufacturer"]
             target_context = member_contexts.get(target_device.id) or member_contexts.get(obj.id)
             if target_context is None:
                 continue
@@ -2749,6 +2745,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             manufacturer=manufacturer,
             sibling_counts=target_context["sibling_counts"],
         )
+        row[_INVENTORY_ROW] = item
         row["selected_device_id"] = selected_device.id
         row["selected_device_name"] = selected_device.name
         row["member_resolution_source"] = resolution_source
@@ -2830,8 +2827,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         holder_init = (row.get("ent_physical_index"), not row.get("_own_module")) if parent_module_id else None
         holder_by_depth = {0: holder_init}
         # The scope that each row gives its children, so the children of an Integrated row take its card's scope.
-        child_scopes = {
-            row.get("ent_physical_index"): (
+        # Only a valid index is a key here: rows without one are distinct rows that no other row names.
+        child_scopes = {}
+        if (row_index := entity_index(row.get("ent_physical_index"))) is not None:
+            child_scopes[row_index] = (
                 target_context,
                 child_bays,
                 scope_uninstalled_init,
@@ -2842,7 +2841,6 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 parent_row_init,
                 holder_init,
             )
-        }
         parent_ent_idx = item.get("entPhysicalIndex")
         if parent_ent_idx is None:
             return
@@ -2857,7 +2855,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
         target_context_by_depth = {0: target_context}
         for depth, sub_item in sub_items:
-            sub_policy = ignore_contexts.get(_inventory_item_key(sub_item))
+            sub_policy = ignore_contexts.get(inventory_row_key(sub_item))
             if sub_policy is None:
                 sub_selected_device = selected_device
                 sub_resolution_source = resolution_source
@@ -2906,6 +2904,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_ambiguous=scope_ambiguous,
                 scope_holder_other=bool(holder and holder[1]),
             )
+            sub_row[_INVENTORY_ROW] = sub_item
             sub_row["selected_device_id"] = sub_selected_device.id
             sub_row["selected_device_name"] = sub_selected_device.name
             sub_row["member_resolution_source"] = sub_resolution_source
@@ -2966,7 +2965,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 else:
                     scope_preserved_by_depth[depth + 1] = True
                 scope_empty_installed_bays_by_depth[depth + 1] = scope_empty_installed_bays
-            integrating = child_scopes.get(sub_row.get("integrated_in_index"))
+            integrated_in = entity_index(sub_row.get("integrated_in_index"))
+            integrating = child_scopes.get(integrated_in) if integrated_in is not None else None
             if integrating is not None and integrating[0] is sub_target_context:
                 # The Integrated row is part of the card of its integrating row, so its children take that scope.
                 (
@@ -2980,17 +2980,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     parent_row_by_depth[depth + 1],
                     holder_by_depth[depth + 1],
                 ) = integrating
-            child_scopes[sub_row.get("ent_physical_index")] = (
-                sub_target_context,
-                bays_by_depth[depth + 1],
-                scope_uninstalled_by_depth[depth + 1],
-                scope_preserved_by_depth[depth + 1],
-                scope_empty_installed_bays_by_depth[depth + 1],
-                scope_ambiguous_by_depth[depth + 1],
-                provider_by_depth[depth + 1],
-                parent_row_by_depth[depth + 1],
-                holder_by_depth[depth + 1],
-            )
+            if (sub_index := entity_index(sub_row.get("ent_physical_index"))) is not None:
+                child_scopes[sub_index] = (
+                    sub_target_context,
+                    bays_by_depth[depth + 1],
+                    scope_uninstalled_by_depth[depth + 1],
+                    scope_preserved_by_depth[depth + 1],
+                    scope_empty_installed_bays_by_depth[depth + 1],
+                    scope_ambiguous_by_depth[depth + 1],
+                    provider_by_depth[depth + 1],
+                    parent_row_by_depth[depth + 1],
+                    holder_by_depth[depth + 1],
+                )
 
             # A child that no member reported can sit on any member, so it installs with no branch.
             installs_here = sub_selected_device == selected_device and not sub_row["member_unattributed"]
@@ -3071,26 +3072,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             return inventory_data, None
 
         # LibreNMS may return SNMP entity indices as ints on one endpoint and numeric strings on
-        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300). Coerce both sides to int
-        # so a matching ENTITY row is found instead of caching a duplicate synthetic transceiver.
-        # Local helper to avoid shadowing/duplicating the module-level _try_int the feature stack
-        # adds with the same semantics.
-        def _coerce_idx(value):
-            try:
-                return int(value)
-            except (TypeError, ValueError):
-                return None
+        # another (e.g. ENTITY-MIB "300" vs the transceiver API's 300); entity_index reads both.
 
         # Build lookup of existing inventory items by index and serial
         inv_by_index = {
-            idx: item for item in inventory_data if (idx := _coerce_idx(item.get("entPhysicalIndex"))) is not None
+            idx: item for item in inventory_data if (idx := entity_index(item.get("entPhysicalIndex"))) is not None
         }
         inv_serials = group_serials(
             inventory_data, serial_context, serial=lambda item: item.get("entPhysicalSerialNum")
         )
         inv_by_ifindex = {}
         for item in inventory_data:
-            if (if_index := _coerce_idx(item.get("ifIndex"))) is not None:
+            if (if_index := entity_index(item.get("ifIndex"))) is not None:
                 inv_by_ifindex[if_index] = None if if_index in inv_by_ifindex else item
 
         # Build port_id → interface label lookup for better synthetic item naming
@@ -3099,19 +3092,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # Types that are containers, not real transceiver modules
 
         for txr in transceivers:
-            ent_idx = _coerce_idx(txr.get("entity_physical_index"))
-            if ent_idx is None or ent_idx <= 0:
+            ent_idx = entity_index(txr.get("entity_physical_index"))
+            if ent_idx is None:
                 continue
 
-            port_id = txr.get("port_id")
-            try:
-                port_id = int(port_id) if port_id is not None else None
-            except (TypeError, ValueError):
-                port_id = None
+            port_id = normalize_librenms_port_id(txr.get("port_id"))
             port_meta = port_name_map.get(port_id, {}) if port_id else {}
             ifname = (port_meta.get("ifName") or "").strip() or None
             ifdescr = (port_meta.get("ifDescr") or "").strip() or None
-            port_ifindex = _coerce_idx(port_meta.get("ifIndex"))
+            port_ifindex = entity_index(port_meta.get("ifIndex"))
 
             # Junos reports the port's ifIndex as entity_physical_index, which can name an unrelated entity.
             existing = inv_by_index.get(ent_idx)
@@ -3119,7 +3108,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if existing is not None and (
                 _never_an_optic(existing)
                 or _serials_not_one_part(existing, txr, serial_context)
-                or (port_ifindex is not None and _coerce_idx(existing.get("ifIndex")) not in {None, port_ifindex})
+                or (port_ifindex is not None and entity_index(existing.get("ifIndex")) not in {None, port_ifindex})
             ):
                 existing = None
             if existing is None and port_ifindex is not None:
@@ -3179,7 +3168,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     "entPhysicalSerialNum": serial,
                     "entPhysicalDescr": txr_type,
                     "entPhysicalContainedIn": 0,
-                    "_from_transceiver_api": True,
+                    TRANSCEIVER_API_ROW_KEY: True,
                     "_librenms_port_id": port_id,
                     "_librenms_ifname": ifname,
                     "_librenms_ifdescr": ifdescr,
@@ -3217,17 +3206,19 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             inventory_data (list): The inventory items to update.
 
         """
-        # Build name → index lookup once
-        name_to_index = {}
-        for it in inventory_data:
-            if _normalize_librenms_text(it.get("entPhysicalClass")) in _NO_PORT_HOLDER_CLASSES:
-                continue
-            nm = (it.get("entPhysicalName") or "").strip()
-            if nm:
-                name_to_index.setdefault(nm, it.get("entPhysicalIndex"))
+        # Every named row that can hold an optic counts toward a match, so a row without an index can still make a
+        # name shared.
+        named_rows = [
+            (name, row)
+            for row in inventory_data
+            if _normalize_librenms_text(row.get("entPhysicalClass")) not in _NO_PORT_HOLDER_CLASSES
+            and (name := _normalize_librenms_text(row.get("entPhysicalName")))
+        ]
+        # Only an ENTITY-MIB row with a valid index can hold a row, so another transceiver API row is never a parent.
+        parents = {id(row): index for index, row in inventory_parents(inventory_data).items()}
 
         for it in inventory_data:
-            if not it.get("_from_transceiver_api"):
+            if not it.get(TRANSCEIVER_API_ROW_KEY):
                 continue
             if it.get("entPhysicalContainedIn"):
                 continue
@@ -3238,14 +3229,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             # Try the longest prefix first, shortening one component at a time
             for i in range(len(parts) - 1, 0, -1):
                 prefix = "/".join(parts[:i])
-                parent_idx = None
-                for cand_name, cand_idx in name_to_index.items():
-                    if cand_name == prefix or cand_name.endswith(" " + prefix) or cand_name.endswith("/" + prefix):
-                        parent_idx = cand_idx
-                        break
-                if parent_idx and parent_idx != it.get("entPhysicalIndex"):
-                    it["entPhysicalContainedIn"] = parent_idx
-                    break
+                matches = [
+                    row
+                    for name, row in named_rows
+                    if row is not it and (name == prefix or name.endswith(" " + prefix) or name.endswith("/" + prefix))
+                ]
+                if not matches:
+                    continue
+                # Two members of one model both report "MDA 1/1", so a shared name names no parent.
+                if len(matches) == 1 and id(matches[0]) in parents:
+                    it["entPhysicalContainedIn"] = parents[id(matches[0])]
+                break
 
     def _enrich_inventory_port_identity(self, inventory_data, ports_data=None):  # noqa: C901
         """Backfill `_librenms_port_id` / labels for port-class inventory rows from LibreNMS ports data."""
@@ -3267,11 +3261,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         for port in ports:
             if not isinstance(port, dict):
                 continue
-            try:
-                port_id = int(port.get("port_id"))
-            except (TypeError, ValueError):
-                continue
-            if port_id <= 0:
+            port_id = normalize_librenms_port_id(port.get("port_id"))
+            if port_id is None:
                 continue
 
             ifname = (port.get("ifName") or "").strip()
@@ -3294,13 +3285,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             if _normalize_librenms_text(item.get("entPhysicalClass")).lower() != "port":
                 continue
 
-            port_id = item.get("_librenms_port_id")
-            try:
-                port_id = int(port_id) if port_id is not None else None
-            except (TypeError, ValueError):
-                port_id = None
+            port_id = normalize_librenms_port_id(item.get("_librenms_port_id"))
 
-            if port_id is None or port_id <= 0:
+            if port_id is None:
                 candidates = BaseModuleTableView._interface_name_candidates(item)
 
                 matched_ids = [label_to_port_id[label] for label in candidates if label in label_to_port_id]
@@ -3334,8 +3321,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             dict: Interface labels keyed by normalized port ID.
 
         """
-        port_ids = {txr.get("port_id") for txr in transceivers if txr.get("port_id")}
-        if not port_ids:
+        # Normalize first: a set of raw ids keeps True and drops 1, which True equals.
+        normalized_port_ids = {
+            port_id for txr in transceivers if (port_id := normalize_librenms_port_id(txr.get("port_id"))) is not None
+        }
+        if not normalized_port_ids:
             return {}
 
         if ports_data is None:
@@ -3349,23 +3339,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not isinstance(ports, list):
             return {}
 
-        normalized_port_ids = set()
-        for raw_port_id in port_ids:
-            try:
-                port_id = int(raw_port_id)
-            except (TypeError, ValueError):
-                continue
-            if port_id > 0:
-                normalized_port_ids.add(port_id)
-
         port_map = {}
         for port in ports:
             if not isinstance(port, dict):
                 continue
-            try:
-                port_id = int(port.get("port_id"))
-            except (TypeError, ValueError):
-                continue
+            port_id = normalize_librenms_port_id(port.get("port_id"))
             if port_id not in normalized_port_ids:
                 continue
             ifname = (port.get("ifName") or "").strip()
@@ -3551,7 +3529,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             device_identity=device_identity,
             depth=1,
             results=results,
-            visited={parent_idx},
+            visited={inventory_row_key(parent)} if (parent := index_map.get(parent_idx)) is not None else set(),
             ignore_contexts=ignore_contexts,
         )
         return results
@@ -3573,11 +3551,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             visited = set()
         for child in children_by_parent.get(parent_idx, []):
             child_idx = child.get("entPhysicalIndex")
-            if child_idx is None:
+            # Rows at index 0 or without an index are distinct rows, so the row key tells them apart.
+            if (child_key := inventory_row_key(child)) in visited:
                 continue
-            if child_idx in visited:
-                continue
-            visited.add(child_idx)
+            visited.add(child_key)
             # Apply ignore rules: skip drops the item and its subtree; transparent
             # hides the item but promotes its children to the current depth level.
             parent_item = index_map.get(parent_idx)
@@ -4176,22 +4153,18 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         # Determine position: count siblings under the parent, filtering out
         # non-hardware items (sensors, LEDs) that would shift the bay index.
+        # Every row below the parent counts, also one without a valid index of its own.
         siblings = sorted(
             [
                 i
-                for i in index_map.values()
-                if i.get("entPhysicalContainedIn") == parent_with_model_idx
-                and _normalize_librenms_text(i.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
+                for i in index_map.children.get(parent_with_model_idx, [])
+                if _normalize_librenms_text(i.get("entPhysicalClass")) not in _POSITION_UNCOUNTED_CLASSES
             ],
-            key=lambda x: (
-                int(x.get("entPhysicalParentRelPos") or 0)
-                if str(x.get("entPhysicalParentRelPos", "0")).lstrip("-").isdigit()
-                else 0
-            ),
+            key=lambda x: entity_number(x.get("entPhysicalParentRelPos")) or 0,
         )
         slot_num = None
         for i, sib in enumerate(siblings):
-            if sib["entPhysicalIndex"] == container_idx:
+            if entity_index(sib.get("entPhysicalIndex")) == container_idx:
                 slot_num = i + 1
                 break
 
@@ -5382,9 +5355,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """
         if not index_map:
             return False
-        item = index_map.get(row.get("ent_physical_index"))
-        if item is None:
-            return False
+        # The start is the row itself; only the steps up read the parent rows of *index_map*.
+        item = row[_INVENTORY_ROW]
         context = row["_serial_context"]
         serial = item.get("entPhysicalSerialNum")
         if not is_identity(serial, context):
@@ -5483,7 +5455,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
         Args:
             table_data (list): The table rows to check and update.
-            index_map (dict | None): Inventory items by entPhysicalIndex, for ancestry checks.
+            index_map (dict | None): The parent rows by index, for the steps up each row's ancestry.
             serial_rules (SerialRules | None): The page's serial rules; None reads them.
 
         """

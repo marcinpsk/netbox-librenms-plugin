@@ -25,6 +25,8 @@ from netbox_librenms_plugin.tests.test_inventory_rule_filters import (
 )
 from netbox_librenms_plugin.views.sync.modules import REPLACE_NO_TYPE
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    STACK_ROOT_INDEX,
+    assert_unattributed_module_row,
     module_tab_forms,
     rendered_module_form,
     rendered_preview_url,
@@ -188,6 +190,13 @@ def _mutate_rule(device, entities, form, writer):
     return "Inventory rules or device identity changed. Refresh Modules and try again."
 
 
+def _mutate_numbering_rule(device, entities, form, writer):
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    VCMemberNumberingRule.objects.create(device_type_pattern="NO-SUCH-MODEL", numbering_mode="one_based")
+    return "Inventory rules or device identity changed. Refresh Modules and try again."
+
+
 def _mutate_serial(device, entities, form, writer):
     from dcim.models import Device
 
@@ -203,6 +212,7 @@ def _mutate_ancestor(device, entities, form, writer):
 
 MUTATIONS = {
     "rule-added": _mutate_rule,
+    "numbering-rule-added": _mutate_numbering_rule,
     "device-serial": _mutate_serial,
     "ancestor-row": _mutate_ancestor,
 }
@@ -2628,7 +2638,7 @@ def vc_grants(settings, recording_server):
         map_device_to_librenms,
     )
 
-    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None):
+    def build(*, optic_1_on_member=False, card=None, extra_rows=(), rows=None, transceivers=(), ports=()):
         member_vendor = Manufacturer.objects.create(name="Grants Member Vendor", slug="grants-member-vendor")
         bays = ["Carrier Slot", "Cage 1", "Cage 2", "Card Slot"]
         page = make_device_with_module_bays("vc-grants-page", bays, serial="VCA-0001")
@@ -2645,8 +2655,11 @@ def vc_grants(settings, recording_server):
             "device_id": VC_LIBRENMS_ID,
             "responses": {
                 f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {"status": "ok", "inventory": rows},
-                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": []},
-                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {"status": "ok", "transceivers": []},
+                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": list(ports)},
+                f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {
+                    "status": "ok",
+                    "transceivers": list(transceivers),
+                },
             },
         }
         server, _api = recording_server(recording, server_key=SERVER_KEY)
@@ -3043,40 +3056,26 @@ def _stack_rows(positions, serials=("AB-12", "CD-34")):
     return [row(1, 0, "stack", "Stack", ""), *members, *cards]
 
 
-@pytest.mark.parametrize(
-    ("positions", "withheld"),
-    [((-1, -1), True), ((1, 2), False), ((2, 1), False)],
-    ids=["row-order", "reported", "reported-reversed"],
-)
+@pytest.mark.parametrize("positions", [(-1, -1), (1, 2), (2, 1)], ids=["row-order", "reported", "reported-reversed"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
-def test_a_row_order_position_attributes_no_stack_member_with_a_short_serial(
-    ui, vc_grants, positions, withheld, reverse
-):
-    """Row order is no identity of "AB-12" or "CD-34", so neither card is offered on any member in either row order."""
+def test_a_position_attributes_no_stack_member_with_a_short_serial(ui, vc_grants, positions, reverse):
+    """No position is an identity of "AB-12" or "CD-34", so neither card is offered on any member in either order."""
     rows = _stack_rows(positions)
     if reverse:
         rows[1:3] = rows[2:0:-1]
-    page, member = vc_grants(rows=rows)
+    page, _member = vc_grants(rows=rows)
     content = render(ui, page)
-    parsed = module_tab_forms(content)
 
     for index in (CARD, CARD + 1):
-        (row,) = re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S)
-        assert ("data-member-unattributed" in row) is withheld
-        assert bool(_row_forms(parsed, index)) is (not withheld)
-    if not withheld:
-        on_page = CARD if positions[0] == 1 else CARD + 1
-        _action, fields = rendered_module_form(content, "install-module", on_page)
-        assert fields["selected_device_id"] == str(page.pk)
-        _action, fields = rendered_module_form(content, "install-module", CARD + CARD + 1 - on_page)
-        assert fields["selected_device_id"] == str(member.pk)
+        assert_unattributed_module_row(content, index)
 
 
 @pytest.mark.parametrize("index_twice", [False, True], ids=["indexes-unique", "index-twice"])
 def test_an_unattributed_row_asks_for_a_member_only_when_the_member_check_can_run(ui, vc_grants, index_twice):
-    """An index that two rows report disables the member check, so the row asks for a refresh, not for a member."""
+    """An index that two rows report refuses the stack table; otherwise an unattributed row asks for a member."""
     from django.utils.html import escape
 
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
     from netbox_librenms_plugin.tables.modules import UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON
 
     rows = _stack_rows((-1, -1))
@@ -3084,12 +3083,15 @@ def test_an_unattributed_row_asks_for_a_member_only_when_the_member_check_can_ru
         fan = {"entPhysicalIndex": 99, "entPhysicalContainedIn": 1, "entPhysicalClass": "fan"}
         rows += [{**fan, "entPhysicalName": "Fan 1"}, {**fan, "entPhysicalName": "Fan 2"}]
     page, _member = vc_grants(rows=rows)
+    content = render(ui, page)
+    if index_twice:
+        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
+        return
 
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', render(ui, page), flags=re.S)
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
 
-    shown, hidden = (UNATTRIBUTED_ROW_INDEX_AMBIGUOUS, UNATTRIBUTED_ROW_REASON)[:: 1 if index_twice else -1]
-    assert escape(shown) in row
-    assert escape(hidden) not in row
+    assert escape(UNATTRIBUTED_ROW_REASON) in row
+    assert escape(UNATTRIBUTED_ROW_INDEX_AMBIGUOUS) not in row
 
 
 def _assert_numbering_refused(content, message):
@@ -3146,32 +3148,33 @@ def test_an_open_move_form_refuses_after_a_refresh_that_no_longer_recognizes_the
         assert Module.objects.filter(pk=occupant.pk).exists()
 
 
-@pytest.mark.parametrize(
-    ("second_serial", "withheld"), [("NEW123", True), ("", False)], ids=["unowned-serial", "blank"]
-)
+@pytest.mark.parametrize("second_serial", ["NEW123", ""], ids=["unowned-serial", "blank"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["in-order", "reversed"])
 def test_a_row_order_position_attributes_no_stack_member_with_a_serial_no_member_owns(
-    ui, vc_grants, second_serial, withheld, reverse
+    ui, vc_grants, second_serial, reverse
 ):
-    """Switch 2 reports the member's serial; row order names no member for Switch 3's unowned "NEW123".
+    """Switch 2 reports the member's serial; row order names no member for Switch 3, unowned or blank.
 
-    A blank Switch 3 takes position 1 in reversed order, the page device, which Switch 2 does not own.
+    In order, Switch 2's serial disagrees with its row order position, so the tab refuses.
     """
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
+
     rows = _stack_rows((-1, -1), serials=("VCB-0001", second_serial))
     if reverse:
         rows[1:3] = rows[2:0:-1]
     page, member = vc_grants(rows=rows)
     content = render(ui, page)
     parsed = module_tab_forms(content)
-    # In order, a blank Switch 3 takes position 2, the member that Switch 2 owns by serial.
-    withheld = withheld or not reverse
+    if not reverse:
+        # In order, row order gives Switch 2 position 1, but its serial names the member at position 2.
+        _assert_numbering_refused(content, VC_NUMBERING_MISMATCH)
+        return
 
     (owned,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 1}".*?</tr>', content, flags=re.S)
     assert "data-member-unattributed" not in owned
     assert f'<option value="{member.pk}" selected>' in owned
-    assert ("data-member-unattributed" in row) is withheld
-    assert bool(_row_forms(parsed, CARD + 1)) is (not withheld)
+    assert _row_forms(parsed, CARD)
+    assert_unattributed_module_row(content, CARD + 1)
 
 
 @pytest.mark.parametrize(("fpc_serial", "withheld"), [("12", True), ("VCB-0001", False)], ids=["short", "identity"])
@@ -3214,9 +3217,14 @@ def test_a_card_below_a_junos_fpc_with_a_short_serial_is_offered_on_no_member(ui
 def test_a_carrier_whose_typed_children_no_member_reported_offers_no_install_branch(
     ui, vc_grants, optic_serials, branch
 ):
-    """The carrier sits outside the stack root and its optics report "12" and "34"; it offers its own Install only."""
+    """The carrier sits directly under the stack root and its optics report "12" and "34"; it offers its own Install."""
+    from netbox_librenms_plugin.tests.view_test_helpers import STACK_ROOT_INDEX
+
     rows = _vc_rows("VCA-0001", "VCB-0001", optic_1_serial=optic_serials[0])
-    changes = {OPTIC_2: {"entPhysicalSerialNum": optic_serials[1]}, CARRIER: {"entPhysicalContainedIn": 0}}
+    changes = {
+        OPTIC_2: {"entPhysicalSerialNum": optic_serials[1]},
+        CARRIER: {"entPhysicalContainedIn": STACK_ROOT_INDEX},
+    }
     rows = [{**row, **changes.get(row["entPhysicalIndex"], {})} for row in rows]
     page, _member = vc_grants(rows=rows)
     content = render(ui, page)
@@ -3311,49 +3319,703 @@ def test_a_junos_row_that_names_an_fpc_with_a_short_serial_is_offered_on_no_memb
     assert bool(_row_forms(parsed, CARD)) is (not withheld)
 
 
-@pytest.mark.parametrize(("first_serial", "withheld"), [("VCB-0001", True), ("VCA-0001", False)], ids=["taken", "free"])
-def test_a_reported_position_gives_no_member_that_another_switch_owns_by_serial(ui, vc_grants, first_serial, withheld):
-    """Switch 2 reports the member's serial at position 1, so position 2 can not give Switch 3 that member too."""
-    page, member = vc_grants(rows=_stack_rows((1, 2), serials=(first_serial, "12")))
+@pytest.mark.parametrize("first_serial", ["VCB-0001", "VCA-0001"], ids=["taken", "free"])
+def test_a_reported_position_gives_no_member_that_another_switch_owns_by_serial(ui, vc_grants, first_serial):
+    """Switch 2 reports the member's serial at position 1, so the tab refuses; Switch 3 at 2 never takes a member."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
+
+    page, _member = vc_grants(rows=_stack_rows((1, 2), serials=(first_serial, "12")))
     content = render(ui, page)
-    parsed = module_tab_forms(content)
+    if first_serial == "VCB-0001":
+        _assert_numbering_refused(content, VC_NUMBERING_MISMATCH)
+        return
 
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 1}".*?</tr>', content, flags=re.S)
-    assert ("data-member-unattributed" in row) is withheld
-    assert (f'<option value="{member.pk}" selected>' in row) is (not withheld)
-    assert bool(_row_forms(parsed, CARD + 1)) is (not withheld)
+    _action, fields = rendered_module_form(content, "install-module", CARD)
+    assert fields["selected_device_id"] == str(page.pk)
+    assert_unattributed_module_row(content, CARD + 1)
 
 
-@pytest.mark.parametrize(("third_serial", "withheld"), [("NEW123", True), ("VCB-0001", False)], ids=["new", "owned"])
-def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_member(
-    ui, vc_grants, third_serial, withheld
-):
-    """Switch 4 reports position 3, which no NetBox member holds, so its card is never the page device's."""
+@pytest.mark.parametrize("third_serial", ["NEW123", "", "VCB-0001"], ids=["new", "blank", "owned"])
+def test_a_stack_member_that_netbox_does_not_hold_takes_its_cards_off_every_member(ui, vc_grants, third_serial):
+    """Switch 4 reports position 3, which no NetBox member holds, so its card goes to no member.
+
+    The member's serial at position 3 names the member at 2, so the tab refuses.
+    """
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_MISMATCH
+
     rows = _stack_rows((1, 2, 3), serials=("VCA-0001", "CD-34", third_serial))
+    page, _member = vc_grants(rows=rows)
+    content = render(ui, page)
+    if third_serial == "VCB-0001":
+        _assert_numbering_refused(content, VC_NUMBERING_MISMATCH)
+        return
+
+    _action, fields = rendered_module_form(content, "install-module", CARD)
+    assert fields["selected_device_id"] == str(page.pk)
+    for index in (CARD + 1, CARD + 2):
+        assert_unattributed_module_row(content, index)
+
+
+def _one_based_rule():
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    return VCMemberNumberingRule.objects.create(device_type_pattern="", numbering_mode="one_based")
+
+
+@pytest.mark.parametrize("serials", [("", ""), ("VCA-0001", "")], ids=["blank", "serial"])
+def test_a_stack_without_member_0_gives_a_member_only_by_serial_under_number_from_1(ui, vc_grants, serials):
+    """NetBox has no member 3, as when import skipped it, so reported 1 and 2 can be the members at 2 and 3.
+
+    Only a member row serial names a member: a serial-less member row offers its card on no member.
+    """
+    _one_based_rule()
+    page, _member = vc_grants(rows=_stack_rows((1, 2), serials=serials))
+    content = render(ui, page)
+
+    if serials[0]:
+        _action, fields = rendered_module_form(content, "install-module", CARD)
+        assert fields["selected_device_id"] == str(page.pk)
+    else:
+        assert_unattributed_module_row(content, CARD)
+    assert_unattributed_module_row(content, CARD + 1)
+
+
+def test_a_numbering_rule_deletion_refuses_the_rows_rendered_under_the_rule(ui, vc_grants):
+    """The rule numbered members 0 and 1 as 1 and 2; the rendered form must not write under the numbers without it."""
+    from netbox_librenms_plugin.module_grants import GrantRefusal
+
+    rule = _one_based_rule()
+    page, member = vc_grants(rows=_stack_rows((0, 1), serials=("VCA-0001", "VCB-0001")))
+    action, fields = rendered_module_form(render(ui, page), "install-module", CARD + 1)
+    assert fields["selected_device_id"] == str(member.pk)
+    rule.delete()
+
+    response = post(ui, action, fields)
+
+    assert GrantRefusal.POLICY.message in messages_of(response)
+    assert (_installed(page), _installed(member)) == (set(), set())
+
+
+@pytest.mark.parametrize(
+    ("positions", "serials", "one_based", "on_member"),
+    [
+        ((1, 2), ("VCA-0001", "VCB-0001"), False, CARD + 1),
+        ((2, 1), ("VCB-0001", "VCA-0001"), False, CARD),
+        ((-1, -1), ("VCA-0001", "VCB-0001"), False, CARD + 1),
+        ((0, 1), ("VCA-0001", "VCB-0001"), True, CARD + 1),
+    ],
+    ids=["reported", "reported-swapped", "row-order", "number-from-1"],
+)
+def test_a_member_row_serial_gives_its_card_to_its_member_at_any_position(
+    ui, vc_grants, positions, serials, one_based, on_member
+):
+    """Each member row names its member by its serial, so the Install of the member's card writes to that member."""
+    if one_based:
+        _one_based_rule()
+    page, member = vc_grants(rows=_stack_rows(positions, serials=serials))
+    content = render(ui, page)
+    _action, fields = rendered_module_form(content, "install-module", CARD + CARD + 1 - on_member)
+    assert fields["selected_device_id"] == str(page.pk)
+    action, fields = rendered_module_form(content, "install-module", on_member)
+    assert fields["selected_device_id"] == str(member.pk)
+
+    post(ui, action, fields)
+
+    assert (_installed(page), _installed(member)) == (set(), {("Card Slot", "GR-CARD")})
+
+
+@pytest.mark.parametrize("zero", ["member-row", "module-row"])
+def test_a_row_at_entity_index_0_gives_no_member_to_a_root_level_row(ui, vc_grants, zero):
+    """A parent index of 0 means no parent, so any row at index 0 makes the parents unknown and the tab refuses."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    rows = _stack_rows((1, 2), serials=("", ""))
+    card = next(row for row in rows if row["entPhysicalIndex"] == CARD + 1)
+    loose = {**card, "entPhysicalIndex": CARD + 5, "entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}
+    if zero == "member-row":
+        # Switch 3 and its card move to index 0.
+        rows = [{**row, "entPhysicalIndex": 0} if row["entPhysicalIndex"] == 3 else row for row in rows]
+        rows = [{**row, "entPhysicalContainedIn": 0} if row["entPhysicalContainedIn"] == 3 else row for row in rows]
+    else:
+        rows.append({**card, "entPhysicalIndex": 0, "entPhysicalModelName": "GR-OTHER", "entPhysicalSerialNum": ""})
+    page, _member = vc_grants(rows=[*rows, loose])
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.parametrize(
+    "walk",
+    [
+        "missing-switch",
+        "synthetic-optic-at-the-missing-index",
+        "outside-the-stack",
+        "no-containment",
+        "null-containment",
+    ],
+)
+def test_a_card_whose_walk_misses_the_stack_root_is_offered_on_no_member(ui, vc_grants, walk):
+    """Only a walk up to the stack root gives the page device; index 4 can be a switch that the inventory leaves out."""
+    lost = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": 0 if walk == "outside-the-stack" else 4,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-LOST",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    if walk == "no-containment":
+        del lost["entPhysicalContainedIn"]
+    elif walk == "null-containment":
+        lost["entPhysicalContainedIn"] = None
+    # The transceiver API reports an optic at index 4, which the merge adds at the top level.
+    optic = {"entity_physical_index": 4, "model": "GR-OPTIC", "serial": "SN-SYNTH-4", "port_id": 9}
+    transceivers = [optic] if walk == "synthetic-optic-at-the-missing-index" else []
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), lost], transceivers=transceivers
+    )
+    content = render(ui, page)
+
+    assert_unattributed_module_row(content, CARD + 5)
+    if transceivers:
+        assert_unattributed_module_row(content, 4)
+
+
+def test_a_card_whose_missing_parent_index_a_nested_optic_takes_is_offered_on_no_member(ui, vc_grants):
+    """The transceiver API names port 1/1/c1 at index 4; the merge nests the optic under member B's MDA 1/1.
+
+    The card names index 4 as its parent, but an ENTITY-MIB row never sits below a transceiver API row.
+    """
+    mda = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "MDA 1/1",
+        "entPhysicalDescr": "MDA 1/1",
+        "entPhysicalSerialNum": "SN-MDA-B",
+        "entPhysicalModelName": "GR-MDA",
+    }
+    lost = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": 4,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-LOST",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    page, member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), mda, lost],
+        transceivers=[{"entity_physical_index": 4, "model": "GR-OPTIC", "serial": "SN-SYNTH-4", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 4}],
+    )
+    content = render(ui, page)
+
+    # The optic follows the MDA to member B, so the merge did nest it.
+    (optic,) = re.findall(r'<tr[^>]*data-ent-index="4".*?</tr>', content, flags=re.S)
+    assert f'<option value="{member.pk}" selected>' in optic
+    assert_unattributed_module_row(content, CARD + 5)
+
+
+def _mda(index, parent):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "MDA 1/1",
+        "entPhysicalDescr": "MDA 1/1",
+        "entPhysicalSerialNum": f"SN-MDA-{index}",
+        "entPhysicalModelName": "GR-MDA",
+    }
+
+
+@pytest.mark.parametrize(
+    "second_mda", [None, 41, 0], ids=["one-mda", "an-mda-on-each-member", "a-second-mda-without-an-index"]
+)
+def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowhere(ui, vc_grants, second_mda):
+    """Two switches of one model both report "MDA 1/1", so the name "1/1/c1" names no parent of the optic.
+
+    A second MDA at index 0 makes the parents of the inventory unknown, so the tab refuses.
+    """
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    mdas = [_mda(40, 3)] + ([_mda(second_mda, 2)] if second_mda is not None else [])
+    page, member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), *mdas],
+        transceivers=[{"entity_physical_index": 60, "model": "GR-OPTIC", "serial": "SN-SYNTH-60", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 60}],
+    )
+    content = render(ui, page)
+
+    if second_mda == 0:
+        _assert_numbering_refused(content, VC_NUMBERING_UNRECOGNIZED)
+        return
+    if second_mda is not None:
+        assert_unattributed_module_row(content, 60)
+        return
+    (optic,) = re.findall(r'<tr[^>]*data-ent-index="60".*?</tr>', content, flags=re.S)
+    assert f'<option value="{member.pk}" selected>' in optic
+
+
+@pytest.mark.parametrize(
+    ("port_id", "if_index", "linked"),
+    [(9, 509, True), (9.5, 509, False), (True, 509, False), (9, 0, False)],
+    ids=["port-id", "fractional-port-id", "bool-port-id", "ifindex-0"],
+)
+def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
+    ui, vc_grants, port_id, if_index, linked
+):
+    """The optic's index names no row, so only its port's ifIndex can link it to member B's empty port row."""
+    port = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "port",
+        "entPhysicalName": "Port 9",
+        "entPhysicalDescr": "Port 9",
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+        "ifIndex": if_index,
+    }
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id}],
+        # int(True) is 1, so the bool case serves port 1.
+        ports=[{"port_id": 1 if port_id is True else 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
+    )
+    content = render(ui, page)
+
+    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
+    rows = re.findall(r'<tr[^>]*data-ent-index="40".*?</tr>', content, flags=re.S)
+    assert any("SN-OPTIC-9" in row for row in rows) is linked
+
+
+def _empty_port(index, parent, if_index, name):
+    return {
+        "entPhysicalIndex": index,
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": "port",
+        "entPhysicalName": name,
+        "entPhysicalDescr": name,
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+        "ifIndex": if_index,
+    }
+
+
+def _rows_with_serial(content, index, serial):
+    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
+    return [
+        row for row in re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S) if serial in row
+    ]
+
+
+@pytest.mark.parametrize(
+    ("indexes", "marker"),
+    [
+        ((CARD, CARD + 1), {"_row_key": "same"}),
+        ((CARD, CARD + 1), {"_row_key": ["index", CARD]}),
+        ((2, 3), {"_from_transceiver_api": True}),
+    ],
+    ids=["row-key-on-the-cards", "first-card-key-on-the-cards", "transceiver-marker-on-the-switches"],
+)
+def test_a_marker_field_in_the_inventory_response_changes_no_member(ui, vc_grants, indexes, marker):
+    """LibreNMS rows report an internal marker field; each card keeps the member that its switch serial names."""
+    rows = _stack_rows((1, 2), serials=("VCA-0001", "VCB-0001"))
+    rows = [{**row, **marker} if row["entPhysicalIndex"] in indexes else row for row in rows]
     page, member = vc_grants(rows=rows)
     content = render(ui, page)
-    parsed = module_tab_forms(content)
 
-    (on_page,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
-    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD + 2}".*?</tr>', content, flags=re.S)
-    assert f'<option value="{page.pk}" selected>' in on_page
-    assert ("data-member-unattributed" in row) is withheld
-    forms = _row_forms(parsed, CARD + 2)
-    assert [form["fields"].get("selected_device_id") for form in forms] == ([] if withheld else [str(member.pk)])
+    for index, owner in ((CARD, page), (CARD + 1, member)):
+        (select,) = re.findall(rf'<select[^>]*data-module="{index}".*?</select>', content, flags=re.S)
+        assert f'<option value="{owner.pk}" selected>' in select
+
+
+def _inventory_markers():
+    """Return every field that the plugin writes on an inventory row and reads back."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import _ROW_KEY_FIELD
+    from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, TRANSCEIVER_API_ROW_KEY
+    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION, _TRANSCEIVER_API_MATCH
+
+    return [
+        _ROW_KEY_FIELD,
+        DANGLING_PARENT_KEY,
+        REPORTED_PARENT_KEY,
+        TRANSCEIVER_API_ROW_KEY,
+        _PREFER_DESCRIPTION,
+        _TRANSCEIVER_API_MATCH,
+        "_librenms_port_id",
+        "_librenms_ifname",
+        "_librenms_ifdescr",
+        "_source",
+    ]
+
+
+def test_the_inventory_api_strips_every_marker_that_the_plugin_reads_back():
+    from netbox_librenms_plugin.librenms_api import librenms_inventory_rows
+
+    reported = {"entPhysicalIndex": 5, "entPhysicalName": "Card", "ifIndex": 7}
+
+    assert librenms_inventory_rows([{**reported, **dict.fromkeys(_inventory_markers(), "x")}]) == [reported]
+
+
+# The inventory row variables of each module whose code writes markers; a table row is no inventory row.
+_INVENTORY_ROW_NAMES = {
+    "inventory_tree": {"row", "item"},
+    "import_utils.virtual_chassis": {"row", "item"},
+    "views.base.modules_view": {"item", "it", "existing", "synthetic"},
+}
+
+
+def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_librenms_field():
+    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy."""
+    import ast
+    import importlib
+    import inspect
+
+    stray = []
+    for module_name, names in _INVENTORY_ROW_NAMES.items():
+        module = importlib.import_module(f"netbox_librenms_plugin.{module_name}")
+        for node in ast.walk(ast.parse(inspect.getsource(module))):
+            if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                target, key = node.value, node.slice
+            elif (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "setdefault"
+                and node.args
+            ):
+                target, key = node.func.value, node.args[0]
+            else:
+                continue
+            if not (isinstance(target, ast.Name) and target.id in names):
+                continue
+            field = key.value if isinstance(key, ast.Constant) else getattr(module, getattr(key, "id", ""), None)
+            if not (isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")):
+                stray.append(f"{module_name}:{node.lineno} {ast.unparse(node)[:60]}")
+
+    assert stray == []
+
+
+def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
+    """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    def card(parent):
+        return {
+            "entPhysicalIndex": 2**63,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Card Slot",
+            "entPhysicalDescr": "Card Slot",
+            "entPhysicalSerialNum": f"SN-BIG-{parent}",
+            "entPhysicalModelName": "GR-CARD",
+        }
+
+    page, _member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card(2), card(3)])
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+def _standalone(settings, recording_server, bays, rows, transceivers=(), ports=()):
+    """Map a standalone device with *bays* to a recording server that reports *rows* under a chassis at index 1."""
+    from netbox_librenms_plugin.tests.conftest import (
+        configure_librenms_servers,
+        make_device_with_module_bays,
+        make_module_type_with_bays,
+        map_device_to_librenms,
+    )
+
+    device = make_device_with_module_bays("standalone-grants", bays, serial="SA-0001")
+    make_module_type_with_bays("GR-OPTIC")
+    chassis = {
+        "entPhysicalIndex": 1,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "chassis",
+        "entPhysicalName": "Chassis",
+        "entPhysicalDescr": "Chassis",
+        "entPhysicalSerialNum": "SA-0001",
+        "entPhysicalModelName": "",
+    }
+    recording = {
+        "device_id": VC_LIBRENMS_ID,
+        "responses": {
+            f"GET /api/v0/inventory/{VC_LIBRENMS_ID}/all": {"status": "ok", "inventory": [chassis, *rows]},
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/ports": {"status": "ok", "ports": list(ports)},
+            f"GET /api/v0/devices/{VC_LIBRENMS_ID}/transceivers": {"status": "ok", "transceivers": list(transceivers)},
+        },
+    }
+    server, _api = recording_server(recording, server_key=SERVER_KEY)
+    configure_librenms_servers(
+        settings, {SERVER_KEY: {"librenms_url": server.url, "api_token": "grants-token", "verify_ssl": False}}
+    )
+    map_device_to_librenms(device, VC_LIBRENMS_ID, server_key=SERVER_KEY)
+    return device
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["mda-1-1-first", "mda-1-2-first"])
+def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings, recording_server, reverse):
+    """MDA 1/1 and MDA 1/2 both report index 40, so the new row of optic 1/1/c1 gets no parent in either order."""
+    from django.core.cache import cache
+
+    def mda(name):
+        return {
+            "entPhysicalIndex": 40,
+            "entPhysicalContainedIn": 1,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalDescr": name,
+            "entPhysicalSerialNum": f"SN-{name}",
+            "entPhysicalModelName": "GR-MDA",
+        }
+
+    mdas = [mda("MDA 1/1"), mda("MDA 1/2")]
+    device = _standalone(
+        settings,
+        recording_server,
+        [],
+        mdas[::-1] if reverse else mdas,
+        transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-77", "port_id": 9}],
+        ports=[{"port_id": 9, "ifName": "1/1/c1", "ifDescr": "1/1/c1", "ifIndex": 509}],
+    )
+    content = render(ui, device)
+
+    (optic,) = [row for row in cache.get(cache_key(device))["inventory"] if row.get("entPhysicalIndex") == 77]
+    assert optic["entPhysicalContainedIn"] == 0
+    assert re.search(r'<tr data-ent-index="77"[^>]*data-depth="0"', content)
+
+
+@pytest.mark.parametrize("order", ["bool-first", "int-first"])
+def test_a_bool_port_id_drops_no_valid_port_id_of_another_optic(ui, vc_grants, order):
+    """A set of raw ids keeps True and drops the 1 it equals; port 1 must still name its port."""
+    optics = [
+        {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-BOOL", "port_id": True},
+        {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
+    ]
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 501, "Port 1")],
+        transceivers=optics if order == "bool-first" else optics[::-1],
+        ports=[{"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501}],
+    )
+
+    assert _rows_with_serial(render(ui, page), 40, "SN-OPTIC-ONE")
+
+
+def _verify_body(content, page, member, index, ent_physical_index):
+    from django.urls import reverse
+
+    (select,) = [attrs for attrs in module_tab_forms(content).selects if attrs.get("data-module") == str(index)]
+    return reverse("plugins:netbox_librenms_plugin:verify_module"), json.dumps(
+        {
+            "device_id": member.pk,
+            "page_device_id": page.pk,
+            "ent_physical_index": ent_physical_index,
+            "depth": 0,
+            "server_key": SERVER_KEY,
+            "verify_binding": select.get("data-verify-binding"),
+        }
+    )
+
+
+@pytest.mark.parametrize("ent_physical_index", [30.5, True, 0, -1], ids=["fraction", "bool", "zero", "negative"])
+def test_verify_refuses_an_index_that_is_no_entity_index(ui, vc_grants, ent_physical_index):
+    """int() made 30.5 row 30 and true row 1; neither is an ENTITY index."""
+    page, member = vc_grants()
+    url, body = _verify_body(render(ui, page), page, member, CARD, ent_physical_index)
+
+    response = ui.post(url, data=body, content_type="application/json")
+
+    assert (response.status_code, response.json()["message"]) == (400, "Invalid entPhysicalIndex")
+
+
+def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_index(ui, vc_grants):
+    """The snapshot exists, but a refresh cached two rows at one index; Verify names that refusal, not a cache miss."""
+    from django.core.cache import cache
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    page, member = vc_grants()
+    content = render(ui, page)
+    payload = cache.get(cache_key(page))
+    card = next(row for row in payload["inventory"] if row["entPhysicalIndex"] == CARD)
+    payload["inventory"].append({**card, "entPhysicalName": "Repeated card"})
+    cache.set(cache_key(page), payload, 300)
+    url, body = _verify_body(content, page, member, CARD, CARD)
+
+    response = ui.post(url, data=body, content_type="application/json")
+
+    assert (response.status_code, response.json()["message"]) == (409, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
+def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, reported_index):
+    """The optic reports index 40.5; int() made it port 40 of member B, which then took the optic's serial."""
+    port = {
+        "entPhysicalIndex": 40,
+        "entPhysicalContainedIn": 3,
+        "entPhysicalClass": "port",
+        "entPhysicalName": "Port 40",
+        "entPhysicalDescr": "Port 40",
+        "entPhysicalSerialNum": "",
+        "entPhysicalModelName": "",
+    }
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
+        transceivers=[{"entity_physical_index": reported_index, "model": "GR-OPTIC", "serial": "SN-OPTIC-40"}],
+    )
+    content = render(ui, page)
+
+    assert ("SN-OPTIC-40" in content) is (reported_index == 40)
+
+
+def test_two_rows_at_entity_index_0_refuse_the_stack_table(ui, vc_grants):
+    """Index 0 is no ENTITY index, so two cards at index 0 make the parents unknown and the tab refuses."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    def card(name, parent):
+        return {
+            "entPhysicalIndex": 0,
+            "entPhysicalContainedIn": parent,
+            "entPhysicalClass": "module",
+            "entPhysicalName": name,
+            "entPhysicalDescr": name,
+            "entPhysicalSerialNum": f"SN-{name.upper().replace(' ', '-')}",
+            "entPhysicalModelName": "GR-CARD",
+        }
+
+    # Loose B sits below Switch 3, member B; Loose A sits at the top level beside the stack.
+    rows = [*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card("Loose A", 0), card("Loose B", 3)]
+    page, _member = vc_grants(rows=rows)
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+def test_a_card_directly_under_the_stack_root_is_offered_on_the_page_device(ui, vc_grants):
+    """The walk reaches the stack root without a member row, so the card belongs to the open page device."""
+    card = {
+        "entPhysicalIndex": CARD + 5,
+        "entPhysicalContainedIn": 1,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Card Slot",
+        "entPhysicalDescr": "Card Slot",
+        "entPhysicalSerialNum": "SN-CARD-ROOT",
+        "entPhysicalModelName": "GR-CARD",
+    }
+    page, member = vc_grants(rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), card])
+    action, fields = rendered_module_form(render(ui, page), "install-module", CARD + 5)
+    assert fields["selected_device_id"] == str(page.pk)
+
+    post(ui, action, fields)
+
+    assert ("Card Slot", "GR-CARD") in _installed(page)
+    assert _installed(member) == set()
+
+
+def test_a_fractional_fpc_slot_names_no_fpc(ui, vc_grants):
+    """FPC 0 reports slot 1.5, which is no slot, so "FPC 1 Card 0" names no FPC and gets no member."""
+
+    def row(index, entity_class, descr, serial, **fields):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 1,
+            "entPhysicalClass": entity_class,
+            "entPhysicalName": descr,
+            "entPhysicalDescr": descr,
+            "entPhysicalSerialNum": serial,
+            **fields,
+        }
+
+    rows = [
+        {**row(1, "chassis", "Juniper Virtual Chassis Switch", "VCA-0001"), "entPhysicalContainedIn": 0},
+        row(120, "container", "FPC: EX4400-24X @ 1/*/*", "VCA-0001", entPhysicalParentRelPos=1.5),
+        row(121, "container", "FPC: EX4400-24X @ 2/*/*", "VCB-0001", entPhysicalParentRelPos=2),
+        {
+            **row(CARD, "module", "FPC 1 Card 0", "SN-CARD-1", entPhysicalModelName="GR-CARD"),
+            "entPhysicalName": "Card Slot",
+        },
+    ]
+    page, _member = vc_grants(rows=rows)
+
+    assert_unattributed_module_row(render(ui, page), CARD)
+
+
+def test_a_junos_stack_root_at_entity_index_0_refuses_the_tab(ui, vc_grants):
+    """A parent index of 0 means no parent, so a root at index 0 holds no row, and "FPC 2 Card 0" must not stay."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    def row(index, entity_class, descr, serial, **fields):
+        return {
+            "entPhysicalIndex": index,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalClass": entity_class,
+            "entPhysicalName": descr,
+            "entPhysicalDescr": descr,
+            "entPhysicalSerialNum": serial,
+            **fields,
+        }
+
+    rows = [
+        row(0, "chassis", "Juniper Virtual Chassis Switch", "VCA-0001"),
+        row(120, "container", "FPC: EX4400-24X @ 1/*/*", "VCA-0001", entPhysicalParentRelPos=1),
+        row(121, "container", "FPC: EX4400-24X @ 2/*/*", "VCB-0001", entPhysicalParentRelPos=2),
+        {
+            **row(CARD, "module", "FPC 2 Card 0", "SN-CARD-1", entPhysicalModelName="GR-CARD"),
+            "entPhysicalName": "Card Slot",
+        },
+    ]
+    page, _member = vc_grants(rows=rows)
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.parametrize("shared", ["member-rows", "cards"])
+def test_an_entity_index_that_two_rows_report_refuses_the_tab(ui, vc_grants, shared):
+    """Switch 2 reports the member's serial at 1 and shares index 2 with the correct Switch 3; no lookup sees both."""
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+    rows = _stack_rows((1, 2), serials=("VCB-0001", "VCB-0001"))
+    if shared == "member-rows":
+        rows = [{**row, "entPhysicalIndex": 2} if row["entPhysicalIndex"] == 3 else row for row in rows]
+        rows = [{**row, "entPhysicalContainedIn": 2} if row["entPhysicalContainedIn"] == 3 else row for row in rows]
+    else:
+        rows = _stack_rows((1, 2), serials=("VCA-0001", "VCB-0001"))
+        rows = [{**row, "entPhysicalIndex": CARD} if row["entPhysicalIndex"] == CARD + 1 else row for row in rows]
+    page, _member = vc_grants(rows=rows)
+
+    _assert_numbering_refused(render(ui, page), VC_NUMBERING_UNRECOGNIZED)
+
+
+def test_a_broken_numbering_rule_keeps_the_rows_of_a_device_outside_a_virtual_chassis(ui, c8300):
+    """Only a virtual chassis numbers members, so the rule cannot hide the table of a standalone device."""
+    from netbox_librenms_plugin.models import VCMemberNumberingRule
+
+    device, _entities = c8300
+    # bulk_create skips clean(), so the stored regex does not compile, as old data or an import can leave it.
+    VCMemberNumberingRule.objects.bulk_create([VCMemberNumberingRule(device_type_pattern="(")])
+
+    content = render(ui, device)
+
+    assert "data-ent-index" in content
+    assert rendered_module_form(content, "install-module", REAL_NIM)
 
 
 @pytest.mark.parametrize("occupant", [None, "GR-OTHER", "GR-CARD"], ids=["empty-bay", "other-type", "same-type"])
 @pytest.mark.parametrize(
     ("card", "withheld"),
     [
-        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"}, True),
-        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}, False),
+        ({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"}, True),
+        ({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": ""}, True),
+        ({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": ""}, False),
         ({"entPhysicalSerialNum": ""}, False),
     ],
-    ids=["unattributed-short-serial", "unattributed-blank-serial", "attributed-by-the-page-serial"],
+    ids=[
+        "unattributed-short-serial",
+        "unattributed-outside-the-stack",
+        "page-device-under-the-stack-root",
+        "attributed-by-the-page-serial",
+    ],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card, withheld, occupant):
-    """The card sits at the root and reports "12", so no rule names its member, and the page device must not take it.
+    """The card reports "12", or sits outside the stack root, so no rule names its member and the page must not take it.
 
     With a module in the bay, the row keeps the read-only Report VC issue control and loses Replace and the
     interface type review.
@@ -3397,7 +4059,7 @@ def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"}, True), ({}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"}, True), ({}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_module_type_fix(ui, vc_grants, card, withheld):
@@ -3442,8 +4104,8 @@ def test_an_attributed_card_takes_no_bay_suggestion_from_a_daughter_no_member_re
         "entPhysicalModelName": "GR-DAUGHTER",
         "entPhysicalSerialNum": daughter_serial,
     }
-    # The card sits outside the stack root, so it is the page device's and its daughter inherits no member row.
-    page, _member = vc_grants(card={"entPhysicalContainedIn": 0}, extra_rows=[child])
+    # The card sits directly under the stack root, so it is the page device's and its daughter inherits no member row.
+    page, _member = vc_grants(card={"entPhysicalContainedIn": STACK_ROOT_INDEX}, extra_rows=[child])
     install_module(page, "Card Slot", "GR-CARD", "SN-CARD")
     content = render(ui, page)
     (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
@@ -3456,7 +4118,7 @@ def test_an_attributed_card_takes_no_bay_suggestion_from_a_daughter_no_member_re
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_device_type_fix_or_bay_mapping(ui, vc_grants, card, withheld):
@@ -3502,7 +4164,7 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_offers_no_bay_mapping_suggestion(ui, vc_grants, card, withheld):
@@ -3520,7 +4182,7 @@ def test_a_stack_row_that_no_member_reported_offers_no_bay_mapping_suggestion(ui
 
 @pytest.mark.parametrize(
     ("card", "withheld"),
-    [({"entPhysicalContainedIn": 0}, True), ({"entPhysicalSerialNum": ""}, False)],
+    [({"entPhysicalContainedIn": STACK_ROOT_INDEX}, True), ({"entPhysicalSerialNum": ""}, False)],
     ids=["unattributed-short-serial", "attributed-by-the-page-serial"],
 )
 def test_a_stack_row_that_no_member_reported_names_no_bay_in_its_type_mapping(ui, vc_grants, card, withheld):
@@ -3560,7 +4222,11 @@ def test_a_stack_row_that_no_member_reported_prefills_no_manufacturer_in_its_typ
     """The row can belong to a member of another vendor, so only a confirmed member gives the manufacturer."""
     serial = "" if attribution == "attributed" else "12"
     page, member = vc_grants(
-        card={"entPhysicalModelName": "GR-UNKNOWN", "entPhysicalContainedIn": 0, "entPhysicalSerialNum": serial}
+        card={
+            "entPhysicalModelName": "GR-UNKNOWN",
+            "entPhysicalContainedIn": STACK_ROOT_INDEX,
+            "entPhysicalSerialNum": serial,
+        }
     )
     content = render(ui, page)
     if attribution == "pinned":
@@ -3585,7 +4251,7 @@ def test_a_member_pick_offers_the_install_of_a_stack_row_that_no_member_reported
 
     The select shows no member, so a pick of the page device is a change that runs the verify too.
     """
-    page, member = vc_grants(card={"entPhysicalContainedIn": 0, "entPhysicalSerialNum": "12"})
+    page, member = vc_grants(card={"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"})
     picked, other = (page, member) if pick_page else (member, page)
     content = render(ui, page)
     (select,) = re.findall(rf'<select[^>]*data-module="{CARD}".*?</select>', content, flags=re.S)

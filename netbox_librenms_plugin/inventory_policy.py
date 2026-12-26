@@ -32,7 +32,7 @@ def _device_identity(device):
     }
 
 
-def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules):
+def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, numbering_rules):
     """Raise RuleConfigurationError for the first rule whose regex or replacement does not work."""
     from netbox_librenms_plugin.serial_identity import SerialRules
 
@@ -48,6 +48,8 @@ def _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, c
         _ = mapping._compiled_pattern
     for rule in carrier_rules:
         _ = rule._compiled_device_type_pattern, rule._compiled_child_name_pattern, rule._compiled_bay_name_pattern
+    for rule in numbering_rules:
+        _ = rule._compiled_device_type_pattern
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,7 @@ class InventoryPolicy:
         members (tuple): The Virtual Chassis members ordered by pk, or only the page device.
         inventory_rules (tuple): Every InventoryIgnoreRule, enabled or not, ordered by pk.
         serial_rules (tuple): Every serial-scope NormalizationRule, ordered by pk.
+        numbering_rules (tuple): Every VCMemberNumberingRule, ordered by pk.
         fingerprint (str): The SHA-256 of the canonical JSON of all the inputs above, of the module type and module
             bay NormalizationRules, and of every ModuleBayMapping, ModuleTypeMapping and CarrierAutoInstallRule.
         rule_error (RuleConfigurationError | None): The error of the first rule that does not work, or None.
@@ -72,6 +75,7 @@ class InventoryPolicy:
     members: tuple
     inventory_rules: tuple
     serial_rules: tuple
+    numbering_rules: tuple
     fingerprint: str
     rule_error: Exception | None = field(default=None, compare=False)
 
@@ -127,6 +131,26 @@ class InventoryPolicy:
             return SerialContext(None, (), unavailable=UNAVAILABLE_MASTER_LINK)
         return self.serial_identity_rules.for_module_target(master)
 
+    def chassis_numbering_mode(self) -> str:
+        """
+        Return the member numbering mode of the page device's Virtual Chassis: the rule of its master's DeviceType.
+
+        Raises:
+            VCNumberingError: The chassis has no master among its loaded members.
+            RuleConfigurationError: A candidate numbering rule stores a pattern that does not compile.
+
+        """
+        from netbox_librenms_plugin.import_utils.virtual_chassis import (
+            VC_NUMBERING_NO_MASTER,
+            VCNumberingError,
+            numbering_mode_for,
+        )
+
+        master = self.member(self.master_id) if self.master_id is not None else None
+        if master is None:
+            raise VCNumberingError(VC_NUMBERING_NO_MASTER)
+        return numbering_mode_for(master.device_type, self.numbering_rules)
+
 
 def load_inventory_policy(page_device_id) -> InventoryPolicy:
     """
@@ -158,8 +182,9 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
 
     Returns:
         InventoryPolicy: The loaded inputs and their fingerprint. Its ``rule_error`` holds the error when an enabled
-            InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping or a
-            CarrierAutoInstallRule stores a pattern or replacement that does not work.
+            InventoryIgnoreRule, a serial, module type or module bay NormalizationRule, a ModuleBayMapping, a
+            CarrierAutoInstallRule or, for a page device in a Virtual Chassis, a VCMemberNumberingRule stores a pattern
+            or replacement that does not work.
 
     Raises:
         Device.DoesNotExist: When the page device no longer exists.
@@ -174,6 +199,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         ModuleTypeMapping,
         NormalizationRule,
         RuleConfigurationError,
+        VCMemberNumberingRule,
     )
 
     page = Device.objects.select_related("virtual_chassis").get(pk=page_device_id)
@@ -189,13 +215,16 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         raise Device.DoesNotExist(f"Device {page_device_id} changed while its inventory policy was read")
     inventory_rules = tuple(InventoryIgnoreRule.objects.order_by("pk"))
     serial_rules = tuple(NormalizationRule.objects.filter(scope=NormalizationRule.SCOPE_SERIAL).order_by("pk"))
+    numbering_rules = tuple(VCMemberNumberingRule.objects.order_by("pk"))
     # The other NormalizationRule scopes that the Modules table applies: the module type and module bay lookups.
     module_scopes = (NormalizationRule.SCOPE_MODULE_TYPE, NormalizationRule.SCOPE_MODULE_BAY)
     module_rules = tuple(NormalizationRule.objects.filter(scope__in=module_scopes).order_by("pk"))
     bay_mappings = tuple(ModuleBayMapping.objects.order_by("pk"))
     carrier_rules = tuple(CarrierAutoInstallRule.objects.order_by("pk"))
+    # Only a Virtual Chassis page numbers members, so a numbering rule cannot break a device outside one.
+    checked_numbering = numbering_rules if page.virtual_chassis_id else ()
     try:
-        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules)
+        _validate_rules(inventory_rules, serial_rules, module_rules, bay_mappings, carrier_rules, checked_numbering)
     except RuleConfigurationError as exc:
         rule_error = exc
     else:
@@ -205,6 +234,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         "devices": [_device_identity(member) for member in members],
         "inventory_rules": [_concrete_values(rule) for rule in inventory_rules],
         "serial_rules": [_concrete_values(rule) for rule in serial_rules],
+        "numbering_rules": [_concrete_values(rule) for rule in numbering_rules],
         # The table and the writers load these rule tables on their own; an edit to one refuses the earlier forms.
         "module_rules": [_concrete_values(rule) for rule in module_rules],
         "bay_mappings": [_concrete_values(mapping) for mapping in bay_mappings],
@@ -218,6 +248,7 @@ def read_inventory_policy(page_device_id) -> InventoryPolicy:
         members=members,
         inventory_rules=inventory_rules,
         serial_rules=serial_rules,
+        numbering_rules=numbering_rules,
         fingerprint=hashlib.sha256(serialized.encode()).hexdigest(),
         rule_error=rule_error,
     )

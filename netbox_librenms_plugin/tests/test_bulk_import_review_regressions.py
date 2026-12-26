@@ -918,7 +918,7 @@ def test_a_failed_module_bay_count_write_fails_the_chassis_create():
     from dcim.models import VirtualChassis
     from django.db import OperationalError
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import create_virtual_chassis_with_members
+    from netbox_librenms_plugin.tests.conftest import create_prepared_stack
     from netbox_librenms_plugin.transactions import classify_conflict
 
     master = make_device("bay-count-conflict-master", serial="MASTER-SERIAL")
@@ -931,9 +931,7 @@ def test_a_failed_module_bay_count_write_fails_the_chassis_create():
         ) as failed,
     ):
         members = [{"serial": "MASTER-SERIAL", "position": 1}, {"serial": "MEMBER-SERIAL", "position": 2}]
-        create_virtual_chassis_with_members(
-            master, members, {"device_id": 96321}, server_key="default", master_member=members[0]
-        )
+        create_prepared_stack(master, members, {"device_id": 96321}, server_key="default")
 
     assert failed, "precondition: the count write ran"
     assert classify_conflict(caught.value)
@@ -1682,7 +1680,8 @@ def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_lo
     """The writer decides again with the names it plans; two members with one name refuse the chassis."""
     from dcim.models import Device, VirtualChassis
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, create_virtual_chassis_with_members
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused
+    from netbox_librenms_plugin.tests.conftest import create_prepared_stack
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
     _name_pattern("-{position}{serial}")
@@ -1693,7 +1692,7 @@ def test_the_stack_writer_refuses_two_planned_members_with_one_name_under_its_lo
     ]
 
     with pytest.raises(StackRefused) as refused:
-        create_virtual_chassis_with_members(master, members, {"device_id": 96422}, "default", master_member=members[0])
+        create_prepared_stack(master, members, {"device_id": 96422}, "default")
 
     assert str(refused.value) == (
         "Stack member 22: the member name pattern '-{position}{serial}' gives it the name of stack member 2."
@@ -1729,11 +1728,8 @@ def test_a_member_takes_the_name_that_the_renamed_master_vacates(master_renamed)
     """Under {serial:.{position}} the master at 1 gets "<name>M" and the member at 0 the master's old name."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.import_utils.virtual_chassis import (
-        StackRefused,
-        create_virtual_chassis_with_members,
-        member_name_taken_refusal,
-    )
+    from netbox_librenms_plugin.import_utils.virtual_chassis import StackRefused, member_name_taken_refusal
+    from netbox_librenms_plugin.tests.conftest import create_prepared_stack
     from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern
 
     _name_pattern("{serial:.{position}}")
@@ -1748,12 +1744,12 @@ def test_a_member_takes_the_name_that_the_renamed_master_vacates(master_renamed)
     if not master_renamed:
         # A master that keeps its name keeps it from the member too, so the import refuses the stack.
         with pytest.raises(StackRefused) as refused:
-            create_virtual_chassis_with_members(master, members, {"device_id": 96441}, master_member=members[0])
+            create_prepared_stack(master, members, {"device_id": 96441})
         assert str(refused.value) == member_name_taken_refusal(0)
         assert not Device.objects.filter(serial="PEERX2").exists()
         return
 
-    chassis = create_virtual_chassis_with_members(master, members, {"device_id": 96441}, master_member=members[0])
+    chassis = create_prepared_stack(master, members, {"device_id": 96441})
 
     assert dict(chassis.members.values_list("vc_position", "name")) == {1: "vacated-edgeM", 0: "vacated-edge"}
 

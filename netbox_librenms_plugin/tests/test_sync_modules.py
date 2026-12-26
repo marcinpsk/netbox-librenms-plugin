@@ -1083,7 +1083,13 @@ class TestInstallAndUpdateViews:
         device = make_device("view-install-carrier", librenms_cf={"default": 60})
         bay = make_module_bay(device, "Carrier Install Bay")
         module_type = make_module_type("CARRIER-INSTALL-CARD")
-        request = _post_request({"module_bay_id": bay.pk, "module_type_id": module_type.pk, "server_key": "default"})
+        request = _post_request(
+            {
+                "module_bay_id": bay.pk,
+                "module_type_id": module_type.pk,
+                "server_key": "default",
+            }
+        )
 
         response = view_post(_view(InstallModuleView, request, live_librenms), request, pk=device.pk)
 
@@ -1471,6 +1477,7 @@ class TestInstallAndUpdateViews:
             device.virtual_chassis = vc
             device.vc_position = position
             device.save()
+        VirtualChassis.objects.filter(pk=vc.pk).update(master=page)
         seed_stored_mapping(page, {"default": {"id": 77}}, save=True)
         module_type = ModuleType.objects.create(manufacturer=member_mfr, model="TargetRulesModule")
         # Scoped to the MEMBER's manufacturer, so only a target-resolved lookup finds it.
@@ -1520,6 +1527,7 @@ class TestInstallAndUpdateViews:
             device.virtual_chassis = vc
             device.vc_position = position
             device.save()
+        VirtualChassis.objects.filter(pk=vc.pk).update(master=page)
         seed_stored_mapping(page, {"default": {"id": 78}}, save=True)
         module_type = ModuleType.objects.create(manufacturer=member_mfr, model="AncestorRulesOptic")
         # Scoped to the member's vendor: the serial-less parent stays with the page member, its child goes to the member.
@@ -2399,7 +2407,11 @@ class TestAddBayTemplatePostValidation:
         with failing_statement(lambda sql, params: sql.startswith('INSERT INTO "dcim_modulebay"'), "40P01") as failed:
             response = client.post(
                 url,
-                {"target_kind": "module_type", "target_pk": str(module.module_type.pk), "name": "Sub 1"},
+                {
+                    "target_kind": "module_type",
+                    "target_pk": str(module.module_type.pk),
+                    "name": "Sub 1",
+                },
                 HTTP_REFERER=f"http://testserver{reverse('dcim:device', kwargs={'pk': device.pk})}",
             )
 
@@ -2723,7 +2735,11 @@ def test_existing_bay_mapping_reuses_pattern_proposal_without_creating_bays(clie
     device = make_device_with_module_bays("existing-bay-mapping", ["RE0", "RE1"])
     client.force_login(make_superuser("existing-bay-mapping-user"))
     url = reverse("plugins:netbox_librenms_plugin:add_bay_template", kwargs={"pk": device.pk})
-    inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
     response = client.get(url, inputs)
     assert response.status_code == 200
     assert response.context["available_bay_names"] == ["RE0", "RE1"]
@@ -2827,7 +2843,11 @@ def _map_existing_modal(client, device, **params):
     """GET the map-existing modal for *device*, returning the response."""
     from django.urls import reverse
 
-    query = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    query = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
     query.update(params)
     return client.get(reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk]), query)
 
@@ -3014,7 +3034,11 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
     device_info_key = "librenms_device_info_prod_9203"
     page_url = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk])
     modal_url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk])
-    modal_inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "other"}
+    modal_inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "librenms_class": "other",
+    }
 
     try:
         cache.set(snapshot_key, payload, 300)
@@ -3061,7 +3085,12 @@ def test_existing_bay_mapping_requires_mapping_permission_but_not_template_creat
     user = make_user_with_perms("mapping-permissions-user", [("view", Device), ("view", ModuleBay)])
     client.force_login(user)
     url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[device.pk])
-    inputs = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "name": "RE0", "mapping_kind": "regex"}
+    inputs = {
+        "mode": "map_existing",
+        "librenms_name": "Routing Engine 0",
+        "name": "RE0",
+        "mapping_kind": "regex",
+    }
     from django.contrib.messages import get_messages
 
     for response in (client.get(url, inputs), client.post(url, inputs)):
@@ -3176,12 +3205,14 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
     from netbox_librenms_plugin.views.mixins import CacheMixin
 
-    device = make_device_with_module_bays("serial-rule-batch", ["Slot 1", "Slot 2", "Slot 3"])
+    device = make_device_with_module_bays("serial-rule-batch", ["Slot 1", "Slot 2", "Slot 3"], serial="BATCH-PAGE")
     module_type = make_module_type("Batch Card", manufacturer=device.device_type.manufacturer)
     member = None
     if mixed_manufacturers:
         manufacturer = Manufacturer.objects.create(name="Batch Vendor", slug="batch-vendor")
-        member = make_device_with_module_bays("serial-rule-member", ["Slot 2"], manufacturer=manufacturer)
+        member = make_device_with_module_bays(
+            "serial-rule-member", ["Slot 2"], manufacturer=manufacturer, serial="BATCH-MEMBER"
+        )
         chassis = VirtualChassis.objects.create(name="serial-rule-chassis", master=device)
         device.virtual_chassis = chassis
         device.vc_position = 1
@@ -3222,10 +3253,16 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
         for number in (1, 2, 3)
     )
     if member is not None:
-        # The stack's member rows give Slot 2 to the member, so the table renders it there.
+        # The stack's member rows name the members by serial and give Slot 2 to the member.
         rows.extend(
-            {"entPhysicalIndex": index, "entPhysicalContainedIn": 1, "entPhysicalClass": "chassis", **position}
-            for index, position in ((10, {"entPhysicalParentRelPos": 1}), (11, {"entPhysicalParentRelPos": 2}))
+            {
+                "entPhysicalIndex": index,
+                "entPhysicalContainedIn": 1,
+                "entPhysicalClass": "chassis",
+                "entPhysicalParentRelPos": position,
+                "entPhysicalSerialNum": serial,
+            }
+            for index, position, serial in ((10, 1, device.serial), (11, 2, member.serial))
         )
         for row, chassis_index in zip(rows[1:4], (10, 11, 10), strict=True):
             row["entPhysicalContainedIn"] = chassis_index
@@ -5011,8 +5048,8 @@ def _chassis_card_tab(settings, tag, *, in_chassis):
     configure_librenms_servers(
         settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
     )
-    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"])
-    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"])
+    page = make_device_with_module_bays(f"{tag}-page", ["Slot 1"], serial=f"{tag.upper()}-PAGE")
+    member = make_device_with_module_bays(f"{tag}-member", ["Slot 1"], serial=f"{tag.upper()}-MEMBER")
     if in_chassis:
         make_virtual_chassis(f"{tag}-vc", page, member)
     card = make_module_type(f"{tag} card", manufacturer=page.device_type.manufacturer)
@@ -5068,6 +5105,166 @@ def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(cl
     _action, fields = rendered_module_form(content, "install-module", 2)
     assert fields["selected_device_id"] == str(owner.pk)
     assert 'id="module-vc-numbering-error"' not in content
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("in_chassis", [True, False], ids=["virtual-chassis", "standalone"])
+def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_tab(settings, in_chassis):
+    """The linked controller reports one index twice; on a virtual chassis that hides the member of a row too."""
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    tag = f"oob-duplicate-{'vc' if in_chassis else 'standalone'}"
+    page, member, row = _chassis_card_tab(settings, tag, in_chassis=in_chassis)
+    controller = {
+        "entPhysicalIndex": 900_001,
+        "entPhysicalContainedIn": 0,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Controller card",
+        "entPhysicalModelName": "CONTROLLER-CARD",
+        "_source": OOB_INVENTORY_SOURCE,
+    }
+    rows = stack_inventory([row], [page, member], on_member={2: 1}) if in_chassis else [row]
+    rows += [{**controller, "entPhysicalSerialNum": "CTRL-A"}, {**controller, "entPhysicalSerialNum": "CTRL-B"}]
+    cache.set(
+        DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"),
+        trusted_module_inventory_payload(page, rows),
+        300,
+    )
+
+    html = render_module_tab(page, user=make_superuser(f"{tag}-user"))
+
+    assert (VC_NUMBERING_UNRECOGNIZED in html) is in_chassis
+    assert ("data-ent-index" in html) is (not in_chassis)
+
+
+def _module_tab_rows(device, rows, tag):
+    """Cache *rows* for *device*, build its Modules tab context as a page load does, and return the table rows."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_request
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    cache.set(
+        DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"),
+        trusted_module_inventory_payload(device, rows),
+        300,
+    )
+    view = DeviceModuleTableView()
+    request = make_request("get", {"server_key": "default"}, user=make_superuser(f"{tag}-user"))
+    view.setup(request)
+    return list(view.get_context_data(request, device, server_key="default")["table"].data)
+
+
+def _entity(index, parent, name, *, entity_class="module", model="", serial="", **fields):
+    row = {
+        "entPhysicalContainedIn": parent,
+        "entPhysicalClass": entity_class,
+        "entPhysicalName": name,
+        "entPhysicalDescr": name,
+        "entPhysicalModelName": model,
+        "entPhysicalSerialNum": serial,
+        **fields,
+    }
+    return row if index is None else {"entPhysicalIndex": index, **row}
+
+
+@pytest.mark.django_db
+def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(settings):
+    """The fan repeats the tray's serial, so it is part of the tray; it is no second part that NetBox holds elsewhere."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("tray-fan-serial", ["Tray Slot", "Other Slot"])
+    holder = install_module(device, "Other Slot", "TRAY-FAN-TRAY", serial="SN-TRAY-FAN")
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Tray Slot", model="TRAY-FAN-TRAY", serial="SN-TRAY-FAN"),
+        _entity(0, 10, "Fan Slot", model="TRAY-FAN-FAN", serial="SN-TRAY-FAN"),
+    ]
+
+    shown = {row["name"]: row for row in _module_tab_rows(device, rows, "tray-fan-serial")}
+
+    # The tray itself is the part that NetBox holds in another bay.
+    assert shown["Tray Slot"].get("serial_conflict_module") == holder
+    assert not shown["Fan Slot"].get("serial_conflict_module")
+
+
+@pytest.mark.django_db
+def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(settings):
+    """The include rule copies the row to mark it; the copy keeps the row's key, so its context is found."""
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("controller-description", ["Slot 1"])
+    InventoryIgnoreRule.objects.create(
+        name="Controller boards by description",
+        match_type=InventoryIgnoreRule.MATCH_CLASS_IS,
+        pattern="other",
+        action=InventoryIgnoreRule.ACTION_INCLUDE,
+        require_serial_match_parent=False,
+        prefer_description=True,
+    )
+    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD", _source=OOB_INVENTORY_SOURCE)
+    board["entPhysicalDescr"] = "Controller management board"
+    rows = [_entity(1, 0, "Chassis", entity_class="chassis"), board]
+
+    shown = _module_tab_rows(device, rows, "controller-description")
+
+    assert "Controller management board" in [row["name"] for row in shown]
+
+
+@pytest.mark.django_db
+def test_an_indexless_installed_module_gives_its_bays_to_no_sibling(settings):
+    """The sibling after an indexless card has no integrating row, so its daughter looks in the carrier's bays."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("indexless-sibling", ["Carrier Slot"])
+    carrier = install_module(device, "Carrier Slot", "SIBLING-CARRIER", child_bays=("Sub A", "Sub B"))
+    install_module(device, "Sub A", "SIBLING-SUBCARD", child_bays=("Daughter Bay",), parent_module=carrier)
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Carrier Slot", model="SIBLING-CARRIER", serial="SN-SIBLING-CARRIER"),
+        _entity(None, 10, "Sub A", model="SIBLING-SUBCARD", serial="SN-SIBLING-SUB"),
+        _entity(30, 10, "Holder X", model="SIBLING-OTHER", serial="SN-SIBLING-OTHER"),
+        _entity(31, 30, "Daughter Bay", model="SIBLING-DAUGHTER", serial="SN-SIBLING-DAUGHTER"),
+    ]
+
+    shown = {row["name"]: row for row in _module_tab_rows(device, rows, "indexless-sibling")}
+
+    # The indexless card matches its bay, so its own module's bays are real; they are no scope of Holder X.
+    assert shown["Sub A"]["module_bay"] == "Sub A"
+    assert shown["Daughter Bay"]["module_bay"] == "-"
+
+
+@pytest.mark.django_db
+def test_every_child_of_a_carrier_renders_without_a_valid_index_of_its_own(settings):
+    """Two children report index 0 and one reports no index; each is its own row below the carrier."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("carrier-children", ["Carrier Slot"])
+    rows = [
+        _entity(1, 0, "Chassis", entity_class="chassis"),
+        _entity(10, 1, "Carrier Slot", model="CARRIER-CHILDREN-CARRIER", serial="SN-CARRIER-CHILDREN"),
+        _entity(0, 10, "Child A", model="CARRIER-CHILD", serial="SN-CHILD-A"),
+        _entity(0, 10, "Child B", model="CARRIER-CHILD", serial="SN-CHILD-B"),
+        _entity(None, 10, "Child C", model="CARRIER-CHILD", serial="SN-CHILD-C"),
+    ]
+
+    shown = [row["name"] for row in _module_tab_rows(device, rows, "carrier-children")]
+
+    assert {"Child A", "Child B", "Child C"} <= set(shown)
 
 
 @pytest.mark.django_db
