@@ -228,6 +228,19 @@ class TestDualStackLookupOrder:
         assert isinstance(result, Conflict)
         assert result.librenms_ids == (58, 59)
 
+    def test_a_dns_name_that_is_the_address_counts_its_answer_and_is_asked_once(self, api, librenms_server):
+        """The refused device of the address answers for the first DNS name too, so it contradicts the second one."""
+        seed_mapping(make_device("match-address-name-owner"), "default", own=58, save=True)
+        device = _dual_stack_device("match-address-name", dns_names=("192.0.2.1", "v6.example.net"))
+        librenms_server.register(IP_PATH, _found(58))
+        librenms_server.register("/api/v0/devices/v6.example.net", _found(59))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert isinstance(result, Conflict)
+        assert result.librenms_ids == (58, 59)
+        assert _paths(librenms_server) == [IP_PATH, IP6_PATH, "/api/v0/devices/v6.example.net"]
+
     def test_one_dns_name_on_both_primaries_is_asked_once(self, api, librenms_server):
         device = _dual_stack_device("match-dual-dns", dns_names=("same.example.net", "same.example.net"))
 
@@ -267,6 +280,18 @@ class TestARefusedDevice:
         result = matching.find_librenms_match(device, api)
 
         assert (result.librenms_id, result.candidate, result.verdict.allowed) == (59, Candidate.NAME, True)
+
+    def test_a_refused_id_that_a_later_answer_shows_as_a_controller_contradicts_no_host(self, api, librenms_server):
+        """Another object owns the device of the address; only the row of the DNS name tells that it is a controller."""
+        seed_mapping(make_device("match-late-controller-owner"), "default", own=58, save=True)
+        device = _dual_stack_device("match-late-controller", dns_names=("v4.example.net", "v6.example.net"))
+        librenms_server.register(IP_PATH, _found(58))
+        librenms_server.register("/api/v0/devices/v4.example.net", _found(58, os="drac"))
+        librenms_server.register("/api/v0/devices/v6.example.net", _found(59))
+
+        result = matching.find_librenms_match(device, api)
+
+        assert (result.librenms_id, result.candidate) == (59, Candidate.DNS_NAME6)
 
     def test_the_first_refused_device_is_the_match_when_no_lookup_finds_a_host(self, api, librenms_server):
         device = _device()

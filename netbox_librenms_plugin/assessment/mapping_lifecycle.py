@@ -73,7 +73,7 @@ class LinkIdentity:
 
 @dataclass(frozen=True)
 class LinkFacts:
-    """What LibreNMS told about the matched device: the facts that the writer decides the identity from again."""
+    """What LibreNMS told about the device of a new link: the writer decides the identity from these facts again."""
 
     # A token field holds no list, and no address or name holds a line break.
     addresses: str
@@ -354,32 +354,6 @@ def read_link_assessment(obj, server, context, *, deadline=None):
 
 
 # Host changes: unlink, relink and change_oob.
-
-
-@dataclass(frozen=True)
-class LinkFacts:
-    """What LibreNMS told about the device of a new link: the writer decides the identity from these facts again."""
-
-    # A token field holds no list, and no address or name holds a line break.
-    addresses: str
-    names: str
-    os: str
-    hardware: str
-
-    @classmethod
-    def of(cls, facts):
-        """Return the token form of the :class:`RowFacts` *facts*."""
-        return cls("\n".join(sorted(facts.addresses)), "\n".join(facts.names), facts.os, facts.hardware)
-
-    def row_facts(self, librenms_id):
-        """Return the :class:`RowFacts` of the LibreNMS device *librenms_id*."""
-        return RowFacts(
-            device_id=librenms_id,
-            addresses=frozenset(self.addresses.split("\n")) - {""},
-            names=tuple(name for name in self.names.split("\n") if name),
-            os=self.os,
-            hardware=self.hardware,
-        )
 
 
 @dataclass(frozen=True)

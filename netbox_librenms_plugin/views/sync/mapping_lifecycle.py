@@ -327,15 +327,7 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
         try:
             with row_savepoint():
                 row.snapshot()
-                # A second usable mapping keeps the first server preferred, as the import Link does.
-                change = link_import(
-                    row,
-                    operation.identity.server,
-                    own_id,
-                    configured_servers=LibreNMSAPI.get_available_servers(),
-                    verdict=verdict,
-                )
-                persist_mapping(row, change, write=save_mapping_fields)
+                persist_mapping(row, _link_change(operation, row, verdict), write=save_mapping_fields)
                 # A change constraint can read the mapping, so the stored link can move the row out of the scope.
                 if not saved_in_scope(row, request.user, "change"):
                     raise PermissionsViolation()
@@ -353,7 +345,7 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
                 messages.ERROR,
                 f"'{row.name}': the link was not saved: {exception_text_for(exc, type(row), request.user)}",
             )
-        except ValueError as exc:
+        except _ChangeRefused as exc:
             return messages.ERROR, f"'{row.name}': the link was not saved: {exc}"
         return messages.SUCCESS, f"Linked '{row.name}' to LibreNMS ID {own_id} on {server_name}."
 
@@ -381,6 +373,22 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
 
         for level, text in run_transaction(attempt):
             messages.add_message(request, level, text)
+
+
+def _link_change(operation, row, verdict):
+    """Return the change that adds the verified own ID to the object's mapping."""
+    try:
+        # A second usable mapping keeps the first server preferred, as the import Link does.
+        return link_import(
+            row,
+            operation.identity.server,
+            operation.effects.own_id,
+            configured_servers=LibreNMSAPI.get_available_servers(),
+            verdict=verdict,
+        )
+    except ValueError as exc:
+        # Only the builder: a ValueError of a row save is no refusal, and it propagates.
+        raise _ChangeRefused(str(exc)) from None
 
 
 def _entry_change(operation, row, verdict):

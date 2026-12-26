@@ -108,8 +108,7 @@ class LookupInputs:
             (Candidate.PRIMARY_IP4, ip4.address if ip4 is not None else None),
             (Candidate.PRIMARY_IP6, ip6.address if ip6 is not None else None),
             (Candidate.DNS_NAME4, dns_name4),
-            # The same name gets the same answer, so it is asked once.
-            (Candidate.DNS_NAME6, dns_name6 if dns_name6 != dns_name4 else None),
+            (Candidate.DNS_NAME6, dns_name6),
             (Candidate.NAME, _usable_name(self.name)),
         )
         return tuple((candidate, value) for candidate, value in values if value)
@@ -220,36 +219,39 @@ def find_librenms_match(obj, api, *, deadline=None):
     """
     inputs = LookupInputs.of(obj)
     values = dict(inputs.values())
-    probes, facts, refused = [], {}, {}
+    probes, facts, refused, answers = [], {}, {}, {}
     remaining = deadline.remaining if deadline is not None else lambda: DEFAULT_API_TIMEOUT
     for lookup in _LOOKUPS:
         found = {}
         for candidate in lookup:
             if (value := values.get(candidate)) is None:
                 continue
-            answer = api.get_response_before(f"devices/{quote(value, safe='')}", remaining)
-            # A late answer is never used: the request has already spent the time of the other rows.
-            if answer is None or remaining() <= 0:
-                return NotChecked(inputs, tuple(probes))
-            result, device = _decode(*answer)
-            probes.append(Probe(candidate, value, result))
-            if result is ProbeResult.UNREACHABLE:
-                return Unreachable(inputs, tuple(probes))
-            if result is ProbeResult.MATCH:
+            # A value that an earlier candidate sent has its answer already.
+            if value not in answers:
+                answer = api.get_response_before(f"devices/{quote(value, safe='')}", remaining)
+                # A late answer is never used: the request has already spent the time of the other rows.
+                if answer is None or remaining() <= 0:
+                    return NotChecked(inputs, tuple(probes))
+                result, answers[value] = _decode(*answer)
+                probes.append(Probe(candidate, value, result))
+                if result is ProbeResult.UNREACHABLE:
+                    return Unreachable(inputs, tuple(probes))
+            if (device := answers[value]) is not None:
                 read = RowFacts.from_row(device, lookup_address=value)
                 known = facts.get(read.device_id)
                 facts[read.device_id] = read if known is None else read.merged(known)
                 found.setdefault(read.device_id, (candidate, device))
-        # A device that an earlier lookup refused still answers its name, so it takes part in the conflict.
         matches = [
-            refused.get(librenms_id) or _match(obj, api, candidate, device, facts[librenms_id], inputs)
+            _match(obj, api, candidate, device, facts[librenms_id], inputs)
             for librenms_id, (candidate, device) in found.items()
         ]
+        # A refused host still contradicts another one.
         hosts = [match for match in matches if not match.verdict.refused_as_controller]
         if len(hosts) > 1:
             return Conflict(tuple(match.librenms_id for match in hosts), inputs, tuple(probes))
-        refused.update((match.librenms_id, match) for match in matches if not match.verdict.allowed)
-        for match in matches:
+        candidates = [match for match in matches if match.librenms_id not in refused]
+        refused.update((match.librenms_id, match) for match in candidates if not match.verdict.allowed)
+        for match in candidates:
             if match.verdict.allowed:
                 return replace(match, probes=tuple(probes), refused=tuple(refused.values()))
     if refused:

@@ -451,6 +451,26 @@ class TestLinkStaysInTheChangeScope:
         assert any(text.startswith(f"Linked '{second.name}'") for text in texts)
 
 
+@pytest.mark.django_db
+def test_a_value_error_of_the_row_save_is_no_refusal(linker, server):
+    from django.db.models.signals import pre_save
+
+    device = _matched("device", "link-save-error", server, "203.0.113.133", 9903)
+    token = page_token(linker, device)
+    before = domain_state()
+
+    def fail_save(instance, **_kwargs):
+        raise ValueError(f"the save of {instance.name} failed")
+
+    pre_save.connect(fail_save, sender=Device, weak=False)
+    try:
+        with pytest.raises(ValueError, match="the save of link-save-error failed"):
+            link(linker, device, [token])
+    finally:
+        pre_save.disconnect(fail_save, sender=Device)
+    assert domain_state() == before
+
+
 @transactional_db_with_all_apps()
 def test_a_refused_link_sends_no_event(client, server, flushed_events):
     """The savepoint rolls the row back, so the event that its save queued must not be sent either."""
