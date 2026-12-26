@@ -336,7 +336,7 @@ class _IPDraftView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
         self.required_object_permissions = {request.method: [("view", model)]}
         if error := self.require_object_permissions_json(request.method):
             return None, None, None, error
-        obj = self.restrict_object_or_404(model, pk=pk)
+        obj = self.visible_object_or_404(model, pk=pk)
         server_key = request.GET.get("server_key")
         # A key that names no configured server reads no cache namespace, also when a mapping names it.
         if (

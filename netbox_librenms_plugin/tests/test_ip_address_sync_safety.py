@@ -1519,13 +1519,7 @@ def test_the_sync_uses_an_interface_and_a_vrf_that_the_user_may_only_change(clie
     client.force_login(user)
     _seed_ip_rows(device, [_ip_row("198.18.33.10", 7033, "Ethernet1")])
 
-    response = client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
-            kwargs={"object_type": "device", "pk": device.pk},
-        ),
-        {"server_key": "default", "select": "198.18.33.10/24", "vrf_198.18.33.10/24": str(vrf.pk)},
-    )
+    response = submit_ip_selection(client, device, ["198.18.33.10/24"], vrfs={"198.18.33.10/24": str(vrf.pk)})
 
     assert response.status_code == 302
     created = IPAddress.objects.filter(address="198.18.33.10/24").first()
