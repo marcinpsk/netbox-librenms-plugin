@@ -6,7 +6,7 @@ use the device identity space. Interface and VMInterface use the port identity s
 comes from the model, so no caller names it. Callers read mappings through :func:`read_mapping`,
 :func:`read_mappings` and the lookups below, and never read the stored value themselves.
 
-A writer changes a mapping in two steps. A builder (:func:`assign_own`, :func:`link_import` and
+A writer changes a mapping in two steps. A builder (:func:`assign_own`, :func:`assign_port` and
 the others below) returns a :class:`MappingChange` for the writer's fresh row, and runs no query.
 Then :func:`persist_mapping` claims the identities again, checks their owners and the row's
 mapping, puts the change on the row, and calls the writer's own save once.
@@ -20,10 +20,12 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
-from django.db.models import JSONField, Q
+from django.db.models import Func, JSONField, Q, TextField
+from django.db.models.fields.json import KeyTransform
 
 from netbox_librenms_plugin.constants import OOB_TYPE_PATTERN, OOB_TYPES, normalize_oob_type
 from netbox_librenms_plugin.librenms_ids import (
+    LIBRENMS_ID_TEXT_PATTERN,
     coerce_librenms_id,
     librenms_id_text_pattern,
     normalize_librenms_port_id,
@@ -189,6 +191,8 @@ class ServerState:
     oob_id: int | None = None
     oob_type: object = None
     oob_recorded: bool = False
+    # An OOB value that is no dict: the entry holds something, and the decoder cannot read it.
+    oob_malformed: bool = False
     migration: MigrationState = MigrationState()
 
     @property
@@ -267,6 +271,7 @@ def _decode_entry(server_key: str, entry) -> ServerState:
         oob_id=oob_id,
         oob_type=copy.deepcopy(oob.get("type")) if isinstance(oob, dict) else None,
         oob_recorded=isinstance(oob, dict) and bool(oob),
+        oob_malformed=oob is not None and not isinstance(oob, dict),
         migration=MigrationState(recorded=isinstance(marker, dict), effective=effective),
     )
 
@@ -473,6 +478,113 @@ def find_mapping(queryset, *, server: str, identity, roles: Iterable[MappingRole
             f"different OOB pk={oob_match.pk} on server {server!r}"
         )
     return own_match or oob_match
+
+
+# Rows of one batch in the scan of the legacy text values.
+LEGACY_SCAN_BATCH = 500
+
+
+def _legacy_text_holders(model, identity: int):
+    """Yield the rows whose bare legacy text reads as *identity*; no lookup pattern matches a form such as "4_2"."""
+    stored_type = Func(KeyTransform(_MAPPING_KEY, _STORAGE_FIELD), function="jsonb_typeof", output_field=TextField())
+    rows = model.objects.annotate(_librenms_id_type=stored_type).filter(_librenms_id_type="string")
+    # The lookup finds a plain number, so only the other texts need the decoder.
+    rows = rows.exclude(**{f"{_STORAGE_FIELD}__{_MAPPING_KEY}__regex": LIBRENMS_ID_TEXT_PATTERN})
+    for row in rows.iterator(chunk_size=LEGACY_SCAN_BATCH):
+        if read_mapping(row).legacy.readable_id == identity:
+            yield row
+
+
+def identity_owners(server: str, device_id, *, exclude: Iterable = ()) -> list:
+    """
+    Return every Device and VM that holds *device_id* on *server*, as its own ID or as its OOB controller.
+
+    The one owner search of the identity rule and of persistence. *exclude* holds saved ``(model, pk)`` pairs.
+    """
+    from dcim.models import Device
+    from virtualization.models import VirtualMachine
+
+    server = require_server_key(server)
+    identity = coerce_librenms_id(device_id)
+    if identity is None:
+        raise ValueError(f"librenms_id {device_id!r} is not a positive integer")
+    excluded = set(exclude)
+    owners = []
+    for model in (Device, VirtualMachine):
+        matched = model.objects.filter(
+            identity_q(model, server=server, identities=[identity], roles=(MappingRole.OWN, MappingRole.OOB))
+        )
+        rows = {row.pk: row for row in (*matched, *_legacy_text_holders(model, identity))}
+        owners.extend(row for pk, row in sorted(rows.items()) if (model, pk) not in excluded)
+    return owners
+
+
+def _chassis_rows(obj):
+    """Return *obj* and the other members of its virtual chassis, with one query for the members."""
+    if getattr(obj, "virtual_chassis_id", None) is None:
+        return (obj,)
+    members = type(obj).objects.filter(virtual_chassis_id=obj.virtual_chassis_id).exclude(pk=obj.pk)
+    return (obj, *members.only("pk", _STORAGE_FIELD))
+
+
+@dataclass(frozen=True)
+class ChassisLinks:
+    """The pks of the rows of a chassis that hold a host ID, an OOB link, or a value that no reader decodes, on one server."""
+
+    host: frozenset
+    oob: frozenset
+    unreadable: frozenset
+
+    @property
+    def holders(self) -> frozenset:
+        """Return the rows that hold any link."""
+        return self.host | self.oob | self.unreadable
+
+
+def _holds_unreadable_link(mapping: MappingState, server: str) -> bool:
+    if mapping.container is ContainerStatus.INVALID:
+        return mapping.has_recorded_state
+    entry = mapping.server(server)
+    return entry is not None and entry.oob_malformed
+
+
+def link_holders(rows, server: str) -> ChassisLinks:
+    """Return which of *rows* hold a link on *server*; the one reader of the chassis link holders."""
+    server = require_server_key(server)
+    mappings = [(row.pk, read_mapping(row)) for row in rows]
+    return ChassisLinks(
+        host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
+        oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
+        unreadable=frozenset(pk for pk, mapping in mappings if _holds_unreadable_link(mapping, server)),
+    )
+
+
+def chassis_links(obj, server: str) -> ChassisLinks:
+    """Return the link holders of the virtual chassis of *obj*, or of *obj* alone outside a chassis."""
+    return link_holders(_chassis_rows(obj), server)
+
+
+# It names no device, because the viewer may not see the member that holds the link.
+CHASSIS_LINK_HELD_ELSEWHERE = (
+    "Another member of this virtual chassis holds the LibreNMS link of the chassis. "
+    "Link the chassis through the member that holds its link."
+)
+
+
+def chassis_holder_refusal(holders: ChassisLinks, target_pk) -> str:
+    """Return the fixed refusal when a row other than *target_pk* holds a link of the chassis, else ""."""
+    return CHASSIS_LINK_HELD_ELSEWHERE if holders.holders - {target_pk} else ""
+
+
+def retired_donor_pks(pks: Iterable[int], server: str) -> frozenset[int]:
+    """Return the Devices whose effective migration marker on *server* names a Device of *pks*; one query."""
+    from dcim.models import Device
+
+    winners = frozenset(pks)
+    path = f"{_STORAGE_FIELD}__{_MAPPING_KEY}__{require_server_key(server)}__{MIGRATED_TO_FIELD}__device_id__in"
+    donors = Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD)
+    # The query finds each recorded marker; a live link beside it makes the marker ineffective.
+    return frozenset(donor.pk for donor in donors if read_mapping(donor).migrated_to(server) is not None)
 
 
 def find_port_owner(port_id, *, server: str):
@@ -809,18 +921,62 @@ def _with_own_id(stored, server_key, identity, obj):
     return value, (ChangeOutcome.UNCHANGED if _same_stored(value, stored) else ChangeOutcome.APPLIED)
 
 
-def assign_own(obj, server: str, identity) -> MappingChange:
-    """
-    Build the change that maps *obj* to its own *identity* on *server*.
-
-    The general setter. An OOB entry on the server stays. A legacy value is not migrated
-    (``SKIPPED_LEGACY``), and an identity that is not a positive ID is not stored
-    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
-    """
+def _assign_id(obj, server: str, identity) -> MappingChange:
     server = require_server_key(server)
     stored, outcome = _with_own_id(_stored_value(obj), server, identity, obj)
     # A skip still claims a valid ID: the owner check runs whether or not the mapping changes.
     return _change(obj, stored, outcome, claims=_claim_for(obj, server, identity))
+
+
+def assign_port(obj, server: str, port_id) -> MappingChange:
+    """
+    Build the change that maps the interface *obj* to the LibreNMS port *port_id* on *server*.
+
+    A legacy value is not migrated (``SKIPPED_LEGACY``), and a value that is not a positive ID is not stored
+    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced.
+
+    Raises:
+        ValueError: *obj* holds a device identity.
+
+    """
+    if _space_of(type(obj)) is not IdentitySpace.PORT:
+        raise ValueError(f"assign_port() binds a port to an interface, not to a {type(obj).__name__}.")
+    return _assign_id(obj, server, port_id)
+
+
+NO_VERDICT = "The LibreNMS device was not checked for this object, so it is not linked."
+
+
+def _require_verdict(verdict, obj, server: str, identity, after: MappingState) -> None:
+    """Refuse a device binding without an allowed verdict for exactly this object, ID and mapping."""
+    from netbox_librenms_plugin.identity_rule import Verdict, slots_of
+
+    if not isinstance(verdict, Verdict) or not verdict.covers(obj, server, identity, slots_of(after, server)):
+        raise ValueError(NO_VERDICT)
+    if not verdict.allowed:
+        raise ValueError(verdict.refusal)
+
+
+def assign_own(obj, server: str, identity, *, verdict) -> MappingChange:
+    """
+    Build the change that maps the Device or VM *obj* to its own *identity* on *server*.
+
+    The general setter. An OOB entry on the server stays. A legacy value is not migrated
+    (``SKIPPED_LEGACY``), and an identity that is not a positive ID is not stored
+    (``SKIPPED_INVALID_ID``). A corrupt stored value is replaced. *verdict* is the
+    :func:`~netbox_librenms_plugin.identity_rule.host_verdict` of this binding.
+
+    Raises:
+        ValueError: *obj* holds a port identity, or *verdict* does not allow this binding.
+
+    """
+    if _space_of(type(obj)) is not IdentitySpace.DEVICE:
+        raise ValueError(f"assign_own() binds a device identity, not a port of a {type(obj).__name__}.")
+    change = _assign_id(obj, server, identity)
+    # A skipped change binds nothing, so it needs no verdict.
+    if change.outcome in (ChangeOutcome.APPLIED, ChangeOutcome.UNCHANGED):
+        _require_verdict(verdict, obj, server, identity, change.after)
+    return change
 
 
 def link_import(
@@ -1318,16 +1474,12 @@ def claim_librenms_port_binding(port_id, server_key, *, using=None):
 
 def _device_identity_owner(server_key, librenms_id, *, exclude_model=None, exclude_pk=None):
     """Return a Device or VM, other than the excluded row, that owns the identity; read in new statements."""
-    from dcim.models import Device
-    from virtualization.models import VirtualMachine
-
-    for model in (Device, VirtualMachine):
-        owner = find_mapping(
-            model.objects.all(), server=server_key, identity=librenms_id, roles=(MappingRole.OWN, MappingRole.OOB)
-        )
-        if owner is not None and not (model is exclude_model and exclude_pk is not None and owner.pk == exclude_pk):
-            return owner
-    return None
+    owners = identity_owners(server_key, librenms_id)
+    for model in {type(owner) for owner in owners}:
+        matches = [owner for owner in owners if type(owner) is model]
+        if len(matches) > 1:
+            _raise_ambiguous(model.__name__, librenms_id, server_key, "owner", matches)
+    return next((owner for owner in owners if (type(owner), owner.pk) != (exclude_model, exclude_pk)), None)
 
 
 def lock_librenms_id_assignment(librenms_id, server_key: str, *, owner_queryset=None, owner_pk=None):

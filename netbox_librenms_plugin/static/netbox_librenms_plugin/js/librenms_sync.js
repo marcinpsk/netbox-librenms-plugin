@@ -376,6 +376,20 @@ function initializeCountdown(elementId) {
 // CROSS-TAB CACHE CONSISTENCY
 // ============================================
 
+/** Read the tabs of the page and the valid states; a tab swap can bring other tabs. */
+function renderedSyncCacheContract() {
+    let serialized = {};
+    try {
+        serialized = JSON.parse(document.getElementById('librenms-sync-cache-contract')?.textContent || '{}') || {};
+    } catch (_) {
+        serialized = {};
+    }
+    return {
+        contract: serialized.tabs || {},
+        validStates: new Set(Array.isArray(serialized.states) ? serialized.states : []),
+    };
+}
+
 function syncCacheController() {
     const root = document.getElementById('librenms-sync-cache-state');
     if (!root) return null;
@@ -390,24 +404,10 @@ function syncCacheController() {
             initial = {};
         }
     }
-    let serializedContract = {};
-    const contractElement = document.getElementById('librenms-sync-cache-contract');
-    if (contractElement) {
-        try {
-            serializedContract = JSON.parse(contractElement.textContent) || {};
-        } catch (_) {
-            serializedContract = {};
-        }
-    }
-    const contract = serializedContract.tabs || {};
-    const validStates = new Set(
-        Array.isArray(serializedContract.states) ? serializedContract.states : []
-    );
     root._controller = {
         root,
         status: initial,
-        contract,
-        validStates,
+        ...renderedSyncCacheContract(),
         invalidatedLocally: new Set(),
         failClosedTabs: new Set(),
         ownRevisions: new Set(),
@@ -879,9 +879,7 @@ function reconcileSyncCacheStatus(nextStatus, statusGeneration = null, signal = 
 function isValidSyncCacheStatusPayload(payload, expectedTabs, validStates) {
     const tabs = payload?.tabs;
     if (!tabs || typeof tabs !== 'object' || Array.isArray(tabs)) return false;
-    const tabNames = Object.keys(tabs);
-    if (tabNames.length !== expectedTabs.length || !expectedTabs.every(tab => tabNames.includes(tab))) return false;
-    return tabNames.every(tab => {
+    return expectedTabs.every(tab => {
         const state = tabs[tab];
         return Boolean(
             state &&
@@ -968,8 +966,9 @@ function checkSyncCacheStatus() {
             ) {
                 throw new Error('Invalid cache status response');
             }
-            return reconcileSyncCacheStatus(payload.tabs, requestGeneration, abortController.signal)
-                .then(() => payload.tabs);
+            // The answer has every tab of the object, and a page can show fewer.
+            const tabs = Object.fromEntries(expectedTabs.map(tab => [tab, payload.tabs[tab]]));
+            return reconcileSyncCacheStatus(tabs, requestGeneration, abortController.signal).then(() => tabs);
         })
         .then(status => {
             if (controller.statusGeneration !== requestGeneration) return;
@@ -5017,6 +5016,7 @@ document.body.addEventListener('htmx:afterSwap', function (event) {
         controller.statusGeneration += 1;
         const renderedStatus = renderedSyncCacheStatus();
         if (renderedStatus) {
+            Object.assign(controller, renderedSyncCacheContract());
             controller.status = renderedStatus;
             controller.invalidatedLocally.clear();
             controller.requiredSourceFragments.clear();

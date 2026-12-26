@@ -6,8 +6,18 @@ that reaches the private storage adapter of ``server_mappings``.
 """
 
 import copy
+from dataclasses import replace
 
-from netbox_librenms_plugin.server_mappings import ChangeOutcome, assign_own, attach_oob, set_preference
+from netbox_librenms_plugin.identity_rule import RowFacts, Signal, host_verdict
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.server_mappings import (
+    ChangeOutcome,
+    IdentitySpace,
+    assign_own,
+    assign_port,
+    attach_oob,
+    set_preference,
+)
 
 # The reviewed test seam to the raw storage adapter.
 # nosemgrep: no-stored-mapping-access-private  # noqa: ERA001
@@ -16,6 +26,7 @@ from netbox_librenms_plugin.server_mappings import (
     _STORAGE_FIELDS,
     _put_on,
     _put_stored_value,
+    _space_of,
     _stored_value,
 )
 
@@ -41,6 +52,31 @@ def apply_mapping_change(obj, change):
     return obj
 
 
+# A documentation address that no fixture gives to a Device.
+_SEED_ADDRESS = "2001:db8:ffff:ffff::1"
+
+
+def own_id_verdict(obj, server, identity):
+    """Return the real verdict of a row that shows no controller, or None for an invalid *identity*."""
+    device_id = coerce_librenms_id(identity)
+    if device_id is None:
+        return None
+    facts = RowFacts.from_row({"device_id": device_id, "ip": _SEED_ADDRESS})
+    return host_verdict(obj, server, facts, signal=Signal.NEW)
+
+
+def own_id_change(obj, server, identity):
+    """Build the change of :func:`assign_own` with :func:`own_id_verdict`."""
+    return assign_own(obj, server, identity, verdict=own_id_verdict(obj, server, identity))
+
+
+def _seed_own_id(obj, server, identity):
+    """Build an own ID change for any state, also one that the identity rule refuses, for example a split chassis."""
+    verdict = own_id_verdict(obj, server, identity)
+    accepted = verdict and replace(verdict, reasons=frozenset())
+    return assign_own(obj, server, identity, verdict=accepted)
+
+
 def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", preferred=False, save=True):
     """
     Seed the mapping of *obj* on *server* through the real builders; return *obj*.
@@ -52,7 +88,8 @@ def seed_mapping(obj, server="default", *, own=None, oob=None, oob_type="oob", p
     if own is None and oob is None and not preferred:
         raise ValueError("seed_mapping() needs own, oob or preferred.")
     if own is not None:
-        _seed(obj, assign_own(obj, server, own))
+        assign = assign_port if _space_of(type(obj)) is IdentitySpace.PORT else _seed_own_id
+        _seed(obj, assign(obj, server, own))
     if oob is not None:
         _seed(obj, attach_oob(obj, server, oob, oob_type=oob_type))
     if preferred:

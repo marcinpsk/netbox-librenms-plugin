@@ -28,7 +28,10 @@ from netbox_librenms_plugin.identity_replacement import (
     load_identity_replacement_intent,
     sign_identity_replacement_intent,
 )
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, Kind, Signal, check_row, lacks_address, slots_of
 from netbox_librenms_plugin.import_plan import (
+    DECLARED_LABELS,
+    PRESELECTED_DECLARED,
     ClusterPlacement,
     DeviceTarget,
     HostPlacement,
@@ -63,6 +66,7 @@ from netbox_librenms_plugin.import_utils import (
 )
 from netbox_librenms_plugin.import_utils.device_operations import (
     effective_import_device_type,
+    identity_blocks_import,
     match_import_device_type,
 )
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -85,7 +89,7 @@ from netbox_librenms_plugin.import_validation_helpers import (
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.ip_rules import ip_rules_for_request
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
     PlatformFacts,
@@ -526,6 +530,20 @@ def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_
     return locked_target, None
 
 
+def _checked_import_row(view, obj, row, device_id):
+    """
+    Check *row*, the live LibreNMS row of *device_id*, for an import action that writes to *obj*.
+
+    The signal comes from what *obj* stores now, not from how the import matched it.
+    """
+    server_key = view.librenms_api.server_key
+    slots = slots_of(read_mapping(obj), server_key)
+    signal = Signal.STORED if slots.host == coerce_librenms_id(device_id) else Signal.NEW
+    return check_row(
+        obj, server_key, row, signal=signal, kind=Kind.IMPORT, expected_slots=slots, requested_id=device_id
+    )
+
+
 def _oob_ip_rule(request, ip_str):
     """Return the IP mapping that ignores *ip_str* in the global table, or None; an invalid address is refused later."""
     try:
@@ -929,6 +947,7 @@ class DeviceImportHelperMixin:
         data = request.POST if request.method == "POST" else request.GET
         intent = parse_import_row_intent(data, device_id)
         requested_vm = intent.is_vm
+        declared = intent.declared or PRESELECTED_DECLARED
 
         # VC detection runs for every non-VM import: role/rack changes and detail views need
         # VC context (served from cache when already fetched), so it's gated purely on not-a-VM.
@@ -945,6 +964,7 @@ class DeviceImportHelperMixin:
             use_sysname=use_sysname,
             strip_domain=strip_domain,
             server_key=self.librenms_api.server_key,
+            declared=declared,
         )
         # Recompute is_vm from validate_device_for_import's own detection
         # (it may have bound an existing Device by librenms_id/hostname/IP and flipped
@@ -963,6 +983,7 @@ class DeviceImportHelperMixin:
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 server_key=self.librenms_api.server_key,
+                declared=declared,
             )
 
         # Apply user selections without deriving the target model from placement values.
@@ -1171,7 +1192,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         if err := _rebind_or_htmx_error(self, request):
             return err
 
-        device_ids = request.POST.getlist("select")
+        # An update names its own card, because a refused card has no selection.
+        device_ids = [*request.POST.getlist("select"), *request.POST.getlist("updated_card")]
         if not device_ids:
             # This is HTMX modal content (hx-target=#htmx-modal-content). htmx does not
             # swap 4xx responses by default, so a 400 here would leave the alert unrendered
@@ -1184,8 +1206,8 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
 
         devices = []
         errors = []
+        refused = []
         seen_ids = set()
-        cache_expired_count = 0
         serial_lookup = DeviceSerialLookup()
         serial_key_for = serial_lookup.key_for
         candidate_keys = functools.cache(candidate_vc_serial_keys)
@@ -1203,19 +1225,14 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
 
             # Try to use cached device data from table load or role changes
             libre_device = fetch_device_with_cache(device_id, self.librenms_api)
-            from_cache = libre_device is not None
-
-            if not from_cache:
-                cache_expired_count += 1
-
             if not libre_device:
-                errors.append(f"Device ID {device_id} not found in LibreNMS")
+                refused.append((device_id, f"Device ID {device_id}: {ANOTHER_DEVICE_ROW}"))
                 continue
 
             try:
                 plan = parse_import_row_plan(request.POST, device_id)
             except InvalidImportIntent as exc:
-                errors.append(str(exc))
+                refused.append((device_id, str(exc)))
                 continue
             is_vm = plan.is_vm
 
@@ -1226,6 +1243,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 use_sysname=use_sysname,
                 strip_domain=strip_domain,
                 server_key=self.librenms_api.server_key,
+                declared=plan.declared,
                 # Keep confirm modal aligned with import-time behavior: always
                 # detect VC membership so stack members are visible before import.
                 include_vc_detection=True,
@@ -1257,7 +1275,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             role_id = target.role_id
             role = DeviceRole.objects.restrict(request.user, "view").filter(pk=role_id).first() if role_id else None
             if role_id and role is None:
-                errors.append(f"Device ID {device_id} has an unavailable role selection")
+                refused.append((device_id, f"Device ID {device_id} has an unavailable role selection"))
                 continue
             rack = None
             cluster = None
@@ -1270,7 +1288,7 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     else None
                 )
                 if target.rack_id and rack is None:
-                    errors.append(f"Device ID {device_id} has an unavailable rack selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable rack selection"))
                     continue
             else:
                 placement_method = (
@@ -1295,13 +1313,13 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     )
 
                 if isinstance(target.placement, MatchedSitePlacement) and not validation.get("site", {}).get("found"):
-                    errors.append(f"Device ID {device_id} has no matching NetBox site for VM placement")
+                    refused.append((device_id, f"Device ID {device_id} has no matching NetBox site for VM placement"))
                     continue
                 if isinstance(target.placement, ClusterPlacement) and cluster is None:
-                    errors.append(f"Device ID {device_id} has an unavailable cluster selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable cluster selection"))
                     continue
                 if isinstance(target.placement, HostPlacement) and host_device is None:
-                    errors.append(f"Device ID {device_id} has an unavailable host-device selection")
+                    refused.append((device_id, f"Device ID {device_id} has an unavailable host-device selection"))
                     continue
 
             if is_vm:
@@ -1332,56 +1350,22 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     "is_vm": is_vm,
                     "object_type": "virtualmachine" if is_vm else "device",
                     "placement_method": placement_method,
+                    "declared": plan.declared,
+                    "needs_declared": lacks_address(libre_device) and not validation.get("existing_device"),
+                    "executable": not identity_blocks_import(validation),
                 }
             )
 
-        if not devices:
-            # All branches return 200 (not 400): this is HTMX modal content swapped into
-            # #htmx-modal-content, and htmx does not swap 4xx responses by default.
-            # Check if this is due to cache expiration
-            if cache_expired_count > 0 and cache_expired_count == len(seen_ids):
-                return HttpResponse(
-                    '<div class="alert alert-warning mb-0">'
-                    '<i class="mdi mdi-clock-alert"></i> '
-                    "<strong>Filter results have expired.</strong><br>"
-                    "The device data is no longer available in cache (5-minute timeout). "
-                    'Please <a href="javascript:window.location.reload();" class="alert-link">refresh the page</a> '
-                    "or re-run your filter to reload device data."
-                    "</div>"
-                )
-            elif cache_expired_count > 0:
-                # Partial expiration - some devices lost their selections
-                return HttpResponse(
-                    '<div class="alert alert-warning mb-0">'
-                    '<i class="mdi mdi-clock-alert"></i> '
-                    f"<strong>Some device data has expired.</strong><br>"
-                    f"{cache_expired_count} of {len(seen_ids)} selected devices had expired cache data and may be missing role/rack selections. "
-                    'Please <a href="javascript:window.location.reload();" class="alert-link">refresh the page</a> '
-                    "or re-run your filter to reload device data."
-                    "</div>"
-                )
-            else:
-                # Generic error - validation failed for all devices
-                return HttpResponse(
-                    '<div class="alert alert-danger mb-0">'
-                    "No valid devices selected. "
-                    f"{len(errors)} error(s) occurred: {' '.join(escape(e) for e in errors) if errors else 'Please check device validation status.'}"
-                    "</div>"
-                )
-
         context = {
             "devices": devices,
-            "device_count": len(devices),
+            "device_count": sum(1 for entry in devices if entry["executable"]),
             "errors": errors,
-            # Surface partial cache-expiry: when SOME rows survive (devices non-empty) the
-            # all-expired / partial-expired warnings above are skipped, so without this the modal
-            # hides that N selected rows were dropped to stale cache and shows only generic errors.
-            "cache_expired_count": cache_expired_count,
-            "selected_count": len(seen_ids),
+            "refused": refused,
             "use_sysname": use_sysname,
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "vc_detection_enabled": vc_detection_enabled,
+            "declared_choices": DECLARED_LABELS.items(),
         }
 
         collisions = scope_bulk_collisions(detect_bulk_collisions(devices), request.user)
@@ -1394,10 +1378,12 @@ class BulkImportConfirmView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # status makes HTMX skip the swap and route the body through
             # htmx:responseError -> showErrorToast(), which would dump the
             # collision template as raw text in a toast.
+            # The update of one card shows only that card, so there the whole dialog goes out of band.
+            updates_card = (request.htmx.target or "").startswith("bulk-entry-")
             return render(
                 request,
                 "netbox_librenms_plugin/htmx/bulk_import_collision.html",
-                {"collisions": collisions},
+                {"collisions": collisions, "oob": updates_card},
             )
 
         return render(
@@ -1518,24 +1504,6 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 return HttpResponse("", headers={"HX-Redirect": active_import_url})
             return redirect(active_import_url)
 
-        # Seed the shared device cache from ALREADY-cached entries only, before the
-        # background-vs-sync decision. Reading the Django cache directly (not
-        # fetch_device_with_cache, which falls through to the LibreNMS HTTP API on a miss)
-        # keeps this request handler from making one synchronous LibreNMS round-trip per
-        # selected device on a cold/expired cache — which would defeat the background path's
-        # whole point of returning fast. Misses are left out and fetched by whichever path
-        # runs: the background job (async, off the request) or the synchronous import (inline).
-        # One batched round-trip instead of one cache.get() per selected device: on Redis a bulk
-        # import of N devices otherwise issues N sequential GETs before the fast background path
-        # even starts. Map each cache key back to its device_id, then keep only the hits.
-        server_key = self.librenms_api.server_key
-        key_to_device_id = {get_import_device_cache_key(device_id, server_key): device_id for device_id in parsed_ids}
-        libre_devices_cache = {
-            key_to_device_id[key]: cached_device
-            for key, cached_device in cache.get_many(list(key_to_device_id)).items()
-            if cached_device
-        }
-
         # Check if we should use background job for import
         total_import_count = len(parsed_ids)
 
@@ -1560,7 +1528,6 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                     import_plans=serialize_import_plans(import_plans),
                     server_key=self.librenms_api.server_key,
                     sync_options=sync_options,
-                    libre_devices_cache=libre_devices_cache,
                 )
 
                 logger.info(
@@ -1621,6 +1588,8 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
         # distinct LibreNMS ids on one NetBox object), but the scan also fails a row closed when
         # its virtual-chassis inventory can't be read, and that check is per row.
         precheck_skip_msg = None
+        # The pre-check reads each row live and adds it here; the import and the row render use that row.
+        libre_devices_cache = {}
         if parsed_ids:
             collisions, unresolved = detect_collisions_for_device_ids(
                 parsed_ids,
@@ -1655,7 +1624,7 @@ class BulkImportDevicesView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
                 vm_ids_to_import = list(vm_imports.keys())
                 precheck_skip_msg = outcome.skip_message
 
-        # Synchronous import execution (reuses libre_devices_cache built above).
+        # Synchronous import execution (reuses the rows of the pre-check).
         # Import devices and VMs separately
         device_result = {
             "success": [],
@@ -1891,7 +1860,7 @@ class DeviceVCDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, View):
             # swap on a 4xx (routing the body through error handling instead), so the inline
             # alert would never render in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -1987,7 +1956,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             # 200, not 404 — HTMX fragment swapped into the validation-details modal; a 4xx makes
             # HTMX skip the swap, so the inline alert would never appear in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -2000,6 +1969,11 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
             "strip_domain": strip_domain,
             "server_key": self.librenms_api.server_key,
             "import_row_hx_include": import_row_hx_include(device_id),
+            "declared_label": (
+                DECLARED_LABELS[selections.declared or PRESELECTED_DECLARED]
+                if lacks_address(libre_device) and not validation.get("existing_device")
+                else ""
+            ),
             # Without it the import assigns the OS platform and reports the missing version platform.
             "can_add_platform": request.user.has_perm("dcim.add_platform"),
             "platform_add_constrained": add_platform_grant_is_constrained(request.user),
@@ -2151,7 +2125,7 @@ class DeviceImportPlanUpdateView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Devi
             return _htmx_error_response(str(exc))
 
         if not libre_device:
-            return _htmx_error_response("Device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         return self.render_device_row(request, libre_device, validation, intent)
 
@@ -2232,7 +2206,7 @@ class DeviceConflictActionView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         # Verify the POSTed existing_device_id matches the validated conflict target.
         # Require a confirmed conflict target: if validation has no existing_device, the
@@ -2253,14 +2227,11 @@ class DeviceConflictActionView(
         if validation.get("device_type_mismatch") and force:
             librenms_device_type = validation.get("device_type", {}).get("device_type")
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place.
-        librenms_id = coerce_librenms_id(libre_device.get("device_id"))
-        if librenms_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id in payload")
+        # The reader returns only the row of the requested device.
+        librenms_id = device_id
 
-        # The confirmation names one proposed host ID; a LibreNMS payload that no longer reports it
-        # would replace the mapping with something the user never saw.
+        # The confirmation names one proposed host ID; another requested device would replace the
+        # mapping with something the user never saw.
         if replacement_intent is not None and librenms_id != replacement_intent.proposed_host_id:
             return _htmx_error_response(
                 f"The proposed LibreNMS host ID changed from {replacement_intent.proposed_host_id} "
@@ -2414,13 +2385,23 @@ class DeviceConflictActionView(
                 return _htmx_error_response("No valid serial from LibreNMS")
 
         elif action == "sync_platform":
+            # The import row is a cache, so the row that a write uses is read live.
+            found, libre_device = self.librenms_api.get_device_info(librenms_id, use_cache=False)
+            if not found:
+                return _htmx_error_response("Failed to retrieve device info from LibreNMS.")
+            if not row_identity_matches(libre_device, librenms_id):
+                return _htmx_error_response(ANOTHER_DEVICE_ROW)
             facts = PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version"))
             if not facts.librenms_os:
                 return _htmx_error_response("No OS info from LibreNMS")
+            checked = _checked_import_row(self, existing_device, libre_device, librenms_id)
+            if refusal := self.host_row_refusal(existing_device, checked):
+                return _htmx_error_response(refusal)
             outcome = apply_platform(
                 existing_model,
                 existing_device.pk,
                 facts,
+                checked=checked,
                 tracking=platform_version_tracking_enabled(),
                 actor=request.user,
             )
@@ -2547,7 +2528,7 @@ class AddDeviceTypeMappingView(
 
         libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         if not libre_device:
-            return _htmx_error_response("Device not found in LibreNMS.")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         hardware = (libre_device.get("hardware") or "").strip()
         if not hardware or hardware == "-":
@@ -2697,7 +2678,7 @@ class CreatePlatformFromImportView(
             # 200, not 404 — HTMX fragment; a 4xx makes HTMX skip the swap so this inline alert
             # would never render in place.
             return HttpResponse(
-                '<div class="alert alert-danger">Device not found in LibreNMS.</div>',
+                format_html('<div class="alert alert-danger">{}</div>', ANOTHER_DEVICE_ROW),
                 status=200,
             )
 
@@ -2767,8 +2748,9 @@ class CreatePlatformFromImportView(
             )
             return _htmx_error_response("Unable to confirm the target object for platform assignment.")
         if validated_device is None:
-            return _htmx_error_response("Device not found in LibreNMS.")
-        target_model, target_pk = self._assignment_target(request, validation)
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
+        target = self._assignment_target(request, validation)
+        target_model = None if target is None else type(target)
         if error := self._require_create_permissions(request, target_model):
             return error
         platform_name = (request.POST.get("platform_name") or "").strip()
@@ -2779,16 +2761,9 @@ class CreatePlatformFromImportView(
             return error
 
         # LibreNMS facts are read live after the local checks, as in Create & Sync: the import row is a cache.
-        cache_key = get_import_device_cache_key(device_id, self.librenms_api.server_key)
-        found, live_device = self.librenms_api.get_device_info(device_id, use_cache=False)
-        if not found:
-            if live_device is None:
-                cache.delete(cache_key)
-            return _htmx_error_response(
-                "Device not found in LibreNMS."
-                if live_device is None
-                else "Failed to retrieve device info from LibreNMS."
-            )
+        live_device, checked, refusal = self._live_device(device_id, target)
+        if refusal:
+            return _htmx_error_response(refusal)
         facts = PlatformFacts.from_librenms(live_device.get("os"), live_device.get("version"))
 
         tracking = platform_version_tracking_enabled()
@@ -2802,12 +2777,18 @@ class CreatePlatformFromImportView(
             outcome = create_os_platform(named, facts, tracking=tracking, actor=request.user)
         else:
             outcome = apply_platform(
-                target_model, target_pk, facts, tracking=tracking, actor=request.user, new_os_platform=named
+                target_model,
+                target.pk,
+                facts,
+                checked=checked,
+                tracking=tracking,
+                actor=request.user,
+                new_os_platform=named,
             )
         reports = platform_reports(outcome, target_model, request.user, named=True)
         if refusal := next((report.text for report in reports if report.level == messages.ERROR), None):
             # A refusal can come from facts that changed since the row was cached, so the next open reads them again.
-            cache.delete(cache_key)
+            self._forget_import_row(device_id)
             return _htmx_error_response(refusal)
         logger.info(
             "CreatePlatformFromImportView: platform '%s' for LibreNMS device_id=%s: %s",
@@ -2822,11 +2803,30 @@ class CreatePlatformFromImportView(
                 request, *map_os_platform(facts.librenms_os, outcome.assessment.os_platform, request.user)
             )
 
-        cache.delete(cache_key)
+        self._forget_import_row(device_id)
         return self._updated_row_response(request, device_id)
 
+    def _forget_import_row(self, device_id):
+        cache.delete(get_import_device_cache_key(device_id, self.librenms_api.server_key))
+
+    def _live_device(self, device_id, target):
+        """Return the live LibreNMS row, the row checked for *target* (None without one), and the refusal text."""
+        found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
+        if not found and row is not None:
+            return None, None, "Failed to retrieve device info from LibreNMS."
+        checked = _checked_import_row(self, target, row, device_id) if found and target is not None else None
+        if not found:
+            refusal = "Device not found in LibreNMS."
+        elif not row_identity_matches(row, device_id):
+            refusal = ANOTHER_DEVICE_ROW
+        else:
+            refusal = checked and self.host_row_refusal(target, checked)
+        if refusal:
+            self._forget_import_row(device_id)
+        return row, checked, refusal
+
     def _assignment_target(self, request, validation):
-        """Return ``(model, pk)`` of the object that validation matched, or ``(None, None)``."""
+        """Return the object that validation matched, or None."""
         device_pk = None
         try:
             device_pk = int((request.POST.get("device_pk") or "").strip())
@@ -2834,9 +2834,9 @@ class CreatePlatformFromImportView(
             pass
         existing_obj = validation.get("existing_device") if validation else None
         if existing_obj is not None and (device_pk is None or device_pk == existing_obj.pk):
-            return type(existing_obj), existing_obj.pk
+            return existing_obj
         # Validation found no object, or the hidden device_pk disagrees: never guess which record to change.
-        return None, None
+        return None
 
     def _require_create_permissions(self, request, target_model):
         """Return the error of a missing permission; the gate mirrors the sync page's Create & Sync."""
@@ -2940,7 +2940,7 @@ class AddAsOOBView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         oob_candidate = validation.get("oob_candidate") if validation else None
         if not oob_candidate:
@@ -2971,11 +2971,7 @@ class AddAsOOBView(
         ):
             return _htmx_error_response("Existing device not found")
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place.
-        librenms_id = coerce_librenms_id(libre_device.get("device_id"))
-        if librenms_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id")
+        librenms_id = device_id
 
         # Reject legacy bare-int librenms_id (the reader's rule, shared with DeviceConflictActionView and
         # assign_own, so the three can't drift on what counts as legacy).
@@ -3596,7 +3592,7 @@ class PromoteToHostView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         promote = validation.get("promote_to_host") if validation else None
         if not promote:
@@ -3609,14 +3605,10 @@ class PromoteToHostView(
 
         from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 
-        # coerce_librenms_id centralizes the bool/int/str/positive checks (rejects bools,
-        # non-numeric strings, zero/negatives) in one place — same guard used elsewhere.
-        new_host_id = coerce_librenms_id(libre_device.get("device_id"))
-        if new_host_id is None:
-            return _htmx_error_response("Invalid or missing LibreNMS device_id")
+        new_host_id = device_id
 
         # Use coerce_librenms_id (not int()) so a boolean True/False in the JSON CF can't be
-        # coerced to 1/0 and treated as a real device id — mirrors the new_host_id guard above.
+        # coerced to 1/0 and treated as a real device id.
         existing_libre_id = coerce_librenms_id(promote.get("existing_libre_id"))
         if existing_libre_id is None:
             return _htmx_error_response("Invalid existing LibreNMS id in promotion data")
@@ -3774,7 +3766,7 @@ class MergeNetBoxDevicesView(
 
         libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
         if not libre_device:
-            return _htmx_error_response("LibreNMS device not found")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         candidate_pks = merge_candidate_pks(validation)
         # Derive the donor from the selected winner. The merge is always between this fixed pair
@@ -4128,7 +4120,7 @@ class AddPlatformMappingView(
 
         libre_device = fetch_device_with_cache(device_id, self.librenms_api)
         if not libre_device:
-            return _htmx_error_response("Device not found in LibreNMS.")
+            return _htmx_error_response(ANOTHER_DEVICE_ROW)
 
         librenms_os = (libre_device.get("os") or "").strip()
         if not librenms_os or librenms_os == "-":

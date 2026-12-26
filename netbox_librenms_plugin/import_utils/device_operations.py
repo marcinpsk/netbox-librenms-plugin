@@ -11,14 +11,15 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
+from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Declared, Kind, Signal, Verdict, check_row
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
     clear_match_derived_action_fields,
 )
 from ..ip_addressing import parse_host_address
-from ..librenms_api import LibreNMSAPI, librenms_id_owned_message
-from ..librenms_ids import coerce_librenms_id
+from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
+from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..models import RuleConfigurationError
 from ..platform_versions import (
     HIDDEN_PLATFORM,
@@ -41,7 +42,6 @@ from ..utils import (
     normalize_stack_serial,
     parse_location_for_import,
     resolve_location_mapping,
-    row_identity_matches,
 )
 from .cache import get_import_device_cache_key
 from .naming import _name_candidates, _resolve_device_name
@@ -591,6 +591,7 @@ def validate_device_for_import(  # noqa: C901
     serial_key_for=vc_serial_key,
     serial_lookup=devices_with_serial,
     candidate_keys=None,
+    declared: Declared | None = None,
 ) -> dict:
     """
     Validate if a LibreNMS device can be imported to NetBox.
@@ -618,6 +619,7 @@ def validate_device_for_import(  # noqa: C901
         serial_key_for: Returns the :func:`vc_serial_key` of a Manufacturer; a batch passes one memoized callable.
         serial_lookup: Find serial holders with a batch-local rule snapshot.
         candidate_keys: Returns :func:`candidate_vc_serial_keys` for VC detection; a batch passes one memoized callable.
+        declared: What the user says a row without an address is. None withholds the import of such a row.
 
     Returns:
         dict: Validation result with structure (the key set is pinned by
@@ -1610,6 +1612,8 @@ def validate_device_for_import(  # noqa: C901
         # 6. Additional validations
         if not hostname:
             result["issues"].append("Device has no hostname")
+        if not result["existing_device"]:
+            set_new_object_refusal(result, libre_device, server_key, declared)
 
         # 7. Virtual chassis detection (only for devices, not VMs)
         if include_vc_detection and not import_as_vm and api is not None:
@@ -1703,6 +1707,73 @@ def validate_device_for_import(  # noqa: C901
         return result
 
 
+# The texts that withhold the import of a row as a new object.
+_NEW_OBJECT_REFUSALS = (ANOTHER_DEVICE_ROW, *REFUSALS.values())
+
+
+def new_object_check(obj, server_key: str, device_id, libre_device: dict, declared: Declared | None) -> CheckedRow:
+    """
+    Check that the LibreNMS row *libre_device* may become the new, unsaved Device or VM *obj*.
+
+    The import preview and the import itself both call it, so an offered import is one that the write accepts.
+    *obj* has the platform and the device type that the import gives it.
+    """
+    return check_row(
+        obj,
+        server_key,
+        libre_device,
+        signal=Signal.NEW,
+        kind=Kind.IMPORT,
+        requested_id=device_id,
+        declared=declared,
+    )
+
+
+def new_object_verdict(obj, server_key: str, device_id, libre_device: dict, declared: Declared | None) -> Verdict:
+    """
+    Return the verdict of :func:`new_object_check` for the write of the unsaved *obj*.
+
+    Raises:
+        ValueError: *libre_device* is not the row of *device_id*, so there is no verdict.
+
+    """
+    checked = new_object_check(obj, server_key, device_id, libre_device, declared)
+    if checked.verdict is None:
+        raise ValueError(checked.message)
+    return checked.verdict
+
+
+def set_new_object_refusal(validation: dict, libre_device: dict, server_key: str, declared: Declared | None) -> None:
+    """Give *validation* of a row without a NetBox match the refusal of its import as a new object, if there is one."""
+    platform = (validation.get("platform") or {}).get("platform")
+    if validation.get("import_as_vm"):
+        new_object = VirtualMachine(name=validation.get("resolved_name"), platform=platform)
+    else:
+        device_type = effective_import_device_type((validation.get("device_type") or {}).get("device_type"))
+        new_object = Device(name=validation.get("resolved_name"), device_type=device_type, platform=platform)
+    remove_new_object_refusal(validation)
+    checked = new_object_check(new_object, server_key, libre_device.get("device_id"), libre_device, declared)
+    # Only a fixed text can become an issue: the validation result has no viewer.
+    validation["issues"].extend(text for text in _NEW_OBJECT_REFUSALS if text == checked.message)
+
+
+def remove_new_object_refusal(validation: dict) -> None:
+    """Remove the refusal that :func:`set_new_object_refusal` added to *validation*."""
+    issues = validation.setdefault("issues", [])
+    for text in _NEW_OBJECT_REFUSALS:
+        if text in issues:
+            issues.remove(text)
+
+
+def identity_blocks_import(validation: dict) -> bool:
+    """Return whether the row is ambiguous or refused as a new object, so the import creates nothing from it."""
+    return (
+        bool(validation.get("ambiguous_librenms_id"))
+        or validation.get("existing_match_type") == "ambiguous_hostname_or_serial"
+        or any(text in _NEW_OBJECT_REFUSALS for text in validation.get("issues") or ())
+    )
+
+
 def _validate_and_insert(row, _mapping_fields=frozenset()):
     """Validate the whole new row and insert it once, with its mapping already on it."""
     row.full_clean()
@@ -1757,6 +1828,7 @@ def import_single_device(  # noqa: C901
             - device_type_id: NetBox DeviceType ID
             - device_role_id: NetBox DeviceRole ID
             - rack_id: NetBox Rack ID (optional)
+            - declared: What the user says a row without an address is (optional)
         sync_options: Sync options (optional):
             - sync_interfaces: bool (default True)
             - sync_cables: bool (default True)
@@ -1783,6 +1855,7 @@ def import_single_device(  # noqa: C901
             }
 
     """
+    declared = (manual_mappings or {}).get("declared")
     try:
         api = LibreNMSAPI(server_key=server_key)
 
@@ -1811,6 +1884,7 @@ def import_single_device(  # noqa: C901
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
+                declared=declared,
             )
 
         if validation.get("virtual_chassis", {}).get("detection_failed"):
@@ -1930,7 +2004,7 @@ def import_single_device(  # noqa: C901
                     "device": None,
                     "message": "",
                     # Unrestricted claim search and no user here, so the owner stays unnamed.
-                    "error": librenms_id_owned_message(device_id),
+                    "error": LIBRENMS_ID_OWNED_MESSAGE,
                     "synced": {},
                 }
 
@@ -2009,7 +2083,10 @@ def import_single_device(  # noqa: C901
 
             # Create the device with its mapping: the claim and the owner check come before the insert.
             device = Device(**device_data)
-            persist_mapping(device, assign_own(device, api.server_key, device_id), write=_validate_and_insert)
+            verdict = new_object_verdict(device, api.server_key, device_id, libre_device, declared)
+            persist_mapping(
+                device, assign_own(device, api.server_key, device_id, verdict=verdict), write=_validate_and_insert
+            )
 
         # Sync additional data based on options
         sync_options = sync_options or {}
@@ -2064,16 +2141,16 @@ def get_librenms_device_by_id(api: LibreNMSAPI, device_id: int, use_cache: bool 
             data rather than the 60s get_device_info snapshot a sync-tab render may have seeded.
 
     Returns:
-        Device dictionary or None if not found
+        Device dictionary, or None when LibreNMS does not answer with the row of *device_id*
 
     """
     try:
         # Use the dedicated API endpoint to get device by ID
         success, device = api.get_device_info(device_id, use_cache=use_cache)
-        if success and device:
+        if success and row_identity_matches(device, device_id):
             return device
 
-        logger.warning(f"Device {device_id} not found in LibreNMS")
+        logger.warning("LibreNMS did not answer with the row of device %s", device_id)
         return None
     except Exception as e:
         logger.exception("Failed to get device %s from LibreNMS: %s", device_id, e)
@@ -2104,7 +2181,7 @@ def fetch_device_with_cache(
         libre_devices_cache: Optional pre-fetched device cache dict
 
     Returns:
-        Device dict from LibreNMS, or None if not found
+        Device dict from LibreNMS, or None when neither a cache nor LibreNMS has the row of *device_id*
 
     Example:
         >>> # Simple usage
@@ -2117,7 +2194,7 @@ def fetch_device_with_cache(
         >>> libre_device = fetch_device_with_cache(123, api, libre_devices_cache=cache_dict)
 
     """
-    # A pre-fetched row serves only the device that it names; any other row falls through to the reads below.
+    # A cached row serves only the device that it names; any other row falls through to the reads below.
     cached_row = libre_devices_cache.get(device_id) if libre_devices_cache else None
     if row_identity_matches(cached_row, device_id):
         return cached_row
@@ -2126,7 +2203,7 @@ def fetch_device_with_cache(
     cache_key = get_import_device_cache_key(device_id, server_key or api.server_key)
     libre_device = cache.get(cache_key)
 
-    if not libre_device:
+    if not row_identity_matches(libre_device, device_id):
         # Fallback to API fetch. Read LIVE: both this function's caches (the pre-fetched dict and the
         # import Django cache) have already missed, so the fallback must reflect current LibreNMS
         # state — not the separate 60s get_device_info snapshot a sync-tab render may have populated —
