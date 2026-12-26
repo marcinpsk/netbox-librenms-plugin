@@ -28,6 +28,8 @@ from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 logger = logging.getLogger(__name__)
 
 _ACKNOWLEDGED_REVISIONS_SESSION_KEY = "librenms_sync_cache_acknowledged_revisions"
+# The request attribute that holds the tab states of the request's failed refreshes, by tab.
+_REFRESH_FAILURES_ATTRIBUTE = "_librenms_refresh_failures"
 # An entry is dropped when its tab becomes available again, which never happens for a deleted
 # object. Cap the map so the session payload cannot grow without limit.
 _MAX_ACKNOWLEDGED_REVISIONS = 200
@@ -317,12 +319,14 @@ class SyncCacheConsistency:
         # key resolves to cannot change during its lifetime.
         self._shared_owners = {}
         self._refresh_plan = None
+        self._refresh_request = None
 
     @classmethod
-    def for_refresh(cls, plan):
+    def for_refresh(cls, plan, request):
         """Bind refresh state and snapshot keys to the owners already selected by the acquisition plan."""
         coordinator = cls(plan.subject)
         coordinator._refresh_plan = plan
+        coordinator._refresh_request = request
         return coordinator
 
     def applicable_tabs(self):
@@ -412,12 +416,12 @@ class SyncCacheConsistency:
                     "refresh_error_timestamp": timezone.now().isoformat(),
                 }
                 cache.set(state_key, prior, timeout=remaining_timeout)
-                return prior
+                return self._announce_refresh_failure(tab, prior)
         reason = (
             f"Cached {TAB_SPECS[tab].label} data is unavailable because another user attempted "
             "to refresh it from LibreNMS and the refresh failed."
         )
-        return self._set_state(
+        record = self._set_state(
             tab,
             server_key,
             SyncTabState.REFRESH_FAILED,
@@ -425,6 +429,17 @@ class SyncCacheConsistency:
             actor_id=actor_id,
             reason=reason,
         )
+        return self._announce_refresh_failure(tab, record)
+
+    def _announce_refresh_failure(self, tab, record):
+        """Keep the state of a failed refresh on its request, so the response names the state that it rendered."""
+        if self._refresh_request is not None:
+            failures = self._refresh_request.__dict__.setdefault(_REFRESH_FAILURES_ATTRIBUTE, {})
+            failures[tab.value] = {
+                "revision": record["revision"],
+                "refresh_error_timestamp": record.get("refresh_error_timestamp"),
+            }
+        return record
 
     def mark_refresh_outcome(self, tab, server_key, *, actor_id=None):
         """Publish READY when the tab's snapshot is readable, else record a failed refresh; return whether it is."""
@@ -763,6 +778,27 @@ class SyncCacheConsistency:
         return result
 
 
+def apply_refresh_failures_to_response(request, response):
+    """Name the tab states that the request's failed refreshes published, so the browser keeps their render."""
+    failures = request.__dict__.get(_REFRESH_FAILURES_ATTRIBUTE)
+    if failures and request.htmx:
+        _add_hx_trigger(response, "librenmsRefreshFailed", failures)
+    return response
+
+
+def _add_hx_trigger(response, event, payload):
+    """Add one event to the response's HX-Trigger header and keep the events it already names."""
+    existing = response.get("HX-Trigger")
+    try:
+        trigger_payload = json.loads(existing) if existing else {}
+    except (TypeError, ValueError):
+        trigger_payload = {existing: None} if existing else {}
+    if not isinstance(trigger_payload, dict):
+        trigger_payload = {}
+    trigger_payload[event] = payload
+    response["HX-Trigger"] = json.dumps(trigger_payload, separators=(",", ":"))
+
+
 def apply_transition_to_response(request, response, transition):
     """Attach one mutation transition to the endpoint's existing response style."""
     if transition is None:
@@ -784,15 +820,7 @@ def _write_transition_to_response(request, response, transition):
         response.get("Location") or response.get("HX-Redirect") or response.get("HX-Refresh") == "true"
     )
     if request.htmx and not browser_navigation:
-        existing = response.get("HX-Trigger")
-        try:
-            trigger_payload = json.loads(existing) if existing else {}
-        except (TypeError, ValueError):
-            trigger_payload = {existing: None} if existing else {}
-        if not isinstance(trigger_payload, dict):
-            trigger_payload = {}
-        trigger_payload["librenmsCacheChanged"] = payload
-        response["HX-Trigger"] = json.dumps(trigger_payload, separators=(",", ":"))
+        _add_hx_trigger(response, "librenmsCacheChanged", payload)
 
     if transition.error and browser_navigation:
         messages.warning(

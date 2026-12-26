@@ -30,7 +30,11 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import (
     seed_cables_snapshot,
     sensor_row,
 )
-from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    announced_refresh_failure,
+    make_user_with_perms,
+    message_texts,
+)
 
 SERVER_KEY = "default"
 HOST_ID = 6401
@@ -306,6 +310,7 @@ def test_an_uncached_refresh_shows_no_rows(client, live_librenms, monkeypatch):
     assert response.context["cable_sync"]["table"] is None
     assert source_cache.read(subject, Resource.CABLES, SERVER_KEY) is None
     assert SyncCacheConsistency(subject).status(SERVER_KEY)[SyncTab.CABLES.value]["state"] == "refresh_failed"
+    announced_refresh_failure(response, subject, SyncTab.CABLES, SERVER_KEY)
 
 
 @pytest.mark.django_db

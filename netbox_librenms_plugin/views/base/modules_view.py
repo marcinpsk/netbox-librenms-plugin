@@ -1298,7 +1298,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self.render_sync_partial(request, obj, self.active_server_key, {"module_sync": empty})
         plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.MODULES])
-        coordinator = SyncCacheConsistency.for_refresh(plan)
+        coordinator = SyncCacheConsistency.for_refresh(plan, request)
         owner = plan.owner(Resource.MODULES)
         self.librenms_id, lookup_error = self.resolve_librenms_id(owner)
         if self.librenms_id is None:
