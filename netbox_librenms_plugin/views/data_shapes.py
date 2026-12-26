@@ -62,7 +62,7 @@ class CaptureDataShapeView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin,
         # passes — so a plain get_object_or_404 would let such a user capture (and see the modal's
         # find_pii values for) any device by raw pk. An out-of-scope id 404s like a nonexistent one.
         # A chassis member that is not the master has no LibreNMS device of its own.
-        device = ensure_mapping_owner(self.restrict_object_or_404(Device, pk=device_id))
+        device = ensure_mapping_owner(self.page_object_or_404(Device, pk=device_id))
 
         # Scope the LibreNMS client + id lookup to the server the user is viewing (multi-server).
         server_key = self.rebind_api_for_posted_server(request.GET)

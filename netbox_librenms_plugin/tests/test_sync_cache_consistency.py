@@ -2720,6 +2720,14 @@ def test_cache_get_endpoint_requires_plugin_and_object_view_permissions(client, 
         kwargs={"object_type": "device", "pk": device.pk, **extra_kwargs},
     )
 
+    change_only_user = grant(
+        make_user_with_perms(f"cache-change-{route_name}", [("change", Device)], plugin_write=False),
+        "view",
+        plugin_model,
+    )
+    client.force_login(grant(change_only_user, "view", Device, constraints={"pk": 0}))
+    assert client.get(url, {"server_key": "primary"}).status_code == 200
+
     client.force_login(read_only_user)
     response = client.get(url, {"server_key": "primary"})
     assert response.status_code == 200

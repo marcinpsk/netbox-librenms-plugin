@@ -1566,6 +1566,41 @@ def test_a_page_opens_for_a_change_only_object_when_the_user_may_view_the_model(
     assert response.status_code == (200 if view_elsewhere else 404)
 
 
+@pytest.mark.parametrize(
+    "name",
+    ["device_interface_sync", "device_cable_sync", "device_ipaddress_sync", "device_vlan_sync", "device_module_sync"],
+)
+def test_a_tab_refresh_needs_the_view_permission_of_the_model(client, default_server, name):
+    from dcim.models import Device
+
+    page = make_device("refresh-change-only")
+    client.force_login(make_user_with_perms("refresh-change-only-user", [("change", Device)]))
+
+    response = client.post(
+        reverse(f"plugins:netbox_librenms_plugin:{name}", args=[page.pk]),
+        {"server_key": "unknown"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize("name", ["capture_data_shape", "update_device_location", "move_chassis_mappings"])
+def test_an_action_of_the_page_accepts_a_device_that_the_user_may_only_change(client, default_server, name):
+    from dcim.models import Device
+
+    page = make_device("action-change-only")
+    user = make_user_with_perms("action-change-only-user", [("change", Device)], constraints={"pk": page.pk})
+    client.force_login(grant(user, "view", Device, constraints={"pk": 0}))
+    url = reverse(f"plugins:netbox_librenms_plugin:{name}", args=[page.pk])
+
+    # An unknown server ends the request before LibreNMS is read.
+    send = client.get if name == "capture_data_shape" else client.post
+    response = send(url, {"server_key": "unknown"})
+
+    assert response.status_code == (200 if name == "capture_data_shape" else 302)
+
+
 def test_the_platform_create_takes_a_manufacturer_that_the_user_may_only_change(client, servers):
     """The modal offers a change-only manufacturer, so the create accepts it."""
     from dcim.models import Manufacturer, Platform

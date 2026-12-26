@@ -702,6 +702,40 @@ class TestTheWriterRefusesWhatTheActorCannotView:
         device.refresh_from_db()
         assert device.primary_ip4_id is None
 
+    @pytest.mark.parametrize("constrained", ["add", "change", None])
+    def test_a_primary_ip_that_moves_the_new_interface_out_of_the_scope_rolls_back(self, client, settings, constrained):
+        _servers(settings, SERVER_KEY)
+        device, _interfaces = _device("ip-scope-new-interface")
+        port = {"port_id": 7116, "ifName": "eth1", "ifDescr": "eth1", "ifType": "ethernetCsmacd", "ifSpeed": 10**9}
+        seed_ip_snapshot(
+            device,
+            [ip_address_row("198.18.116.10", 7116, 24)],
+            [port],
+            device={"ip": "198.18.116.10"},
+            server_key=SERVER_KEY,
+        )
+        user = make_user_with_perms(
+            "ip-scope-new-interface-user",
+            [("view", Device), ("change", Device), ("view", Interface), ("add", IPAddress), ("change", IPAddress)],
+        )
+        for action in ("add", "change"):
+            constraints = {"device__primary_ip4__isnull": True} if action == constrained else None
+            user = grant(user, action, Interface, constraints=constraints)
+        client.force_login(user)
+
+        _sync(
+            client,
+            device,
+            ["198.18.116.10/24"],
+            **{"set-primary-ip-toggle": "on", "create-missing-interfaces-toggle": "on"},
+        )
+
+        written = constrained is None
+        assert Interface.objects.filter(device=device).exists() is written
+        assert IPAddress.objects.filter(address="198.18.116.10/24").exists() is written
+        device.refresh_from_db()
+        assert (device.primary_ip4_id is not None) is written
+
     def test_a_confirmed_vrf_move_out_of_the_view_scope_rolls_back(self, client, settings):
         _servers(settings, SERVER_KEY)
         device, (eth1,) = _device("ip-scope-writer-move", "eth1")

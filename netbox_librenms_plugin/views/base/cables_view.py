@@ -249,7 +249,7 @@ class BaseCableTableView(
 
     def get_object(self, pk):
         """Retrieve the object (Device or VirtualMachine)."""
-        return self.visible_object_or_404(self.model, pk=pk)
+        return self.page_object_or_404(self.model, pk=pk)
 
     def _viewable_queryset(self, model):
         """Return a read-scoped queryset during a real authenticated request."""

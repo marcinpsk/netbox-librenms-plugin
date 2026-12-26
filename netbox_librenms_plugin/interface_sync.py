@@ -98,6 +98,15 @@ def interface_rows_outside_scope(written, created, *, addable_queryset, changeab
     return refused
 
 
+def require_new_interface_in_scope(interface, addable_queryset, changeable_queryset):
+    """Raise ``NewInterfaceOutsideScope`` when the created *interface* is now outside a scope of the user."""
+    refused = interface_rows_outside_scope(
+        {interface.pk}, {interface.pk}, addable_queryset=addable_queryset, changeable_queryset=changeable_queryset
+    )
+    if refused:
+        raise NewInterfaceOutsideScope(refused[interface.pk])
+
+
 def recorded_component_models():
     """Return the models whose writes ``collect_component_writes`` records: Module, each component that a module can carry, and VMInterface."""
     from dcim.models.device_components import ModularComponentModel
@@ -667,11 +676,7 @@ def resolve_or_create_interface_from_port(  # noqa: C901
         speed_converter=speed_converter,
     ).interface
     if created:
-        refused = interface_rows_outside_scope(
-            {interface.pk}, {interface.pk}, addable_queryset=addable_queryset, changeable_queryset=changeable_queryset
-        )
-        if refused:
-            raise NewInterfaceOutsideScope(refused[interface.pk])
+        require_new_interface_in_scope(interface, addable_queryset, changeable_queryset)
     if not viewable_queryset.filter(pk=interface.pk).exists():
         raise ValueError("The synchronized NetBox interface is outside your view scope.")
     return interface

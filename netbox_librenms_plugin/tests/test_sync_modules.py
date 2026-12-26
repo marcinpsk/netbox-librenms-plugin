@@ -7222,6 +7222,8 @@ def test_the_carrier_rule_link_names_a_manufacturer_only_when_the_user_may_see_i
 
     assert 'data-action="add-carrier-rule"' in rows[4]
     assert (f"manufacturer={vendor.pk}&" in unescape(rows[4])) is (vendor_grant is not None)
+    # Without a manufacturer the rule applies to each vendor, so the link must not promise one.
+    assert ("with this device's manufacturer" in unescape(rows[4])) is (vendor_grant is not None)
 
 
 @pytest.mark.django_db

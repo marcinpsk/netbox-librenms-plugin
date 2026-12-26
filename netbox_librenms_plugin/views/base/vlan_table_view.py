@@ -38,7 +38,7 @@ class BaseVLANTableView(
 
     def get_object(self, pk):
         """Retrieve the object (Device or VirtualMachine)."""
-        return self.visible_object_or_404(self.model, pk=pk)
+        return self.page_object_or_404(self.model, pk=pk)
 
     def post(self, request, pk):
         """Handle POST request to fetch and cache LibreNMS VLAN data."""
