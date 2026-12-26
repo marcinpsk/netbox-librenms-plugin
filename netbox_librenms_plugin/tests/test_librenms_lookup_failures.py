@@ -387,23 +387,17 @@ def _serve_one_cable(librenms_server, device_id, *, port_id, name):
 
 
 @pytest.mark.django_db
-def test_cable_refresh_reports_a_host_discovery_conflict_when_the_snapshot_is_not_stored(
+def test_cable_refresh_of_an_oob_only_device_reports_a_snapshot_that_is_not_stored(
     client, librenms_server, settings, monkeypatch
 ):
-    """The cache drops the snapshot of the controller rows; the user still learns why the host has no link."""
+    """The cache drops the snapshot of the controller rows, so the tab shows no rows and says why."""
     from django.core.cache import caches
 
     from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab
 
     oob_id = 1290
     server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = seed_mapping(make_device("cable-uncached-owner"), server_key, own=CONFLICTING_DEVICE_ID)
     target = seed_mapping(make_device("cable-uncached-target.example.test"), server_key, oob=oob_id, oob_type="bmc")
-    librenms_server.register(
-        f"/api/v0/devices/{target.name}",
-        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
-        method="GET",
-    )
     _serve_one_cable(librenms_server, oob_id, port_id=91, name="bmc0")
     client.force_login(make_superuser("cable-uncached-user"))
     snapshot_key = SyncCacheConsistency(target).snapshot_key(SyncTab.CABLES, server_key)
@@ -426,37 +420,7 @@ def test_cable_refresh_reports_a_host_discovery_conflict_when_the_snapshot_is_no
 
     assert dropped == [snapshot_key]
     assert response.context["cable_sync"]["table"] is None
-    # The refusal, and the error of the snapshot.
-    assert len(rendered_messages) == 2
-    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
-
-
-@pytest.mark.django_db
-def test_cable_refresh_of_an_oob_only_device_stores_its_discovered_host_and_reads_both_rows(
-    client, librenms_server, settings
-):
-    """A refresh discovers the host of a device that links only its controller, and reads the cables of both."""
-    from netbox_librenms_plugin.server_mappings import read_mapping
-
-    host_id, oob_id = 1292, 1293
-    server_key = _point_plugin_at(settings, librenms_server.url)
-    target = seed_mapping(make_device("cable-discovered-host.example.test"), server_key, oob=oob_id, oob_type="bmc")
-    librenms_server.register_device_row(target.name, host_id, hostname=target.name, ip="198.18.36.10", os="ios")
-    _serve_one_cable(librenms_server, host_id, port_id=101, name="eth0")
-    _serve_one_cable(librenms_server, oob_id, port_id=102, name="bmc0")
-    client.force_login(make_superuser("cable-discovered-host-user"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[target.pk]),
-        {"server_key": server_key},
-        headers={"HX-Request": "true"},
-    )
-
-    target.refresh_from_db()
-    mapping = read_mapping(target)
-    assert response.status_code == 200
-    assert (mapping.own_id(server_key), mapping.oob_id(server_key)) == (host_id, oob_id)
-    assert {row.record["local_port"] for row in response.context["cable_sync"]["table"].rows} == {"eth0", "bmc0"}
+    assert rendered_messages == ["Cable data could not be cached. Refresh before syncing."]
 
 
 @pytest.mark.django_db

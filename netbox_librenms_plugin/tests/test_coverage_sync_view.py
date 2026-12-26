@@ -12,10 +12,12 @@ from netbox_librenms_plugin.tests.conftest import (
     make_interface,
     make_ip,
     make_superuser,
+    make_virtual_chassis,
     make_virtual_chassis_members,
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_summary,
     seed_mapping,
     seed_stored_mapping,
 )
@@ -2943,3 +2945,26 @@ class TestDualStackIdentity:
         modal = _mismatch_modal(response)
         for value in ("192.0.2.8", "2001:db8::8", "node-v4.example.test", "node-v6.example.test"):
             assert value in modal
+
+    @pytest.mark.parametrize("viewed", ["controller-only", "chassis-master", "chassis-member"])
+    def test_primaries_of_two_librenms_devices_show_the_conflict_on_each_page(
+        self, logged_in_client, librenms_server, viewed
+    ):
+        device = page_device = _dual_stack_device(f"dual-stack-conflict-{viewed}", None)
+        if viewed == "controller-only":
+            seed_mapping(device, SERVER_KEY, oob=6687, oob_type="bmc")
+        else:
+            member = make_device("dual-stack-conflict-other")
+            make_virtual_chassis("dual-stack-conflict", device, member)
+            page_device = member if viewed == "chassis-member" else device
+        for address, librenms_id in (("192.0.2.8", 6685), ("2001%3Adb8%3A%3A8", 6686)):
+            row = {"device_id": librenms_id, "ip": "192.0.2.8"}
+            librenms_server.register(f"/api/v0/devices/{address}", {"status": "ok", "devices": [row]})
+
+        response = logged_in_client.get(_sync_url(page_device))
+
+        assert response.context["controller_rows_only"] is (viewed == "controller-only")
+        assert response.context["link"]["conflict_ids"] == (6685, 6686)
+        assert 'data-link-state="conflict"' in response.content.decode()
+        device.refresh_from_db()
+        assert mapping_summary(device).get(SERVER_KEY, {}).get("own") is None
