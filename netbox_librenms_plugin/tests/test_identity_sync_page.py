@@ -286,30 +286,6 @@ class TestAValidRowWrites:
         assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}, texts
 
 
-@pytest.mark.django_db
-class TestADiscoveringWrite:
-    """One request finds the row, stores its ID and writes a field."""
-
-    def test_the_id_and_the_name_are_stored(self, client, stub):
-        device = make_device("writer-discovers")
-        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS, hostname="from-librenms")
-
-        texts = _post(client, make_superuser("writer-discovers-user"), "update_device_name", device)
-
-        assert _state(device)[0] == "from-librenms", texts
-        assert mapping_summary(Device.objects.get(pk=device.pk)) == {SERVER: {"own": HOST_ID}}
-
-    def test_a_refused_row_stores_and_writes_nothing(self, client, stub):
-        device = _set_oob_ip(make_device("writer-discovers-refused"))
-        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS, hostname="from-librenms")
-        before = _state(device)
-
-        texts = _post(client, make_superuser("writer-discovers-refused-user"), "update_device_name", device)
-
-        assert _state(device) == before
-        assert texts == [REFUSALS[Reason.OWN_CONTROLLER_ADDRESS]]
-
-
 @transactional_db_with_all_apps()
 class TestALinkThatChangesDuringTheReadWritesNothing:
     @pytest.mark.parametrize("view_name", FIELD_WRITERS)
@@ -332,49 +308,6 @@ class TestALinkThatChangesDuringTheReadWritesNothing:
 
         assert _written(before, _state(device)) == {"mapping"}
         assert texts == [REFUSALS[Reason.IDENTITY_CHANGED]]
-
-
-DELETED_TEXT = "The object that was looked up in LibreNMS no longer exists."
-
-
-@transactional_db_with_all_apps()
-class TestADeviceThatIsDeletedDuringItsDiscovery:
-    @pytest.fixture
-    def device(self, stub):
-        """Return an unlinked Device that another session deletes while LibreNMS answers its lookup."""
-        device = make_device("discovery-deleted")
-        row = {"device_id": HOST_ID, "ip": ADDRESS, "hostname": "from-librenms", "serial": "FROM-LIBRENMS"}
-        row |= {"hardware": HARDWARE, "os": OS_NAME}
-
-        def delete_then_answer(**_request):
-            try:
-                Device.objects.filter(pk=device.pk).delete()
-            finally:
-                connections.close_all()
-            return 200, {"status": "ok", "devices": [row]}
-
-        stub.register(f"/api/v0/devices/{device.name}", delete_then_answer)
-        return device
-
-    @pytest.mark.parametrize(
-        ("view_name", "data"),
-        [
-            *((view_name, {}) for view_name in FIELD_WRITERS),
-            ("create_and_assign_platform", {"platform_name": "Deleted OS", "librenms_os": OS_NAME}),
-        ],
-    )
-    def test_a_field_write_says_that_it_no_longer_exists(self, client, device, view_name, data):
-        texts = _post(client, make_superuser("discovery-deleted-user"), view_name, device, data)
-
-        assert not Device.objects.filter(pk=device.pk).exists()
-        assert not Platform.objects.filter(name="Deleted OS").exists()
-        assert texts == [DELETED_TEXT]
-
-    def test_the_page_says_that_it_no_longer_exists(self, client, device):
-        page = _page(client, make_superuser("discovery-deleted-page-user"), device)
-
-        assert not Device.objects.filter(pk=device.pk).exists()
-        assert DELETED_TEXT in page
 
 
 SECONDARY = "secondary"
@@ -433,42 +366,10 @@ class TestTheIdentityBanner:
 
         assert _banner(_page(client, make_superuser("banner-chassis-oob-ip-user"), source)) is None
 
-    def test_a_refused_discovery_shows_the_banner_and_offers_no_add(self, client, stub):
-        """LibreNMS has a row for the name, so an add would make a duplicate."""
-        device = _set_oob_ip(make_device("banner-discovery-refused"))
-        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS)
-
-        page = _page(client, make_superuser("banner-discovery-refused-user"), device)
-
-        assert _banner(page) == Reason.OWN_CONTROLLER_ADDRESS
-        assert page.count(REFUSALS[Reason.OWN_CONTROLLER_ADDRESS]) == 1
-        assert 'data-bs-target="#add-device-modal"' not in page
-        assert mapping_summary(Device.objects.get(pk=device.pk)) == {}
-
-    @pytest.mark.parametrize(("may_change", "stored"), [(True, {SERVER: {"own": HOST_ID}}), (False, {})])
-    def test_the_page_stores_a_discovered_id_only_for_a_user_who_may_change_the_device(
-        self, client, stub, may_change, stored
-    ):
-        device = make_device(f"banner-discovery-{may_change}")
-        stub.register_device_row(device.name, HOST_ID, ip=ADDRESS, hostname=device.name)
-        grants = [("view", Device), *([("change", Device)] if may_change else [])]
-
-        page = _page(client, make_user_with_perms(f"banner-discovery-user-{may_change}", grants), device)
-
-        assert _banner(page) is None
-        assert mapping_summary(Device.objects.get(pk=device.pk)) == stored
-
-    @pytest.mark.parametrize("known_by", ["name", "stored ID"])
-    def test_the_location_object_of_librenms_shows_as_its_name(self, client, stub, known_by):
-        """A discovered row and a row of a stored ID show the same location."""
-        if known_by == "name":
-            device = make_device("banner-location-name")
-            identifier = device.name
-        else:
-            device = _linked("banner-location-id")
-            identifier = HOST_ID
+    def test_the_location_object_of_librenms_shows_as_its_name(self, client, stub):
+        device = _linked("banner-location-id")
         location = {"id": 5, "location": device.site.name, "lat": 1.5}
-        stub.register_device_row(identifier, HOST_ID, ip=ADDRESS, hostname=device.name, location=location)
+        stub.register_device_row(HOST_ID, HOST_ID, ip=ADDRESS, hostname=device.name, location=location)
 
         page = _page(client, make_superuser(f"banner-location-user-{device.pk}"), device)
 

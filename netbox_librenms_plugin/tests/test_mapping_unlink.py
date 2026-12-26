@@ -240,6 +240,18 @@ class TestStale:
         }
         assert mapping_summary(_fresh(interfaces["both"])) == {"other": {"own": 5299}}
 
+    @pytest.mark.parametrize("kind", ["device", "vm"])
+    def test_custom_fields_that_became_unreadable_after_the_offer_are_stale(self, writer, server, kind):
+        owner, _interfaces = _linked(kind, f"stale-unreadable-{kind}")
+        token = offered_token(edit_mapping(writer, owner, own_id="4110"))
+        type(owner).objects.filter(pk=owner.pk).update(custom_field_data=[])
+        before = domain_state()
+
+        response = _confirm(writer, owner, token)
+
+        assert domain_state() == before
+        assert "assumptions.linkable" in stale_paths(response, owner.name)
+
     def test_a_server_removed_after_the_offer_is_stale(self, writer, server, settings):
         """The editor changes only a configured server, and its confirmation follows the same rule."""
         owner, _interfaces = _linked("device", "stale-server-removed")
@@ -323,9 +335,13 @@ class TestRefusals:
             ("not-a-port", "text"),
             ({"id": 0}, "zero-id"),
             ({"id": 5110, "oob": {"id": "abc"}}, "port-with-unreadable-oob"),
-            ({"id": 5110, "oob": {"id": 5111}}, "port-with-oob"),
+            ({"id": 5110, "oob": {"id": 5111, "type": "ilo"}}, "port-with-oob"),
             ({"id": 5110, "note": "hand edit"}, "port-with-unknown-key"),
             (None, "no-json-object"),
+            (
+                {"id": 5110, "_migrated_to": {"device_id": 1, "server_key": "default", "at": "2026-11-01T00:00:00Z"}},
+                "port-with-marker",
+            ),
         ],
         ids=[
             "bool",
@@ -335,6 +351,7 @@ class TestRefusals:
             "port-with-oob",
             "port-with-unknown-key",
             "no-json-object",
+            "port-with-marker",
         ],
     )
     def test_a_malformed_interface_entry_in_the_scope_refuses_and_names_it(

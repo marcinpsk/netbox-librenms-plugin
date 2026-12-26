@@ -46,17 +46,6 @@
 {% include "netbox_librenms_plugin/inc/_identity_banner.html" %}
 {% endfor %}
 
-{% if found_but_not_linked %}
-<div class="alert alert-info d-flex align-items-start" role="alert" data-librenms-not-linked>
-    <i class="mdi mdi-link-variant me-2 fs-3"></i>
-    <div>
-        <strong>LibreNMS has this device, but it is not linked to this object.</strong>
-        You do not have permission to link it. Ask a user who may change this object to open this page.
-        {% if controller_rows_only %}Until then, this page shows only the cables of its out-of-band controller.{% else %}After that, the sync tabs show here.{% endif %}
-    </div>
-</div>
-{% endif %}
-
 {% if server_selection_error %}
 <div class="alert {% if server_selection_state == 'selection_required' %}alert-info{% else %}alert-danger{% endif %}"
      role="alert" id="librenms-server-selection-error">
@@ -72,7 +61,7 @@
 
 {% if chassis_owner_problem %}
 {% include "netbox_librenms_plugin/inc/_chassis_owner_problem.html" with problem=chassis_owner_problem %}
-{% elif server_selection_blocked and not server_selection_has_usable_mapping %}
+{% elif server_selection_blocked and not server_selection_has_usable_mapping and server_selection_state != "malformed_mapping" %}
 <div class="alert alert-warning d-flex align-items-start" role="alert" id="librenms-server-selection-recovery">
     <i class="mdi mdi-lifebuoy me-2 fs-3"></i>
     <div>
@@ -320,13 +309,15 @@
 
 {% if not server_selection_blocked %}
 <!-- Only show Device Status and Sync Cards if NOT a VC member OR if this device IS the sync device.
+     A member page shows the status card only for the master's Link proposal.
      Hidden entirely for a migrated donor: its update/sync actions (name, type, serial,
      platform, location, Add to LibreNMS) must not write back onto the merged-away device. -->
-{% if not migrated_to_marker and not chassis_member_refusal %}
+{% if not migrated_to_marker %}
+{% if not chassis_member_refusal or link %}
 <!-- Device Status and Sync Cards Side by Side -->
 <div class="row mb-3">
-    <!-- Left: Device Status Card (Smaller) -->
-    <div class="col-md-3">
+    <!-- Left: Device Status Card; wider for a proposed match, which has no sync card beside it -->
+    <div class="{% if link %}col-md-6{% else %}col-md-3{% endif %}">
         <div class="card">
             <h5 class="card-header d-flex justify-content-between align-items-center">
                 LibreNMS Status
@@ -343,19 +334,24 @@
                         <tr>
                             <th scope="row" style="width: 40%; padding-left: 1rem;">Status</th>
                             <td>
-                                <span class="{% if device_info_unavailable %}text-warning{% elif found_in_librenms %}text-success{% else %}text-danger{% endif %}">
-                                    {% if found_but_not_linked %}
-                                    <i class="mdi mdi-link-variant"></i> Not linked
-                                    {% elif device_info_unavailable %}
+                                <span class="{% if device_info_unavailable %}text-warning{% elif found_in_librenms %}text-success{% elif link %}text-secondary{% elif host_not_read %}text-warning{% else %}text-danger{% endif %}">
+                                    {% if device_info_unavailable %}
                                     <i class="mdi mdi-alert-circle-outline"></i> Details unavailable
                                     {% elif found_in_librenms %}
                                     <i class="mdi mdi-check-circle"></i> Found
+                                    {% elif link %}
+                                    <i class="mdi mdi-link-variant-off"></i> Not linked
+                                    {% elif host_not_read %}
+                                    <i class="mdi mdi-alert-circle-outline"></i> Link refused
                                     {% else %}
                                     <i class="mdi mdi-close-circle"></i> Not found
                                     {% endif %}
                                 </span>
                             </td>
                         </tr>
+                        {% if link %}
+                        {% include "netbox_librenms_plugin/inc/_link_match_rows.html" %}
+                        {% endif %}
 
                         {% if found_in_librenms %}
                         {# The link can be on a chassis member that the viewer may not see. #}
@@ -774,12 +770,14 @@
     {% endwith %}
     {% endif %}
 </div> <!-- End Device Status and Sync Cards Row -->
-{% elif not migrated_to_marker and not sync_device_migrated %}
+{% endif %}
+{% if chassis_member_refusal and not sync_device_migrated %}
 <!-- The field writers refuse this member with the same text; the merge banner replaces it when the master was merged. -->
 <p class="text-muted mb-3" data-chassis-member-refusal>
     <i class="mdi mdi-information-outline"></i> {{ chassis_member_refusal }}
     {% if viewable_sync_device %}<a href="{{ viewable_sync_device.get_absolute_url }}">{{ viewable_sync_device }}</a>{% endif %}
 </p>
+{% endif %}
 {% endif %} <!-- End conditional for showing cards -->
 
 <!-- Last Updated Information and Cache Countdown -->
@@ -792,9 +790,7 @@ A failed lookup is not an answer about the device, so it is shown before the bra
 than as one of their outcomes. Saying "not found" here would send the user to clear a librenms_id
 that may well be correct.
 {% endcomment %}
-{% if discovery_refused %}
-{% include "netbox_librenms_plugin/inc/_discovery_refused.html" %}
-{% elif librenms_lookup_error %}
+{% if librenms_lookup_error %}
 <div class="alert alert-danger d-flex align-items-center" data-lookup-outage>
     <i class="mdi mdi-alert-circle me-2"></i>
     <div>
@@ -872,7 +868,7 @@ A migrated donor has its active librenms_id cleared (so it is never found_in_lib
 banner above directs the user to the per-row "Move to winner" actions that live in these tabs.
 Render the tabs in migrated mode too, or those interface/IP move controls are unreachable.
 {% endcomment %}
-{% if controller_rows_only and not found_in_librenms and not librenms_lookup_error and not host_row_refused and not found_but_not_linked %}
+{% if controller_rows_only and not found_in_librenms and not librenms_lookup_error %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 
@@ -975,12 +971,12 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
 </div>
 
 
-{% else %}
+{% elif not host_not_read %}{# The identity banner tells why a refused link was not read. #}
 <div>
     <div class="alert alert-warning d-flex align-items-center">
         <i class="mdi mdi-alert me-2"></i>
         <div>
-            <strong>Device not found:</strong>
+            <strong data-device-not-found>Device not found:</strong>
             {% if librenms_device_id %}
             Device has custom field <code>librenms_id</code> set to <code>{{ librenms_device_id }}</code> but was not found in LibreNMS.
             {% else %}
@@ -990,14 +986,12 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
             <span class="text-muted">
                 <strong>Options to resolve:</strong>
                 <ul class="mb-2">
-                    <li><strong>Remove the custom field value</strong> to enable automatic matching. The plugin will attempt to find the device using:
-                        <ul>
-                            <li>Primary IP address</li>
-                            <li>Primary IP DNS name (FQDN)</li>
-                            <li>Device name</li>
-                        </ul>
-                    </li>
-                    <li><strong>Update the custom field</strong> with the correct LibreNMS device ID</li>
+                    {% if mapping_editor and not mapping_editor.blocked and server_key in mapping_editor.editable_keys %}
+                    <li data-recovery-edit-mapping><strong>Correct the LibreNMS ID of this server</strong> in <strong>Edit server mappings</strong>.</li>
+                    {% else %}
+                    <li data-recovery-ask-for-mapping-edit>Ask a user who has the plugin write permission and can change this object to <strong>correct the LibreNMS ID of this server</strong>.</li>
+                    {% endif %}
+                    <li>Do not clear the whole <code>librenms_id</code> custom field: that also removes the mappings of the other servers and the OOB controller.</li>
                     <li><strong>Verify the device exists</strong> in LibreNMS at the configured server</li>
                 </ul>
             </span>
@@ -1006,7 +1000,7 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
 
 </div>
 {% endif %}
-{% elif not librenms_lookup_error and not host_row_refused and not found_but_not_linked %}
+{% elif not librenms_lookup_error %}
 {% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 <!-- End Tab Content -->

@@ -218,6 +218,11 @@ def seed_mapping(
     return obj
 
 
+def unmapped_only_constraint():
+    """Return an object permission constraint that admits only objects without a stored mapping, as an operator can write one."""
+    return [{f"{_STORAGE_FIELD}__{_MAPPING_KEY}__isnull": True}, {f"{_STORAGE_FIELD}__{_MAPPING_KEY}": None}]
+
+
 def seed_malformed_preference(obj, *, save=True):
     """Seed a stored preference that names no server, as a hand edit does; the server mappings stay. Return *obj*."""
     stored = copy.deepcopy(_stored_value(obj))
@@ -239,13 +244,13 @@ def seed_unmapped(obj, server="default", *, save=True):
     return obj
 
 
-def seed_quarantined(obj, *, save=True):
+def seed_quarantined(obj, *, value="not-a-mapping", save=True):
     """
-    Seed a mapping on *obj* that no reader can use, as a hand-edited or corrupt value; return *obj*.
+    Seed the mapping *value* on *obj* that no reader can use, as a hand-edited or corrupt value; return *obj*.
 
     Every path that refuses an invalid mapping refuses it. With *save*, save *obj*.
     """
-    fields = _put_stored_value(obj, "not-a-mapping")
+    fields = _put_stored_value(obj, value)
     if read_mapping(obj).container is not ContainerStatus.INVALID:
         raise AssertionError("The quarantine seed must read as an invalid mapping.")
     if save:

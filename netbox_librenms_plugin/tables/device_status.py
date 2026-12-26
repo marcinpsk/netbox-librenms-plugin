@@ -30,7 +30,14 @@ from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.mapping_owner import OwnerProblem
 from netbox_librenms_plugin.serial_identity import display
+from netbox_librenms_plugin.tables.link_status import checked_server_url, render_link_status
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
+
+_OWNER_PROBLEM_LABELS = {
+    OwnerProblem.NO_MASTER: "No chassis master",
+    OwnerProblem.MISPLACED: "Misplaced mappings",
+    OwnerProblem.MALFORMED: "Stored mapping needs repair",
+}
 
 
 def _has_declared_control(record: dict) -> bool:
@@ -57,12 +64,10 @@ class DeviceStatusTable(DeviceTable):
         self.unknown_chassis = frozenset()
 
     def render_librenms_status(self, value, record):
-        """Render LibreNMS sync status with link to sync page."""
-        sync_url = reverse(
-            "plugins:netbox_librenms_plugin:device_librenms_sync",
-            kwargs={"pk": record.pk},
+        """Render the stored link, or the proposed match, with a link to the sync page."""
+        sync_url = checked_server_url(
+            self, reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": record.pk})
         )
-
         if record.virtual_chassis_id in self.unknown_chassis:
             # No owner is decided, so the row cannot show the status of the chassis.
             return mark_safe(
@@ -71,7 +76,7 @@ class DeviceStatusTable(DeviceTable):
             )
         ownership = self.ownerships.get(record.virtual_chassis_id)
         if ownership is not None and ownership.problem is not None:
-            label = "No chassis master" if ownership.problem is OwnerProblem.NO_MASTER else "Misplaced mappings"
+            label = _OWNER_PROBLEM_LABELS[ownership.problem]
             return format_html(
                 '<a href="{}"><span class="text-warning" data-owner-problem="{}">'
                 '<i class="mdi mdi-alert"></i> {}</span></a>',
@@ -91,17 +96,12 @@ class DeviceStatusTable(DeviceTable):
             return format_html(
                 '<a href="{}"><span class="text-info" data-delegated-sync>'
                 '<i class="mdi mdi-server-network"></i> See {}</span></a>',
-                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": owner.pk}),
+                checked_server_url(
+                    self, reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": owner.pk})
+                ),
                 owner,
             )
-        if value:
-            status = '<span class="text-success"><i class="mdi mdi-check-circle"></i> Found</span>'
-        elif value is False:
-            status = '<span class="text-danger"><i class="mdi mdi-close-circle"></i> Not Found</span>'
-        else:
-            status = '<span class="text-secondary"><i class="mdi mdi-help-circle"></i> Unknown</span>'
-
-        return mark_safe(f'<a href="{sync_url}">{status}</a>')
+        return render_link_status(self, value, record, sync_url)
 
     class Meta(DeviceTable.Meta):
         """Meta options for DeviceStatusTable."""

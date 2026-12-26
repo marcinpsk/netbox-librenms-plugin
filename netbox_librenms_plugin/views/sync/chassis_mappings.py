@@ -9,7 +9,7 @@ from django.shortcuts import redirect
 from django.views import View
 from utilities.exceptions import PermissionsViolation
 
-from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE, OwnerProblem, chassis_ownership
+from netbox_librenms_plugin.mapping_owner import MappingOwnerError, OwnerProblem, chassis_ownership
 from netbox_librenms_plugin.server_mappings import (
     MappingMoveRefused,
     lock_device_chassis,
@@ -82,10 +82,10 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
         if chassis is None:
             raise _MoveRefused("This device is not a member of a virtual chassis.")
         ownership = chassis_ownership(chassis.master_id, prefetch_mappings(members))
-        if ownership.problem is OwnerProblem.NO_MASTER:
-            raise _MoveRefused(NO_MASTER_MESSAGE)
         if ownership.problem is None:
             raise _MoveRefused(NOTHING_TO_MOVE_MESSAGE, messages.INFO)
+        if ownership.problem is not OwnerProblem.MISPLACED:
+            raise _MoveRefused(str(MappingOwnerError(ownership)))
         if shown != (str(chassis.pk), str(ownership.master.pk)):
             raise _MoveRefused(CHASSIS_CHANGED_MESSAGE)
         rows = (ownership.master, *ownership.holders)

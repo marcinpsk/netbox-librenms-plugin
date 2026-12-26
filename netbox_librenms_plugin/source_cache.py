@@ -30,7 +30,7 @@ from netbox_librenms_plugin.acquisition.snapshot import (
     SourceBinding,
     SourceSnapshot,
 )
-from netbox_librenms_plugin.librenms_api import configured_cache_timeout, stored_librenms_id
+from netbox_librenms_plugin.librenms_api import configured_cache_timeout
 from netbox_librenms_plugin.server_mappings import MappingRole, identity_q, prefetch_mappings, read_mapping
 from netbox_librenms_plugin.sync_cache import sync_snapshot_key
 
@@ -237,8 +237,12 @@ def read(subject, resource, server_key, *, user=None):
 def _binding_holds(snapshot, resource, owner):
     """Compare the acquired binding with the owner's current effective identity and source."""
     prefetch_mappings([owner])
-    host_id = stored_librenms_id(owner, snapshot.server_key)
-    link = oob_link(read_mapping(owner), snapshot.server_key) if resource in OOB_ACQUIRERS else None
+    mapping = read_mapping(owner)
+    # A merged donor binds no snapshot, as acquisition refuses it, also beside an own ID that a hand edit kept.
+    if mapping.merged(snapshot.server_key):
+        return False
+    host_id = mapping.host_id(snapshot.server_key)
+    link = oob_link(mapping, snapshot.server_key) if resource in OOB_ACQUIRERS else None
     current = SourceBinding(
         snapshot.server_key,
         ObjectRef.of(owner),

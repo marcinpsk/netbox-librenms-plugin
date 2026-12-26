@@ -13,23 +13,15 @@ from utilities.permissions import get_permission_for_model
 
 from netbox_librenms_plugin.constants import PERM_CHANGE_PLUGIN, PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.identity_rule import (
+    Reason,
     Signal,
-    can_store,
     checked_host_row,
-    discovery_for,
     log_refusal,
 )
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
-from netbox_librenms_plugin.librenms_api import (
-    LibreNMSAPI,
-    LibreNMSIDConflictError,
-    LibreNMSLookupError,
-    refused_row_error,
-    stored_librenms_id,
-)
-from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import MappingRole, can_store_device_mapping
+from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+from netbox_librenms_plugin.server_mappings import MappingRole, identity_owners, read_mapping
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode
 
 logger = logging.getLogger(__name__)
@@ -532,15 +524,6 @@ class NetBoxObjectPermissionMixin:
         return self.require_object_permissions_json(method)
 
 
-NOT_LINKED_MESSAGE = (
-    "This object is not linked to a LibreNMS device. A user who may change it must open its LibreNMS Sync page first."
-)
-
-
-class NotLinkedError(LibreNMSLookupError):
-    """The object holds no LibreNMS ID, and this user may not store one."""
-
-
 def server_unavailable_json():
     """Answer a JSON request that needs a server-scoped snapshot when no LibreNMS server is usable."""
     return JsonResponse({"status": "error", "message": "No usable LibreNMS server is configured."}, status=503)
@@ -585,61 +568,45 @@ class LibreNMSAPIMixin:
             self._librenms_api = LibreNMSAPI()
         return self._librenms_api
 
-    def resolve_librenms_id(self, obj, *, store=None, merged=None):
-        """
-        Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` when *obj* has none that this request can use.
+    def stored_librenms_id(self, obj, server_key=None):
+        """Return the own LibreNMS ID that *obj* stores on the server (the bound one by default), or None. It never writes."""
+        return read_mapping(obj).own_id(server_key or self.librenms_api.server_key)
 
-        A discovery stores the ID. A user who may not store it gets no discovery and a :class:`NotLinkedError`.
-        A caller that only shows the ID passes *store* False to discover it without a write. A list passes *merged*,
-        whether a merge retired *obj*, from one query (``merged_pks``).
-        """
-        if store is None:
-            store = can_store(self.request.user, obj)
-            if not store:
-                librenms_id = coerce_librenms_id(stored_librenms_id(obj, self.librenms_api.server_key))
-                return librenms_id, NotLinkedError(NOT_LINKED_MESSAGE) if librenms_id is None else None
-        try:
-            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store, merged=merged)), None
-        except LibreNMSIDConflictError as exc:
-            return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
+    def not_linked_message(self, server_key=None):
+        """Return the refusal for an object that has no stored link to the server."""
+        server_key = server_key or self.librenms_api.server_key
+        return f"Not linked to {LibreNMSAPI.get_available_servers().get(server_key, server_key)}."
 
-    def snapshot_subject_refusal(self, obj):
-        """Return why a writer cannot use the cached snapshot of *obj*, or None; it resolves the ID as a refresh does."""
-        # The claim of a stored ID refuses another owner; only a cached ID can get one after the refresh.
-        if can_store_device_mapping(obj):
-            return None
-        librenms_id, lookup_error = self.resolve_librenms_id(obj)
-        if librenms_id is not None:
-            return None
-        return self.scoped_lookup_message(lookup_error) if lookup_error else "Device not found in LibreNMS."
-
-    def live_host_row(self, obj, *, discovery=None):
-        """
-        Return the LibreNMS row of *obj*, read live and checked, for a write from that row.
-
-        *discovery* is by default what this user may do: store a discovered ID on *obj*, or only read it.
-        """
-        if discovery is None:
-            discovery = discovery_for(self.request.user, obj)
-        return checked_host_row(self.librenms_api, obj, live=True, discovery=discovery)
+    def live_host_row(self, obj):
+        """Return the LibreNMS row that *obj* is linked to, read live and checked, for a write from that row."""
+        return checked_host_row(self.librenms_api, obj, live=True)
 
     def host_row_refusal(self, obj, checked):
         """Return why a write cannot use *checked*, the host or controller row of *obj*, or None."""
         if checked.allowed:
             return None
         if checked.verdict is not None:
-            # A refused discovery is logged where it is refused.
-            if checked.device_id is not None:
-                log_refusal(checked.verdict)
+            log_refusal(checked.verdict)
             # The named text has the ID of the link, so it needs a user who may see *obj* too.
             if not visible_pks(type(obj), [obj.pk], self.request.user):
                 return checked.message
-            return self.scoped_lookup_message(refused_row_error(obj, checked))
+            return self._refused_row_text(obj, checked)
         if checked.message is not None:
             return checked.message
         if checked.signal is Signal.NEW:
-            return "Device not found in LibreNMS"
+            return self.not_linked_message(checked.server)
         return "Failed to retrieve device info from LibreNMS"
+
+    def _refused_row_text(self, obj, checked):
+        """Return the refusal of *checked*; it names the one owner of the LibreNMS ID to a user who may see that object."""
+        verdict = checked.verdict
+        if verdict.reason is not Reason.IDENTITY_OWNED:
+            return checked.message
+        owners = identity_owners(verdict.server, verdict.device_id, exclude=[(type(obj), obj.pk)])
+        if len(owners) != 1 or not visible_pks(type(owners[0]), [owners[0].pk], self.request.user):
+            return checked.message
+        label = "VM" if owners[0]._meta.model_name == "virtualmachine" else "device"
+        return f"LibreNMS ID {verdict.device_id} is already assigned to {label} '{owners[0].name}'"
 
     def identity_banners(self, holder, read_rows) -> list[dict]:
         """Return the banners for the stored links of *holder*: one for each refused row that *read_rows* gives."""
@@ -652,14 +619,6 @@ class LibreNMSAPIMixin:
             for row in read_rows()
             if row.verdict is not None and not row.verdict.allowed
         ]
-
-    def scoped_lookup_message(self, error):
-        """Return a lookup message; it names the owner of a LibreNMS ID only to a user who may see that object."""
-        message = getattr(error, "message", None) or str(error)
-        conflict = getattr(error, "conflict", None)
-        if conflict is None or not visible_pks(type(conflict), [conflict.pk], self.request.user):
-            return message
-        return error.named_message
 
     def _render_server_key(self):
         """
@@ -830,7 +789,11 @@ class LibreNMSAPIMixin:
         merged = {"has_write_permission": self.has_write_permission(), **context}
         # Only the partial response renders the messages; the full page renders them once in base.html.
         merged["sync_partial_response"] = True
-        response = render(request, self.partial_template_name, {**merged, **build_migrated_context(obj, server_key)})
+        response = render(
+            request,
+            self.partial_template_name,
+            {**merged, **build_migrated_context(obj, server_key, user=request.user)},
+        )
         return apply_refresh_failures_to_response(request, response)
 
     def rebind_api_for_posted_server(self, data):

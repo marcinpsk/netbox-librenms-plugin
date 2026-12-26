@@ -75,15 +75,16 @@ class TestDeviceStatusTable:
     @pytest.mark.parametrize(
         ("value", "css_class", "label"),
         [
-            (True, "text-success", "Found"),
-            (False, "text-danger", "Not Found"),
-            (None, "text-secondary", "Unknown"),
+            ("linked", "text-success", "linked"),
+            ("refused", "text-warning", "refused"),
+            # A row that the page did not match, such as a row of a table export, was not checked.
+            (None, "text-secondary", "not_checked"),
         ],
     )
     def test_status_links_to_the_real_sync_route(self, value, css_class, label):
         from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 
-        device = make_device(f"status-{label.lower().replace(' ', '-')}")
+        device = make_device(f"status-{label}")
         table = DeviceStatusTable(type(device).objects.none())
 
         html = str(table.render_librenms_status(value, device))
@@ -96,7 +97,7 @@ class TestDeviceStatusTable:
             in html
         )
         assert css_class in html
-        assert label in html
+        assert f'data-link-state="{label}"' in html
 
     @pytest.mark.parametrize("grant_action", ["view", "change", None], ids=["view", "change", "hidden"])
     def test_the_status_list_names_the_sync_member_only_to_its_viewer(
@@ -138,7 +139,8 @@ class TestDeviceStatusTable:
         assert "<b>bold</b>" not in body
         # The row names the delegation in each case; a hidden sync member gets a link to the member's own page.
         (delegated,) = re.findall(r'<a href="([^"]*)"><span class="text-info" data-delegated-sync>', body)
-        assert delegated == (sync_url if grant_action else own_url)
+        # The link opens the sync page on the server that the status list checked.
+        assert delegated.split("?")[0] == (sync_url if grant_action else own_url)
         assert '<span class="text-danger"><i class="mdi mdi-close-circle"></i>' not in body
 
     @pytest.mark.parametrize("sync_member_visible", [True, False], ids=["visible", "hidden"])
@@ -172,7 +174,7 @@ class TestDeviceStatusTable:
             )
 
         assert response.content.decode().count("data-delegated-sync") == 3
-        scoped = [query for query in queries if f'"dcim_device"."id" IN ({sync_member.pk})' in query["sql"]]
+        scoped = [query for query in queries if f'AND "dcim_device"."id" IN ({sync_member.pk})' in query["sql"]]
         # The user holds no change permission, so a hidden member costs no second query.
         assert len(scoped) == 1
 

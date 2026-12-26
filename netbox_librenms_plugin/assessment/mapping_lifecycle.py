@@ -1,25 +1,74 @@
-"""Assess the host changes of a NetBox device or VM on one server, and offer their interface cascade."""
+"""
+Assess the mapping lifecycle operations of a NetBox device or VM on one server, and offer them.
 
+Link stores the LibreNMS device that the object matches. Unlink, relink and change_oob remove or
+replace a host ID, and clear that server's port IDs on the interfaces of the object's scope.
+"""
+
+import json
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
-from netbox_librenms_plugin.identity_rule import RowFacts, Slots, named_verdict
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason, RowFacts, Slots, named_verdict
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+from netbox_librenms_plugin.mapping_owner import mapping_ownership
+from netbox_librenms_plugin.matching import (
+    CANDIDATE_PAIRS,
+    Candidate,
+    Conflict,
+    Match,
+    NoMatch,
+    NotChecked,
+    Unreachable,
+    find_librenms_match,
+)
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     ContainerStatus,
+    MalformedCustomFieldData,
     MappingRole,
     ServerState,
+    chassis_links,
     device_identity_owner,
     host_change_scope,
     host_entry,
+    identity_owners,
+    is_writable,
     read_mapping,
     stored_entry_digest,
 )
 
+# The stored forms on which a link can write an own ID; matching proposes nothing on any other.
 _LINKABLE = frozenset({ContainerStatus.ABSENT, ContainerStatus.SCOPED})
+
+
+class LinkState(StrEnum):
+    """What the assessment found for one object on one server."""
+
+    LINKED = "linked"
+    REFUSED = "refused"
+    # The entry records a merge marker: the links of the object went to the winner.
+    MERGED = "merged"
+    MATCH = "match"
+    OWNED = "owned"
+    # The identity rule refuses the match as the host of the object, for example because it is a controller.
+    NOT_HOST = "not_host"
+    # The two probes of one candidate pair found two different devices.
+    CONFLICT = "conflict"
+    NO_MATCH = "no_match"
+    UNREACHABLE = "unreachable"
+    NOT_CHECKED = "not_checked"
+
+
+@dataclass(frozen=True)
+class LinkIdentity:
+    """The object, and the server whose own ID the link sets."""
+
+    model: str
+    pk: int
+    server: str
 
 
 @dataclass(frozen=True)
@@ -46,6 +95,265 @@ class LinkFacts:
             os=self.os,
             hardware=self.hardware,
         )
+
+
+@dataclass(frozen=True)
+class LinkChoices:
+    """The LibreNMS device that the operator confirms, the lookup candidate that matched it, and what the lookup read."""
+
+    librenms_id: int
+    matched_by: str
+    facts: LinkFacts
+    # JSON of the facts of each other device that the lookup found and refused, by LibreNMS ID.
+    refused: str
+
+    @classmethod
+    def of(cls, match):
+        """Return the choices that confirm *match*."""
+        refused = {other.librenms_id: asdict(LinkFacts.of(other.facts)) for other in match.refused}
+        return cls(match.librenms_id, match.candidate.value, LinkFacts.of(match.facts), json.dumps(refused))
+
+    def refused_facts(self):
+        """Return the :class:`RowFacts` of each refused device."""
+        return [
+            LinkFacts(**facts).row_facts(int(librenms_id)) for librenms_id, facts in json.loads(self.refused).items()
+        ]
+
+
+@dataclass(frozen=True)
+class LinkPrimaryIP:
+    """A primary IP address that a probe sent."""
+
+    pk: int
+    address: str
+
+
+@dataclass(frozen=True)
+class LinkInputs:
+    """Both primary IPs, which every lookup asks for, and the later inputs up to and including the matched one."""
+
+    primary_ip4: LinkPrimaryIP | None
+    primary_ip6: LinkPrimaryIP | None
+    dns_name4: str | None
+    dns_name6: str | None
+    name: str | None
+
+
+@dataclass(frozen=True)
+class LinkChassis:
+    """The virtual chassis of a Device, and whether the Device is its mapping owner: the master."""
+
+    pk: int
+    owner: bool
+
+
+@dataclass(frozen=True)
+class LinkAssumptions:
+    """The stored mapping that the link writes over, the refusal of the identity rule, the chassis, and the match."""
+
+    linkable: bool
+    own_id: int | None
+    migrated: bool
+    # The first reason of the identity rule, None when it accepts the match as the host of the object.
+    refusal: str | None
+    # Why the rule refuses each other device that the lookup found: another reason can change the match.
+    refused: str
+    chassis: LinkChassis | None
+    inputs: LinkInputs
+    # The URL of the LibreNMS instance that matched: the same server key can name another instance later.
+    instance: str
+
+
+@dataclass(frozen=True)
+class LinkEffects:
+    """The own LibreNMS ID that the link stores on the server."""
+
+    own_id: int
+
+
+@intent.register
+@dataclass(frozen=True)
+class Link:
+    """Store the matched LibreNMS ID as the own ID of the object on the server."""
+
+    RESOURCE = intent.Resource.MAPPING_LIFECYCLE
+    ACTION = "link"
+
+    identity: LinkIdentity
+    choices: LinkChoices
+    assumptions: LinkAssumptions
+    effects: LinkEffects
+
+    def claims(self):
+        """Take the own-ID slot of the object on the server, and the LibreNMS ID in the device space."""
+        identity = self.identity
+        return (
+            intent.Claim(f"mapping.own:{identity.model}:{identity.pk}:{identity.server}", True),
+            intent.Claim(f"mapping.identity:{identity.server}:device:{self.effects.own_id}", True),
+        )
+
+
+def bound_inputs(inputs, matched_by):
+    """Return the lookup inputs that a match by *matched_by* read: both primary IPs, and every later input to its pair."""
+    order = list(Candidate)
+    reached = max(order.index(candidate) for candidate in CANDIDATE_PAIRS[Candidate(matched_by)])
+
+    def read(candidate, value):
+        return value if reached >= order.index(candidate) else None
+
+    ip4, ip6 = inputs.primary_ip4, inputs.primary_ip6
+    return LinkInputs(
+        primary_ip4=LinkPrimaryIP(ip4.pk, ip4.address) if ip4 is not None else None,
+        primary_ip6=LinkPrimaryIP(ip6.pk, ip6.address) if ip6 is not None else None,
+        dns_name4=read(Candidate.DNS_NAME4, ip4.dns_name if ip4 is not None else None),
+        dns_name6=read(Candidate.DNS_NAME6, ip6.dns_name if ip6 is not None else None),
+        name=read(Candidate.NAME, inputs.name),
+    )
+
+
+def _chassis(obj):
+    """Return the chassis of *obj* and whether *obj* is its mapping owner; None outside a chassis."""
+    chassis_id = getattr(obj, "virtual_chassis_id", None)
+    if chassis_id is None:
+        return None
+    owner = mapping_ownership(obj).owner
+    return LinkChassis(chassis_id, owner is not None and owner.pk == obj.pk)
+
+
+def _refused_reasons(verdicts):
+    """Return the reasons of each refused device, by LibreNMS ID, as one text."""
+    return "; ".join(f"{verdict.device_id}: {', '.join(sorted(verdict.reasons))}" for verdict in verdicts)
+
+
+def build_link(obj, server, *, choices, inputs, verdict, refused):
+    """
+    Return the link operation of *obj* for the confirmed *choices*, from the state that the caller read.
+
+    The assessment and the rebuild both call this, so an operation compares equal only when the
+    stored mapping, the identity verdict, the chassis owner and the lookup inputs are the same.
+
+    Args:
+        obj (Device | VirtualMachine): The object, as the caller read it.
+        server (LibreNMSAPI): A client bound to the server.
+        choices (LinkChoices): The matched LibreNMS ID, its candidate and its facts.
+        inputs (LookupInputs): The lookup inputs of *obj*.
+        verdict (Verdict): The decision of the identity rule on the ID as the host of *obj*.
+        refused (Iterable[Verdict]): The decision on each other device of the *choices*, in their order.
+
+    """
+    server_key = server.server_key
+    mapping = read_mapping(obj)
+    return Link(
+        identity=LinkIdentity(obj._meta.label_lower, obj.pk, server_key),
+        choices=choices,
+        assumptions=LinkAssumptions(
+            linkable=_linkable(mapping, server_key),
+            own_id=mapping.own_id(server_key),
+            migrated=_merged(mapping, server_key),
+            refusal=verdict.reason.value if verdict.reason is not None else None,
+            refused=_refused_reasons(refused),
+            chassis=_chassis(obj),
+            inputs=bound_inputs(inputs, choices.matched_by),
+            instance=server.librenms_url,
+        ),
+        effects=LinkEffects(choices.librenms_id),
+    )
+
+
+@dataclass(frozen=True)
+class LinkAssessment:
+    """The link state of one object on one server, the match, the owner of a matched ID, the refusal, and the offer."""
+
+    state: LinkState
+    server_key: str
+    match: Match | None = None
+    owner: object = None
+    offer: intent.Offer | None = None
+    conflict_ids: tuple = ()
+    refusal: str | None = None
+
+
+_UNMATCHED_STATES = {NoMatch: LinkState.NO_MATCH, Unreachable: LinkState.UNREACHABLE, NotChecked: LinkState.NOT_CHECKED}
+
+
+def _linkable(mapping, server_key):
+    """Return whether a link can store an own ID: a usable mapping, and no unreadable entry on the server."""
+    return mapping.container in _LINKABLE and is_writable(mapping, server_key)
+
+
+def _merged(mapping, server_key):
+    """Return whether the entry on the server records a migration marker; a marker beside an OOB ID counts too."""
+    entry = mapping.server(server_key)
+    return entry is not None and entry.migration.recorded
+
+
+def link_state_without_matching(obj, server_key):
+    """Return LINKED, REFUSED or MERGED when the stored mapping decides the state, else None; this sends no request."""
+    try:
+        mapping = read_mapping(obj)
+    except MalformedCustomFieldData:
+        # Custom fields that are not an object hold no mapping, so the row asks for repair.
+        return LinkState.REFUSED
+    own_id = mapping.own_id(server_key)
+    linkable = _linkable(mapping, server_key)
+    if (own_id is not None or linkable) and _merged(mapping, server_key):
+        return LinkState.MERGED
+    if mapping.host_id(server_key) is not None:
+        return LinkState.LINKED
+    return None if linkable and own_id is None else LinkState.REFUSED
+
+
+def read_link_assessment(obj, server, context, *, deadline=None):
+    """
+    Match *obj* on the server of the client *server* and offer the link of a match that the identity rule accepts.
+
+    It writes nothing. An object with an own ID, or whose stored value or merge marker refuses a link,
+    gets no match, and neither does a member of a chassis that a merge retired.
+
+    Args:
+        obj (Device | VirtualMachine): The object.
+        server (LibreNMSAPI): A client bound to the server.
+        context (IntentContext | None): The context of the offer; None offers nothing.
+        deadline (matching.Deadline | None): The deadline of the lookup.
+
+    Returns:
+        LinkAssessment: The state, and for a match its offer.
+
+    """
+    server_key = server.server_key
+    if (state := link_state_without_matching(obj, server_key)) is not None:
+        return LinkAssessment(state, server_key)
+    if chassis_links(obj, server_key).is_merged:
+        return LinkAssessment(LinkState.MERGED, server_key)
+    result = find_librenms_match(obj, server, deadline=deadline)
+    if isinstance(result, Conflict):
+        return LinkAssessment(LinkState.CONFLICT, server_key, conflict_ids=result.librenms_ids)
+    if not isinstance(result, Match):
+        return LinkAssessment(_UNMATCHED_STATES[type(result)], server_key)
+    if result.verdict.reason is Reason.IDENTITY_OWNED:
+        owners = identity_owners(server_key, result.librenms_id, exclude=[(type(obj), obj.pk)])
+        # Several objects can hold the ID already; none of them is named.
+        owner = owners[0] if len(owners) == 1 else None
+        return LinkAssessment(LinkState.OWNED, server_key, match=result, owner=owner)
+    if not result.verdict.allowed:
+        return LinkAssessment(LinkState.NOT_HOST, server_key, match=result, refusal=result.verdict.refusal)
+    operation = build_link(
+        obj,
+        server,
+        choices=LinkChoices.of(result),
+        inputs=result.inputs,
+        verdict=result.verdict,
+        refused=[other.verdict for other in result.refused],
+    )
+    return LinkAssessment(
+        LinkState.MATCH,
+        server_key,
+        match=result,
+        offer=intent.offer(operation, context) if context is not None else None,
+    )
+
+
+# Host changes: unlink, relink and change_oob.
 
 
 @dataclass(frozen=True)
@@ -353,7 +661,10 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
 
     """
     cls = HOST_CHANGES[action]
-    entry = host_entry(obj, server_key)
+    try:
+        entry = host_entry(obj, server_key)
+    except MalformedCustomFieldData:
+        return HostChangeAssessment(HostChangeState.REFUSED, action, server_key, ServerState(server_key), choices)
     mapping = read_mapping(obj)
     stored = mapping.server(server_key)
 
@@ -363,10 +674,15 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
     # Every other refusal names the object, so an object outside the view scope refuses first.
     if not _may_see([obj], user):
         return answer(HostChangeState.SCOPE)
-    if mapping.container not in _LINKABLE or (stored is not None and stored.malformed):
+    if not _linkable(mapping, server_key):
         return answer(HostChangeState.REFUSED)
     if stored is not None and stored.migration.recorded:
         return answer(HostChangeState.MIGRATED)
+    if cls is ChangeOOB and entry.own_id is not None and entry.own_id == entry.oob_id:
+        # Without its OOB slot the ID of the controller would read as the host ID.
+        return answer(
+            HostChangeState.IDENTITY, refusal=f"{REFUSALS[Reason.OWN_CONTROLLER_ID]} Replace the LibreNMS ID first."
+        )
     if (claimed := cls.claimed_id(choices)) is not None:
         try:
             owner = device_identity_owner(server_key, claimed, exclude_model=type(obj), exclude_pk=obj.pk)

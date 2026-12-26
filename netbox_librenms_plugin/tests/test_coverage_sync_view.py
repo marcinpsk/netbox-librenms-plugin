@@ -17,6 +17,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapping_summary,
     seed_mapping,
     seed_stored_mapping,
 )
@@ -2697,26 +2698,6 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_the_misplaced_m
 
 
 @pytest.mark.django_db
-def test_the_member_banner_reads_the_cached_id_of_the_master(logged_in_client, librenms_server):
-    """Without the mapping field the master's ID lives in the cache; the banner names it, as the header does."""
-    from django.core.cache import cache
-    from extras.models import CustomField
-
-    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-    CustomField.objects.filter(name="librenms_id").delete()
-    _chassis, (master, member) = make_virtual_chassis_members("banner-cached-id")
-    cache.set(librenms_id_cache_key(master, SERVER_KEY), 6702, 300)
-    _register_device(librenms_server, 6702, master.name)
-
-    # Without a stored mapping the page reads the default server.
-    response = logged_in_client.get(_sync_url(member))
-
-    assert response.context["has_librenms_id"] is True
-    assert response.context["sync_device_has_librenms_id"] is True
-
-
-@pytest.mark.django_db
 @pytest.mark.parametrize("may_view_sync_member", [True, False], ids=["viewable", "hidden"])
 def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
     client, librenms_server, may_view_sync_member
@@ -2965,145 +2946,25 @@ class TestDualStackIdentity:
         for value in ("192.0.2.8", "2001:db8::8", "node-v4.example.test", "node-v6.example.test"):
             assert value in modal
 
-    def test_an_unmapped_device_is_found_by_its_ipv4_primary(self, logged_in_client, librenms_server):
-        device = _dual_stack_device("dual-stack-unmapped", None)
-        _register_device(librenms_server, 6694, "192.0.2.8", ip="192.0.2.8")
-        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6694}]})
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["librenms_device_id"] == 6694
-        assert librenms_server.requests[0]["path"] == "/api/v0/devices/192.0.2.8"
-
-
-def _refused_discovery_alert(response):
-    """Return the one alert that shows the lookup error of the page, if it shows a refused discovery, else None."""
-    html = response.content.decode()
-    if "data-lookup-outage" in html:
-        return None
-    alerts = re.findall(r"<div[^>]*data-discovery-refused>.*?</div>\s*</div>", html, re.S)
-    message = response.context["librenms_lookup_error"].message
-    return alerts[0] if len(alerts) == 1 and message in alerts[0] else None
-
-
-@pytest.mark.django_db
-class TestDualStackDiscovery:
-    def test_primaries_that_name_two_librenms_devices_store_no_id(self, logged_in_client, librenms_server):
-        from netbox_librenms_plugin.server_mappings import read_mapping
-
-        device = _dual_stack_device("dual-stack-conflict", None)
-        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6695}]})
-        librenms_server.register("/api/v0/devices/2001:db8::8", {"status": "ok", "devices": [{"device_id": 6696}]})
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["librenms_device_id"] is None
-        assert response.context["librenms_lookup_error"] is not None
-        assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
-
-    def test_primary_dns_names_that_name_two_librenms_devices_store_no_id(self, logged_in_client, librenms_server):
-        from netbox_librenms_plugin.server_mappings import read_mapping
-
-        device = _dual_stack_device(
-            "dual-stack-dns-conflict", None, dns_names=("node-v4.example.test", "node-v6.example.test")
-        )
-        librenms_server.register(
-            "/api/v0/devices/node-v4.example.test", {"status": "ok", "devices": [{"device_id": 6698}]}
-        )
-        librenms_server.register(
-            "/api/v0/devices/node-v6.example.test", {"status": "ok", "devices": [{"device_id": 6699}]}
-        )
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["librenms_device_id"] is None
-        assert response.context["librenms_lookup_error"] is not None
-        assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
-
-    @pytest.mark.parametrize("ipv4_dns_name", ["node-v4.example.test", "192.0.2.8"], ids=["own-name", "the-address"])
-    def test_a_refused_primary_still_contradicts_the_other_dns_name(
-        self, logged_in_client, librenms_server, ipv4_dns_name
-    ):
-        """The IPv4 primary finds a device of another object, and the DNS names find that one and a free one."""
-        from netbox_librenms_plugin.server_mappings import read_mapping
-
-        seed_mapping(make_device("dual-stack-owner"), SERVER_KEY, own=6681)
-        device = _dual_stack_device("dual-stack-refused", None, dns_names=(ipv4_dns_name, "node-v6.example.test"))
-        for value, librenms_id in (
-            ("192.0.2.8", 6681),
-            (ipv4_dns_name, 6681),
-            ("node-v6.example.test", 6682),
-        ):
-            row = {"device_id": librenms_id, "ip": "192.0.2.8"}
-            librenms_server.register(f"/api/v0/devices/{value}", {"status": "ok", "devices": [row]})
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["librenms_device_id"] is None
-        assert response.context["librenms_lookup_error"] is not None
-        assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) is None
-        paths = [request["path"] for request in librenms_server.requests]
-        assert len(paths) == len(set(paths))
-
-    def test_the_page_of_a_controller_only_device_shows_why_the_discovery_stored_no_id(
-        self, logged_in_client, librenms_server
-    ):
-        device = _dual_stack_device("dual-stack-controller", None)
-        seed_mapping(device, SERVER_KEY, oob=6687, oob_type="bmc")
-        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6685}]})
-        librenms_server.register("/api/v0/devices/2001:db8::8", {"status": "ok", "devices": [{"device_id": 6686}]})
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["controller_rows_only"]
-        assert _refused_discovery_alert(response) is not None
-
-    @pytest.mark.parametrize("viewed", ["the sync member", "another member"])
-    def test_the_page_of_a_chassis_member_shows_why_the_discovery_stored_no_id(
+    @pytest.mark.parametrize("viewed", ["controller-only", "chassis-master", "chassis-member"])
+    def test_primaries_of_two_librenms_devices_show_the_conflict_on_each_page(
         self, logged_in_client, librenms_server, viewed
     ):
-        master = _dual_stack_device("dual-stack-chassis", None)
-        member = make_device("dual-stack-chassis-member")
-        make_virtual_chassis("dual-stack-chassis", master, member)
-        librenms_server.register("/api/v0/devices/192.0.2.8", {"status": "ok", "devices": [{"device_id": 6683}]})
-        librenms_server.register("/api/v0/devices/2001:db8::8", {"status": "ok", "devices": [{"device_id": 6684}]})
+        device = page_device = _dual_stack_device(f"dual-stack-conflict-{viewed}", None)
+        if viewed == "controller-only":
+            seed_mapping(device, SERVER_KEY, oob=6687, oob_type="bmc")
+        else:
+            member = make_device("dual-stack-conflict-other")
+            make_virtual_chassis("dual-stack-conflict", device, member)
+            page_device = member if viewed == "chassis-member" else device
+        for address, librenms_id in (("192.0.2.8", 6685), ("2001%3Adb8%3A%3A8", 6686)):
+            row = {"device_id": librenms_id, "ip": "192.0.2.8"}
+            librenms_server.register(f"/api/v0/devices/{address}", {"status": "ok", "devices": [row]})
 
-        response = logged_in_client.get(_sync_url(master if viewed == "the sync member" else member))
+        response = logged_in_client.get(_sync_url(page_device))
 
-        assert _refused_discovery_alert(response) is not None
-
-    def test_an_outage_of_a_cached_id_that_a_vm_claimed_is_no_refused_discovery(
-        self, logged_in_client, librenms_server
-    ):
-        """The master of a chassis keeps a cached ID that a VM linked later, and LibreNMS does not answer for it."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-        master = _dual_stack_device("dual-stack-claimed", None)
-        make_virtual_chassis("dual-stack-claimed", master, make_device("dual-stack-claimed-member"))
-        cache.set(librenms_id_cache_key(master, SERVER_KEY), 6688)
-        seed_mapping(make_vm("dual-stack-claimer"), SERVER_KEY, own=6688)
-        librenms_server.register("/api/v0/devices/6688", {"status": "error"}, status=500)
-
-        response = logged_in_client.get(_sync_url(master))
-
-        assert response.context["librenms_lookup_error"] is not None
-        assert response.context["librenms_device_id"] is None
-        assert "data-lookup-outage" in response.content.decode()
-        assert "data-discovery-refused" not in response.content.decode()
-
-    def test_primaries_that_name_one_librenms_device_store_its_id(self, logged_in_client, librenms_server):
-        from netbox_librenms_plugin.server_mappings import read_mapping
-
-        device = _dual_stack_device("dual-stack-agree", None)
-        _register_device(librenms_server, 6697, "192.0.2.8", ip="192.0.2.8")
-        for address in ("192.0.2.8", "2001:db8::8"):
-            librenms_server.register(f"/api/v0/devices/{address}", {"status": "ok", "devices": [{"device_id": 6697}]})
-
-        response = logged_in_client.get(_sync_url(device))
-
-        assert response.context["librenms_device_id"] == 6697
-        assert read_mapping(type(device).objects.get(pk=device.pk)).own_id(SERVER_KEY) == 6697
-        paths = [request["path"] for request in librenms_server.requests]
-        assert paths[:2] == ["/api/v0/devices/192.0.2.8", "/api/v0/devices/2001:db8::8"]
+        assert response.context["controller_rows_only"] is (viewed == "controller-only")
+        assert response.context["link"]["conflict_ids"] == (6685, 6686)
+        assert 'data-link-state="conflict"' in response.content.decode()
+        device.refresh_from_db()
+        assert mapping_summary(device).get(SERVER_KEY, {}).get("own") is None

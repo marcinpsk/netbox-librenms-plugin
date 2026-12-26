@@ -12,8 +12,6 @@ from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine, VMInterface
 
-from netbox_librenms_plugin.acquisition.coordinator import resource_owner
-from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.constants import (
     HOST_NAME_COLLISION_REASON,
     NAME_OWNER_STALE,
@@ -96,19 +94,6 @@ from netbox_librenms_plugin.views.mixins import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def _interfaces_snapshot_refusal(view, obj):
-    """
-    Return why a writer cannot use the interfaces snapshot of *obj*, read on its owner, the chassis sync device.
-
-    An owner that the user cannot view gets no ID lookup here: its discovery text can name its LibreNMS IDs,
-    and the user-scoped snapshot read refuses that owner's snapshot after this check.
-    """
-    owner = resource_owner(obj, Resource.INTERFACES)
-    if not view.restricted_queryset(type(owner)).filter(pk=owner.pk).exists():
-        return None
-    return view.snapshot_subject_refusal(owner)
 
 
 def _log_write(message, *args):
@@ -597,11 +582,6 @@ class SyncInterfacesView(
 
         The view keeps the assessment, so the rows, the relationships and the snapshot state come from one read.
         """
-        # Another object can claim the ID of the snapshot after the refresh.
-        if (refusal := _interfaces_snapshot_refusal(self, obj)) is not None:
-            self._assessment = None
-            messages.error(request, refusal)
-            return None
         self._assessment = read_interface_assessment(
             obj, server_key, get_interface_name_field(request, obj), user=request.user
         )
@@ -2797,8 +2777,6 @@ class _BaseRelationshipSyncView(
         if not port_id or not related_port_id:
             return JsonResponse({"error": f"port_id and {self.related_port_param} are required"}, status=400)
 
-        if (refusal := _interfaces_snapshot_refusal(self, obj)) is not None:
-            return JsonResponse({"error": refusal}, status=409)
         current_edge = self._get_current_edge(obj, server_key, request, port_id, related_port_id)
         if current_edge is None:
             return JsonResponse(

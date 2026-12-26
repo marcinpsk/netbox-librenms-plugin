@@ -244,10 +244,6 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
         if not self.restricted_queryset(Device, "view").filter(pk=cache_obj.pk).exists():
             self._cable_source_refusal = "You do not have permission to view the LibreNMS cable source device."
             return None
-        # Another object can claim the ID of the snapshot after the refresh.
-        if (refusal := self.snapshot_subject_refusal(cache_obj)) is not None:
-            self._cable_source_refusal = refusal
-            return None
         self._cache_device = cache_obj
         cache_key = source_cache.snapshot_key(obj, Resource.CABLES, server_key)
         assessed = read_cable_assessment(request, obj, server_key, get_interface_name_field(request, obj))
@@ -1791,7 +1787,7 @@ class CableRemoteCreateView(SyncCablesView):
     @staticmethod
     def _hostname_neighbour_still_maps_to(mapping_owner, row, server_key):
         """True unless *mapping_owner* exists and no longer maps to the row's hostname-derived neighbour."""
-        return mapping_owner is None or read_mapping(mapping_owner).own_id(server_key) == link_neighbour_id(row)
+        return mapping_owner is None or read_mapping(mapping_owner).host_id(server_key) == link_neighbour_id(row)
 
     @staticmethod
     def _proposed_interface_name(request, obj, row, port):

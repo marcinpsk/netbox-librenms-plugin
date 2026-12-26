@@ -7,7 +7,12 @@ from django.conf import settings as django_settings
 
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.mapping_owner import MappingOwnership, mapping_ownership
-from netbox_librenms_plugin.server_mappings import PreferenceStatus, read_mapping
+from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, PreferenceStatus, read_mapping
+
+MALFORMED_MAPPING_MESSAGE = (
+    "The custom fields of the object that holds the LibreNMS mappings are not a JSON object, so its mappings "
+    "cannot be read. Repair the custom fields first."
+)
 
 
 class ServerSelectionState(StrEnum):
@@ -18,6 +23,8 @@ class ServerSelectionState(StrEnum):
     SELECTION_REQUIRED = "selection_required"
     # The virtual chassis of the page object has no mapping owner.
     OWNER_PROBLEM = "owner_problem"
+    # The custom fields of the mapping owner are not a JSON object.
+    MALFORMED_MAPPING = "malformed_mapping"
 
 
 @dataclass(frozen=True)
@@ -209,14 +216,25 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
             ownership=ownership,
         )
     owner = ownership.owner
+    try:
+        owner_mapping = read_mapping(owner)
+    except MalformedCustomFieldData:
+        return ObjectServerSelection(
+            state=ServerSelectionState.MALFORMED_MAPPING,
+            active_key=None,
+            requested_key=requested_key,
+            installation_default_key=installation_default_key,
+            mapping_owner=None,
+            mappings=(),
+            error=MALFORMED_MAPPING_MESSAGE,
+        )
     installation_default_key = installation_default_key or installation_default_server_key()
     available_servers = LibreNMSAPI.get_available_servers()
     if requested_key == "default" and requested_key not in available_servers and installation_default_key:
         requested_key = installation_default_key
-    mappings = build_server_mappings(owner)
+    mappings = build_server_mappings(owner, mapping=owner_mapping)
     mappings_by_key = {mapping.server_key: mapping for mapping in mappings}
     selectable = tuple(mapping for mapping in mappings if mapping.is_selectable)
-    owner_mapping = read_mapping(owner)
     legacy_mapping = owner_mapping.legacy.is_legacy
     selectable_keys = {mapping.server_key for mapping in selectable}
     preference_is_stored = owner_mapping.preference.status is not PreferenceStatus.ABSENT
@@ -252,8 +270,14 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
         migrated_scope = migrated_entry is not None and migrated_entry.migration.recorded
         available_requested_key = requested_key in available_servers
         legacy_default_scope = legacy_mapping and available_requested_key and requested_key == installation_default_key
+        # An object with no legacy ID and no entry of a configured server opens on any configured server.
+        unmapped_scope = (
+            not legacy_mapping
+            and not any(entry.server in available_servers for entry in owner_mapping.servers)
+            and available_requested_key
+        )
         if (mapping is None or not mapping.is_selectable) and not (
-            (migrated_scope and available_requested_key) or legacy_default_scope
+            (migrated_scope and available_requested_key) or legacy_default_scope or unmapped_scope
         ):
             return ObjectServerSelection(
                 state=ServerSelectionState.INVALID,
@@ -261,7 +285,7 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
                 requested_key=requested_key,
                 installation_default_key=installation_default_key,
                 mapping_owner=owner,
-                mappings=build_server_mappings(owner, requested_key),
+                mappings=build_server_mappings(owner, requested_key, mapping=owner_mapping),
                 error=f"LibreNMS server '{requested_key}' is not an available mapping for this object.",
                 warning=warning,
                 preferred_key=preferred_key,
@@ -295,7 +319,7 @@ def resolve_object_server(page_object, requested_key=None, installation_default_
         requested_key=requested_key,
         installation_default_key=installation_default_key,
         mapping_owner=owner,
-        mappings=build_server_mappings(owner, active_key),
+        mappings=build_server_mappings(owner, active_key, mapping=owner_mapping),
         warning=warning,
         preferred_key=preferred_key,
     )

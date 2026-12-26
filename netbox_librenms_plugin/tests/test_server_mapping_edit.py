@@ -567,7 +567,7 @@ def test_a_viewer_without_change_permission_gets_no_form(client, servers):
 
 @pytest.mark.django_db
 def test_an_unmapped_page_with_a_server_key_offers_the_form(client, servers):
-    """The server selection refuses the key of an unmapped server, but the page still lets the user create the mapping."""
+    """An object without a mapping opens on the requested server, and the page lets the user create the mapping."""
     target = make_device("edit-unmapped-server-key")
     client.force_login(make_superuser("edit-unmapped-server-key-writer"))
 
@@ -577,6 +577,26 @@ def test_an_unmapped_page_with_a_server_key_offers_the_form(client, servers):
     assert response.status_code == 302
     target.refresh_from_db()
     assert mapping_summary(target) == {"primary": {"own": 14083}}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("make", [make_device, make_vm], ids=["device", "virtualmachine"])
+def test_a_legacy_page_with_another_server_key_is_blocked(client, servers, make):
+    """A legacy ID opens only on the installation default, so another server's device never gets a Convert ID."""
+    from netbox_librenms_plugin.server_selection import ServerSelectionState
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_legacy
+
+    target = seed_legacy(make(f"edit-legacy-secondary-{make.__name__}"), 14095)
+    _register_device(servers.secondary, 14095, "unrelated-secondary-device")
+    client.force_login(make_superuser(f"edit-legacy-secondary-{make.__name__}-writer"))
+
+    response = client.get(_sync_url(target), {"server_key": "secondary"})
+
+    assert response.status_code == 200
+    assert response.context["server_selection_state"] == ServerSelectionState.INVALID
+    convert_url = reverse("plugins:netbox_librenms_plugin:convert_legacy_librenms_id", kwargs={"pk": target.pk})
+    assert convert_url not in response.content.decode()
+    assert servers.secondary.requests == []
 
 
 @pytest.mark.django_db
@@ -627,7 +647,7 @@ def test_a_change_between_the_render_and_the_lock_is_a_conflict(client, servers)
 
 
 @pytest.mark.django_db
-def test_an_own_id_cannot_be_cleared_because_discovery_would_restore_it(client, servers):
+def test_an_own_id_cannot_be_cleared_in_the_editor(client, servers):
     target = seed_mapping(make_device("edit-clear-own"), "primary", own=14028, oob=14029, oob_type="cimc")
     client.force_login(make_superuser("edit-clear-own-writer"))
 
@@ -714,8 +734,8 @@ def test_a_chassis_split_across_members_shows_no_editor_on_any_member_page(clien
 
 
 @pytest.mark.django_db
-def test_the_editor_shows_the_own_id_that_discovery_stored_on_a_vc_member(client, servers):
-    """Discovery writes another instance; the rendered form must bind the stored own ID for the OOB edit."""
+def test_a_vc_member_page_proposes_the_match_and_an_editor_save_stores_only_the_typed_values(client, servers):
+    """The page shows the LibreNMS device that matches the member by name; only Link would store its ID."""
     _chassis, (first, _second) = make_virtual_chassis_members("edit-vc-discovery")
     seed_mapping(first, "primary", own=14400)
     _register_device(servers.secondary, 14402, first.name)
@@ -727,6 +747,7 @@ def test_the_editor_shows_the_own_id_that_discovery_stored_on_a_vc_member(client
     created = _submit(client, first, "secondary", oob_id="14401", oob_type="idrac")
     rendered = client.get(created.url)
     assert rendered.status_code == 200
+    assert rendered.context["link"]["librenms_id"] == 14402
     parser = _EditorForms()
     parser.feed(rendered.content.decode())
     form = next(form for form in parser.forms.values() if form["fields"]["server_key"] == "secondary")
@@ -739,7 +760,7 @@ def test_the_editor_shows_the_own_id_that_discovery_stored_on_a_vc_member(client
     first.refresh_from_db()
     assert mapping_summary(first) == {
         "primary": {"own": 14400},
-        "secondary": {"own": 14402, "oob": 14403, "oob_type": "ilo"},
+        "secondary": {"oob": 14403, "oob_type": "ilo"},
         "preferred": "primary",
     }
 
@@ -863,3 +884,49 @@ def test_a_replacement_or_a_clear_renders_its_confirmation_and_writes_nothing(cl
     _apply_confirmation(client, confirmation)
     target.refresh_from_db()
     assert mapping_summary(target) == ({"primary": expected} if expected else {})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "typed", [{"oob_id": ""}, {"oob_id": "14040", "oob_type": "ipmi"}], ids=["oob-cleared", "oob-replaced"]
+)
+def test_an_oob_change_does_not_make_a_controller_id_the_host_id(client, servers, typed):
+    """Older code stored the controller ID in both slots; without its OOB slot that ID would read as the host."""
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    target = make_device(f"edit-both-slots-{next(_names)}")
+    seed_malformed_entry(target, "primary", {"id": 14051, "oob": {"id": 14051, "type": "ilo"}})
+    client.force_login(make_superuser(f"edit-both-slots-writer-{next(_names)}"))
+
+    refused = _submit(client, target, "primary", **typed)
+
+    assert refused.status_code == 302
+    (refusal,) = _messages(refused)
+    assert "Replace the LibreNMS ID first" in refusal
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14051, "oob": 14051, "oob_type": "ilo"}}
+    # The host ID comes first, and then the entry is an ordinary one.
+    _apply_confirmation(client, _submit(client, target, "primary", own_id="14052"))
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14052, "oob": 14051, "oob_type": "ilo"}}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("typed", [{"own_id": "14062"}, {"own_id": "", "oob_id": ""}], ids=["replaced", "cleared"])
+@pytest.mark.parametrize("model", ["device", "virtualmachine"])
+def test_an_edit_of_custom_fields_that_became_unreadable_is_refused(client, servers, model, typed):
+    from netbox_librenms_plugin.tests.view_test_helpers import domain_state
+
+    name = f"edit-unreadable-{next(_names)}"
+    target = make_device(name) if model == "device" else make_vm(name)
+    seed_mapping(target, "primary", own=14061)
+    client.force_login(make_superuser(f"{name}-writer"))
+    action, fields = _editor_forms(client, target)["primary"]
+    type(target).objects.filter(pk=target.pk).update(custom_field_data=[])
+    before = domain_state()
+
+    response = client.post(action, {**fields, **typed})
+
+    assert response.status_code == 302
+    assert len(_messages(response)) == 1
+    assert domain_state() == before
