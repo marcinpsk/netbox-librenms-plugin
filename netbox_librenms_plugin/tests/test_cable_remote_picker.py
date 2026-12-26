@@ -3115,6 +3115,38 @@ class TestRemotePickerObjectScope:
         assert resp.status_code == 403
         assert cp.name not in resp.content.decode()
 
+    def test_ports_fragment_lists_ports_and_cables_that_the_user_may_only_change(self):
+        from dcim.models import Cable, ConsolePort
+        from django.contrib.auth import get_user_model
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+        acs, link, url = self._seed("scope-change-only")
+        remote, _, (free_cp, cabled_cp) = make_serial_device(
+            "picker-scope-change-only-target", cp_names=["console-free", "console-cabled"]
+        )
+        _other, (other_csp,), _ = make_serial_device("picker-scope-change-only-other", csp_names=["ttyS1"])
+        cable_together(other_csp, cabled_cp)
+        client = self._scoped_client("change-only", [acs.name, remote.name])
+        user = get_user_model().objects.get(username="picker-scoped-change-only")
+        client.force_login(grant(grant(user, "change", ConsolePort), "change", Cable))
+
+        response = client.get(
+            url,
+            {
+                "row_id": link["local_port_id"],
+                "server_key": SERVER_KEY,
+                "source": "serial",
+                "action": "ports",
+                "device_id": remote.pk,
+            },
+        )
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert free_cp.name in content
+        assert f"{cabled_cp.name} — cabled" in content
+
     def test_ports_fragment_hides_occupancy_without_cable_view_permission(self):
         acs, link, url = self._seed("scope-cable-state")
         remote, _, (free_cp, cabled_cp) = make_serial_device(

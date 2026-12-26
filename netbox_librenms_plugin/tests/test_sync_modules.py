@@ -3292,6 +3292,47 @@ def test_unmatched_inventory_offers_existing_bay_mapping_on_the_sync_page(client
     assert "librenms_name=Routing+Engine+0" in str(response.context["module_sync"]["table"].rows[0].get_cell("actions"))
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("bay_grant", ["change", "other-device", None])
+def test_a_row_offers_the_bay_mapping_only_for_a_bay_that_the_modal_lists(client, settings, bay_grant):
+    from dcim.models import Device, ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    TestModulesActionResponse()._configure_server(settings)
+    device = make_device_with_module_bays("map-bay-scope", ["RE0"])
+    other = make_device_with_module_bays("map-bay-scope-other", ["RE0"])
+    item = {
+        "entPhysicalIndex": 71,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Routing Engine 0",
+        "entPhysicalDescr": "Routing Engine 0",
+        "entPhysicalModelName": "ROUTING-CARD",
+        "entPhysicalSerialNum": "ROUTING-1",
+        "entPhysicalContainedIn": 0,
+    }
+    seed_mapped_modules(device, [item], server_key="prod", librenms_id=9202)
+    cache.set("librenms_device_info_prod_9202", (True, {"device_id": 9202, "hostname": device.name}), 300)
+    user = make_user_with_perms("map-bay-scope-user", [("view", Device), ("add", ModuleBayMapping)])
+    if bay_grant is not None:
+        action, bays = ("change", device) if bay_grant == "change" else ("view", other)
+        user = grant(user, action, ModuleBay, constraints={"device_id": bays.pk})
+    client.force_login(user)
+
+    page = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
+        {"tab": "modules", "server_key": "prod"},
+    )
+    modal = _map_existing_modal(client, device)
+
+    listed = modal.context["available_bay_names"] if modal.status_code == 200 else []
+    assert listed == (["RE0"] if bay_grant == "change" else [])
+    assert (b'data-action="map-existing-bay"' in page.content) is bool(listed)
+
+
 def _map_existing_modal(client, device, **params):
     """GET the map-existing modal for *device*, returning the response."""
     from django.urls import reverse
@@ -3511,8 +3552,8 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
         # view_modulebay is the permission the button gate missed.
         denied = make_user_with_perms("map-existing-denied", [("view", Device), ("add", ModuleBayMapping)])
         client.force_login(denied)
-        # Precondition: the modal really does refuse this user.
-        assert client.get(modal_url, modal_inputs).status_code == 302
+        # Precondition: the modal lists no bay for this user.
+        assert client.get(modal_url, modal_inputs).context["available_bay_names"] == []
         # Effect: so the row must not render a button that leads there.
         assert (
             b'data-action="map-existing-bay"'
@@ -6856,7 +6897,7 @@ def _hidden_bay_user(tag, device, hidden):
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
     from netbox_librenms_plugin.views.base.modules_view import install_permissions
 
-    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate)])
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate), ("add", ModuleBay)])
     for action, model in install_permissions():
         if model is not ModuleBay:
             user = grant(user, action, model)
@@ -7059,6 +7100,131 @@ def test_hidden_child_bays_give_no_fix_model_offer(settings):
 
     assert 'data-status="Installed"' in rows[2]
     assert 'data-action="fix-model"' not in rows[2]
+
+
+def _type_scoped_user(tag, visible_types, *, module_view=True):
+    """Return a user who may write modules and bay templates, and may view only the types *visible_types*."""
+    from dcim.models import Module, ModuleBay, ModuleBayTemplate, ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import install_permissions
+
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate), ("add", ModuleBay)])
+    if module_view:
+        user = grant(user, "view", Module)
+    for action, model in install_permissions():
+        if model is not ModuleType:
+            user = grant(user, action, model)
+    return grant(user, "view", ModuleType, constraints={"pk__in": [module_type.pk for module_type in visible_types]})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("hidden", [None, "type", "module"])
+def test_fix_model_names_the_installed_type_only_in_the_view_scope(settings, hidden):
+    """The card type has no bay for the fan; Fix Model names that type only to a viewer of the type and the card."""
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"fix-scope-device-{hidden}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(device, "Slot 1", "FIX-SCOPE-CARD", serial="FIX-SCOPE-SN", manufacturer=manufacturer)
+    installed = card.module_type
+    # LibreNMS reports the part number, so only the NetBox side can name the model.
+    installed.part_number = "FIX-SCOPE-PN"
+    installed.save()
+    visible = [] if hidden == "type" else [installed]
+    user = _type_scoped_user(f"fix-scope-{hidden}", visible, module_view=hidden != "module")
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", installed.part_number, "FIX-SCOPE-SN"),
+            _placement_row(3, 2, "Fan 9", "FIX-SCOPE-FAN", "FIX-SCOPE-FAN-SN"),
+        ],
+        user,
+    )
+
+    # Fix Model names only the type, so a viewer of the type gets it also on a module that the user may not view.
+    assert ('data-action="fix-model"' in rows[2]) is (hidden != "type")
+    assert (f"target_pk={installed.pk}&" in rows[2]) is (hidden != "type")
+    # The Module Type cell names a type that the user may view, also on a module that the user may not view.
+    assert (installed.model in rows[2]) is (hidden != "type")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "no-type-view"])
+def test_a_name_conflict_names_no_module_type_outside_the_view_scope(settings, monkeypatch, type_view):
+    """LibreNMS reports the part number, so only the Module Type cell can name the NetBox model, by the view scope."""
+    from dcim.models import InterfaceTemplate
+
+    from netbox_librenms_plugin import utils
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+
+    # The conflict exists only before NetBox 4.5.6.
+    monkeypatch.setattr(utils, "netbox_resolves_module_token_per_leaf", lambda: False)
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays(f"conflict-scope-device-{type_view}", ["Slot 1"])
+    manufacturer = device.device_type.manufacturer
+    card = install_module(
+        device,
+        "Slot 1",
+        "CONFLICT-SCOPE-CARD",
+        serial="CONFLICT-SCOPE-CARD-SN",
+        child_bays=["Sub 1", "Sub 2"],
+        manufacturer=manufacturer,
+    )
+    leaf = make_module_type_with_bays("CONFLICT-SCOPE-LEAF", manufacturer=manufacturer)
+    leaf.part_number = "CONFLICT-SCOPE-PN"
+    leaf.save()
+    InterfaceTemplate.objects.create(module_type=leaf, name="eth{module}", type="1000base-t")
+    visible = [card.module_type, leaf] if type_view else [card.module_type]
+    user = _type_scoped_user(f"conflict-scope-{type_view}", visible)
+
+    _html, rows = _render_rows(
+        device,
+        [
+            _placement_row(2, 0, "Slot 1", card.module_type.model, "CONFLICT-SCOPE-CARD-SN"),
+            _placement_row(3, 2, "Sub 1", leaf.part_number, "CONFLICT-SCOPE-SN-3"),
+        ],
+        user,
+    )
+
+    assert 'data-status="Name Conflict"' in rows[3]
+    assert (leaf.model in rows[3]) is type_view
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("vendor_grant", ["view", "change", None])
+def test_the_carrier_rule_link_names_a_manufacturer_only_when_the_add_form_lists_it(settings, vendor_grant):
+    """The NetBox form lists only the objects in the view scope."""
+    from html import unescape
+
+    from dcim.models import Manufacturer
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("carrier-link-device", ["Slot 7", "Holder Bay"])
+    vendor = device.device_type.manufacturer
+    card = make_module_type_with_bays("CARRIER-LINK-CARD", manufacturer=vendor)
+    user = grant(_hidden_bay_user("carrier-link", device, []), "add", CarrierAutoInstallRule)
+    if vendor_grant is not None:
+        user = grant(user, vendor_grant, Manufacturer)
+
+    _html, rows = _render_rows(device, [_placement_row(4, 0, "Mystery Card", card.model, "CARRIER-LINK-SN")], user)
+
+    assert 'data-action="add-carrier-rule"' in rows[4]
+    assert (f"manufacturer={vendor.pk}&" in unescape(rows[4])) is (vendor_grant == "view")
+    # Without a manufacturer the rule applies to each vendor, so the link must not promise one.
+    assert ("with this device's manufacturer" in unescape(rows[4])) is (vendor_grant == "view")
 
 
 @pytest.mark.django_db

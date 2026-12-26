@@ -21,8 +21,8 @@ from django.contrib.contenttypes.models import ContentType
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import HttpResponse
-from django.shortcuts import redirect
+from django.http import Http404, HttpResponse
+from django.shortcuts import get_object_or_404, redirect
 from django.urls import get_script_prefix, reverse
 from django.views import View
 from ipam.models import IPAddress
@@ -55,6 +55,8 @@ from netbox_librenms_plugin.views.mixins import (
 )
 
 logger = logging.getLogger(__name__)
+
+MOVE_OUT_OF_SCOPE = "The move touches an interface or IP address outside your permissions. Nothing was moved."
 
 
 def _resolve_winner_for_donor(donor, server_key="default"):
@@ -458,6 +460,44 @@ class _BaseMoveToWinnerView(
         return self._fail(request, str(outside_change_scope(outside)), status=403)
 
 
+class _MoveResourceToWinnerView(_BaseMoveToWinnerView):
+    """
+    Shared view scope of the interface and IP moves.
+
+    A move names the objects that it re-homes and the winner, so the user must see each one (a view or
+    a change grant). A hidden object answers as a missing one.
+    """
+
+    def _require_viewable(self, model, obj):
+        """Raise Http404 unless the user may view *obj*: a hidden object answers as a missing one."""
+        if not self.visible_queryset(model).filter(pk=obj.pk).exists():
+            raise Http404
+
+    def _resolve_winner_or_fail(self, request, donor, server_key):
+        """Resolve the winner as the base does, but answer a winner the user may not view as a deleted one."""
+        winner, marker = _resolve_winner_for_donor(donor, server_key)
+        if winner is not None and not self.visible_queryset(Device).filter(pk=winner.pk).exists():
+            return None, _fail_winner_unavailable(self, request, donor, marker)
+        return super()._resolve_winner_or_fail(request, donor, server_key)
+
+    def _lock_donor_winner_and_reverify(self, request, donor, winner, server_key):
+        """Lock and re-verify as the base does, then re-check the view scope of both locked devices."""
+        donor, winner, err = super()._lock_donor_winner_and_reverify(request, donor, winner, server_key)
+        if err is None and self.visible_queryset(Device).filter(pk__in={donor.pk, winner.pk}).count() != 2:
+            return None, None, self._fail(request, "Device was deleted concurrently.", status=410)
+        return donor, winner, err
+
+
+def _addresses_on(interfaces):
+    """Return the IP addresses assigned to *interfaces*, which an interface move re-homes with them."""
+    return list(
+        IPAddress.objects.filter(
+            assigned_object_type=ContentType.objects.get_for_model(Interface),
+            assigned_object_id__in=[interface.pk for interface in interfaces],
+        )
+    )
+
+
 def _refresh_cable_termination_caches(interface):
     """
     Re-save the interface's cable terminations after a device move.
@@ -511,7 +551,7 @@ def _donor_side_dependents(interface, donor):
     return dependents
 
 
-class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
+class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
     """
     Reassign ``Interface.device`` from donor to winner.
 
@@ -540,12 +580,13 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
         if gate is not None:
             return gate
 
-        # Object-scoped: the gate above is model-level only, so a constrained change_interface
-        # grant would otherwise move an interface it cannot see.
-        interface = self.restrict_object_or_404(Interface, "change", pk=pk)
+        # Object-scoped: the gate above is model-level only, so a constrained interface grant
+        # would otherwise move or name an interface that the user cannot see.
+        interface = get_object_or_404(self.restricted_queryset(Interface, "change"), pk=pk)
         donor = interface.device
         if donor is None:
             return self._fail(request, "Interface has no device.")
+        self._require_viewable(Device, donor)
 
         # Fall back to active_server_key (never builds LibreNMSAPI) so a misconfigured default
         # server can't 500 a move that only needs the marker's server namespace, not the live API.
@@ -557,7 +598,7 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
 
         # Quick pre-check before acquiring the lock (avoids round-trip in the
         # obvious already-taken case).  The check is repeated under the lock
-        # below to close the TOCTOU window.
+        # below to close the TOCTOU window. A hidden namesake blocks too: the database refuses it.
         if Interface.objects.filter(device=winner, name=interface.name).exists():
             return self._fail(
                 request,
@@ -599,7 +640,7 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
                 # before anything is saved, so the family either moves whole or not at all.
                 dependents = _donor_side_dependents(interface, donor)
                 # The family is DERIVED from the moved row, not the scoped pk, and every member is
-                # saved below. The move is all-or-nothing, so refuse unless the grant covers all of it.
+                # saved and named below. The move is all-or-nothing, so refuse unless the grants cover all of it.
                 if dependents:
                     dependent_pks = {dep.pk for dep in dependents}
                     authorized = set(
@@ -614,6 +655,17 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
                             "it, and you do not have permission to change all of them.",
                             status=403,
                         )
+                # The family re-homes its addresses, so each one must be in the scope before the move as well as after it.
+                attached_ips = _addresses_on([interface, *dependents])
+                if attached_ips:
+                    attached_pks = {ip.pk for ip in attached_ips}
+                    permitted = set(
+                        self.restricted_queryset(IPAddress, "change")
+                        .filter(pk__in=attached_pks)
+                        .values_list("pk", flat=True)
+                    )
+                    if permitted != attached_pks:
+                        return self._fail(request, MOVE_OUT_OF_SCOPE, status=403)
                 colliding = sorted(
                     Interface.objects.filter(device=winner, name__in=[dep.name for dep in dependents]).values_list(
                         "name", flat=True
@@ -732,7 +784,10 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
-                if refusal := self._refuse_rows_outside_change_scope(request, [interface, *dependents, donor, winner]):
+                # After the reconciliation: a new primary IP of the winner can move a row out of the scope.
+                moved = [interface, *dependents]
+                saved = [*moved, *_addresses_on(moved), donor, winner]
+                if refusal := self._refuse_rows_outside_change_scope(request, saved):
                     return refusal
 
             message = f"Moved interface '{interface.name}' to {winner.name}."
@@ -749,7 +804,7 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
             return response
 
 
-class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
+class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
     """
     Reassign ``IPAddress.assigned_object`` from a donor-owned target to the winner's equivalent.
 
@@ -775,7 +830,7 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
             return gate
 
         # Object-scoped — see MoveInterfaceToWinnerView.post.
-        ip = self.restrict_object_or_404(IPAddress, "change", pk=pk)
+        ip = get_object_or_404(self.restricted_queryset(IPAddress, "change"), pk=pk)
         assigned = ip.assigned_object
         if not isinstance(assigned, Interface):
             return self._fail(
@@ -783,9 +838,11 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
                 "IP is not assigned to a donor interface; nothing to migrate.",
                 status=409,
             )
+        self._require_viewable(Interface, assigned)
         donor = assigned.device
         if donor is None:
             return self._fail(request, "IP's interface has no device.", status=409)
+        self._require_viewable(Device, donor)
 
         # Fall back to active_server_key (never builds LibreNMSAPI) so a misconfigured default
         # server can't 500 a move that only needs the marker's server namespace, not the live API.
@@ -796,7 +853,7 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
             return err
 
         # Quick pre-check before acquiring the lock.  Repeated under lock below.
-        if not Interface.objects.filter(device=winner, name=assigned.name).exists():
+        if not self.visible_queryset(Interface).filter(device=winner, name=assigned.name).exists():
             return self._fail(
                 request,
                 f"Winner '{winner.name}' has no interface named '{assigned.name}'. "
@@ -823,11 +880,12 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
                 # Lock the donor interface row too and re-read it: its name is used
                 # below to find the winner-side interface, so a concurrent rename
                 # would otherwise send the IP to the wrong interface (TOCTOU).
-                assigned = self.relock_scoped_row(Interface, pk=assigned.pk, device=donor)
+                viewable_interfaces = self.visible_queryset(Interface).select_for_update(of=("self",))
+                assigned = viewable_interfaces.filter(pk=assigned.pk, device=donor).first()
                 if assigned is None:
                     return self._fail(request, "IP is no longer assigned to the donor interface.", status=409)
                 # Re-fetch the winner interface under the lock to close the TOCTOU window.
-                winner_iface = Interface.objects.select_for_update().filter(device=winner, name=assigned.name).first()
+                winner_iface = viewable_interfaces.filter(device=winner, name=assigned.name).first()
                 if winner_iface is None:
                     return self._fail(
                         request,
@@ -850,6 +908,7 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
+                # After the reconciliation: a new primary IP of the winner can move the address out of the scope.
                 if refusal := self._refuse_rows_outside_change_scope(request, [ip, donor, winner]):
                     return refusal
 

@@ -98,6 +98,24 @@ def interface_rows_outside_scope(written, created, *, addable_queryset, changeab
     return refused
 
 
+def require_interfaces_in_scope(written, created, addable_queryset, changeable_queryset):
+    """
+    Raise when an interface of the pks *written* is now outside a scope of the user; *created* are the new ones.
+
+    Raises:
+        NewInterfaceOutsideScope: A created interface is outside the add or change scope.
+        ValueError: An updated interface is outside the change scope.
+
+    """
+    refused = interface_rows_outside_scope(
+        written, created, addable_queryset=addable_queryset, changeable_queryset=changeable_queryset
+    )
+    for pk, actions in refused.items():
+        if pk in created:
+            raise NewInterfaceOutsideScope(actions)
+        raise ValueError("An updated NetBox interface would be outside your change scope.")
+
+
 def recorded_component_models():
     """Return the models whose writes ``collect_component_writes`` records: Module, each component that a module can carry, and VMInterface."""
     from dcim.models.device_components import ModularComponentModel
@@ -585,6 +603,9 @@ def resolve_or_create_interface_from_port(  # noqa: C901
     """
     Resolve or create one interface from an unambiguous LibreNMS port row.
 
+    Returns:
+        tuple[Interface | VMInterface, bool]: The interface as written, and whether this call created it.
+
     Raises:
         PortSyncBlocked: Before any lookup or write, when ``rules`` block the port for ``owner``.
         NewInterfaceOutsideScope: The created row, as written, is outside the add or change scope.
@@ -667,11 +688,7 @@ def resolve_or_create_interface_from_port(  # noqa: C901
         speed_converter=speed_converter,
     ).interface
     if created:
-        refused = interface_rows_outside_scope(
-            {interface.pk}, {interface.pk}, addable_queryset=addable_queryset, changeable_queryset=changeable_queryset
-        )
-        if refused:
-            raise NewInterfaceOutsideScope(refused[interface.pk])
+        require_interfaces_in_scope({interface.pk}, {interface.pk}, addable_queryset, changeable_queryset)
     if not viewable_queryset.filter(pk=interface.pk).exists():
         raise ValueError("The synchronized NetBox interface is outside your view scope.")
-    return interface
+    return interface, created

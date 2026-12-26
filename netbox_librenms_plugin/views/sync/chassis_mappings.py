@@ -58,7 +58,7 @@ class MoveChassisMappingsView(LibreNMSPermissionMixin, NetBoxObjectPermissionMix
         """Move the mapping data of the chassis of Device *pk*, and return to the sync page of *pk*."""
         if error := self.require_all_permissions("POST"):
             return error
-        page = self.restrict_object_or_404(Device, pk=pk)
+        page = self.page_object_or_404(Device, pk=pk)
         try:
             shown = (request.POST.get("shown_chassis"), request.POST.get("shown_master"))
             run_transaction(partial(self._move, page.pk, shown))

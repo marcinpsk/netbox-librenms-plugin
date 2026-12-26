@@ -785,15 +785,13 @@ def _object_is_visible(obj, user, cache=None) -> bool:
         return False
     if getattr(user, "is_superuser", False):
         return True
+    from netbox_librenms_plugin.sync_view_scope import visible_to
+
     model = type(obj)
     key = (model._meta.label_lower, obj.pk)
     if cache is not None and key in cache:
         return cache[key]
-    permission = f"{model._meta.app_label}.view_{model._meta.model_name}"
-    if not user.has_perm(permission):
-        visible = False
-    else:
-        visible = model.objects.restrict(user, "view").filter(pk=obj.pk).exists()
+    visible = visible_to(model.objects.all(), user).filter(pk=obj.pk).exists()
     if cache is not None:
         cache[key] = visible
     return visible
@@ -3032,6 +3030,15 @@ def vlan_source_namer(device):
 SYNC_TABLE_HEADER_ATTRS = {"class": "text-wrap", "data-col": lambda bound_column: bound_column.name}
 
 
+# The empty choice of a member dropdown whose row no listed member owns.
+VC_MEMBER_PLACEHOLDER = "Select a member"
+
+
+def selected_vc_member(members, selected_id):
+    """Return the member of *members* whose id is *selected_id* (int or numeric string), or None."""
+    return next((member for member in members if str(member.id) == str(selected_id)), None)
+
+
 def render_vc_member_options(members, selected_id):
     """
     Build the ``<option>`` list for a Virtual Chassis member dropdown.
@@ -3041,18 +3048,27 @@ def render_vc_member_options(members, selected_id):
     (the XSS escaping was previously added to each copy separately). Ids are compared as
     strings because the module table's selected id can arrive as a string from cached
     row data, while the other tables pass ints — ``str()`` makes both compare correctly.
+    When no listed member has *selected_id* (the row has no owner, or an owner the user may
+    not view), the list starts with the selected empty choice :data:`VC_MEMBER_PLACEHOLDER`.
 
     Args:
         members: Iterable of VC member devices (anything with ``.id`` and ``.name``).
-        selected_id: The member id to mark selected (int or numeric string).
+        selected_id: The member id to mark selected (int or numeric string), or None.
 
     Returns:
         SafeString: The concatenated ``<option>`` elements, member names escaped.
 
     """
+    members = list(members)
+    placeholder = (
+        f'<option value="" selected>{VC_MEMBER_PLACEHOLDER}</option>'
+        if selected_vc_member(members, selected_id) is None
+        else ""
+    )
     # Names are escaped above and the ids are model pks, so the markup is trusted.
     return mark_safe(
-        "".join(
+        placeholder
+        + "".join(
             f'<option value="{member.id}"{" selected" if str(member.id) == str(selected_id) else ""}>'
             f"{escape(member.name)}</option>"
             for member in members
@@ -3268,15 +3284,15 @@ class PortDisclosure:
         return [] if owner is None else [(type(owner), owner.pk)]
 
     def _visible_pks(self, model, pks) -> set:
-        """Return the subset of *pks* the user may view, with the same checks as :func:`_object_is_visible`."""
+        """Return the subset of *pks* that the user may see, with the same checks as :func:`_object_is_visible`."""
+        from netbox_librenms_plugin.sync_view_scope import visible_to
+
         user = self._user
         if user is None or not getattr(user, "is_authenticated", False):
             return set()
         if getattr(user, "is_superuser", False):
             return set(pks)
-        if not user.has_perm(f"{model._meta.app_label}.view_{model._meta.model_name}"):
-            return set()
-        return set(model.objects.restrict(user, "view").filter(pk__in=pks).values_list("pk", flat=True))
+        return set(visible_to(model.objects.all(), user).filter(pk__in=pks).values_list("pk", flat=True))
 
 
 _MODULE_TOKEN_LEAF_FIX_VERSION = (4, 5, 6)
@@ -3787,12 +3803,9 @@ def build_migrated_context(obj, server_key: str = "default", *, user=None) -> di
     def visible_winner():
         if user is None:
             raise TypeError("build_migrated_context() needs the viewer to read the merge winner.")
-        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+        from netbox_librenms_plugin.sync_view_scope import visible_to
 
-        # A viewer may see the winner through view or change.
-        if not visible_pks(Device, [marker.device_id], user):
-            return None
-        return Device.objects.filter(pk=marker.device_id).first()
+        return visible_to(Device.objects.all(), user).filter(pk=marker.device_id).first()
 
     # Defer the row fetch until a template reads the winner (cable/module/VLAN never do), saving a
     # query per HTMX refresh.
@@ -3866,7 +3879,8 @@ def has_nested_name_conflict(module_type, module_bay, sibling_counts=None):
         return ""
 
     return (
-        f"Interface templates for '{module_type.model}' use {{module}}, which resolves to "
+        # The Module Type cell names the type only to a user who may view it, so the reason does not.
+        f"The interface templates of this module type use {{module}}, which resolves to "
         f"the same root bay name for all {sibling_count} sibling bays on this NetBox "
         "version — installing here would create duplicate interface names. "
         "Upgrade NetBox to 4.5.6 or later (issue #20467) to resolve this — the "

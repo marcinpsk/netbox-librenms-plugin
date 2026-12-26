@@ -534,6 +534,7 @@ class TestSerialDeviceIdPreserved:
 
         from netbox_librenms_plugin.assessment.cables import assess as assess_cables
         from netbox_librenms_plugin.tables.cables import VCCableTable
+        from netbox_librenms_plugin.tests.view_test_helpers import superuser_chassis
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
         viewed, _, _ = make_serial_device("serial-vc-viewed")
@@ -543,7 +544,9 @@ class TestSerialDeviceIdPreserved:
         server_key = configured_server_key()
         seed_mapping(owner, server_key, own=8)
         snapshot = seed_cables_snapshot(viewed, sensors=[sensor_row(501, 1, device_id=8)], server_key=server_key)
-        table = VCCableTable(assess_cables(snapshot, subject=viewed)["links"], device=viewed)
+        table = VCCableTable(
+            assess_cables(snapshot, subject=viewed)["links"], device=viewed, chassis=superuser_chassis(viewed)
+        )
         request = RequestFactory().get("/")
 
         html = table.as_html(request)
@@ -990,11 +993,14 @@ class TestSerialFetchSkippedWithoutHostId:
 class TestSerialSyncSurvivesHostLinks404:
     """Verify a host links 404 leaves serial rows cached and syncable through the full cable-creation flow."""
 
-    def test_serial_rows_cached_and_syncable_when_host_links_404(self, client, live_librenms):
-        from dcim.models import Cable
+    @pytest.mark.parametrize("actor", ["superuser", "change-only-ports"])
+    def test_serial_rows_cached_and_syncable_when_host_links_404(self, client, live_librenms, actor):
+        """A change grant shows a console port as a view grant does, so it reads and cables the serial rows too."""
+        from dcim.models import Cable, ConsolePort, ConsoleServerPort, Device
         from django.urls import reverse
 
         from netbox_librenms_plugin.tests.conftest import make_superuser
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
         acs, csps, _ = make_serial_device("acs-ts26", csp_names=["ttyS7"])
         from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -1006,7 +1012,16 @@ class TestSerialSyncSurvivesHostLinks404:
         csp = csps[0]
         console_port = cps[0]
 
-        client.force_login(make_superuser())
+        grants = [
+            ("view", Device),
+            ("add", Cable),
+            ("change", Cable),
+            ("change", ConsoleServerPort),
+            ("change", ConsolePort),
+        ]
+        client.force_login(
+            make_superuser() if actor == "superuser" else make_user_with_perms("serial-change-only-ports", grants)
+        )
         _register_refresh(
             live_librenms.server,
             13,

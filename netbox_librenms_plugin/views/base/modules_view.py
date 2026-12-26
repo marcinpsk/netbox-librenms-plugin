@@ -77,6 +77,7 @@ from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     request_actor_id,
 )
+from netbox_librenms_plugin.sync_view_scope import DISPLAY_ACTIONS, Visible
 from netbox_librenms_plugin.utils import (
     coerce_positive_int,
     get_module_adoptable_interface_names,
@@ -389,10 +390,6 @@ def move_offer_token(source, target_bay_id, occupant_tree, incoming, policy_fing
     return keyed_token(["move-offer", *place, target_bay_id, occupants, display(incoming), policy_fingerprint])
 
 
-# NetBox's edit form shows an object to a change holder, so a view or a change grant lets the user see it.
-DISPLAY_ACTIONS = ("view", "change")
-
-
 def displayable(view, model):
     """Return the objects of *model* that the user of *view* may see: one queryset of the view and change scopes."""
     return reduce(operator.or_, (view.restricted_queryset(model, action) for action in DISPLAY_ACTIONS))
@@ -406,23 +403,23 @@ def displayable_modules(view):
 
 
 def viewable_modules(view):
-    """Return the Modules that a writer of *view* may name: the Module, its Device and its bay are in view scope."""
+    """Return the Modules that a writer of *view* may name: the Module and its bay are in view scope, on a Device the user may see."""
     from dcim.models import Device, Module, ModuleBay
 
     return view.restricted_queryset(Module).filter(
-        device__in=view.restricted_queryset(Device), module_bay__in=view.restricted_queryset(ModuleBay)
+        device__in=displayable(view, Device), module_bay__in=view.restricted_queryset(ModuleBay)
     )
 
 
 def authorized_modules(view, action):
-    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a viewable Device."""
+    """Return the Modules that a writer of *view* may *action*: in the Module *action* scope, on a Device the user may see."""
     from dcim.models import Device, Module
 
-    return view.restricted_queryset(Module, action).filter(device__in=view.restricted_queryset(Device))
+    return view.restricted_queryset(Module, action).filter(device__in=displayable(view, Device))
 
 
 def replace_removable_holders(view):
-    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a viewable Device."""
+    """Return the serial holders that Replace may delete: in the Module view and delete scopes, on a Device the user may see."""
     from dcim.models import Module
 
     return authorized_modules(view, "delete").filter(pk__in=view.restricted_queryset(Module).values("pk"))
@@ -468,6 +465,21 @@ class WriteScope:
 RESTRICTED_BAY_LABEL = "restricted module bay"
 RESTRICTED_TYPE_LABEL = "restricted module type"
 RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
+HIDDEN_MANUFACTURER_LABEL = "a manufacturer outside your view scope"
+
+
+def _withhold_member_row(row):
+    """Name none of the objects of a row on a member that the user may not view."""
+    row.pop("installed_module_id", None)
+    row["module_outside_view"] = True
+    if row.get("module_bay_id") is not None:
+        row["module_bay"], row["module_bay_url"] = RESTRICTED_BAY_LABEL, None
+    if row.get("module_type_id") is not None:
+        row["module_type"], row["module_type_url"] = RESTRICTED_TYPE_LABEL, None
+    # The serial conflict and the Move name a module of another device.
+    named = ("model_incomplete", "device_type_incomplete", "serial_conflict", "can_move_from", "move_token")
+    for key in [key for key in row if key.startswith(named)]:
+        del row[key]
 
 
 class ModuleDisplay:
@@ -478,19 +490,20 @@ class ModuleDisplay:
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label); a Module or a Manufacturer has no label, so only ``shows`` reads it.
+    # kind -> (model name, name field, label); a Module has no label, so only ``shows`` reads it.
     _KINDS = {
         "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
         "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
         "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
         "module": ("Module", "pk", None),
-        "manufacturer": ("Manufacturer", "name", None),
+        "manufacturer": ("Manufacturer", "name", HIDDEN_MANUFACTURER_LABEL),
     }
 
     def __init__(self, view, **pks):
         self._view = view
         self._asked = {kind: set() for kind in self._KINDS}
         self._names = {kind: {} for kind in self._KINDS}
+        self._form_manufacturers = {}
         self.prefetch(**pks)
 
     def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=(), manufacturer_ids=()):
@@ -523,6 +536,16 @@ class ModuleDisplay:
             return False
         self.prefetch(**{f"{kind}_ids": [pk]})
         return pk in self._names[kind]
+
+    def form_lists_manufacturer(self, pk) -> bool:
+        """Return True when a NetBox add form offers the Manufacturer *pk*: it lists only the view scope."""
+        from dcim.models import Manufacturer
+
+        if pk not in self._form_manufacturers:
+            self._form_manufacturers[pk] = (
+                pk is not None and self._view.restricted_queryset(Manufacturer).filter(pk=pk).exists()
+            )
+        return self._form_manufacturers[pk]
 
     def name(self, kind, pk) -> str:
         """Return the name of the object *pk* of *kind*, or the restricted label."""
@@ -1202,7 +1225,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def get_object(self, pk):
         """Retrieve the object (Device)."""
-        return self.restrict_object_or_404(self.model, pk=pk)
+        return self.page_object_or_404(self.model, pk=pk)
 
     def get_table(self, data, obj):
         """Return the table class. Subclasses must override this method."""
@@ -1249,7 +1272,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if device.pk not in interfaces_by_device:
             grouped = {}
             interfaces = (
-                self.restricted_queryset(Interface)
+                self.visible_queryset(Interface)
                 .filter(device=device, module__isnull=False)
                 .only("id", "module_id", "name", "type")
                 .order_by("name", "pk")
@@ -1589,6 +1612,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # On a virtual chassis such a row, a controller row too, can also hide the member of another row.
         if index_ambiguous and policy.vc_members:
             raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        # The pinned table attributes every row to the member, so it cannot tell which rows the page withholds.
+        # The page attribution runs here, so its refusal is the refusal of the pinned table too.
+        withheld = (
+            None if pin_to is None else self.withheld_indices(inventory_data, policy, self.sync_view_scope(obj).chassis)
+        )
         # The rows that can hold another row, keyed by index: the one parent lookup of every walk in this table.
         index_map = inventory_parents(inventory_data)
 
@@ -1682,7 +1710,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         )
 
         refused_shown, refused_hidden = self._devices_without_inventory_class(obj, ignore_rules, item_ignore_contexts)
-        return {
+        context = {
             "table": table,
             "object": obj,
             "cache_expiry": cache_expiry,
@@ -1693,6 +1721,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             "inventory_index_ambiguous": index_ambiguous,
             "install_selected_inventory_binding": self._selection_manifest(table, table_data),
         }
+        if withheld is not None:
+            context["withheld_indices"] = withheld
+        return context
 
     def _devices_without_inventory_class(self, obj, ignore_rules, item_ignore_contexts):
         """
@@ -1725,10 +1756,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
         return ModuleDisplay(self)
 
-    def _shown_manufacturer_pk(self, manufacturer):
-        """Return the pk of *manufacturer* for a fix link prefill when the user may see it, else None."""
+    def _form_manufacturer_pk(self, manufacturer):
+        """Return the pk of *manufacturer* for a fix link prefill when the NetBox add form lists it, else None."""
         pk = getattr(manufacturer, "pk", None)
-        return pk if self._row_display.shows("manufacturer", pk) else None
+        return pk if self._row_display.form_lists_manufacturer(pk) else None
 
     def _bay_shown(self, scope):
         """Return a check of the bays of *scope* that the user may see; one read for the bays not read yet."""
@@ -1747,13 +1778,22 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
         device_type_ids = [row.get("device_type_incomplete_target_pk") for row in table_data]
         module_ids = [row.get("installed_module_id") for row in table_data]
+        manufacturer_ids = [row["built_in"]["manufacturer_id"] for row in table_data if row.get("built_in")]
         return ModuleDisplay(
-            self, bay_ids=bay_ids, type_ids=type_ids, device_type_ids=device_type_ids, module_ids=module_ids
+            self,
+            bay_ids=bay_ids,
+            type_ids=type_ids,
+            device_type_ids=device_type_ids,
+            module_ids=module_ids,
+            manufacturer_ids=manufacturer_ids,
         )
 
     def _show_viewable_objects(self, table_data, shown, writable):
         """Name and link the bays and types of *table_data* that the user may view; drop the module pks it may not see."""
         for row in table_data:
+            if row.get("member_withheld"):
+                _withhold_member_row(row)
+                continue
             hidden = bool(row.get("installed_module_id")) and not shown.shows("module", row["installed_module_id"])
             if hidden:
                 # Each control of an installed module sends its pk, so a module that the user cannot see has none.
@@ -1786,6 +1826,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # The Fix Device Type badge names the device type and posts its pk.
                 for key in [key for key in row if key.startswith("device_type_incomplete")]:
                     del row[key]
+            if row.get("built_in"):
+                row["built_in"]["form_lists_manufacturer"] = shown.form_lists_manufacturer(
+                    row["built_in"]["manufacturer_id"]
+                )
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
 
@@ -1880,7 +1924,13 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     @staticmethod
     def _mark_verify_rows(table_data):
-        """Give each row of the page table the indices of itself and of the rows below it, in table order."""
+        """
+        Give each row of the page table the indices of itself and of the rows below it, in table order.
+
+        A row on a member the user may not view is in no list: a verify of an ancestor must not sign it
+        again for another member. A row that no member reported is only in its own list, so only its
+        own member pick pins it to a member.
+        """
         open_rows = []
         for row in table_data:
             depth = row.get("depth", 0)
@@ -1889,9 +1939,36 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             open_rows.append(row)
             row["verify_rows"] = []
             index = coerce_positive_int(row.get("ent_physical_index"))
-            if index is not None:
-                for owner in open_rows:
+            if index is not None and not row.get("member_withheld"):
+                for owner in open_rows[-1:] if row.get("member_unattributed") else open_rows:
                     owner["verify_rows"].append(index)
+
+    @classmethod
+    def withheld_indices(cls, inventory, policy, chassis):
+        """
+        Return the inventory indices that the page table shows withheld for the user of *chassis*.
+
+        The page table attributes each row as here and withholds a row on a member the user may not
+        view, so a verify and every writer refuse these indices with the same rule.
+
+        Args:
+            inventory (list[dict]): The inventory snapshot.
+            policy (InventoryPolicy): The loaded rules and devices of the page device.
+            chassis (ChassisScope): The page device's chassis, split by what the user may view.
+
+        Returns:
+            frozenset[int]: The withheld indices.
+
+        """
+        _default, contexts = cls._build_inventory_ignore_contexts(
+            policy.page_device, inventory, policy.vc_members, policy
+        )
+        return frozenset(
+            index
+            for item in inventory
+            if (index := coerce_positive_int(item.get("entPhysicalIndex"))) is not None
+            and not isinstance(chassis.owner(contexts[inventory_row_key(item)]["selected_device"].pk), Visible)
+        )
 
     def _selection_manifest(self, table, table_data):
         """Return the signed list of every rendered row a selected install may name, or None without grants."""
@@ -1900,7 +1977,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         rows = {}
         for row in table_data:
             index = coerce_positive_int(row.get("ent_physical_index"))
-            if index is not None:
+            # A row on a member the user may not view is not in the list, so a selected install refuses it.
+            if index is not None and not row.get("member_withheld"):
                 # A row that the manifest does not authorize signs no placement: its bay can be one the user cannot see.
                 placement = Placement.of(row) if row["selectable"] else Placement()
                 target = signed_device_id(row, table.device.pk)
@@ -2159,13 +2237,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         device_identity,
         module_types,
         manufacturer=None,
-        vc_members=None,
+        *,
+        vc_members,
         ignore_contexts=None,
     ):
-        """Build table rows from top-level items and their sub-components."""
-        if vc_members is None:
-            vc_members = list(obj.virtual_chassis.members.all()) if getattr(obj, "virtual_chassis", None) else []
-
+        """Build table rows from top-level items and their sub-components, attributed to *vc_members*."""
         items = [*top_items, *(child for children in children_by_parent.values() for child in children)]
         member_contexts = self._build_member_contexts(obj, vc_members, items)
         ignore_contexts = ignore_contexts or {}
@@ -2211,7 +2287,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def _build_member_contexts(self, obj, vc_members, items):
         """Build per-member bay context data used for row resolution of the inventory *items*."""
-        from dcim.models import Device, Interface, ModuleBay
+        from dcim.models import Interface, ModuleBay
 
         server_key = getattr(self, "_active_server_key", None) or self.librenms_api.server_key
         # One lookup for every row: the writer binds a held port only to its one holder.
@@ -2221,7 +2297,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         member_ids = [member.pk for member in context_members]
         viewable_ids_by_member = {member_id: set() for member_id in member_ids}
         for member_id, interface_id in (
-            self.restricted_queryset(Interface).filter(device_id__in=member_ids).values_list("device_id", "pk")
+            self.visible_queryset(Interface).filter(device_id__in=member_ids).values_list("device_id", "pk")
         ):
             viewable_ids_by_member[member_id].add(interface_id)
         changeable_ids_by_member = {member_id: set() for member_id in member_ids}
@@ -2231,19 +2307,17 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             .values_list("device_id", "pk")
         ):
             changeable_ids_by_member[member_id].add(interface_id)
-        viewable_member_ids = set(
-            self.restricted_queryset(Device).filter(pk__in=member_ids).values_list("pk", flat=True)
-        )
+        chassis = self.sync_view_scope(obj).chassis
         viewable_bay_ids = set(
             self.restricted_queryset(ModuleBay).filter(device_id__in=member_ids).values_list("pk", flat=True)
         )
         # One load and one prefetch serve the interfaces of every visible member.
-        interfaces_by_member = {member_id: [] for member_id in viewable_member_ids}
-        for interface in prefetch_mappings(Interface.objects.filter(device_id__in=viewable_member_ids)):
+        interfaces_by_member = {member_id: [] for member_id in chassis.visible_ids}
+        for interface in prefetch_mappings(Interface.objects.filter(device_id__in=chassis.visible_ids)):
             interfaces_by_member[interface.device_id].append(interface)
         for member in context_members:
             # A member the user may not view contributes no bay, module or interface to its rows.
-            withheld = member.pk not in viewable_member_ids
+            withheld = not isinstance(chassis.owner(member.pk), Visible)
             device_bays, module_scoped_bays = ({}, {}) if withheld else self._get_module_bays(member)
             interfaces_by_pk, interfaces_by_name, interfaces_by_module = (
                 ({}, {}, {}) if withheld else self._build_interface_indexes(interfaces_by_member[member.pk])
@@ -2407,6 +2481,16 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         self._carrier_install_rules = self._carrier_install_rules_for(manufacturer)
 
     @staticmethod
+    def _stamp_row_member(row, target_context, selected_device, resolution_source):
+        """Give *row* its member, or only ``member_withheld`` when the user may not view that member."""
+        row["member_resolution_source"] = resolution_source
+        row["member_unattributed"] = resolution_source == UNATTRIBUTED_SOURCE
+        row["member_withheld"] = target_context["withheld"]
+        if not row["member_withheld"]:
+            row["selected_device_id"] = selected_device.id
+            row["selected_device_name"] = selected_device.name
+
+    @staticmethod
     def _mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device):
         """Give a top-level row the facts of its "Mark built-in" action when its unit is a candidate."""
         # An ambiguous bay places no install, but it names a bay, so the row is no built-in unit.
@@ -2462,14 +2546,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sibling_counts=target_context["sibling_counts"],
         )
         row[_INVENTORY_ROW] = item
-        row["selected_device_id"] = selected_device.id
-        row["selected_device_name"] = selected_device.name
-        row["member_resolution_source"] = resolution_source
-        row["member_unattributed"] = resolution_source == UNATTRIBUTED_SOURCE
-        row["member_withheld"] = target_context["withheld"]
+        self._stamp_row_member(row, target_context, selected_device, resolution_source)
         row["bay_withheld"] = row.get("module_bay_id") in target_context["hidden_bay_ids"]
         self._describe_type_fixes_without_page_device(row, item)
-        self._apply_carrier_install_rules(row, item, selected_device)
+        if not row["member_withheld"]:
+            self._apply_carrier_install_rules(row, item, selected_device)
         self._attach_interface_match(row, item, target_context)
         parent_row_idx = len(table_data)
         table_data.append(row)
@@ -2488,13 +2569,15 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             and not row["member_withheld"]
         ):
             device_type = getattr(selected_device, "device_type", None)
-            if device_type:
+            suggestion = self._derive_bay_template_suggestion(item)
+            if device_type and self._suggested_bay_places(item, index_map, suggestion):
                 row["device_type_incomplete"] = True
                 row["device_type_incomplete_url"] = device_type.get_absolute_url()
                 row["device_type_incomplete_name"] = str(device_type)
                 row["device_type_incomplete_target_pk"] = device_type.pk
-                row["device_type_incomplete_suggestion"] = self._derive_bay_template_suggestion(item)
-        self._mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device)
+                row["device_type_incomplete_suggestion"] = suggestion
+        if not row["member_withheld"]:
+            self._mark_built_in_candidate(row, item, index_map, ignore_rules, device_identity, selected_device)
 
         # Determine child bay scope based on parent match state
         parent_module_id = None
@@ -2631,11 +2714,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 scope_holder_other=bool(holder and holder[1]),
             )
             sub_row[_INVENTORY_ROW] = sub_item
-            sub_row["selected_device_id"] = sub_selected_device.id
-            sub_row["selected_device_name"] = sub_selected_device.name
-            sub_row["member_resolution_source"] = sub_resolution_source
-            sub_row["member_unattributed"] = sub_resolution_source == UNATTRIBUTED_SOURCE
-            sub_row["member_withheld"] = sub_target_context["withheld"]
+            self._stamp_row_member(sub_row, sub_target_context, sub_selected_device, sub_resolution_source)
             sub_row["bay_withheld"] = (
                 above_withheld or sub_row.get("module_bay_id") in sub_target_context["hidden_bay_ids"]
             )
@@ -2644,7 +2723,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
             sub_row["_parent_row"] = parent_row
             sub_row["_bay_holder"] = holder[0] if holder else None
             self._describe_type_fixes_without_page_device(sub_row, sub_item)
-            self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
+            if not sub_row["member_withheld"]:
+                self._apply_carrier_install_rules(sub_row, sub_item, sub_selected_device)
             self._attach_interface_match(sub_row, sub_item, sub_target_context)
             table_data.append(sub_row)
             parent_row_by_depth[depth + 1] = sub_row.get("ent_physical_index")
@@ -2748,33 +2828,38 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         # sub-items, flag the parent row so the table can render a "Fix Model"
         # badge linking directly to the module type for quick editing.
         # A child that no member reported gives no suggestion; the table withholds the fix on such a parent.
-        if parent_installed_module and not child_bays:
-            first_no_bay_child_idx = None
-            for i in range(parent_row_idx + 1, len(table_data)):
+        # The children show the bays of the reported type, so only an installed module of that type takes them.
+        if (
+            parent_installed_module
+            and not child_bays
+            and row.get("module_type_id") == parent_installed_module.module_type_id
+        ):
+            # Each row in the carrier's bay scope with no bay gives a suggestion; a carrier verify takes the first one it signs.
+            # The children may have switched the matcher to another member, so it reads the carrier's member again.
+            self._activate_row_context(target_context, selected_device)
+            sources = []
+            for child_row in table_data[parent_row_idx + 1 :]:
+                # A row below a child module sits in that child's bay; an Integrated row's children sit in the carrier's.
                 if (
-                    table_data[i].get("selected_device_id") == selected_device.id
-                    and table_data[i].get("no_bay_reason") == "empty_parent_bays"
-                    and not table_data[i].get("member_unattributed")
+                    child_row.get("_parent_row") != parent_row_init
+                    or child_row.get("selected_device_id") != selected_device.id
+                    or child_row.get("no_bay_reason") != "empty_parent_bays"
+                    or child_row.get("member_unattributed")
                 ):
-                    first_no_bay_child_idx = i
-                    break
-            if first_no_bay_child_idx is not None:
+                    continue
+                child_item = child_row[_INVENTORY_ROW]
+                # The inventory row, not the displayed name: an empty name shows as "-".
+                suggestion = self._derive_bay_template_suggestion(child_item)
+                if self._suggested_bay_places(child_item, index_map, suggestion, module=parent_installed_module):
+                    sources.append((coerce_positive_int(child_row.get("ent_physical_index")), suggestion))
+            if sources:
                 mt = parent_installed_module.module_type
                 table_data[parent_row_idx]["model_incomplete"] = True
                 table_data[parent_row_idx]["model_incomplete_url"] = mt.get_absolute_url()
                 table_data[parent_row_idx]["model_incomplete_name"] = str(mt)
                 table_data[parent_row_idx]["model_incomplete_target_pk"] = mt.pk
-                child_row = table_data[first_no_bay_child_idx]
-                # Reconstruct a minimal item dict from the row so the helper
-                # can extract a sensible bay name suggestion.
-                child_item = {
-                    "entPhysicalName": child_row.get("name") or "",
-                    "entPhysicalClass": child_row.get("item_class") or "",
-                    "entPhysicalDescr": child_row.get("description") or "",
-                }
-                table_data[parent_row_idx]["model_incomplete_suggestion"] = self._derive_bay_template_suggestion(
-                    child_item
-                )
+                table_data[parent_row_idx]["model_incomplete_sources"] = sources
+                table_data[parent_row_idx]["model_incomplete_suggestion"] = sources[0][1]
 
     @staticmethod
     def _extract_interface_port_indices(item):
@@ -3181,7 +3266,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         row["device_empty_bay_names"] = [name for name, bay in empty_bays if bay_shown(bay)]
         # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
         all_bays = getattr(self, "_current_all_bays", None) or device_bays
-        row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
+        row["mappable_bay_names"] = [
+            name for name, bay in empty_bays if bay_shown(bay) and len(_bays_named(all_bays, name)) == 1
+        ]
 
         rules = getattr(self, "_carrier_install_rules", None) or []
         if not rules:
@@ -3886,11 +3973,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # Pre-fill manufacturer from current device so the new mapping
                 # is auto-scoped to the vendor (the user can clear it in the
                 # form to make it global).
-                if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                if mfr_id := self._form_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
                     suggestion["manufacturer"] = mfr_id
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
+                row["carrier_rule_manufacturer"] = self._form_manufacturer_pk(
+                    getattr(self, "_current_manufacturer", None)
+                )
             # Tag the root cause so the table can render a more specific status
             # badge: installed parent module has no bay templates at all.
             if scope_empty_installed_bays and not scope_uninstalled:
@@ -3922,11 +4012,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     # Pre-fill manufacturer from current device so the new
                     # mapping is auto-scoped to the vendor (the user can clear
                     # it in the form to make it global).
-                    if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                    if mfr_id := self._form_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
                         type_suggestion["manufacturer"] = mfr_id
                     row["type_suggestion"] = type_suggestion
                 module_type_create = self._suggest_module_type_create(
-                    item, manufacturer if self._shown_manufacturer_pk(manufacturer) else None
+                    item, manufacturer if self._form_manufacturer_pk(manufacturer) else None
                 )
                 if module_type_create:
                     row["module_type_create"] = module_type_create
@@ -4053,6 +4143,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if not matched_type:
             return "No Type"
         return "Unmatched"
+
+    def _suggested_bay_places(self, item, index_map, suggestion, module=None):
+        """Return whether the bay matcher places *item* in a new bay made from *suggestion*, as a Verify after Fix would."""
+        from dcim.models import ModuleBay
+
+        bay = ModuleBay(name=suggestion["name"], position=suggestion["position"], module=module)
+        # A bay from the new template has no module bay types, so no bay type refuses the row.
+        return self._match_module_bay(item, index_map, {bay.name: bay}).bay is bay
 
     @staticmethod
     def _derive_bay_template_suggestion(item):

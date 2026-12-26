@@ -23,6 +23,7 @@ from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, GrantRefusal, GrantRefused, read_module_grant
 from netbox_librenms_plugin.mapping_owner import mapping_owner
 from netbox_librenms_plugin.sync_query import SyncQuery
+from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.tables.cables import (
     LibreNMSCableTable,
     VCCableTable,
@@ -119,6 +120,7 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
             table = VCInterfaceTable(
                 data,
                 device=obj,
+                chassis=self.sync_view_scope(obj).chassis,
                 interface_name_field=interface_name_field,
                 vlan_groups=vlan_groups,
                 server_key=server_key,
@@ -164,7 +166,7 @@ class SingleInterfaceVerifyView(
                 {"status": "error", "message": "A valid origin device ID is required."},
                 status=400,
             )
-        origin_device = self.restrict_object_or_404(Device, pk=origin_device_id)
+        origin_device = self.visible_object_or_404(Device, pk=origin_device_id)
         same_device = origin_device.pk == selected_device.pk
         same_chassis = (
             origin_device.virtual_chassis_id is not None
@@ -206,10 +208,10 @@ class SingleInterfaceVerifyView(
         if server_key is None:
             return server_unavailable_json()
 
-        # Restrict the lookup to the caller's viewable devices: the gate above only checked the
-        # model-level view_device perm, so a site-scoped grant would otherwise read another
+        # Restrict the lookup to the devices the caller may see (view or change): the gate above only
+        # checked the model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
-        selected_device = self.restrict_object_or_404(Device, pk=selected_device_id)
+        selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
         interface_name_field = (
             posted_name_field
             if is_supported_interface_name_field(posted_name_field)
@@ -354,9 +356,9 @@ class SingleInterfaceVerifyView(
         view = DeviceInterfaceTableView()
         view.setup(request, pk=origin_device.pk)
         view.rebind_api_for_server(server_key)
-        members = (
-            list(origin_device.virtual_chassis.members.all()) if origin_device.virtual_chassis_id else [origin_device]
-        )
+        # The names are attributed to every member, as on the table; only a visible owner's interface is named.
+        chassis = view.sync_view_scope(origin_device).chassis
+        members = chassis.attribution_members
         interfaces_by_device = view._build_interface_lookup_maps(members, metadata_only=True)
         interfaces_by_port_id = {}
         for interface_maps in interfaces_by_device.values():
@@ -383,14 +385,14 @@ class SingleInterfaceVerifyView(
             )
             target_device_ids[port_id] = target.pk
         target_device_ids[posted_port_id] = selected_device.pk
-        interfaces = Interface.objects.filter(device_id__in=interfaces_by_device)
+        interfaces = Interface.objects.filter(device_id__in=chassis.visible_ids)
         view.enrich_interface_name_metadata(
             ports,
             interface_name_field,
             Interface,
             interfaces_by_device,
             target_device_ids,
-            set(interfaces.restrict(request.user, "view").values_list("pk", flat=True)),
+            set(visible_to(interfaces, request.user).values_list("pk", flat=True)),
             set(interfaces.restrict(request.user, "change").values_list("pk", flat=True)),
             snapshot_complete=snapshot_complete,
         )
@@ -439,8 +441,9 @@ class SingleModuleVerifyView(
         # Restrict the lookups to the caller's viewable devices: the gate above only checked the
         # model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
-        page_device = self.restrict_object_or_404(Device, pk=page_device_id)
-        selected_device = self.restrict_object_or_404(Device, pk=selected_device_id)
+        page_device = self.visible_object_or_404(Device, pk=page_device_id)
+        # The member selector offers every member that the user may see, so the verify reads the same scope.
+        selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
         if selected_device.pk != page_device.pk and (
             not page_device.virtual_chassis_id or selected_device.virtual_chassis_id != page_device.virtual_chassis_id
         ):
@@ -513,7 +516,8 @@ class SingleModuleVerifyView(
             return JsonResponse({"status": "error", "message": GrantRefusal.POLICY.message}, status=409)
 
         # A grant needs both renders: the signed page rows show the row, and the table pinned to the member shows it.
-        page_rows = [index for (index,) in grant.rows]
+        # A row the page withholds now is never signed again, also from a grant signed before it was withheld.
+        page_rows = [index for (index,) in grant.rows if index not in context["withheld_indices"]]
         row = self._pinned_row(table.data, selected_device.pk, ent_physical_index, row_depth)
         if row is None or ent_physical_index not in page_rows:
             return JsonResponse(
@@ -522,14 +526,35 @@ class SingleModuleVerifyView(
             )
         row = {
             **row,
-            "branch_rows": [entry for entry in row.get("branch_rows", []) if entry[0] in page_rows],
+            "branch_rows": self._signed_branch_rows(row.get("branch_rows", []), page_rows),
             "verify_rows": page_rows,
         }
         BaseModuleTableView._mark_install_branch_offers([row], table.data)
+        # The Fix Model suggestion comes from the first child that the page rows sign, else it is not offered.
+        if row.get("model_incomplete"):
+            signed = next((s for index, s in row["model_incomplete_sources"] if index in page_rows), None)
+            if signed is None:
+                row = {key: value for key, value in row.items() if not key.startswith("model_incomplete")}
+            else:
+                row["model_incomplete_suggestion"] = signed
         if row.get("selectable") and table.selection_allowed:
             row["selection_grant"] = table.selection_override(row)
         formatted_row = table.format_module_data(row)
         return JsonResponse({"status": "success", "formatted_row": formatted_row})
+
+    @staticmethod
+    def _signed_branch_rows(branch_rows, page_rows):
+        """Return the branch rows in *page_rows* that have a matched bay, or whose provider and parent rows stay too."""
+        kept = set()
+        signed = []
+        # The table lists a row after its provider and parent rows, so one pass sees each before it is needed.
+        for entry in branch_rows:
+            index, _member, bay, provider, parent = entry
+            # As in the table, a row with a matched bay needs no other row: its parent only holds that bay.
+            if index in page_rows and (bay or all(row in kept for row in (provider, parent) if row is not None)):
+                kept.add(index)
+                signed.append(entry)
+        return signed
 
     @staticmethod
     def _pinned_row(table_data, device_id, ent_physical_index, row_depth):
@@ -580,7 +605,7 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
 
         # Object-scope the lookup (see SingleInterfaceVerifyView): the gate only checked model-level
         # view_device, so an out-of-scope pk must 404 rather than expose the device.
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
         try:
             vid = int(vid_str)
         except (ValueError, TypeError):
@@ -606,8 +631,8 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         is_missing = vid not in available_vids
         missing_vlans = [vid] if is_missing else []
 
-        # Get NetBox interface for comparison
-        netbox_interface = device.interfaces.filter(name=interface_name).first()
+        # Compare only an interface in the view scope: a hidden one reads as a missing one.
+        netbox_interface = visible_to(device.interfaces.all(), request.user).filter(name=interface_name).first()
         exists_in_netbox = bool(netbox_interface)
 
         # Get NetBox VLAN assignments (VID + group for group-aware comparison)
@@ -738,7 +763,7 @@ class VerifyVlanSyncGroupView(
         device_id = coerce_model_pk(data.get("device_id"))
         if device_id is None:
             return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
         server_key = self.resolve_requested_server_key(data)
         if server_key is None:
             return server_unavailable_json()
@@ -833,7 +858,7 @@ class SaveVlanGroupOverridesView(
         # Object-scope the lookup: require_write_permission_json above only checks plugin-wide write
         # access, so without this any plugin-writer could persist VLAN overrides for a device they
         # can't even view (out-of-scope pk). Restrict fail-closes it to a 404 like a nonexistent id.
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
 
         # Normalise to the chassis master so cache keys match what the sync view stored
         sync_device = mapping_owner(device)
@@ -864,10 +889,7 @@ class DeviceCableTableView(BaseCableTableView):
     def get_table(self, data, obj):
         """Return the appropriate cable table, selecting VC variant if needed."""
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-            allowed_vc_member_ids = set(
-                self._viewable_queryset(Device).filter(virtual_chassis=obj.virtual_chassis).values_list("pk", flat=True)
-            )
-            return VCCableTable(data, device=obj, allowed_vc_member_ids=allowed_vc_member_ids)
+            return VCCableTable(data, device=obj, chassis=self.sync_view_scope(obj).chassis)
         return LibreNMSCableTable(data, device=obj)
 
 
@@ -909,11 +931,7 @@ class DeviceModuleTableView(BaseModuleTableView):
         table_class, member_kwargs = LibreNMSModuleTable, {}
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
             table_class = VCModuleTable
-            member_kwargs["allowed_vc_member_ids"] = set(
-                self.restricted_queryset(Device)
-                .filter(virtual_chassis=obj.virtual_chassis)
-                .values_list("pk", flat=True)
-            )
+            member_kwargs["chassis"] = self.sync_view_scope(obj).chassis
         table = table_class(
             data,
             device=obj,
@@ -934,7 +952,12 @@ class DeviceModuleTableView(BaseModuleTableView):
             can_replace_module=may(replace_permissions()),
             can_move_module=may(move_permissions()),
             can_update_module_serial=may(module_serial_permissions()),
-            can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
+            # The dialog also adds the bay to the device.
+            can_add_module_bay_template=(
+                has_write_permission
+                and user.has_perm("dcim.add_modulebaytemplate")
+                and user.has_perm("dcim.add_modulebay")
+            ),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(
                 has_write_permission and user.has_perm("netbox_librenms_plugin.add_carrierautoinstallrule")
@@ -946,7 +969,6 @@ class DeviceModuleTableView(BaseModuleTableView):
                 has_write_permission
                 and user.has_perm("netbox_librenms_plugin.add_modulebaymapping")
                 and user.has_perm("dcim.view_device")
-                and user.has_perm("dcim.view_modulebay")
             ),
             can_add_module_type_mapping=(
                 has_write_permission and user.has_perm("netbox_librenms_plugin.add_moduletypemapping")

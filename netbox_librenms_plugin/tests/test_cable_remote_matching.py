@@ -141,7 +141,7 @@ class TestRemotePortAliases:
         view = _make_view()
 
         by_name, by_id, visible_ids = view._load_remote_device_catalog([link], server_key)
-        matched = view._resolve_remote_devices([link], by_name, by_id, visible_ids, "default")[id(link)]
+        matched, _error = view._resolve_remote_devices([link], by_name, by_id, visible_ids, "default")[id(link)]
         view.enrich_remote_port(link, matched, server_key=server_key)
 
         assert matched == remote_device
@@ -1437,6 +1437,32 @@ class TestCheckAndCreateTheRemoteEnd:
         assert local_interface.cable is not None
         assert created.cable_id == local_interface.cable_id
 
+    @pytest.mark.parametrize(("constraints", "created"), [({"cable__isnull": True}, 0), (None, 1)])
+    def test_the_cable_does_not_move_the_new_interface_out_of_the_add_scope(
+        self, librenms_server, settings, constraints, created
+    ):
+        from dcim.models import Cable, Device, Interface
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        server_key, local_device, local_interface, remote_device, row_id = self._scenario(
+            "mk-scope", librenms_server, settings
+        )
+        user = make_user_with_perms(
+            "remote-create-mk-scope",
+            [("view", Device), ("view", Interface), ("change", Interface), ("view", Cable), ("add", Cable)],
+        )
+        user = grant(user, "change", Cable)
+        user = grant(user, "add", Interface, constraints=constraints)
+
+        _logged_in(user).post(
+            _remote_create_url(local_device),
+            {"expected_local_id": local_interface.pk, "row_id": row_id, "server_key": server_key},
+        )
+
+        assert Interface.objects.filter(device=remote_device).count() == created
+        assert Cable.objects.count() == created
+
     def test_the_create_records_the_port_binding_with_its_before_state(self, librenms_server, settings):
         """The port is bound by a second, partial save of the new interface, and its change record has the before-state."""
         from core.models import ObjectChange
@@ -1827,9 +1853,10 @@ class TestCheckAndCreateTheRemoteEnd:
         hidden = make_interface(remote, "Gi0/1")
         user = make_user_with_perms(
             "hidden-taken-name",
-            [("view", Device), ("change", Interface), ("add", Interface), ("add", Cable), ("change", Cable)],
+            [("view", Device), ("add", Interface), ("add", Cable), ("change", Cable)],
         )
-        user = grant(user, "view", Interface, constraints={"pk": near.pk})
+        for action in ("view", "change"):
+            user = grant(user, action, Interface, constraints={"pk": near.pk})
 
         response = _logged_in(user).post(
             _remote_create_url(local),

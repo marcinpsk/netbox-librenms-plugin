@@ -15,6 +15,7 @@
     <input type="hidden" name="target_pk" value="{{ target_pk }}">
     <input type="hidden" name="librenms_name" value="{{ librenms_name }}">
     <input type="hidden" name="librenms_class" value="{{ librenms_class }}">
+    {% if row_device %}<input type="hidden" name="{{ row_device_field }}" value="{{ row_device }}">{% endif %}
     {% include "netbox_librenms_plugin/inc/_hidden_server_key.html" %}
 
     <div class="modal-body">

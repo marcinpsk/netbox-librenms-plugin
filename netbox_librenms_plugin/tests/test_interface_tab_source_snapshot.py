@@ -381,6 +381,23 @@ def test_a_hidden_chassis_source_owner_refuses_before_interface_discovery(client
 
 
 @pytest.mark.django_db
+def test_a_member_refreshes_from_a_chassis_master_that_the_user_may_only_change(client, live_librenms):
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    _chassis, (owner, member) = make_virtual_chassis_members("iface-change-source")
+    seed_mapping(owner, SERVER_KEY, own=HOST_ID)
+    _serve(live_librenms.server, [_port(1, "eth1")])
+    user = make_user_with_perms("iface-change-source", [("view", Device)], constraints={"pk": member.pk})
+    client.force_login(grant(user, "change", Device, constraints={"pk": owner.pk}))
+
+    assert _refreshed(_refresh(client, member))
+
+
+@pytest.mark.django_db
 def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_master(client, live_librenms):
     """The tab hides a snapshot whose owner the user cannot view, so the writer refuses to use it too."""
     from dcim.models import Device, Interface

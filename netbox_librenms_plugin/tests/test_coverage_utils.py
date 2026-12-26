@@ -520,8 +520,9 @@ class TestNestedModuleNameConflict:
 
         reason = utils.has_nested_name_conflict(module_type, module_bay, {carrier.pk: 2})
 
-        assert module_type.model in reason
-        assert "4.5.6" in reason
+        # The table names the type in its own cell, by the view scope.
+        assert module_type.model not in reason
+        assert "{module}" in reason and "4.5.6" in reason
 
     @pytest.mark.parametrize(
         ("template_name", "sibling_count", "fixed", "expected"),
