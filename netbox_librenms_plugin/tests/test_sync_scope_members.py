@@ -51,6 +51,14 @@ def servers(settings, monkeypatch):
         yield SimpleNamespace(primary=primary, secondary=secondary)
 
 
+def _serve_default(settings, server):
+    """Point the "default" server of the plugin at *server*."""
+    from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
+
+    config = {"librenms_url": server.url, "api_token": "scope-members-token", "cache_timeout": 300, "verify_ssl": False}
+    configure_librenms_servers(settings, {"default": config})
+
+
 def _register(server, device_id, *, inventory=()):
     # A LibreNMS name is a LibreNMS fact: keep it apart from the NetBox names the tests look for.
     name = f"lnms-{device_id}"
@@ -1570,6 +1578,47 @@ def test_the_bay_mapping_of_a_row_is_not_saved_outside_the_add_constraints(clien
     )
 
     assert not ModuleBayMapping.objects.exists()
+
+
+def test_a_card_of_a_hidden_member_does_not_name_the_module_that_holds_its_serial(client, default_server, settings):
+    """A card moved to a member that the user may not view, and NetBox still has it in its old bay."""
+    from dcim.models import Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import stack_inventory
+
+    page = make_device_with_module_bays("card-moved-page", ["Slot 1"], serial="CARD-MOVED-PAGE")
+    hidden = make_device_with_module_bays("card-moved-hidden", ["Slot 1"], serial="CARD-MOVED-HIDDEN")
+    make_virtual_chassis("card-moved-vc", page, hidden)
+    seed_mapping(page, "default", own=14241)
+    module = install_module(page, "Slot 1", "MOVED-CARD", serial="MOVED-CARD-SN-1")
+    card = {
+        "entPhysicalIndex": 21,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Slot 1",
+        "entPhysicalModelName": "MOVED-CARD",
+        "entPhysicalSerialNum": module.serial,
+        "entPhysicalContainedIn": 0,
+    }
+    with librenms_mock_server() as server:
+        _serve_default(settings, server)
+        server.inventory_response(14241, stack_inventory([card], [page, hidden], on_member={21: hidden.vc_position}))
+        server.register("/api/v0/devices/14241/transceivers", {"status": "ok", "transceivers": []})
+        server.register("/api/v0/devices/14241/ports", {"status": "ok", "ports": []})
+        views = [("view", model, None) for model in (Module, ModuleBay, ModuleType)]
+        client.force_login(_page_only_user("card-moved-user", page, extra=views))
+
+        response = client.post(
+            reverse("plugins:netbox_librenms_plugin:device_module_sync", args=[page.pk]),
+            {"server_key": "default"},
+            HTTP_HX_REQUEST="true",
+        )
+
+    assert response.status_code == 200
+    (row,) = re.findall(r'<tr[^>]*data-ent-index="21".*?</tr>', response.content.decode(), re.S)
+    assert module.get_absolute_url() not in row
+    assert "<form" not in row
+    _assert_hidden(response.content.decode(), hidden)
 
 
 @pytest.mark.parametrize("page_name", ["sync", "banner"])

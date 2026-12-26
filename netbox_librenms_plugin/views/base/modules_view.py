@@ -476,7 +476,9 @@ def _withhold_member_row(row):
         row["module_bay"], row["module_bay_url"] = RESTRICTED_BAY_LABEL, None
     if row.get("module_type_id") is not None:
         row["module_type"], row["module_type_url"] = RESTRICTED_TYPE_LABEL, None
-    for key in [key for key in row if key.startswith(("model_incomplete", "device_type_incomplete"))]:
+    # The serial conflict and the Move name a module of another device.
+    named = ("model_incomplete", "device_type_incomplete", "serial_conflict", "can_move_from", "move_token")
+    for key in [key for key in row if key.startswith(named)]:
         del row[key]
 
 
