@@ -194,46 +194,36 @@ class TestRenderVlanGroupSelection:
             "vlan_id": 20,
             "name": "CHOSEN",
             "exists_in_netbox": False,
-            "auto_selected_group_id": other.pk,
-            "group_choice_id": group.pk,
+            "scope": f"group:{group.pk}",
         }
         html = str(table.render_vlan_group_selection(None, record))
         assert f'<option value="{group.pk}" data-scope="" selected>' in html
         assert f'<option value="{other.pk}" data-scope="">' in html
 
     def test_warning_icon_when_ambiguous_and_not_in_netbox(self):
-        """is_ambiguous=True and exists_in_netbox=False shows a warning icon."""
+        """A VID that several groups match equally shows a warning icon, and its status offers no action."""
         table = _make_table(vlan_groups=[])
         record = {
             "vlan_id": 40,
             "name": "AMBIG",
             "exists_in_netbox": False,
-            "is_ambiguous": True,
+            "resolution": "ambiguous",
+            "scope": None,
+            "confirmation_intent": None,
         }
         html = str(table.render_vlan_group_selection(None, record))
         assert "mdi-alert" in html
+        assert "<button" not in str(table.render_status(None, record))
 
-    def test_no_warning_icon_when_ambiguous_but_in_netbox(self):
-        """Warning icon is NOT shown when exists_in_netbox=True even if is_ambiguous."""
-        table = _make_table(vlan_groups=[])
-        record = {
-            "vlan_id": 50,
-            "name": "IN_NB",
-            "exists_in_netbox": True,
-            "is_ambiguous": True,
-            "netbox_vlan_group_id": None,
-        }
-        html = str(table.render_vlan_group_selection(None, record))
-        assert "mdi-alert" not in html
-
-    def test_no_warning_icon_when_not_ambiguous(self):
-        """No warning icon when is_ambiguous is False."""
+    def test_no_warning_icon_when_the_vid_resolves(self):
+        """No warning icon when the scope of the row is known."""
         table = _make_table(vlan_groups=[])
         record = {
             "vlan_id": 60,
             "name": "CLEAR",
             "exists_in_netbox": False,
-            "is_ambiguous": False,
+            "resolution": "missing",
+            "scope": "global",
         }
         html = str(table.render_vlan_group_selection(None, record))
         assert "mdi-alert" not in html

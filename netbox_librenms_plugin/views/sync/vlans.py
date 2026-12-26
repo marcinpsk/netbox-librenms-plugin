@@ -16,7 +16,15 @@ from utilities.exceptions import PermissionsViolation
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.assessment.vlans import VLANCreate, VLANUpdate, assess, build_operation
+from netbox_librenms_plugin.assessment.vlans import (
+    VLANCreate,
+    VLANUpdate,
+    assess,
+    build_operation,
+    group_ranks,
+    resolve_vlan,
+    scope_choice,
+)
 from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     apply_request_cache_transition,
@@ -265,7 +273,9 @@ class SyncVLANsView(
                 vid=operation.identity.vid, **({"group__isnull": True} if group is None else {"group_id": group})
             )
         # Unscoped on purpose: a VLAN the caller cannot see still holds the VID, and the writer must not miss it.
-        vlans = list(VLAN.objects.select_for_update().filter(scope).order_by("pk"))
+        vlans = {}
+        for vlan in VLAN.objects.select_for_update().filter(scope).order_by("pk"):
+            vlans.setdefault(vlan.vid, []).append(vlan)
         # The subject, the source rows and the name rules are read after the locks, so a change made while this waited
         # counts: the name rules apply by the manufacturer of the device's current type.
         subject = self.visible_queryset(Device).select_related("device_type__manufacturer").filter(pk=obj.pk).first()
@@ -273,21 +283,21 @@ class SyncVLANsView(
         snapshot = source_cache.read(subject, Resource.VLANS, self._post_server_key) if subject is not None else None
         source_by_vid = {} if snapshot is None else index_vlan_source_rows(snapshot.value(Resource.VLANS, "vlans"))[0]
         source_name = vlan_source_namer(subject) if subject is not None else None
+        in_scope = self.get_vlan_groups_for_device(subject, user=self.request.user) if subject is not None else []
+        ranks = group_ranks([group for group in in_scope if group.pk in locked_groups], subject)
         pairs = []
         for operation in approved:
-            vid, group = operation.identity.vid, operation.choices.group
+            vid = operation.identity.vid
             source_row = source_by_vid.get(vid)
             if subject is None:
                 rebuilt = intent.Unavailable("subject.available")
             elif snapshot is None:
                 rebuilt = intent.Unavailable("source.available")
-            elif group is not None and group not in locked_groups:
-                rebuilt = intent.Unavailable("target.group")
             elif source_row is None:
                 rebuilt = intent.Unavailable("source.row")
             else:
-                targets = [vlan for vlan in vlans if vlan.vid == vid and vlan.group_id == group]
-                rebuilt = build_operation(vid=vid, group=group, name=source_name(source_row, vid), targets=targets)
+                resolution = resolve_vlan(vid, scope_choice(operation.choices.group), ranks, vlans)
+                rebuilt = build_operation(vid=vid, name=source_name(source_row, vid), resolution=resolution)
             pairs.append((operation, rebuilt))
         # The verification orders each group by its claims: a rename frees a name before another member takes it.
         return pairs
@@ -463,12 +473,13 @@ class SyncVLANsView(
         elif not outcome.conflicts:
             messages.warning(request, "No VLANs were created or updated.")
 
-    def _reviewed_choices(self, request, vids):
+    def _reviewed_choices(self, request, obj, vids):
         """Return the posted group choice of each reviewed VID that names a usable scope, and report the others."""
         choices, groups = {}, {}
         posted = {vid: request.POST.get(f"vlan_group_{vid}") for vid in vids}
         group_pks = {coerce_model_pk(value) for value in posted.values() if value} - {None}
-        visible = {group.pk: group for group in self.restricted_queryset(VLANGroup).filter(pk__in=group_pks)}
+        in_scope = self.get_vlan_groups_for_device(obj, user=request.user)
+        visible = {group.pk: group for group in in_scope if group.pk in group_pks}
         for vid, value in posted.items():
             if value is None:
                 messages.error(request, f"VLAN {vid}: the VLAN group selection is missing; nothing to review.")
@@ -494,13 +505,14 @@ class SyncVLANsView(
         if snapshot is None:
             messages.error(request, "No cached VLAN data. Please refresh VLANs first.")
             return self._redirect(object_type, object_id)
-        choices, groups = self._reviewed_choices(request, vids)
+        choices, groups = self._reviewed_choices(request, obj, vids)
         rows = assess(
             snapshot,
             subject=obj,
-            lookup_maps=self._build_vlan_lookup_maps(groups, user=request.user),
+            groups=groups,
+            vlans=self._build_vlan_lookup_maps(groups, user=request.user)["vid_to_vlans"],
             context=intent.IntentContext(request.user.pk, (obj._meta.label_lower, obj.pk), self._post_server_key),
-            choices=choices,
+            choices={vid: scope_choice(group) for vid, group in choices.items()},
             vids=set(choices),
         ).rows
         by_vid = {}

@@ -85,21 +85,17 @@ def message_texts(response):
 def assessed_tokens(device, user, server_key="default", *, choices=None):
     """Assess the device's VLAN snapshot as *user*, the way the tab does, and return the row tokens by VID."""
     from netbox_librenms_plugin import confirmation_intent, source_cache
-    from netbox_librenms_plugin.assessment.vlans import assess
+    from netbox_librenms_plugin.assessment.vlans import assess, scope_choice
     from netbox_librenms_plugin.views.object_sync.devices import DeviceVLANTableView
 
     view = DeviceVLANTableView()
     groups = view.get_vlan_groups_for_device(device, user=user)
-    if choices:
-        from ipam.models import VLANGroup
-
-        chosen = [pk for pk in choices.values() if pk is not None]
-        groups = list({*groups, *VLANGroup.objects.restrict(user, "view").filter(pk__in=chosen)})
     rows = assess(
         source_cache.read(device, Resource.VLANS, server_key),
         subject=device,
-        lookup_maps=view._build_vlan_lookup_maps(groups, user=user),
+        groups=groups,
+        vlans=view._build_vlan_lookup_maps(groups, user=user)["vid_to_vlans"],
         context=confirmation_intent.context_for(user, device, server_key),
-        choices=choices,
+        choices={vid: scope_choice(group) for vid, group in (choices or {}).items()},
     ).rows
     return {row["vlan_id"]: row["confirmation_intent"] for row in rows if row["vlan_id"] is not None}

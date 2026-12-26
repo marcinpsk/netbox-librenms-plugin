@@ -10,7 +10,7 @@ from utilities.views import ViewTab, register_model_view
 
 from netbox_librenms_plugin import confirmation_intent, source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.assessment.vlans import assess
+from netbox_librenms_plugin.assessment.vlans import assess, scope_choice
 from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
 from netbox_librenms_plugin.inventory_tree import entity_index
 from netbox_librenms_plugin.interface_rules import interface_rules_for_request
@@ -779,9 +779,10 @@ class VerifyVlanSyncGroupView(
         rows = assess(
             snapshot,
             subject=device,
-            lookup_maps=lookup_maps,
+            groups=self.get_vlan_groups_for_device(device, user=request.user),
+            vlans=lookup_maps["vid_to_vlans"],
             context=confirmation_intent.context_for(request.user, device, server_key),
-            choices={vid: selected_gid},
+            choices={vid: scope_choice(selected_gid)},
             vids={vid},
         ).rows
         if len(rows) != 1 or rows[0]["vid_error"]:

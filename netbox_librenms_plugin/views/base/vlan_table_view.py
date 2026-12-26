@@ -223,7 +223,9 @@ class BaseVLANTableView(
         if cached_vlans is not None:
             # Compare VLANs with NetBox (against all device-available VLANs); each row offers its operation.
             context = confirmation_intent.context_for(getattr(request, "user", None), obj, server_key)
-            compared_vlans = assess(snapshot, subject=obj, lookup_maps=lookup_maps, context=context).rows
+            compared_vlans = assess(
+                snapshot, subject=obj, groups=vlan_groups, vlans=lookup_maps["vid_to_vlans"], context=context
+            ).rows
             migrated = bool(build_migrated_context(obj, server_key).get("migrated_to_marker"))
 
             def build_table(rows):

@@ -144,7 +144,8 @@ def test_invalid_vlan_vid_rows_render_as_inert_escaped_diagnostics(source_vid, d
                 "vlan_state": "active",
             }
         ],
-        lookup_maps=comparison_view._build_vlan_lookup_maps([]),
+        groups=[],
+        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
         subject=None,
     )
     table = LibreNMSVLANTable(compared_rows)
@@ -187,7 +188,9 @@ def test_duplicate_canonical_vlan_vid_rows_are_blocked_on_render_and_post(client
         {"vlan_vlan": "0501", "vlan_name": "Second duplicate"},
     ]
     comparison_view = DeviceVLANTableView()
-    compared_rows = compare_rows(source_rows, lookup_maps=comparison_view._build_vlan_lookup_maps([]), subject=None)
+    compared_rows = compare_rows(
+        source_rows, groups=[], vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"], subject=None
+    )
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
@@ -278,11 +281,12 @@ def test_unsigned_selection_fields_write_nothing(client, settings, fields, names
 @pytest.mark.parametrize("confirm", [False, True], ids=["table", "confirmation"])
 def test_a_token_that_names_a_group_requires_vlan_group_view_permission(client, settings, confirm):
     """A signed group choice must reach the permission gate without a POST field."""
+    from core.models import ObjectType
     from dcim.models import Device
     from ipam.models import VLAN, VLANGroup
 
     from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device
-    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     configure_default_librenms_server(settings)
     device = seed_mapping(make_device(f"group-permission-{confirm}"), "default", own=42)
@@ -293,7 +297,10 @@ def test_a_token_that_names_a_group_requires_vlan_group_view_permission(client, 
         f"group-permission-{confirm}-user",
         [("view", Device), ("view", VLAN), ("add", VLAN), ("change", VLAN)],
     )
+    user = grant(user, "view", VLANGroup)
     token = assessed_tokens(device, user, choices={101: group.pk})[101]
+    # The user approved the row while the group was visible, and then lost the permission to view groups.
+    user.object_permissions.get(object_types=ObjectType.objects.get_for_model(VLANGroup)).delete()
     client.force_login(user)
 
     response = sync(client, device, [token], confirm=confirm, htmx=False)
@@ -415,12 +422,12 @@ def test_vlan_table_renders_each_per_row_action_state():
         ],
     )
     snapshot = source_cache.read(device, Resource.VLANS, "default")
-    lookup_maps = DeviceVLANTableView()._build_vlan_lookup_maps([])
+    scope = {"groups": [], "vlans": DeviceVLANTableView()._build_vlan_lookup_maps([])["vid_to_vlans"]}
     context = IntentContext(make_superuser().pk, ("dcim.device", device.pk), "default")
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
-    table = LibreNMSVLANTable(assess(snapshot, subject=device, lookup_maps=lookup_maps, context=context).rows)
-    unoffered = LibreNMSVLANTable(assess(snapshot, subject=device, lookup_maps=lookup_maps, context=None).rows)
+    table = LibreNMSVLANTable(assess(snapshot, subject=device, **scope, context=context).rows)
+    unoffered = LibreNMSVLANTable(assess(snapshot, subject=device, **scope, context=None).rows)
 
     html = table.as_html(request)
 
@@ -456,7 +463,8 @@ def test_vlan_table_row_without_usable_vid_has_no_action(vid):
     comparison_view = DeviceVLANTableView()
     compared_row = compare_rows(
         [{"vlan_vlan": vid, "vlan_name": "Missing identity"}],
-        lookup_maps=comparison_view._build_vlan_lookup_maps([]),
+        groups=[],
+        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
         subject=None,
     )[0]
     table = LibreNMSVLANTable([compared_row])
@@ -480,7 +488,8 @@ def test_vlan_status_action_escapes_the_reported_vid():
     DeviceVLANTableView()
     compared_rows = compare_rows(
         [{"vlan_vlan": """"><script>alert(1)</script>""", "vlan_name": "Unsafe identity"}],
-        lookup_maps={"vid_to_groups": {}, "vid_to_vlans": {}},
+        groups=[],
+        vlans={},
         subject=None,
     )
     request = RequestFactory().get("/")
@@ -649,7 +658,7 @@ def test_an_oversized_token_is_not_echoed(client, settings):
 
 @pytest.mark.django_db
 def test_the_row_compares_and_offers_the_scope_its_dropdown_selects(client, settings):
-    """The status, the dropdown and the token of a row name one scope, also when two groups tie."""
+    """A tie of two groups offers nothing; the token of a Global choice then names the global VLAN."""
     from django.core import signing
     from ipam.models import VLAN, VLANGroup
 
@@ -666,10 +675,12 @@ def test_the_row_compares_and_offers_the_scope_its_dropdown_selects(client, sett
     _seed_vlan_snapshot(device, [{"vlan_vlan": 801, "vlan_name": "users"}])
     client.force_login(make_superuser("row-scope-agreement-user"))
 
-    token = tab_tokens(client, device)[801]
+    # Two groups tie, so no scope is approved for the user, also not the global one.
+    assert tab_tokens(client, device) == {801: ""}
+
+    token = reassess(client, device, 801, None).json()["confirmation_intent"]
     operation = signing.loads(token.partition(":")[2], salt=f"{SALT_NAMESPACE}:vlan")["operation"]
 
-    # Two groups tie, so the dropdown selects global, and the row compares the global VLAN.
     assert operation["choices"] == {"group": None}
     assert operation["assumptions"]["target"]["pk"] == global_vlan.pk
     assert operation["effects"] == {"vlan": global_vlan.pk, "name": "users"}

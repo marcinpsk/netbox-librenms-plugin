@@ -281,7 +281,7 @@ class TestVlanTabIpamScoping:
         row = context["vlan_table"].data[0]
         assert row["exists_in_netbox"] is False
         assert row["netbox_vlan_group"] is None
-        assert row["auto_selected_group_id"] is None
+        assert row["scope"] == "global"
 
     def test_a_user_with_ipam_view_rights_still_matches_the_vlan(self, settings):
         """The scoping must not regress the permitted caller."""
