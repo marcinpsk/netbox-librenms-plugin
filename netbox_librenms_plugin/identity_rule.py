@@ -835,6 +835,9 @@ def _bound_row(api, obj, device_id, *, signal, role, live) -> CheckedRow:
     """Read the row of *device_id*, which *obj* holds in *role*, and check it; a chassis refusal needs no request."""
     options = {"signal": signal, "kind": Kind.RESOLVE, "role": role, "requested_id": device_id}
     unread = check_row(obj, api.server_key, {"device_id": device_id}, **options)
+    # A legacy integer above the largest ID names no LibreNMS device.
+    if unread.verdict is None:
+        return unread
     if unread.verdict.reasons & _NO_LOOKUP_REASONS:
         return replace(unread, row=None)
     found, row = api.get_device_info(device_id, use_cache=not live)

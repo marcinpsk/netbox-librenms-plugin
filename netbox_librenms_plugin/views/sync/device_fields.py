@@ -1500,7 +1500,6 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows
     A change that replaces an own ID or removes or replaces an OOB ID needs a confirmation.
     Two host changes at once are refused: each one has its own confirmation.
     """
-    entry = host_entry(owner, server_key)
 
     def verdict_for(role, identity, slots):
         holder = device_identity_owner(server_key, identity, exclude_model=type(owner), exclude_pk=owner.pk)
@@ -1511,6 +1510,7 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows
         return named_verdict(owner, server_key, role, rows[identity], slots)
 
     try:
+        entry = host_entry(owner, server_key)
         change = edit_server(
             owner,
             server_key,

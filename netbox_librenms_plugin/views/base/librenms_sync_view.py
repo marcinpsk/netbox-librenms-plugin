@@ -52,7 +52,13 @@ from netbox_librenms_plugin.serial_identity import (
     stored_form_refusal,
 )
 from netbox_librenms_plugin.mapping_owner import HIDDEN_MAPPING_OWNER_MESSAGE, OwnerProblem, mapping_owner
-from netbox_librenms_plugin.server_mappings import ContainerStatus, is_writable, mapped_device_servers, read_mapping
+from netbox_librenms_plugin.server_mappings import (
+    ContainerStatus,
+    MalformedCustomFieldData,
+    is_writable,
+    mapped_device_servers,
+    read_mapping,
+)
 from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
     build_configured_server_options,
@@ -447,7 +453,10 @@ class BaseLibreNMSSyncView(
         owner = self.restricted_queryset(type(owner), "change").filter(pk=owner.pk).first()
         if owner is None:
             return None
-        mapping = read_mapping(owner)
+        try:
+            mapping = read_mapping(owner)
+        except MalformedCustomFieldData:
+            return {"blocked": True}
         if mapping.container not in (ContainerStatus.ABSENT, ContainerStatus.SCOPED):
             return {"blocked": True}
         rows = []

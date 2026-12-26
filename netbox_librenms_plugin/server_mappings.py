@@ -243,9 +243,9 @@ class MappingState:
         return entry.own_id if entry is not None else None
 
     def host_id(self, server_key: str) -> int | None:
-        """Return the own ID on *server_key*, or None when the entry stores it as the OOB controller too."""
+        """Return the own ID on *server_key*, or None when the entry is merged or stores it as the OOB controller too."""
         own_id = self.own_id(server_key)
-        return None if own_id == self.oob_id(server_key) else own_id
+        return None if self.merged(server_key) or own_id == self.oob_id(server_key) else own_id
 
     def oob_id(self, server_key: str) -> int | None:
         """Return the OOB controller ID the object records on *server_key*."""

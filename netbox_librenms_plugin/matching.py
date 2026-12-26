@@ -227,7 +227,7 @@ def find_librenms_match(obj, api, *, deadline=None):
             if (value := values.get(candidate)) is None:
                 continue
             # A value that an earlier candidate sent has its answer already.
-            if value not in answers:
+            if asked := value not in answers:
                 answer = api.get_response_before(f"devices/{quote(value, safe='')}", remaining)
                 # A late answer is never used: the request has already spent the time of the other rows.
                 if answer is None or remaining() <= 0:
@@ -239,7 +239,9 @@ def find_librenms_match(obj, api, *, deadline=None):
             if (device := answers[value]) is not None:
                 read = RowFacts.from_row(device, lookup_address=value)
                 known = facts.get(read.device_id)
-                facts[read.device_id] = read if known is None else read.merged(known)
+                # A reused answer is older than the known facts, which hold it already.
+                if known is None or asked:
+                    facts[read.device_id] = read if known is None else read.merged(known)
                 found.setdefault(read.device_id, (candidate, device))
         matches = [
             _match(obj, api, candidate, device, facts[librenms_id], inputs)
