@@ -56,14 +56,15 @@ def _pick(matches, ambiguous, queryset, catalog):
     """Return the resolution of one lookup, or None when the lookup matched no device."""
     if not matches:
         return None
+    visible = {device.pk for device in matches}
+    if catalog is not None:
+        visible &= catalog[2]
+    if queryset is not None:
+        visible = set(queryset.filter(pk__in=visible).values_list("pk", flat=True))
     if len(matches) > 1:
-        return None, False, ambiguous
-    device = matches[0]
-    if catalog is not None and device.pk not in catalog[2]:
-        return None, False, None
-    if queryset is not None and not queryset.filter(pk=device.pk).exists():
-        return None, False, None
-    return device, True, None
+        # The text tells that the devices exist, so only a viewer who may see two of them gets it.
+        return None, False, ambiguous if len(visible) > 1 else None
+    return (matches[0], True, None) if visible else (None, False, None)
 
 
 def bound_port_owner_ids(port_ids, server_key):

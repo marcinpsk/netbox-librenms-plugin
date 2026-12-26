@@ -835,6 +835,59 @@ def _remote_bound_on_a_hidden_member(tag):
     return page, local, remote_a, namesake, user
 
 
+@pytest.mark.parametrize("seen", [0, 1, 2], ids=["none-visible", "one-visible", "both-visible"])
+@pytest.mark.parametrize("match", ["name", "id"])
+def test_two_hidden_devices_of_one_neighbour_read_as_a_neighbour_that_netbox_does_not_have(
+    client, default_server, match, seen
+):
+    """A cable row tells that a match is ambiguous only to a user who may see two of the matched devices."""
+    from dcim.models import Device, Interface, Site
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_row, seed_cables_snapshot
+
+    page = make_device(f"twin-page-{match}-{seen}")
+    seed_mapping(page, "default", own=14231)
+    twins = [make_device(f"twin-{number}-{match}-{seen}") for number in (1, 2)]
+    if match == "name":
+        other_site = Site.objects.create(name=f"Twin site {seen}", slug=f"twin-site-{seen}")
+        Device.objects.filter(pk=twins[1].pk).update(name=twins[0].name, site=other_site)
+    else:
+        for twin in twins:
+            seed_mapping(twin, "default", own=14239)
+    neighbours = {731: (twins[0].name, None if match == "name" else 14239), 732: ("absent-neighbour", None)}
+    for port in neighbours:
+        make_interface(page, f"Ethernet{port}")
+    seed_cables_snapshot(
+        page,
+        [
+            link_row(
+                port, "ge-0/0/1", local_port=f"Ethernet{port}", remote_hostname=name, remote_device_id=number, id=None
+            )
+            for port, (name, number) in neighbours.items()
+        ],
+        [port_row(port, f"Ethernet{port}", device_id=14231, if_descr=None) for port in neighbours],
+        neighbour_ports={14239: [port_row(739, "ge-0/0/1", device_id=14239)]} if match == "id" else None,
+        server_key="default",
+    )
+    visible = [("view", Interface, None), ("view", Device, {"pk__in": [twin.pk for twin in twins[:seen]]})]
+    client.force_login(_page_only_user(f"twin-user-{match}-{seen}", page, extra=visible))
+
+    html = _cable_tab(client, page)
+    shown = re.findall(r'<td[^>]*data-col="cable_status"[^>]*>(.*?)</td>', html, re.S)
+    verified = [
+        client.post(
+            reverse("plugins:netbox_librenms_plugin:verify_cable"),
+            data=json.dumps({"device_id": page.pk, "row_id": str(port), "server_key": "default"}),
+            content_type="application/json",
+        ).json()["formatted_row"]["cable_status"]
+        for port in neighbours
+    ]
+
+    for ambiguous, absent in (shown, verified):
+        assert (ambiguous.strip() == absent.strip()) is (seen < 2)
+
+
 def test_a_remote_port_bound_on_a_hidden_member_never_resolves_to_a_visible_namesake(client, default_server):
     page, _local, _remote_a, namesake, user = _remote_bound_on_a_hidden_member("cable-remote-bound")
     client.force_login(user)
