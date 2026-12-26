@@ -83,7 +83,9 @@ If the field was not created automatically (fallback): follow these steps to cre
 ### Manually assign a value to `librenms_id`
 
 Set or correct the mapping of a device or virtual machine on its LibreNMS Sync page. Do not edit the
-JSON value of the custom field by hand.
+JSON value of the custom field by hand. You need the plugin write permission and change permission on the
+object. A host change also needs view or change permission on every scope object, and change permission on
+each interface that it clears.
 
 1. **Open the sync page:**
 
@@ -123,9 +125,8 @@ JSON value of the custom field by hand.
     - When another user changed the mapping after the page loaded, the plugin refuses the save.
       Reload the page and enter the values again.
 
-You need the plugin write permission and change permission on the object. A host change also needs view or change permission on every
-scope object, and change permission on each interface that it clears. Use **Convert ID** to convert a legacy value (a bare integer)
-before you edit it. The editor does not repair a value with an invalid format.
+Use **Convert ID** to convert a legacy value (a bare integer) before you edit it. The editor does not repair a
+value with an invalid format.
 
 ### Virtual chassis
 
@@ -141,8 +142,8 @@ the other members. The sync page of each member shows and edits the mappings of 
   member that holds data. It moves nothing when the master and a member hold different values for
   the same server or different preferred servers. The sync page cannot change the data of a member
   that is not the master. Ask a NetBox administrator to remove the wrong value from the
-  `librenms_id` custom field of that member and to keep the correct value on the master. Then click
-  **Move to master** again.
+  `librenms_id` custom field of that member and to keep the correct value on the master. Then reload the
+  sync page. If the page still shows **Move to master**, click it again. If not, no move is necessary.
 - **Move to master** also moves nothing when a legacy value (a bare integer) meets other mapping
   data, or when a member that is not the master holds a merge marker. Ask a NetBox administrator to
   repair the `librenms_id` custom field so that only the master holds the mappings of the chassis.
