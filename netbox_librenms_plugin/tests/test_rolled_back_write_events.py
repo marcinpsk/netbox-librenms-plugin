@@ -220,7 +220,7 @@ def test_a_mapping_edit_whose_commit_meets_a_lock_conflict_sends_no_event(client
     flushed_events.clear()
 
     with _commit_meets_a_lock_conflict(user):
-        response = client.post(action, {**fields, "own_id": "14801"})
+        response = client.post(action, {**fields, "own_id": "14609"})
 
     assert TRY_AGAIN_MESSAGE in _texts(response)
     target.refresh_from_db()

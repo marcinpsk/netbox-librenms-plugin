@@ -1428,6 +1428,7 @@ class TestLinkOfAChassisMember:
         assert all(url in html for url in (*routes.values(), lifecycle_url(master))), html
         # The preference and editor handlers accept the change grant that showed their controls.
         client.post(routes["set_preferred_server"], {"object_type": "device", "server_key": "other"})
+        server.register_device_row(9718, 9718)
         edit_mapping(client, master, "default", oob_id="9718", oob_type="idrac")
         assert mapping_summary(_fresh(master)) == {
             "default": {"own": 9715, "oob": 9718, "oob_type": "idrac"},
