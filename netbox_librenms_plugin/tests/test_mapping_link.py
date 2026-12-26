@@ -1400,7 +1400,7 @@ class TestLinkOfAChassisMember:
         blocked = page == "blocked-member"
         seed_mapping(master, "gone" if blocked else "default", migrated_to=winner.pk)
         viewed = member if blocked else master
-        scope = [viewed.pk, *([winner.pk] if sees_winner else [])]
+        scope = [viewed.pk, master.pk, *([winner.pk] if sees_winner else [])]
         client.force_login(
             make_user_with_perms(f"vc-merged-{page}-{sees_winner}", PERMISSIONS, constraints={"pk__in": scope})
         )
@@ -1412,6 +1412,21 @@ class TestLinkOfAChassisMember:
         assert (winner.name in html) is sees_winner
         assert (winner.get_absolute_url() in html) is sees_winner
         assert f"id={winner.pk}" not in html
+
+    def test_the_blocked_page_of_a_member_hides_the_merge_of_a_hidden_master(self, client, server):
+        """The marker tells when and on which server the master was merged, so a viewer of the member gets no marker."""
+        master, member = _chassis_master("vc-merged-hidden-master", server, "198.18.10.27", 9717)
+        winner = make_device("merge-winner-hidden-master")
+        seed_mapping(master, "gone", migrated_to=winner.pk)
+        client.force_login(
+            make_user_with_perms("vc-merged-hidden-master", PERMISSIONS, constraints={"pk__in": [member.pk, winner.pk]})
+        )
+
+        response = sync_page(client, _fresh(member), server_key="gone")
+
+        assert response.context["server_selection_blocked"] is True
+        assert response.context["migrated_to_marker"] is None
+        assert winner.name not in response.content.decode()
 
     def test_a_merge_banner_names_a_winner_that_the_viewer_may_only_change(self, client, server):
         """A viewer sees an object through view or change, so change alone on the winner names it."""

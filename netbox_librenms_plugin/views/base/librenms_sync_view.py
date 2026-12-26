@@ -565,11 +565,11 @@ class BaseLibreNMSSyncView(
                 "platform_info": {},
                 "has_write_permission": self.has_write_permission(),
                 "object_model_name": obj._meta.model_name,
-                # The marker lives on the mapping owner, as on a resolved page; an unreadable owner shows none.
+                # The marker lives on the mapping owner, as on a resolved page; an unreadable or hidden owner shows none.
                 # Without an active server the page has no marker scope, so it shows no merge banner.
                 **(
                     build_migrated_context(selection.mapping_owner, selection.active_key, user=request.user)
-                    if selection.active_key
+                    if selection.active_key and not self._lookup_owner_hidden
                     else {"migrated_to_marker": None, "migrated_to_winner": None}
                 ),
             },
