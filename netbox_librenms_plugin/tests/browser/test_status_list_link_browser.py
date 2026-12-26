@@ -31,11 +31,16 @@ def _forms():
     """Render the production link forms as the first page renders them."""
     from django.template import Context, Engine
 
-    engine = Engine(dirs=[str(PLUGIN_DIR / "templates")])
-    context = {"link_selected_url": LINK_URL, "link_server_key": "primary", "csrf_token": "browser-token"}
-    return engine.get_template("netbox_librenms_plugin/inc/_link_selected_forms.html").render(
-        Context(context, use_l10n=False)
+    # The parent page of NetBox is only a place for the content block here.
+    parent = {"generic/object_list.html": "{% block content %}{% endblock %}"}
+    engine = Engine(
+        loaders=[
+            ("django.template.loaders.locmem.Loader", parent),
+            ("django.template.loaders.filesystem.Loader", [str(PLUGIN_DIR / "templates")]),
+        ]
     )
+    context = {"link_selected_url": LINK_URL, "link_server_key": "primary", "csrf_token": "browser-token"}
+    return engine.get_template("netbox_librenms_plugin/status_check.html").render(Context(context, use_l10n=False))
 
 
 def _table(cell, *, next_page=False):
