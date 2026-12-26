@@ -39,6 +39,7 @@ PINNED = {
     "test_bulk_import_job_control.py": (1, PENDING),
     "test_cable_blocker_notifications.py": (1, PENDING),
     "test_cable_tab_source_snapshot.py": (1, PENDING),
+    "test_capture_source_acquisition.py": (1, SHAPE),
     "test_change_scope_read_back.py": (8, PENDING),
     "test_change_scope_read_back_sites.py": (7, PENDING),
     "test_confirmation_intent_contract.py": (6, PENDING),
