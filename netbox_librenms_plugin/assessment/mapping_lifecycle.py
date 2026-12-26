@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
-from netbox_librenms_plugin.identity_rule import Reason, RowFacts, Slots, named_verdict
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason, RowFacts, Slots, named_verdict
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.mapping_owner import mapping_ownership
 from netbox_librenms_plugin.matching import (
@@ -675,6 +675,11 @@ def read_host_change_assessment(obj, server_key, action, choices, *, user, conte
         return answer(HostChangeState.REFUSED)
     if stored is not None and stored.migration.recorded:
         return answer(HostChangeState.MIGRATED)
+    if cls is ChangeOOB and entry.own_id is not None and entry.own_id == entry.oob_id:
+        # Without its OOB slot the ID of the controller would read as the host ID.
+        return answer(
+            HostChangeState.IDENTITY, refusal=f"{REFUSALS[Reason.OWN_CONTROLLER_ID]} Replace the LibreNMS ID first."
+        )
     if (claimed := cls.claimed_id(choices)) is not None:
         try:
             owner = device_identity_owner(server_key, claimed, exclude_model=type(obj), exclude_pk=obj.pk)

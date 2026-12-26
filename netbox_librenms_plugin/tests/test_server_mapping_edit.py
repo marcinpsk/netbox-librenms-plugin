@@ -884,3 +884,28 @@ def test_a_replacement_or_a_clear_renders_its_confirmation_and_writes_nothing(cl
     _apply_confirmation(client, confirmation)
     target.refresh_from_db()
     assert mapping_summary(target) == ({"primary": expected} if expected else {})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "typed", [{"oob_id": ""}, {"oob_id": "14040", "oob_type": "ipmi"}], ids=["oob-cleared", "oob-replaced"]
+)
+def test_an_oob_change_does_not_make_a_controller_id_the_host_id(client, servers, typed):
+    """Older code stored the controller ID in both slots; without its OOB slot that ID would read as the host."""
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    target = make_device(f"edit-both-slots-{next(_names)}")
+    seed_malformed_entry(target, "primary", {"id": 14051, "oob": {"id": 14051, "type": "ilo"}})
+    client.force_login(make_superuser(f"edit-both-slots-writer-{next(_names)}"))
+
+    refused = _submit(client, target, "primary", **typed)
+
+    assert refused.status_code == 302
+    (refusal,) = _messages(refused)
+    assert "Replace the LibreNMS ID first" in refusal
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14051, "oob": 14051, "oob_type": "ilo"}}
+    # The host ID comes first, and then the entry is an ordinary one.
+    _apply_confirmation(client, _submit(client, target, "primary", own_id="14052"))
+    target.refresh_from_db()
+    assert mapping_summary(target) == {"primary": {"own": 14052, "oob": 14051, "oob_type": "ilo"}}

@@ -243,15 +243,15 @@ def test_capture_exports_no_underscore_field_of_the_inventory_rows(live_librenms
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("oob_id", [5501, "5501"])
-def test_capture_of_a_stored_host_id_that_is_the_oob_id_names_no_controller(live_librenms, oob_id):
+def test_capture_of_a_stored_host_id_that_is_the_oob_id_is_refused(live_librenms, oob_id):
+    """That ID names a controller, so a recording of it would show no host."""
     stored = {"default": {"id": 5501, "oob": {"id": oob_id, "type": "oob"}}}
     subject = seed_stored_mapping(make_device("capture-self-oob"), stored, save=True)
     serve(live_librenms.server)
 
-    recording = capture(subject)
-
-    assert "oob_id" not in recording["meta"]
-    assert recording["responses"]["GET /api/v0/devices/5501/ports"]["ports"]
+    with pytest.raises(RuntimeError, match="has no LibreNMS mapping"):
+        capture(subject)
+    assert live_librenms.server.requests == []
 
 
 @pytest.mark.django_db

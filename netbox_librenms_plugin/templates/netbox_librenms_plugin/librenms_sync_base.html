@@ -869,7 +869,7 @@ banner above directs the user to the per-row "Move to winner" actions that live 
 Render the tabs in migrated mode too, or those interface/IP move controls are unreachable.
 {% endcomment %}
 {% if controller_rows_only and not found_in_librenms and not librenms_lookup_error %}
-{% include "netbox_librenms_plugin/inc/_not_linked.html" %}
+{% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 
 {% if found_in_librenms or migrated_to_marker or controller_rows_only or device_info_unavailable and has_librenms_id %}
@@ -1001,7 +1001,7 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
 </div>
 {% endif %}
 {% elif not librenms_lookup_error %}
-{% include "netbox_librenms_plugin/inc/_not_linked.html" %}
+{% include "netbox_librenms_plugin/inc/_not_found_help.html" %}
 {% endif %}
 <!-- End Tab Content -->
 

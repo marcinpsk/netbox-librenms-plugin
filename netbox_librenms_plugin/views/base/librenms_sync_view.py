@@ -52,7 +52,7 @@ from netbox_librenms_plugin.serial_identity import (
     stored_form_refusal,
 )
 from netbox_librenms_plugin.mapping_owner import HIDDEN_MAPPING_OWNER_MESSAGE, OwnerProblem, mapping_owner
-from netbox_librenms_plugin.server_mappings import ContainerStatus, mapped_device_servers, read_mapping
+from netbox_librenms_plugin.server_mappings import ContainerStatus, is_writable, mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
     build_configured_server_options,
@@ -461,13 +461,14 @@ class BaseLibreNMSSyncView(
                     "oob_id": entry.oob_id if entry else None,
                     "oob_type": entry.oob_type if entry else None,
                     "merged": bool(entry and entry.migration.recorded),
+                    "writable": is_writable(mapping, option.server_key),
                 }
             )
         return {
             "blocked": False,
             "rows": rows,
-            # A merged row shows no inputs, so recovery advice points only to the other rows.
-            "editable_keys": frozenset(row["server_key"] for row in rows if not row["merged"]),
+            # Recovery advice points only to the rows that the editor can change.
+            "editable_keys": frozenset(row["server_key"] for row in rows if row["writable"] and not row["merged"]),
             "oob_types": OOB_TYPES,
             "owner_pk": owner.pk,
             "object_type": owner._meta.model_name,
