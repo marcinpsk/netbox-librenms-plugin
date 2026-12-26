@@ -251,6 +251,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
         assessed = read_cable_assessment(request, obj, server_key, get_interface_name_field(request, obj))
         if assessed is None:
             return None
+        self._cable_snapshot = assessed["source_snapshot"]
         self._cable_row_identity_error = assessed["identity_error"]
         self._snapshot_port_records = assessed["port_records"]
         self._snapshot_port_source_ids = assessed["port_source_ids"]
@@ -730,7 +731,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
         return locked_by_key
 
     def _locked_identity_still_matches(self, expected_local_owner_id, expected_remote_owner_id):
-        """Return whether the locked rows still match the confirmed owners and the page chassis."""
+        """Return whether the locked rows still match the confirmed owners, the page chassis and the snapshot."""
         if expected_local_owner_id is not None and self._locked_local_owner.pk != expected_local_owner_id:
             return False
         if expected_remote_owner_id is not None and self._locked_remote_owner.pk != expected_remote_owner_id:
@@ -740,10 +741,14 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
             return True
         # The row's origin, the snapshot it came from, and its local owner must each still be the
         # page device or one of its chassis members; a former member is stale, not authorized.
-        return all(
+        if not all(
             self._shares_page_chassis(candidate, initial)
             for candidate in (self._locked_origin_device, self._locked_cache_device, self._locked_local_owner)
-        )
+        ):
+            return False
+        # The rows of one POST share one snapshot, and the mapping can change between their transactions.
+        snapshot = self._cable_snapshot
+        return source_cache.receipt_owner(initial, Resource.CABLES, snapshot.server_key, snapshot) is not None
 
     @staticmethod
     def _shares_page_chassis(candidate, initial):
