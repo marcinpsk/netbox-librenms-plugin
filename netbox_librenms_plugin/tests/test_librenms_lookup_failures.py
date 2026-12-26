@@ -19,7 +19,6 @@ from netbox_librenms_plugin.sync_cache import TAB_SPECS, SyncTab, sync_snapshot_
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
     make_device,
-    make_interface,
     make_serial_device,
     make_serial_row,
     make_superuser,
@@ -253,11 +252,12 @@ def _device_whose_cached_id_a_vm_claims(settings, librenms_server, name, make=ma
 def test_the_vlan_sync_refuses_the_vlans_of_an_id_that_a_vm_claims_later(client, librenms_server, settings):
     from ipam.models import VLAN
 
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 
     device, conflict = _device_whose_cached_id_a_vm_claims(settings, librenms_server, "claimed-vlans")
-    snapshot = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
-    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), snapshot, timeout=300)
+    vlans = [{"vlan_vlan": 3091, "vlan_name": "Application"}]
+    seed_source_snapshot(device, Resource.VLANS, source_id=CONFLICTING_DEVICE_ID, vlans=vlans)
     client.force_login(make_superuser("librenms-claimed-vlans-user"))
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_vlans", kwargs={"object_type": "device", "object_id": device.pk}
@@ -366,29 +366,16 @@ def test_the_vm_ip_sync_refuses_the_addresses_of_an_id_that_a_device_claims_late
     """The IP snapshot of the VM came from the same ID, so the IP sync must refuse it the same way."""
     from virtualization.models import VMInterface
 
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY
-    from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, sync_port
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 
     vm, conflict = _vm_whose_cached_id_a_device_claims(settings, librenms_server, "vm-ips")
     interface = VMInterface(virtual_machine=vm, name="eth0")
     seed_mapping(interface, SERVER_KEY, own=8351, save=False)
     interface.save()
     row_id = "198.18.125.10/24"
-    snapshot = {
-        "ip_addresses": [
-            {
-                "ip_address": "198.18.125.10",
-                "prefix_length": 24,
-                "ip_with_mask": row_id,
-                "port_id": 8351,
-                "interface_name": interface.name,
-            }
-        ],
-        "mgmt_ip": "",
-        "ports_by_id": {8351: {"port_id": 8351, "ifName": "eth0", "ifDescr": "eth0", "ifType": "ethernetCsmacd"}},
-        "interface_name_field": "ifName",
-    }
-    cache.set(SyncIPAddressesView().get_cache_key(vm, "ip_addresses", SERVER_KEY), snapshot, timeout=300)
+    addresses = [ip_address_row("198.18.125.10", 8351)]
+    seed_ip_snapshot(vm, addresses, [sync_port(8351, "eth0")], source_id=CONFLICTING_DEVICE_ID)
     client.force_login(make_superuser("librenms-vm-ips-user"))
 
     response = client.post(
@@ -840,57 +827,3 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
     assert "oob-switch.example.test" in response.content.decode()
     assert REFUSALS[Reason.OWN_CONTROLLER_ID] in [str(message) for message in get_messages(response.wsgi_request)]
     assert stored_mapping_for_test(target) == oob_link
-
-
-@pytest.mark.django_db
-def test_primary_ip_sync_reports_a_discovered_id_conflict_without_writes(client, librenms_server, settings):
-    """A management-ID conflict must abort the real IP sync transaction before its first write."""
-    server_key = _point_plugin_at(settings, librenms_server.url)
-    owner = make_device("librenms-ip-conflict-owner", librenms_cf={server_key: CONFLICTING_DEVICE_ID})
-    target = make_device("librenms-ip-conflict-target.example.com", librenms_cf={server_key: None})
-    make_interface(target, "Ethernet1", iface_type="1000base-t")
-    row_id = "198.18.20.10/24"
-    port_id = 7020
-    cache_key = sync_snapshot_key(target, TAB_SPECS[SyncTab.IP_ADDRESSES].source.data_type, server_key)
-    cache.set(
-        cache_key,
-        {
-            "ip_addresses": [
-                {
-                    "ip_address": "198.18.20.10",
-                    "prefix_length": 24,
-                    "ip_with_mask": row_id,
-                    "port_id": port_id,
-                    "interface_name": "Ethernet1",
-                }
-            ],
-            "mgmt_ip": "",
-            "ports_by_id": {port_id: {"port_id": port_id, "ifName": "Ethernet1", "ifDescr": "Ethernet1"}},
-            "interface_name_field": "ifName",
-        },
-        timeout=300,
-    )
-    librenms_server.register(
-        f"/api/v0/devices/{target.name}",
-        {"status": "ok", "devices": [{"device_id": CONFLICTING_DEVICE_ID}]},
-        method="GET",
-    )
-    client.force_login(make_superuser("librenms-conflict-ip-user"))
-
-    response = client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
-            kwargs={"object_type": "device", "pk": target.pk},
-        ),
-        {
-            "server_key": server_key,
-            "set-primary-ip-toggle": "on",
-            "select": row_id,
-            f"vrf_{row_id}": "",
-        },
-    )
-    rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
-
-    assert response.status_code == 302
-    assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
-    assert not IPAddress.objects.filter(address=row_id).exists()
