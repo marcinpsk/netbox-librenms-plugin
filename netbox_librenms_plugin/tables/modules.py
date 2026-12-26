@@ -1480,7 +1480,7 @@ class LibreNMSModuleTable(tables.Table):
                 "Mark Built-in",
             )
         # The link names the manufacturer that limits the rule.
-        if not self.can_add_inventory_rule or built_in["manufacturer_id"] is None:
+        if not self.can_add_inventory_rule or not built_in.get("manufacturer_shown"):
             return None
         params = {
             "name": f"Built-in {built_in['model']}"[:100],

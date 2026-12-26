@@ -209,12 +209,13 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         return "change" if resolve_set_primary_ip(request) else "view"
 
     def get_object(self, object_type, pk, action="view"):
-        """Return the Device or VirtualMachine instance for the given type and pk (object-scoped)."""
-        if object_type == "device":
-            return self.restrict_object_or_404(Device, action, pk=pk)
-        if object_type == "virtualmachine":
-            return self.restrict_object_or_404(VirtualMachine, action, pk=pk)
-        raise Http404("Invalid object type.")
+        """Return the Device or VirtualMachine that the user may change, or for the action ``view`` may see."""
+        model = {"device": Device, "virtualmachine": VirtualMachine}.get(object_type)
+        if model is None:
+            raise Http404("Invalid object type.")
+        if action == "view":
+            return self.visible_object_or_404(model, pk=pk)
+        return self.restrict_object_or_404(model, action, pk=pk)
 
     def get_ip_tab_url(self, obj):
         """Return the URL for the IP addresses sync tab, with the page query the request carries."""

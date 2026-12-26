@@ -1345,7 +1345,7 @@ class BaseLibreNMSSyncView(
         }
         chassis_id = getattr(obj, "virtual_chassis_id", None)
         if chassis_id is not None:
-            members = list(type(obj).objects.restrict(actor, "view").filter(virtual_chassis_id=chassis_id))
+            members = list(visible_to(type(obj).objects.all(), actor).filter(virtual_chassis_id=chassis_id))
             info["chassis_members"] = len(members)
             info["chassis_pending"] = len(members_to_change(assessment, members))
         return info

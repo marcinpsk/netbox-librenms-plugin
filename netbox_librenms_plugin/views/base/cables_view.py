@@ -8,7 +8,7 @@ from django.contrib import messages
 from django.core.cache import cache
 from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
-from django.shortcuts import get_object_or_404, render
+from django.shortcuts import render
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import escape
@@ -249,7 +249,7 @@ class BaseCableTableView(
 
     def get_object(self, pk):
         """Retrieve the object (Device or VirtualMachine)."""
-        return self.restrict_object_or_404(self.model, pk=pk)
+        return self.visible_object_or_404(self.model, pk=pk)
 
     def _viewable_queryset(self, model):
         """Return a read-scoped queryset during a real authenticated request."""
@@ -2402,7 +2402,7 @@ class SingleCableVerifyView(BaseCableTableView):
         if selected_device_id:
             # Object-scope the lookup: the gate only checked model-level view_device, so an
             # out-of-scope pk must 404 rather than expose that device's cached cable row.
-            selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
+            selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
             origin_device = selected_device
             raw_origin_device_id = data.get("origin_device_id")
             if raw_origin_device_id is not None:
@@ -2412,7 +2412,7 @@ class SingleCableVerifyView(BaseCableTableView):
                         {"status": "error", "message": "A valid origin device ID is required."},
                         status=400,
                     )
-                origin_device = self.restrict_object_or_404(Device, pk=origin_device_id)
+                origin_device = self.visible_object_or_404(Device, pk=origin_device_id)
                 same_device = origin_device.pk == selected_device.pk
                 same_chassis = (
                     origin_device.virtual_chassis_id is not None
@@ -2713,7 +2713,7 @@ class CableRemotePickerView(BaseCableTableView):
         """Serve the picker modal or one of its search/ports HTMX fragments."""
         if denied := self.require_object_permissions("GET"):
             return denied
-        obj = self.restrict_object_or_404(Device, pk=pk)
+        obj = self.visible_object_or_404(Device, pk=pk)
         server_key = self.rebind_api_for_posted_server(request.GET)
         if server_key is None:
             return HttpResponse("Selected LibreNMS server is no longer configured.", status=400)
@@ -2742,7 +2742,7 @@ class CableRemotePickerView(BaseCableTableView):
                     target_pk = int(request.GET.get("device_id", ""))
                 except (TypeError, ValueError):
                     return HttpResponse("Select a device.", status=400)
-                target = get_object_or_404(self.visible_queryset(Device), pk=target_pk)
+                target = self.visible_object_or_404(Device, pk=target_pk)
                 serial = source == "serial"
                 port_model = ConsolePort if serial else Interface
                 viewable_ports = self._viewable_ports(request, port_model)
@@ -2816,7 +2816,7 @@ class CableRemotePickerView(BaseCableTableView):
         denied = self.require_all_permissions("POST")
         if denied is not None:
             return denied
-        obj = self.restrict_object_or_404(Device, pk=pk)
+        obj = self.visible_object_or_404(Device, pk=pk)
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             return HttpResponse("Selected LibreNMS server is no longer configured.", status=400)

@@ -888,9 +888,6 @@ class CreateAndAssignPlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             required.append(("add", Platform))
         else:
             required.append(("view", Platform))
-        # A posted manufacturer is resolved by its id through a restricted queryset.
-        if (request.POST.get("manufacturer") or "").strip():
-            required.append(("view", Manufacturer))
         # "add PlatformMapping" is checked at the optional mapping write, not here.
         self.required_object_permissions = {"POST": required}
 
@@ -915,7 +912,7 @@ class CreateAndAssignPlatformView(LibreNMSPermissionMixin, NetBoxObjectPermissio
         manufacturer_id = (request.POST.get("manufacturer") or "").strip()
         if manufacturer_id:
             try:
-                manufacturer = self.restricted_queryset(Manufacturer).get(pk=manufacturer_id)
+                manufacturer = self.visible_queryset(Manufacturer).get(pk=manufacturer_id)
             except (Manufacturer.DoesNotExist, ValueError):
                 messages.error(request, "Selected manufacturer is not available.")
                 return self._sync_redirect(request, pk, self._active_key())

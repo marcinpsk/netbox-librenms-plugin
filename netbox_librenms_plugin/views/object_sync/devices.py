@@ -3,7 +3,6 @@ import copy
 from dcim.models import Device, Interface
 from django.core.cache import cache
 from django.http import JsonResponse
-from django.shortcuts import get_object_or_404
 from django.views import View
 from ipam.models import VLAN, VLANGroup
 from utilities.permissions import get_permission_for_model
@@ -167,7 +166,7 @@ class SingleInterfaceVerifyView(
                 {"status": "error", "message": "A valid origin device ID is required."},
                 status=400,
             )
-        origin_device = self.restrict_object_or_404(Device, pk=origin_device_id)
+        origin_device = self.visible_object_or_404(Device, pk=origin_device_id)
         same_device = origin_device.pk == selected_device.pk
         same_chassis = (
             origin_device.virtual_chassis_id is not None
@@ -212,7 +211,7 @@ class SingleInterfaceVerifyView(
         # Restrict the lookup to the devices the caller may see (view or change): the gate above only
         # checked the model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
-        selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
+        selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
         interface_name_field = (
             posted_name_field
             if is_supported_interface_name_field(posted_name_field)
@@ -442,9 +441,9 @@ class SingleModuleVerifyView(
         # Restrict the lookups to the caller's viewable devices: the gate above only checked the
         # model-level view_device perm, so a site-scoped grant would otherwise read another
         # device's cached verify payload by raw pk.
-        page_device = self.restrict_object_or_404(Device, pk=page_device_id)
+        page_device = self.visible_object_or_404(Device, pk=page_device_id)
         # The member selector offers every member that the user may see, so the verify reads the same scope.
-        selected_device = get_object_or_404(self.visible_queryset(Device), pk=selected_device_id)
+        selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
         if selected_device.pk != page_device.pk and (
             not page_device.virtual_chassis_id or selected_device.virtual_chassis_id != page_device.virtual_chassis_id
         ):
@@ -605,7 +604,7 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
 
         # Object-scope the lookup (see SingleInterfaceVerifyView): the gate only checked model-level
         # view_device, so an out-of-scope pk must 404 rather than expose the device.
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
         try:
             vid = int(vid_str)
         except (ValueError, TypeError):
@@ -763,7 +762,7 @@ class VerifyVlanSyncGroupView(
         device_id = coerce_model_pk(data.get("device_id"))
         if device_id is None:
             return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
         server_key = self.resolve_requested_server_key(data)
         if server_key is None:
             return server_unavailable_json()
@@ -858,7 +857,7 @@ class SaveVlanGroupOverridesView(
         # Object-scope the lookup: require_write_permission_json above only checks plugin-wide write
         # access, so without this any plugin-writer could persist VLAN overrides for a device they
         # can't even view (out-of-scope pk). Restrict fail-closes it to a 404 like a nonexistent id.
-        device = self.restrict_object_or_404(Device, pk=device_id)
+        device = self.visible_object_or_404(Device, pk=device_id)
 
         # Normalise to the chassis master so cache keys match what the sync view stored
         sync_device = mapping_owner(device)

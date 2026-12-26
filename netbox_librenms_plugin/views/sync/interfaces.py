@@ -7,7 +7,7 @@ from django.contrib import messages
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 from django.http import Http404, JsonResponse
-from django.shortcuts import get_object_or_404, redirect
+from django.shortcuts import redirect
 from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine, VMInterface
@@ -554,9 +554,9 @@ class SyncInterfacesView(
     def get_object(self, object_type, object_id):
         """Return the Device or VirtualMachine for the given type and ID (object-scoped)."""
         if object_type == "device":
-            return self.restrict_object_or_404(Device, pk=object_id)
+            return self.visible_object_or_404(Device, pk=object_id)
         if object_type == "virtualmachine":
-            return self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            return self.visible_object_or_404(VirtualMachine, pk=object_id)
         raise Http404("Invalid object type.")
 
     def get_selected_port_ids(self, request):
@@ -1341,7 +1341,7 @@ class SyncInterfacesView(
 
         """
         if isinstance(obj, VirtualMachine):
-            obj = self.restricted_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
+            obj = self.visible_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
             if obj is not None:
                 self.object = obj
                 self._selection = self._select_rows(VMInterface, {obj.pk})
@@ -2213,9 +2213,9 @@ class DeleteNetBoxInterfacesView(
             return error
 
         if object_type == "device":
-            obj = self.restrict_object_or_404(Device, pk=object_id)
+            obj = self.visible_object_or_404(Device, pk=object_id)
         elif object_type == "virtualmachine":
-            obj = self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            obj = self.visible_object_or_404(VirtualMachine, pk=object_id)
         else:
             return JsonResponse({"error": "Invalid object type"}, status=400)
 
@@ -2689,9 +2689,9 @@ class _BaseRelationshipSyncView(
     def _get_object(self, object_type, object_id):
         # The button of a row names the row's owner, which the table shows by the same scope (view or change).
         if object_type == "device":
-            return get_object_or_404(self.visible_queryset(Device), pk=object_id)
+            return self.visible_object_or_404(Device, pk=object_id)
         if object_type == "virtualmachine" and self.supports_vm:
-            return get_object_or_404(self.visible_queryset(VirtualMachine), pk=object_id)
+            return self.visible_object_or_404(VirtualMachine, pk=object_id)
         raise Http404("Invalid object type.")
 
     def _prepare_related(self, related_iface):
