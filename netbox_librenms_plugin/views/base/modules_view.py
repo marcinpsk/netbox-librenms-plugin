@@ -501,6 +501,7 @@ class ModuleDisplay:
         self._view = view
         self._asked = {kind: set() for kind in self._KINDS}
         self._names = {kind: {} for kind in self._KINDS}
+        self._form_manufacturers = {}
         self.prefetch(**pks)
 
     def prefetch(self, *, bay_ids=(), type_ids=(), device_type_ids=(), module_ids=(), manufacturer_ids=()):
@@ -533,6 +534,16 @@ class ModuleDisplay:
             return False
         self.prefetch(**{f"{kind}_ids": [pk]})
         return pk in self._names[kind]
+
+    def form_lists_manufacturer(self, pk) -> bool:
+        """Return True when a NetBox add form offers the Manufacturer *pk*: it lists only the view scope."""
+        from dcim.models import Manufacturer
+
+        if pk not in self._form_manufacturers:
+            self._form_manufacturers[pk] = (
+                pk is not None and self._view.restricted_queryset(Manufacturer).filter(pk=pk).exists()
+            )
+        return self._form_manufacturers[pk]
 
     def name(self, kind, pk) -> str:
         """Return the name of the object *pk* of *kind*, or the restricted label."""
@@ -1743,10 +1754,10 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         """The ModuleDisplay that the row build reads, so a warning names only objects that the user may see."""
         return ModuleDisplay(self)
 
-    def _shown_manufacturer_pk(self, manufacturer):
-        """Return the pk of *manufacturer* for a fix link prefill when the user may see it, else None."""
+    def _form_manufacturer_pk(self, manufacturer):
+        """Return the pk of *manufacturer* for a fix link prefill when the NetBox add form lists it, else None."""
         pk = getattr(manufacturer, "pk", None)
-        return pk if self._row_display.shows("manufacturer", pk) else None
+        return pk if self._row_display.form_lists_manufacturer(pk) else None
 
     def _bay_shown(self, scope):
         """Return a check of the bays of *scope* that the user may see; one read for the bays not read yet."""
@@ -1814,7 +1825,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 for key in [key for key in row if key.startswith("device_type_incomplete")]:
                     del row[key]
             if row.get("built_in"):
-                row["built_in"]["manufacturer_shown"] = shown.shows("manufacturer", row["built_in"]["manufacturer_id"])
+                row["built_in"]["form_lists_manufacturer"] = shown.form_lists_manufacturer(
+                    row["built_in"]["manufacturer_id"]
+                )
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
 
@@ -3958,12 +3971,12 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # Pre-fill manufacturer from current device so the new mapping
                 # is auto-scoped to the vendor (the user can clear it in the
                 # form to make it global).
-                if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                if mfr_id := self._form_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
                     suggestion["manufacturer"] = mfr_id
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
-                row["carrier_rule_manufacturer"] = self._shown_manufacturer_pk(
+                row["carrier_rule_manufacturer"] = self._form_manufacturer_pk(
                     getattr(self, "_current_manufacturer", None)
                 )
             # Tag the root cause so the table can render a more specific status
@@ -3997,11 +4010,11 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                     # Pre-fill manufacturer from current device so the new
                     # mapping is auto-scoped to the vendor (the user can clear
                     # it in the form to make it global).
-                    if mfr_id := self._shown_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
+                    if mfr_id := self._form_manufacturer_pk(getattr(self, "_current_manufacturer", None)):
                         type_suggestion["manufacturer"] = mfr_id
                     row["type_suggestion"] = type_suggestion
                 module_type_create = self._suggest_module_type_create(
-                    item, manufacturer if self._shown_manufacturer_pk(manufacturer) else None
+                    item, manufacturer if self._form_manufacturer_pk(manufacturer) else None
                 )
                 if module_type_create:
                     row["module_type_create"] = module_type_create

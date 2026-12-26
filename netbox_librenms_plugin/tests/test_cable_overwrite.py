@@ -1488,6 +1488,18 @@ class TestOverwriteRequiresDeletePermission:
         assert result["status"] == "overwritten"
         assert not Cable.objects.filter(pk=old.pk).exists()
 
+    def test_the_confirmation_marks_a_cable_that_the_user_may_only_change(self):
+        acs, (csp,), _ = make_serial_device("permdel3", csp_names=["ttyS1"])
+        _r, _, (cp_a, cp_b) = make_serial_device("permdel3-r", cp_names=["console-A", "console-B"])
+        old = cable_together(csp, cp_a)
+
+        sync = self._sync_view_with_real_user("add", "change", "delete")
+        result = sync.handle_cable_creation(_serial_link(csp, cp_b), {"device_id": acs.id}, force=False)
+
+        assert result["status"] == "conflict"
+        assert result["removed_cables"] == [f"#{old.pk}"]
+        assert f"#{old.pk}" in [hop["cable"] for hop in result["trace"][0]]
+
     def test_overwrite_denied_when_the_delete_grant_excludes_the_doomed_cable(self):
         """Verify overwrite checks the doomed cable against delete scope even when the broad permission gate passes."""
         from dcim.models import Cable

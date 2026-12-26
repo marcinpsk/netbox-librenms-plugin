@@ -1125,6 +1125,16 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             except _WriteRefused as exc:
                 errors.append(str(exc))
         errors.extend(self._written_set_conflicts(saved, serial_rules))
+        # A later serial can move an earlier member out of the change scope.
+        written = {member.pk for member, _raw_serial in saved}
+        in_scope = set(self.restricted_queryset(Device, "change").filter(pk__in=written).values_list("pk", flat=True))
+        errors.extend(
+            write_failure_message(
+                outside_change_scope(member), f"set serial on {member.name}", "serial", Device, self.request.user
+            )
+            for member, _raw_serial in saved
+            if member.pk not in in_scope
+        )
         if errors:
             raise _SerialsRefused(errors)
         return len(saved)

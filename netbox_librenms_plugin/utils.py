@@ -785,15 +785,13 @@ def _object_is_visible(obj, user, cache=None) -> bool:
         return False
     if getattr(user, "is_superuser", False):
         return True
+    from netbox_librenms_plugin.sync_view_scope import visible_to
+
     model = type(obj)
     key = (model._meta.label_lower, obj.pk)
     if cache is not None and key in cache:
         return cache[key]
-    permission = f"{model._meta.app_label}.view_{model._meta.model_name}"
-    if not user.has_perm(permission):
-        visible = False
-    else:
-        visible = model.objects.restrict(user, "view").filter(pk=obj.pk).exists()
+    visible = visible_to(model.objects.all(), user).filter(pk=obj.pk).exists()
     if cache is not None:
         cache[key] = visible
     return visible
@@ -3286,15 +3284,15 @@ class PortDisclosure:
         return [] if owner is None else [(type(owner), owner.pk)]
 
     def _visible_pks(self, model, pks) -> set:
-        """Return the subset of *pks* the user may view, with the same checks as :func:`_object_is_visible`."""
+        """Return the subset of *pks* that the user may see, with the same checks as :func:`_object_is_visible`."""
+        from netbox_librenms_plugin.sync_view_scope import visible_to
+
         user = self._user
         if user is None or not getattr(user, "is_authenticated", False):
             return set()
         if getattr(user, "is_superuser", False):
             return set(pks)
-        if not user.has_perm(f"{model._meta.app_label}.view_{model._meta.model_name}"):
-            return set()
-        return set(model.objects.restrict(user, "view").filter(pk__in=pks).values_list("pk", flat=True))
+        return set(visible_to(model.objects.all(), user).filter(pk__in=pks).values_list("pk", flat=True))
 
 
 _MODULE_TOKEN_LEAF_FIX_VERSION = (4, 5, 6)

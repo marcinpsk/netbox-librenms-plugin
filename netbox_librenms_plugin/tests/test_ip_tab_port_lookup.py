@@ -587,6 +587,22 @@ def test_port_disclosure_preload_binds_each_stored_form_with_one_regex_per_path(
     assert [port_id for port_id in [*bound, 710, 9000] if disclose(port_id, None)] == bound
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("granted", ["view", "change", None])
+def test_a_refusal_names_a_port_of_an_interface_that_the_user_may_only_change(granted):
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.utils import PortDisclosure
+
+    interface = seed_mapping(make_interface(make_device("disclosure-scope"), "eth1"), SERVER_KEY, own=7104)
+    user = make_user_with_perms("disclosure-scope-user", [("view", Device)])
+    if granted is not None:
+        user = grant(user, granted, Interface, constraints={"pk": interface.pk})
+
+    assert PortDisclosure(user, SERVER_KEY)(7104, None) is (granted is not None)
+
+
 @pytest.mark.parametrize(
     "records, expected",
     [
