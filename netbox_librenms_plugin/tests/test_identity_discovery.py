@@ -127,16 +127,16 @@ class TestDiscoveryRefusesARowThatIsNotTheObject:
     """The four discovery defects: a chassis second link, an own controller, a foreign controller."""
 
     def test_a_chassis_gets_no_second_link_holder(self, client, stub):
-        """Another member holds the link of the chassis, so the list stores nothing on this member."""
+        """The master holds the link of the chassis, so the list asks LibreNMS nothing for this member."""
         _chassis, (linked, unlinked) = make_virtual_chassis_members("discovery-chassis")
         seed_mapping(linked, SERVER, own=41)
         _answer(stub, unlinked.name, ip=ADDRESS)
 
-        texts = _status_list(client, unlinked, make_superuser("discovery-chassis-user"))
+        _status_list(client, unlinked, make_superuser("discovery-chassis-user"))
 
         assert _stored(unlinked) is None
         assert _stored(linked) == {"own": 41}
-        assert texts
+        assert not [request for request in stub.requests if unlinked.name in request["path"]]
 
     @pytest.mark.parametrize("held", [{"oob": {"id": 42, "type": "idrac"}}, {"oob": {"type": "idrac"}}])
     def test_an_oob_link_on_another_member_is_a_held_link(self, client, stub, held):

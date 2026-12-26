@@ -146,7 +146,8 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
     require_merge_verdicts,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device, parse_configured_server_key
+from netbox_librenms_plugin.mapping_owner import ensure_locked_mapping_owner, lock_owner_chassis, mapping_owner
+from netbox_librenms_plugin.server_selection import librenms_link_owner, parse_configured_server_key
 from netbox_librenms_plugin.tables.device_status import DeviceImportTable
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
@@ -570,12 +571,16 @@ def _write_mapping_rows(view, model, lookup, duplicate_message, *, field, target
 
 
 def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_id, server_key):
-    """Lock the chassis of a Device target, one server/ID claim and the target; reject ownership across models."""
-    from dcim.models import Device
+    """
+    Lock the chassis of a Device target, one server/ID claim and the target; reject ownership across models.
+
+    Raises:
+        MappingOwnerError: The locked target does not hold the mappings of its virtual chassis.
+
+    """
     from virtualization.models import VirtualMachine as NetBoxVM
 
-    if target_model is Device:
-        lock_chassis_of(target_pk)
+    chassis_id = lock_owner_chassis(target_model, target_pk)
     try:
         locked_target, id_conflict = lock_librenms_id_assignment(
             librenms_id,
@@ -599,7 +604,7 @@ def _lock_librenms_id_assignment_target(view, target_model, target_pk, librenms_
             f"LibreNMS ID conflict: ID {librenms_id} is already assigned to {object_label} "
             f"'{conflict_name}' (ID: {id_conflict.pk})"
         )
-
+    ensure_locked_mapping_owner(locked_target, chassis_id)
     return locked_target, None
 
 
@@ -2135,7 +2140,7 @@ class DeviceValidationDetailsView(LibreNMSPermissionMixin, LibreNMSAPIMixin, Dev
         link = _describe_existing_librenms_link(obj, server_key)
         if not link["held_elsewhere"]:
             return link
-        holder = get_librenms_sync_device(obj, server_key=server_key)
+        holder = librenms_link_owner(obj)
         held = _describe_existing_librenms_link(holder, server_key)
         if (held["host_id"] or held["oob_id"]) and visible_object_label(holder, self.request.user):
             return held | {"through": holder}
@@ -2878,7 +2883,7 @@ class AddAsOOBView(
         if error := _invalid_import_intent_response(request, device_id):
             return error
 
-        from dcim.models import Device, VirtualChassis
+        from dcim.models import Device
 
         existing_device_id = request.POST.get("existing_device_id")
         if not existing_device_id:
@@ -2914,7 +2919,7 @@ class AddAsOOBView(
 
         server_key = self.librenms_api.server_key
         librenms_id = device_id
-        # The link of a chassis lives on one member, which can be another one than the matched Device.
+        # The link of a chassis lives on its master, which can be another member than the matched Device.
         sync_device, checked, oob_type = offer.plan.owner, offer.plan.checked, offer.plan.oob_type
         oob_ip_str = libre_device.get("ip") or None
 
@@ -2923,19 +2928,16 @@ class AddAsOOBView(
             serial_rules = SerialRules.load()
             if validation.get("existing_match_type") == "serial":
                 lock_serials(existing_device, libre_device.get("serial"), rules=serial_rules, retypes=False)
+            # The chassis of the selected member comes before the member rows, as in a chassis edit.
+            lock_owner_chassis(Device, matched_pk)
             # The matched member stays as it is too; a serial writer locks a member before its master.
-            hold_matched = matched_pk != sync_device.pk
-            matched_is_master = hold_matched and VirtualChassis.objects.filter(master_id=matched_pk).exists()
-            if hold_matched and not matched_is_master:
+            if matched_pk != sync_device.pk:
                 _hold_device_row(matched_pk)
             sync_device, lock_error = _lock_librenms_id_assignment_target(
                 self, Device, sync_device.pk, librenms_id, server_key
             )
             if lock_error is not None:
                 return lock_error
-
-            if matched_is_master:
-                _hold_device_row(matched_pk)
 
             # A legacy ID that another request wrote before the lock is valid on every server, so it converts first.
             locked_mapping = read_mapping(sync_device)
@@ -2956,7 +2958,7 @@ class AddAsOOBView(
                 matched, libre_device, validation, server_key, selections.declared, serial_rules=serial_rules
             ):
                 return _htmx_error_response(ATTACH_BASIS_LOST)
-            owner = get_librenms_sync_device(matched, server_key=server_key) or matched
+            owner = librenms_link_owner(matched)
             if owner.pk != sync_device.pk:
                 return _htmx_error_response(_IDENTITY_CHANGED)
 
@@ -3444,31 +3446,24 @@ class MergeNetBoxDevicesView(
             transaction.set_rollback(True)
             return _htmx_error_response("Cannot merge because the database operation failed. Please retry.")
 
-        # LibreNMS treats a Virtual Chassis as one logical device, so the host/OOB link lives on the
-        # single sync member (get_librenms_sync_device) — which may differ from the winner/donor the
-        # user selected when a candidate matched a NON-sync VC member by serial/hostname. Merge the
-        # link state on the sync devices: writing it to a non-sync member would either split-brain a
-        # VC that already has a linked member, or leave the donor's real link (on its sync sibling)
-        # uncleared where every reader still resolves and finds it. For non-VC devices these resolve
-        # back to the same rows, so the common path is unchanged. The oob_ip transfer and the
-        # candidate-match check deliberately stay on the user-selected winner/donor: oob_ip is a
-        # per-device FK on those rows, not a VC link.
+        # The host/OOB link of a virtual chassis lives on its master, which can differ from the
+        # winner/donor the user selected. Merge the link state on the mapping owners. For non-VC
+        # devices these are the same rows. The oob_ip transfer and the candidate-match check stay
+        # on the user-selected winner/donor: oob_ip is a per-device FK on those rows, not a VC link.
         # A refused winner save rolls back the donor save, and its event.
         with atomic_with_events():
             # Lock the selected winner/donor AND every current member of their virtual chassis, in
-            # deterministic pk order to avoid deadlocks, BEFORE resolving the sync device:
-            # get_librenms_sync_device scans every VC member's librenms_id custom field, so resolving
-            # it from unlocked rows would let a concurrent VC edit (a member joining/leaving, or the
-            # id moving between members) shift the sync member to a row we never locked — splitting
-            # the link across the VC. Non-VC merges add no members, so they lock the same two rows.
+            # deterministic pk order to avoid deadlocks, BEFORE resolving the mapping owners: the
+            # owner rule reads every member's librenms_id custom field, so a read from unlocked rows
+            # could see a mapping that a concurrent edit moves. Non-VC merges lock the same two rows.
             serial_rules = SerialRules.load()
             assignment_lock([libre_device.get("serial")], model=Device, rules=serial_rules)
             try:
+                # The chassis rows decide the mapping owners: share-lock them before the member rows.
+                locked_chassis = {pk: lock_owner_chassis(Device, pk) for pk in sorted({winner.pk, donor.pk})}
+                chassis_ids = set(locked_chassis.values()) - {None}
                 lock_pks = {winner.pk, donor.pk}
-                for candidate in (winner, donor):
-                    vc = getattr(candidate, "virtual_chassis", None)
-                    if vc:
-                        lock_pks.update(vc.members.values_list("pk", flat=True))
+                lock_pks.update(Device.objects.filter(virtual_chassis_id__in=chassis_ids).values_list("pk", flat=True))
                 lock_pks = sorted(lock_pks)
                 locked = list(Device.objects.select_for_update().filter(pk__in=lock_pks).order_by("pk"))
             except DatabaseError as exc:
@@ -3480,6 +3475,9 @@ class MergeNetBoxDevicesView(
             locked_by_pk = {d.pk: d for d in locked}
             winner = locked_by_pk[winner.pk]
             donor = locked_by_pk[donor.pk]
+            # A device that changed chassis before its row lock is outside the chassis row locked for it.
+            if any(locked_by_pk[pk].virtual_chassis_id != chassis_id for pk, chassis_id in locked_chassis.items()):
+                return _htmx_error_response("Virtual chassis membership changed during the merge; please retry.")
             hostname_match_pk = winner.pk if serial_peer_pk == donor.pk else donor.pk
             if serial_peer_pk not in (winner.pk, donor.pk) or not is_sole_holder(
                 locked_by_pk[serial_peer_pk],
@@ -3489,10 +3487,10 @@ class MergeNetBoxDevicesView(
             ):
                 return _htmx_error_response(SERIAL_MATCH_LOST)
 
-            # Resolve the sync devices from the now-locked, current state.
+            # Resolve the mapping owners from the now-locked, current state.
             try:
-                winner_sync = get_librenms_sync_device(winner, server_key=server_key) or winner
-                donor_sync = get_librenms_sync_device(donor, server_key=server_key) or donor
+                winner_sync = mapping_owner(winner)
+                donor_sync = mapping_owner(donor)
             except DatabaseError as exc:
                 if classify_conflict(exc):
                     raise

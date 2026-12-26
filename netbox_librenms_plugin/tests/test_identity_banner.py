@@ -137,23 +137,19 @@ class TestTheObjectPage:
         (link,) = [tag["href"] for tag in open_tags(fragment, "a")]
         assert _banners(_get(client, link)) == _banners(fragment) == {(HOST, Reason.FOREIGN_CONTROLLER_ADDRESS)}
 
-    def test_a_banner_links_only_to_a_sync_page_that_accepts_its_server(self, client, stub, settings):
-        """The Sync page of a chassis takes its servers from the member with the host link."""
-        servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
-        servers[SECONDARY] = {**servers[SERVER], "display_name": "Second LibreNMS"}
-        host = seed_mapping(make_device("banner-host-member"), SERVER, own=HOST_ID)
-        other = seed_mapping(make_device("banner-oob-member"), SECONDARY, oob=OOB_ID, oob_type="idrac")
-        make_virtual_chassis("banner-chassis", host, other)
+    def test_a_member_page_loads_the_banner_of_the_chassis_master(self, client, stub):
+        """The master holds the links of the chassis, and the Sync page of a member shows them."""
+        master = seed_mapping(make_device("banner-chassis-master"), SERVER, own=HOST_ID)
+        member = make_device("banner-chassis-member")
+        make_virtual_chassis("banner-chassis", master, member)
         hold_oob_ip(HOST_IP)
-        hold_oob_ip(OOB_IP, name="oob-holder")
         _viewer(client)
-        fragment = _get(client, _fragment_url(host))
 
-        assert {role for role, _reason in _banners(fragment)} == {HOST, CONTROLLER}
-        assert "Second LibreNMS" in fragment
+        fragment = _get(client, _placeholder(_get(client, member.get_absolute_url())))
+
+        assert _banners(fragment) == {(HOST, Reason.FOREIGN_CONTROLLER_ADDRESS)}
         (link,) = [tag["href"] for tag in open_tags(fragment, "a")]
-        assert f"server_key={SERVER}" in link
-        assert (HOST, Reason.FOREIGN_CONTROLLER_ADDRESS) in _banners(_get(client, link))
+        assert _banners(_get(client, link)) == _banners(fragment)
 
     def test_an_object_without_a_stored_link_loads_nothing(self, client, stub):
         device = make_device("banner-host.example.net")
@@ -194,14 +190,18 @@ class TestWhoSeesTheBanner:
         assert (response.status_code, stub.requests) == (404, [])
 
     def test_the_banner_names_no_object_outside_the_scope_of_the_viewer(self, client, stub, device):
-        """The hidden member of the chassis holds the refused link, and a hidden Device has the OOB IP."""
+        """The hidden master of the chassis holds the refused link, and a hidden Device has the OOB IP."""
         member = make_device("banner-member")
-        make_virtual_chassis("banner-vc", member, device)
+        make_virtual_chassis("banner-vc", device, member)
         owner = Device.objects.exclude(pk__in=[member.pk, device.pk]).get()
         _viewer(client, constraints={"pk": member.pk})
 
-        for html in (_get(client, _placeholder(_get(client, member.get_absolute_url()))), _sync_page(client, member)):
-            assert _banners(html) == {(HOST, Reason.FOREIGN_CONTROLLER_ADDRESS)}
+        fragment = _get(client, _placeholder(_get(client, member.get_absolute_url())))
+        page = _sync_page(client, member)
+        assert _banners(fragment) == {(HOST, Reason.FOREIGN_CONTROLLER_ADDRESS)}
+        # The Sync page does no lookup for a hidden master.
+        assert _banners(page) == set()
+        for html in (fragment, page):
             for value in (device.name, owner.name, str(HOST_ID), f"/devices/{device.pk}/", f"/devices/{owner.pk}/"):
                 assert value not in html
 
@@ -210,7 +210,7 @@ class TestWhoSeesTheBanner:
         """The text has the ID of the link, and the ID belongs to the member that holds it."""
         holder = seed_mapping(make_device("banner-holder"), SERVER, own=HOST_ID)
         member = make_device("banner-member")
-        make_virtual_chassis("banner-vc", member, holder)
+        make_virtual_chassis("banner-vc", holder, member)
         other = seed_mapping(make_device("banner-duplicate"), SERVER, own=HOST_ID)
         _viewer(client, constraints={"pk__in": [member.pk, other.pk, *([holder.pk] if sees_the_holder else [])]})
 
@@ -243,7 +243,7 @@ class TestTheSyncPage:
         donor.save()
         winner = seed_mapping(make_device("banner-winner"), SERVER, own=HOST_ID)
         if chassis:
-            make_virtual_chassis("banner-merge-vc", make_device("banner-other-member"), winner)
+            make_virtual_chassis("banner-merge-vc", winner, make_device("banner-other-member"))
 
         serve(stub, hostname=winner.name, serial=donor.serial)
         post(client, MERGE, winner_pk=str(winner.pk))
@@ -270,33 +270,33 @@ class TestTheSyncPage:
 
 
 @pytest.mark.django_db
-class TestASplitChassis:
-    """One member holds the host link, and another member holds the controller link of the same server."""
+class TestAChassisWithoutAMappingOwner:
+    """The master holds the host link, and another member holds the controller link of the same server."""
 
-    @pytest.fixture(params=["answers", "unavailable"])
-    def members(self, request, stub):
+    @pytest.fixture
+    def members(self, stub):
         host = seed_mapping(make_device("banner-split-host"), SERVER, own=HOST_ID)
         bmc = seed_mapping(make_device("banner-split-bmc"), SERVER, oob=OOB_ID, oob_type="idrac")
         other = make_device("banner-split-other")
         make_virtual_chassis("banner-split-vc", host, bmc, other)
-        if request.param == "unavailable":
-            stub.register(f"/api/v0/devices/{HOST_ID}", {"status": "error"}, status=500, method="GET")
         return host, bmc, other
 
-    def test_each_member_shows_one_banner(self, client, stub, members):
+    def test_each_member_page_shows_the_owner_problem(self, client, stub, members):
         _viewer(client)
 
         for member in members:
-            fragment = _get(client, _placeholder(_get(client, member.get_absolute_url())))
-            for html in (fragment, _sync_page(client, member)):
-                assert _banners(html) == {("chassis", Reason.CHASSIS_SPLIT)}
-                assert html.count("data-identity-refusal") == 1
+            page = _sync_page(client, member)
+            assert 'data-owner-problem="misplaced"' in page
+            assert _banners(page) == set()
+        assert stub.requests == []
+        host, bmc, other = members
+        shown = {member: _banners(_get(client, _fragment_url(member))) for member in members}
+        assert shown == {host: {(HOST, Reason.MISPLACED)}, bmc: {(CONTROLLER, Reason.MISPLACED)}, other: set()}
 
-    def test_the_banner_names_no_hidden_member(self, client, stub, members):
+    def test_the_page_names_no_hidden_member(self, client, stub, members):
         host, bmc, other = members
         _viewer(client, constraints={"pk": other.pk})
 
         for html in (_get(client, _fragment_url(other)), _sync_page(client, other)):
-            assert _banners(html) == {("chassis", Reason.CHASSIS_SPLIT)}
             for value in (host.name, bmc.name, str(HOST_ID), str(OOB_ID)):
                 assert value not in html

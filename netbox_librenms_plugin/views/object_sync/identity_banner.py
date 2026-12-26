@@ -16,8 +16,8 @@ from netbox_librenms_plugin.librenms_api import LibreNMSAPI, build_librenms_api
 from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
 from netbox_librenms_plugin.server_selection import (
     ServerSelectionState,
-    get_librenms_sync_device,
     installation_default_server_key,
+    librenms_link_owner,
     resolve_object_server,
 )
 
@@ -32,7 +32,7 @@ def stored_links(obj) -> Iterator[tuple[str, object]]:
     for server_key in mapped_device_servers(obj, active_server=installation_default_server_key()):
         if server_key not in available:
             continue
-        holder = get_librenms_sync_device(obj, server_key) or obj
+        holder = librenms_link_owner(obj)
         mapping = read_mapping(holder)
         # A Device that was merged into another one has only the marker of the merge.
         if mapping.own_id(server_key) is not None or mapping.oob_id(server_key) is not None:

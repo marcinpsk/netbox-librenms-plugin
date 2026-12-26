@@ -8,6 +8,7 @@ from django.contrib.sessions.middleware import SessionMiddleware
 from django.test import RequestFactory
 from django.urls import reverse
 
+from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
 from netbox_librenms_plugin.models import LibreNMSSettings
 from netbox_librenms_plugin.platform_versions import HIDDEN_PLATFORM, version_platform_slug
 from netbox_librenms_plugin.tests.conftest import (
@@ -1372,9 +1373,9 @@ class TestAChassisChangeDuringTheLibreNMSReadChangesNothing:
 
         assert _platforms([source, subject, *other]) == [None] * 4
         assert not Platform.objects.filter(name="Juniper Junos").exists()
-        assert message_texts(response.wsgi_request) == [
-            "The virtual chassis changed after LibreNMS was read. Refresh the page and try again."
-        ]
+        # The source is the master, so its chassis has no mapping owner when the row is checked.
+        changed = "The virtual chassis changed after LibreNMS was read. Refresh the page and try again."
+        assert message_texts(response.wsgi_request) == [changed if moved == "subject" else NO_MASTER_MESSAGE]
 
 
 @transactional_db_with_all_apps()

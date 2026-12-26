@@ -13,8 +13,13 @@ from netbox_librenms_plugin.forms import (
 )
 from netbox_librenms_plugin.identity_rule import storable_pks
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, merged_pks, prefetch_mappings
-from netbox_librenms_plugin.server_selection import chassis_members_by_id, select_sync_member
+from netbox_librenms_plugin.mapping_owner import chassis_members, chassis_ownership
+from netbox_librenms_plugin.server_mappings import (
+    MalformedCustomFieldData,
+    merged_pks,
+    prefetch_mappings,
+    read_mapping,
+)
 from netbox_librenms_plugin.tables.device_status import DeviceStatusTable
 from netbox_librenms_plugin.tables.VM_status import VMStatusTable
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE, TransactionConflict, classify_conflict
@@ -27,8 +32,17 @@ logger = logging.getLogger(__name__)
 BUSY_CLAIM_MESSAGE = "Another operation is linking some of these objects. Refresh to see their status."
 # A malformed member is not named: it can be a device that the viewer may not see.
 MALFORMED_CHASSIS_MESSAGE = (
-    "A virtual chassis member has malformed custom field data, so the sync member of its chassis is unknown."
+    "A virtual chassis member has malformed custom field data, so the mapping owner of its chassis is unknown."
 )
+
+
+def _mapping_readable(obj) -> bool:
+    """Return whether the stored mapping of *obj* can be read; a malformed row fails only its own status."""
+    try:
+        read_mapping(obj)
+    except MalformedCustomFieldData:
+        return False
+    return True
 
 
 class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, generic.ObjectListView):
@@ -54,9 +68,8 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
 
     def get_queryset(self, request):
         """Override get_queryset to return filtered devices and check LibreNMS status."""
-        self.sync_by_chassis = {}
-        self.shown_sync_pks = frozenset()
-        self.unknown_sync_chassis = set()
+        self.ownerships = {}
+        self.unknown_chassis = set()
         # Only get devices if filters are applied
         if self.request.GET:
             queryset = (
@@ -80,11 +93,25 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             # Check LibreNMS status for each device
             devices = prefetch_mappings(queryset)
             storable, merged = storable_pks(request.user, Device, [device.pk for device in devices]), None
+            self._read_chassis_ownerships(devices)
             for device in devices:
+                if device.virtual_chassis_id in self.unknown_chassis:
+                    # No owner is decided, so discovery does not run on any member.
+                    continue
+                ownership = self.ownerships.get(device.virtual_chassis_id)
+                if ownership is not None and (ownership.owner is None or ownership.owner.pk != device.pk):
+                    # The row shows the chassis outcome; discovery runs only on the mapping owner.
+                    continue
                 try:
                     # The client is built here, so a configuration error gets the answer of a failed lookup.
                     if merged is None:
-                        merged = merged_pks(devices, self.librenms_api.server_key)
+                        # A malformed row, or a chassis with one, would fail this read for every row, so it stays out.
+                        readable = [
+                            listed
+                            for listed in devices
+                            if listed.virtual_chassis_id not in self.unknown_chassis and _mapping_readable(listed)
+                        ]
+                        merged = merged_pks(readable, self.librenms_api.server_key)
                     librenms_id, lookup_error = self.resolve_librenms_id(
                         device, store=device.pk in storable, merged=device.pk in merged
                     )
@@ -113,21 +140,6 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
             for device_id, status in device_status_map.items():
                 case_when.append(When(pk=device_id, then=Value(status)))
 
-            # A chassis row links to its sync member; one member query serves every listed chassis.
-            for chassis_id, members in chassis_members_by_id(devices).items():
-                try:
-                    self.sync_by_chassis[chassis_id] = select_sync_member(members)
-                except MalformedCustomFieldData:
-                    # A malformed member leaves only its own chassis without a sync member.
-                    self.unknown_sync_chassis.add(chassis_id)
-            if self.unknown_sync_chassis:
-                messages.error(self.request, MALFORMED_CHASSIS_MESSAGE)
-            # A hidden sync member is not named; one query decides every listed member.
-            self.shown_sync_pks = visible_pks(
-                Device,
-                {sync_device.pk for sync_device in self.sync_by_chassis.values() if sync_device is not None},
-                request.user,
-            )
             queryset = queryset.annotate(
                 librenms_status=Case(*case_when, default=Value(None), output_field=BooleanField())
             )
@@ -136,12 +148,30 @@ class DeviceStatusListView(LibreNMSGenericPermissionMixin, LibreNMSAPIMixin, gen
 
         return Device.objects.none()
 
+    def _read_chassis_ownerships(self, devices):
+        """Set the ownership of each chassis of *devices*; a chassis with a malformed member gets none."""
+        # One member query serves every listed chassis.
+        for chassis_id, (master_id, members) in chassis_members(devices).items():
+            try:
+                # The merge read of the list reads every member, so each one is read here first.
+                for member in members:
+                    # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # chassis_members prefetches them
+                    read_mapping(member)
+                self.ownerships[chassis_id] = chassis_ownership(master_id, members)
+            except MalformedCustomFieldData:
+                # A malformed member leaves only its own chassis without an owner.
+                self.unknown_chassis.add(chassis_id)
+        if self.unknown_chassis:
+            messages.error(self.request, MALFORMED_CHASSIS_MESSAGE)
+
     def get_table(self, data, request, bulk_actions=True):
-        """Return the status table with the sync member of each listed chassis."""
+        """Return the status table with the mapping ownership of each listed chassis."""
         table = super().get_table(data, request, bulk_actions)
-        table.sync_by_chassis = self.sync_by_chassis
-        table.shown_sync_pks = self.shown_sync_pks
-        table.unknown_sync_chassis = self.unknown_sync_chassis
+        table.ownerships = self.ownerships
+        table.unknown_chassis = self.unknown_chassis
+        owner_pks = {ownership.owner.pk for ownership in self.ownerships.values() if ownership.owner is not None}
+        # A row names the chassis master only when the user may view it.
+        table.visible_owner_pks = frozenset(visible_pks(Device, owner_pks, request.user))
         return table
 
 

@@ -17,11 +17,8 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
-    mapping_summary,
     seed_mapping,
     seed_stored_mapping,
-    seed_unmapped,
-    stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, message_texts, with_shown
@@ -154,7 +151,8 @@ class TestSyncPageRouting:
         librenms_server,
     ):
         _vc, members = make_virtual_chassis_members("sync-stale", count=2)
-        viewed, mapped = members
+        # The master holds the mapping of the chassis.
+        mapped, viewed = members
         seed_mapping(mapped, SERVER_KEY, own=6604)
 
         response = logged_in_client.get(_sync_url(viewed), {"server_key": "retired"})
@@ -187,10 +185,11 @@ class TestSyncPageRouting:
         ("viewed_mapping", "delegation_shown"),
         [("absent", True), ("zero", True), ("preference-only", False), ("malformed-entry", False)],
     )
-    def test_the_delegation_notice_follows_the_viewed_members_own_mapping(
+    def test_the_delegation_notice_shows_only_while_the_master_holds_every_mapping(
         self, logged_in_client, librenms_server, viewed_mapping, delegation_shown
     ):
-        _vc, members = make_virtual_chassis_members(f"sync-vc-notice-{delegation_shown}", count=2)
+        """Any stored mapping data on a member that is not the master replaces the notice with the move card."""
+        _vc, members = make_virtual_chassis_members(f"sync-vc-notice-{viewed_mapping}", count=2)
         linked, viewed = members
         seed_mapping(linked, SERVER_KEY, own=6609)
         if viewed_mapping == "preference-only":
@@ -203,12 +202,12 @@ class TestSyncPageRouting:
         response = logged_in_client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["viewable_sync_device"] == linked
-        assert response.context["object_has_recorded_mapping"] is (not delegation_shown)
+        assert (response.context.get("chassis_owner_problem") is None) is delegation_shown
+        assert (response.context.get("librenms_sync_device") == linked) is delegation_shown
         notice = "LibreNMS sync for this virtual chassis is managed by"
         assert (notice in response.content.decode()) is delegation_shown
 
-    def test_vc_member_with_own_mapping_remains_the_lookup_device(self, logged_in_client, librenms_server):
+    def test_vc_member_with_own_mapping_is_misplaced_and_looks_up_nothing(self, logged_in_client, librenms_server):
         _vc, members = make_virtual_chassis_members("sync-vc-own", count=2)
         viewed = members[1]
         seed_mapping(viewed, SERVER_KEY, own=6606)
@@ -216,8 +215,10 @@ class TestSyncPageRouting:
 
         response = logged_in_client.get(_sync_url(viewed))
 
-        assert response.context["mapping_owner_pk"] == viewed.pk
-        assert response.context["librenms_device_id"] == 6606
+        assert response.context["chassis_owner_problem"]["problem"] == "misplaced"
+        assert response.context["mapping_owner_pk"] is None
+        assert response.context["has_librenms_id"] is False
+        assert librenms_server.requests == []
 
     def test_vc_context_reports_the_linked_members_primary_ip(self, logged_in_client, librenms_server):
         _vc, members = make_virtual_chassis_members("sync-vc-ip", count=2)
@@ -266,13 +267,96 @@ class TestSyncPageRouting:
         response = client.get(_sync_url(viewed))
 
         assert response.status_code == 200
-        assert response.context["sync_device_has_librenms_id"] is (banner == "managed")
-        assert response.context["sync_device_has_primary_ip"] is (banner == "configure")
+        # A hidden master gets the hidden banner: the page states no fact of it.
+        assert response.context["sync_device_has_librenms_id"] is (banner == "managed" and sync_device_visible)
+        assert response.context["sync_device_has_primary_ip"] is (banner == "configure" and sync_device_visible)
+        assert response.context["sync_device_migrated"] is False
         html = response.content.decode()
+        assert ("data-sync-device-hidden" in html) is (not sync_device_visible)
         assert (f'href="{sync_device.get_absolute_url()}"' in html) is sync_device_visible
         assert (sync_device.get_absolute_url() in html) is sync_device_visible
         assert (sync_device.name in html) is sync_device_visible
         assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
+
+    def test_a_member_viewer_sees_no_librenms_data_of_a_hidden_master(self, client, librenms_server):
+        """The master stores the chassis ID; a viewer of the member only gets no ID, name or device value of it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.server_mappings import read_mappings
+
+        _vc, (master, viewed) = make_virtual_chassis_members("sync-vc-hidden-data", count=2)
+        seed_mapping(master, SERVER_KEY, own=6613)
+        _register_device(
+            librenms_server,
+            6613,
+            "hidden-master-librenms-host",
+            serial="HIDDEN-MASTER-SN",
+            ip="198.18.50.13",
+            hardware="Hidden Master HW",
+            location="Hidden Master Site",
+        )
+        client.force_login(
+            make_user_with_perms("sync-vc-hidden-data", [("view", Device)], constraints={"pk": viewed.pk})
+        )
+        mappings_before = read_mappings(Device.objects.order_by("pk"), fields=("pk",))
+
+        response = client.get(_sync_url(viewed))
+        # A server key that no longer resolves renders the blocked page, which lists the mappings of the owner.
+        blocked = client.get(_sync_url(viewed), {"server_key": "gone-server"})
+
+        assert response.status_code == 200
+        html = response.content.decode()
+        for shown in ("6613", "hidden-master-librenms-host", "HIDDEN-MASTER-SN", "198.18.50.13", "Hidden Master"):
+            assert shown not in html, shown
+        assert master.name not in html
+        assert "data-sync-device-hidden" in html
+        assert blocked.context["server_selection_blocked"] is True
+        assert "6613" not in blocked.content.decode()
+        assert master.name not in blocked.content.decode()
+        assert librenms_server.requests == []
+        assert read_mappings(Device.objects.order_by("pk"), fields=("pk",)) == mappings_before
+
+    @pytest.mark.parametrize("oob_link", [True, False], ids=["oob-link", "marker-only"])
+    def test_merged_donor_offers_no_add_and_the_add_post_refuses(self, logged_in_client, librenms_server, oob_link):
+        from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD, read_mapping
+        from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+        from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+
+        winner = seed_mapping(make_device(f"add-merge-winner-{oob_link}"), SERVER_KEY, own=6640)
+        donor = seed_mapping(make_device(f"add-merged-donor-{oob_link}"), SERVER_KEY, migrated_to=winner.pk)
+        if oob_link:
+            # The OOB attach refuses a merged donor, so only a hand edit stores this entry.
+            marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+            seed_malformed_entry(donor, SERVER_KEY, {"oob": {"id": 6641, "type": "idrac"}, MIGRATED_TO_FIELD: marker})
+        mapping_before = read_mapping(donor)
+
+        response = logged_in_client.get(_sync_url(donor))
+
+        assert response.status_code == 200
+        assert response.context["show_add_device"] is False
+        assert response.context["v1v2form"] is None
+        html = response.content.decode()
+        assert 'id="add-device-modal"' not in html
+        assert 'data-bs-target="#add-device-modal"' not in html
+        assert not [request for request in librenms_server.requests if request["path"] == "/api/v0/poller_group"]
+
+        librenms_server.requests.clear()
+        response = logged_in_client.post(
+            reverse("plugins:netbox_librenms_plugin:add_device_to_librenms", args=[donor.pk]),
+            {
+                "object_type": "device",
+                "server_key": SERVER_KEY,
+                "v1v2-snmp_version": "v2c",
+                "v1v2-hostname": "merged-donor.example.test",
+                "v1v2-community": "test-community",
+            },
+        )
+
+        assert response.status_code == 302
+        assert [level for level, _text in messages_on(response.wsgi_request)] == ["error"]
+        assert not [request for request in librenms_server.requests if request["method"] == "POST"]
+        donor.refresh_from_db()
+        assert read_mapping(donor) == mapping_before
 
     def test_vm_page_uses_the_vm_mapping_and_vm_tabs(self, logged_in_client, librenms_server):
         vm = make_vm("sync-page-vm")
@@ -474,15 +558,11 @@ class TestSyncPageRouting:
         assert response.context["librenms_id_serial_confirmed"] is True
         assert response.context["serial_matches"] is False
 
-    def test_a_serial_that_cannot_be_compared_shows_the_reason_and_no_sync(
+    def test_a_master_outside_the_chassis_shows_the_owner_problem_and_no_serial_sync(
         self, logged_in_client, settings, librenms_server
     ):
-        from html import unescape
 
         from dcim.models import Device, VirtualChassis
-        from django.utils.html import escape
-
-        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 
         _configure_servers(settings, librenms_server, SERVER_KEY)
         chassis, (viewed,) = make_virtual_chassis_members("sync-stray-master", count=1)
@@ -502,9 +582,9 @@ class TestSyncPageRouting:
         assert "does not match NetBox serial" not in content
         sync_serial_url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": viewed.pk})
         assert sync_serial_url not in content
-        assert escape(UNAVAILABLE_MASTER_LINK) in content
-        # The reason is page text, not only a tooltip: a keyboard user cannot hover the icon.
-        assert UNAVAILABLE_MASTER_LINK in unescape(re.sub(r"<[^>]*>", " ", content))
+        # The chassis has no mapping owner, so the page reads nothing from LibreNMS.
+        assert response.context["chassis_owner_problem"]["problem"] == "no_master"
+        assert librenms_server.requests == []
 
     @pytest.mark.parametrize("shared", [True, False])
     def test_a_device_that_shares_the_legacy_id_serial_gets_no_convert_offer(
@@ -748,151 +828,12 @@ class TestServerMappingContext:
         assert mappings[0]["device_url"] is None
 
 
-def _split_owner_chassis(tag, *, member_mapping=None):
-    """
-    Return ``(owner, member)`` of a chassis whose mapping owner is not the sync member of the secondary server.
-
-    The owner holds a host ID on the default server, only an OOB ID on the secondary server, and a
-    mapping on the unconfigured ``retired`` server. The member holds the secondary host ID and its
-    own ``retired`` mapping, or *member_mapping* as stored.
-    """
-    _chassis, (owner, member) = make_virtual_chassis_members(tag, count=2)
-    seed_mapping(owner, SERVER_KEY, own=6801, save=False)
-    seed_mapping(owner, SECONDARY_KEY, oob=6802, save=False)
-    seed_mapping(owner, "retired", own=6803)
-    if member_mapping is None:
-        seed_mapping(member, SECONDARY_KEY, own=6804, save=False)
-        seed_mapping(member, "retired", own=6805)
-    else:
-        seed_stored_mapping(member, member_mapping, save=True)
-    return owner, member
-
-
-def _mapping_forms(html, path_part, server_key=None):
-    """Return ``(action, fields)`` of each rendered form whose action holds *path_part*, for *server_key* if given."""
-    from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
-
-    return [
-        (form["action"], form["fields"])
-        for form in module_tab_forms(html).forms
-        if path_part in form["action"] and (server_key is None or form["fields"].get("server_key") == server_key)
-    ]
-
-
 _MAPPING_FORM_URLS = ("remove_server_mapping", "set_preferred_server", "convert_legacy_librenms_id")
 
 
 @pytest.mark.django_db
 class TestServerMappingForms:
     """The forms of the server mapping table change the owner that the table shows, from every member page."""
-
-    def test_remove_deletes_only_the_mapping_of_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
-        owner, member = _split_owner_chassis("table-remove")
-        _register_device(librenms_server, 6804, member.name)
-        owner_mapping, member_mapping = mapping_summary(owner), mapping_summary(member)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/remove-server-mapping/", "retired")
-        response = logged_in_client.post(action, fields)
-
-        # The table shows the owner's mappings, and the secondary server reads the member.
-        shown = {mapping.server_key: mapping.device_id for mapping in page.context["all_server_mappings"]}
-        assert shown == {SERVER_KEY: 6801, SECONDARY_KEY: 6802, "retired": 6803}
-        assert page.context["librenms_device_id"] == 6804
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        owner_mapping.pop("retired")
-        assert mapping_summary(owner) == owner_mapping
-        assert mapping_summary(member) == member_mapping
-
-    def test_the_preferred_server_is_stored_on_the_owner_that_the_table_shows(self, logged_in_client, librenms_server):
-
-        owner, member = _split_owner_chassis("table-preference")
-        _register_device(librenms_server, 6804, member.name)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/preferred-server/", SERVER_KEY)
-        response = logged_in_client.post(action, fields)
-
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        assert mapping_summary(owner)["preferred"] == SERVER_KEY
-        assert "preferred" not in mapping_summary(member)
-
-    def test_convert_id_changes_no_member_of_a_chassis_with_split_links(self, logged_in_client, librenms_server):
-        """The form posts the member with the legacy ID; the owner holds another link of the server, so it is refused."""
-        from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
-
-        owner, member = _split_owner_chassis("table-convert", member_mapping=6806)
-        member.serial = "SPLIT-OWNER-LEGACY"
-        member.save()
-        _register_device(librenms_server, 6806, member.name, serial="SPLIT-OWNER-LEGACY")
-        owner_mapping = mapping_summary(owner)
-
-        page = logged_in_client.get(_sync_url(member), {"server_key": SECONDARY_KEY})
-        (action, fields), *others = _mapping_forms(page.content.decode(), "/convert-legacy-id/")
-        response = logged_in_client.post(action, fields)
-
-        assert page.context["librenms_device_id"] == 6806
-        assert others == []
-        assert response.status_code == 302
-        owner.refresh_from_db()
-        member.refresh_from_db()
-        assert stored_mapping_for_test(member) == 6806
-        assert mapping_summary(owner) == owner_mapping
-        assert REFUSALS[Reason.CHASSIS_SPLIT] in " ".join(message_texts(response.wsgi_request))
-
-    def test_the_forms_carry_no_pk_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
-        """The viewer may change the owner only, and the sync member of the secondary server is another member."""
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        owner, member = _split_owner_chassis("table-hidden-member")
-        _register_device(librenms_server, 6804, member.name)
-        client.force_login(
-            make_user_with_perms(
-                "table-hidden-member-viewer", [("view", Device), ("change", Device)], constraints={"pk": owner.pk}
-            )
-        )
-
-        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
-
-        html = page.content.decode()
-        assert page.status_code == 200
-        actions = {action for action, _fields in _mapping_forms(html, "/devices/")}
-        for name in _MAPPING_FORM_URLS:
-            assert reverse(f"plugins:netbox_librenms_plugin:{name}", args=[member.pk]) not in actions
-        assert _mapping_forms(html, "/remove-server-mapping/", "retired")
-        assert _mapping_forms(html, "/preferred-server/", SERVER_KEY)
-        card = html[
-            html.index('id="librenms-connections"') : html.index("</table>", html.index('id="librenms-connections"'))
-        ]
-        assert member.name not in card
-
-    def test_an_outage_shows_no_id_of_a_member_that_the_viewer_may_not_see(self, client, librenms_server):
-        """The sync member of the secondary server is hidden, so the page knows an ID that it does not show."""
-        from dcim.models import Device
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
-
-        owner, _member = _split_owner_chassis("table-hidden-outage")
-        librenms_server.register("/api/v0/devices/6804", {"status": "error"}, status=500)
-        client.force_login(
-            make_user_with_perms("table-hidden-outage-viewer", [("view", Device)], constraints={"pk": owner.pk})
-        )
-
-        page = client.get(_sync_url(owner), {"server_key": SECONDARY_KEY})
-
-        assert page.context["librenms_lookup_error"] is not None
-        assert (page.context["has_librenms_id"], page.context["librenms_device_id"]) == (True, None)
-        assert "data-lookup-outage" in page.content.decode()
-        assert "data-discovery-refused" not in page.content.decode()
-        assert "<code>None</code>" not in page.content.decode()
 
     @pytest.mark.parametrize("may_view_owner", [True, False], ids=["viewable-owner", "hidden-owner"])
     def test_a_blocked_member_page_links_the_owner_only_to_its_viewer(self, client, librenms_server, may_view_owner):
@@ -1097,7 +1038,6 @@ _JUNOS_VC_INVENTORY = [
 class TestVirtualChassisInventory:
     @pytest.mark.parametrize("action", ["display", "write"])
     def test_incomplete_junos_inventory_blocks_direct_serial_sync(self, logged_in_client, librenms_server, action):
-        from netbox_librenms_plugin.tests.view_test_helpers import message_texts
 
         _vc, (first, second) = make_virtual_chassis_members("inventory-junos-incomplete", count=2)
         first.serial = "12"
@@ -1170,10 +1110,8 @@ class TestVirtualChassisInventory:
         assert "12348" not in form
         assert "12351" not in form
 
-    def test_a_master_outside_its_chassis_reports_unavailable_serial_context(self, logged_in_client, librenms_server):
+    def test_a_master_outside_its_chassis_blocks_the_serial_dialog(self, logged_in_client, librenms_server):
         from dcim.models import VirtualChassis
-
-        from netbox_librenms_plugin.serial_identity import UNAVAILABLE_MASTER_LINK
 
         chassis, (first, _second) = make_virtual_chassis_members("inventory-broken-master")
         outside_master = make_device("inventory-outside-master")
@@ -1187,12 +1125,10 @@ class TestVirtualChassisInventory:
         response = logged_in_client.get(_sync_url(first))
 
         assert response.status_code == 200
-        assert response.context["found_in_librenms"] is True
-        assert response.context["serial_unavailable"] == UNAVAILABLE_MASTER_LINK
-        assert response.context["vc_inventory_serials"] == []
-        assert response.context["vc_inventory_unavailable"] is False
-        assert b"data-vc-serial-unavailable" not in response.content
-        assert b"data-vc-serial-context-unavailable" in response.content
+        assert response.context["found_in_librenms"] is False
+        assert response.context["chassis_owner_problem"]["problem"] == "no_master"
+        assert b'id="vc-serials-form"' not in response.content
+        assert librenms_server.requests == []
 
     @pytest.mark.parametrize("stored", [("VC-DUP", "S/N VC-DUP"), ("S/N VC-DUP", "VC-DUP")])
     def test_a_serial_that_two_members_share_assigns_neither(self, librenms_server, stored):
@@ -1619,9 +1555,10 @@ class TestVirtualChassisInventory:
         _vc, (holder, page) = make_virtual_chassis_members("inventory-change-scope", count=2)
         holder.serial = "SCOPE-A"
         holder.save()
-        seed_mapping(page, SERVER_KEY, own=6653)
+        # The chassis master owns the mapping of the chassis.
+        seed_mapping(holder, SERVER_KEY, own=6653)
         inventory = _stack_inventory({"entPhysicalSerialNum": "SCOPE-A"}, {"entPhysicalSerialNum": "SCOPE-B"})
-        _register_device(librenms_server, 6653, page.name, inventory=inventory)
+        _register_device(librenms_server, 6653, holder.name, inventory=inventory)
         user = make_user_with_perms("vc-serial-change-b", [("view", Device)])
         client.force_login(grant(user, "change", Device, constraints={"pk": page.pk}))
 
@@ -2022,8 +1959,9 @@ def test_vc_name_sync_uses_the_serial_rule_only_for_serial_suffixes(
 ):
     from netbox_librenms_plugin.models import LibreNMSSettings, NormalizationRule, RuleConfigurationError
 
-    chassis, (master, member) = make_virtual_chassis_members("rename-rule")
-    chassis.master = master
+    chassis, (_first, member) = make_virtual_chassis_members("rename-rule")
+    # The device information sync card is on the chassis master.
+    chassis.master = member
     chassis.save(update_fields=["master"])
     member.name = "stack-ABC123"
     member.serial = "ABC123"
@@ -2033,7 +1971,7 @@ def test_vc_name_sync_uses_the_serial_rule_only_for_serial_suffixes(
     settings_row.vc_member_name_pattern = pattern
     settings_row.save()
     rule = NormalizationRule.objects.create(
-        scope="serial", match_pattern=r"^TAG (.+)$", replacement=r"\1", manufacturer=master.device_type.manufacturer
+        scope="serial", match_pattern=r"^TAG (.+)$", replacement=r"\1", manufacturer=member.device_type.manufacturer
     )
     NormalizationRule.objects.filter(pk=rule.pk).update(match_pattern="(")
     _register_device(librenms_server, 6650, "stack")
@@ -2059,8 +1997,8 @@ def test_import_details_show_why_a_linked_member_gets_no_name(logged_in_client, 
     """The import details of a linked member with serial 12 show the refusal that the Sync page shows."""
     from netbox_librenms_plugin.models import LibreNMSSettings
 
-    chassis, (master, member) = make_virtual_chassis_members(f"import-no-token-{serial}")
-    chassis.master = master
+    chassis, (_first, member) = make_virtual_chassis_members(f"import-no-token-{serial}")
+    chassis.master = member
     chassis.save(update_fields=["master"])
     member.name = "member-<old>-name"
     member.serial = serial
@@ -2097,8 +2035,9 @@ def test_vc_name_sync_offers_no_name_for_a_member_serial_without_an_identity(
     from netbox_librenms_plugin.models import LibreNMSSettings
     from netbox_librenms_plugin.import_utils.virtual_chassis import MEMBER_NAME_RULES_UNAVAILABLE
 
-    chassis, (master, member) = make_virtual_chassis_members(f"rename-no-token-{serial}")
-    chassis.master = master
+    chassis, (_first, member) = make_virtual_chassis_members(f"rename-no-token-{serial}")
+    # The device information sync card is on the chassis master.
+    chassis.master = member
     chassis.save(update_fields=["master"])
     member.name = "member-old-name"
     member.serial = serial
@@ -2163,7 +2102,7 @@ def test_vc_name_sync_reads_the_member_name_pattern_once(logged_in_client, libre
 @pytest.mark.django_db
 @pytest.mark.parametrize(
     ("pattern", "member_name", "expected"),
-    [("-{serial}", "stack-ABC123", None), ("-{serial}", None, None), ("-M{position}", "stack-ABC123", "stack-M2")],
+    [("-{serial}", None, "stack-ABC123"), ("-M{position}", "stack-ABC123", "stack-M2")],
 )
 def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     logged_in_client, librenms_server, pattern, member_name, expected
@@ -2173,8 +2112,8 @@ def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     from netbox_librenms_plugin.models import LibreNMSSettings
 
     chassis, (_first, member) = make_virtual_chassis_members("import-rename-rule")
-    outside_master = make_device("import-rename-outside-master")
-    VirtualChassis.objects.filter(pk=chassis.pk).update(master=outside_master)
+    # Only the master takes the link of the chassis.
+    VirtualChassis.objects.filter(pk=chassis.pk).update(master=member)
     member.name = member_name
     member.serial = "ABC123"
     member.save(update_fields=["name", "serial"])
@@ -2190,13 +2129,13 @@ def test_import_name_sync_uses_the_same_vc_name_as_the_dialog(
     assert response.status_code == 200
     assert response.context["validation"]["existing_device"] == member
     assert response.context["validation"]["name_matches"] is False
-    assert (b'name="action" value="sync_name"' in response.content) is (expected is not None)
+    assert b'name="action" value="sync_name"' in response.content
     assert response.context["validation"]["suggested_name"] == expected
 
     data = {"server_key": SERVER_KEY, "action": "sync_name", "existing_device_id": member.pk}
     logged_in_client.post(action_url, with_shown(logged_in_client, 6651, data))
     member.refresh_from_db()
-    assert member.name == (expected or member_name)
+    assert member.name == expected
 
 
 @pytest.mark.django_db
@@ -2246,8 +2185,9 @@ def test_vc_name_sync_keeps_both_pages_in_agreement_when_the_reported_serial_cha
 
     from netbox_librenms_plugin.models import LibreNMSSettings
 
-    chassis, (master, member) = make_virtual_chassis_members("rename-serial-drift")
-    chassis.master = master
+    chassis, (_first, member) = make_virtual_chassis_members("rename-serial-drift")
+    # Import validates the mapping owner, so make the member at position 2 the master.
+    chassis.master = member
     chassis.save(update_fields=["master"])
     member.serial = "OLD123"
     member.save(update_fields=["serial"])
@@ -2731,13 +2671,13 @@ def test_the_rename_form_posts_the_naming_options_of_its_preview(logged_in_clien
 
 
 @pytest.mark.django_db
-def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_is_the_sync_member(
+def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_the_misplaced_mapping(
     logged_in_client, librenms_server
 ):
-    """A legacy ID on the member does not shadow the scoped ID of its sibling, so the member is not the sync member."""
+    """A legacy ID on a member that is not the master is misplaced: the page blocks it and the rename writes nothing."""
     from django.contrib.messages import get_messages
 
-    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
 
     _chassis, (master, member) = make_virtual_chassis_members("rename-lookup")
     seed_stored_mapping(member, 6691, save=True)
@@ -2750,49 +2690,30 @@ def test_the_rename_of_a_chassis_member_with_a_legacy_id_refuses_when_a_sibling_
         reverse("plugins:netbox_librenms_plugin:update_device_name", args=[member.pk]), {"server_key": SERVER_KEY}
     )
 
-    assert page.context["viewable_sync_device"] == master
-    # The member's own recorded mapping hides the chassis banner, so the page shows the reason itself.
-    assert CHASSIS_MEMBER_FIELDS_REFUSAL in page.content.decode()
-    assert [str(message) for message in get_messages(response.wsgi_request)] == [CHASSIS_MEMBER_FIELDS_REFUSAL]
+    assert page.context["chassis_owner_problem"]["problem"] == "misplaced"
+    assert [str(message) for message in get_messages(response.wsgi_request)] == [MISPLACED_MESSAGE]
     member.refresh_from_db()
     assert member.name == "rename-lookup-m2"
 
 
 @pytest.mark.django_db
-def test_the_chassis_member_refusal_and_its_link_read_the_sync_member_once(
-    logged_in_client, librenms_server, monkeypatch
-):
-    """A mapping move after the first read of the sync member keeps the page on that member: data, refusal and link."""
-    from django.utils.html import escape
+def test_the_member_banner_reads_the_cached_id_of_the_master(logged_in_client, librenms_server):
+    """Without the mapping field the master's ID lives in the cache; the banner names it, as the header does."""
+    from django.core.cache import cache
+    from extras.models import CustomField
 
-    from netbox_librenms_plugin.views.base import librenms_sync_view
-    from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL, field_sync_device
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
 
-    _chassis, (master, member) = make_virtual_chassis_members("refusal-once")
-    seed_mapping(master, SERVER_KEY, own=6754)
-    _register_device(librenms_server, 6754, "refusal-once-master-host")
-    _register_device(librenms_server, 6753, "refusal-once-member-host")
-    moved = []
+    CustomField.objects.filter(name="librenms_id").delete()
+    _chassis, (master, member) = make_virtual_chassis_members("banner-cached-id")
+    cache.set(librenms_id_cache_key(master, SERVER_KEY), 6702, 300)
+    _register_device(librenms_server, 6702, master.name)
 
-    def read_then_move_the_mapping(device, server_key):
-        found = field_sync_device(device, server_key=server_key)
-        if not moved:
-            # A fresh read now selects the page member: only it has a scoped ID.
-            seed_unmapped(master, SERVER_KEY)
-            moved.append(seed_mapping(member, SERVER_KEY, own=6753))
-        return found
+    # Without a stored mapping the page reads the default server.
+    response = logged_in_client.get(_sync_url(member))
 
-    monkeypatch.setattr(librenms_sync_view, "field_sync_device", read_then_move_the_mapping)
-
-    page = logged_in_client.get(_sync_url(member), {"server_key": SERVER_KEY})
-
-    assert moved
-    assert page.context["librenms_device_details"]["librenms_device_hostname"] == "refusal-once-master-host"
-    html = page.content.decode()
-    start = html.index("data-chassis-member-refusal")
-    refusal = html[start : html.index("</p>", start)]
-    assert escape(CHASSIS_MEMBER_FIELDS_REFUSAL) in refusal
-    assert f'href="{master.get_absolute_url()}"' in refusal
+    assert response.context["has_librenms_id"] is True
+    assert response.context["sync_device_has_librenms_id"] is True
 
 
 @pytest.mark.django_db
@@ -2807,9 +2728,7 @@ def test_the_chassis_member_reason_names_the_sync_member_only_to_its_viewer(
     from netbox_librenms_plugin.views.sync.device_fields import CHASSIS_MEMBER_FIELDS_REFUSAL
 
     _chassis, (master, member) = make_virtual_chassis_members(f"reason-scope-{may_view_sync_member}")
-    seed_stored_mapping(member, 6694, save=True)
     seed_mapping(master, SERVER_KEY, own=6695)
-    _register_device(librenms_server, 6694, "reason-scope-legacy")
     _register_device(librenms_server, 6695, "reason-scope-scoped")
     viewable = [member.pk, master.pk] if may_view_sync_member else [member.pk]
     client.force_login(
@@ -2987,56 +2906,6 @@ def test_the_device_cards_show_only_on_the_page_of_the_sync_member(
     assert page.context["is_vc_member"] is True
     # With no LibreNMS mapping, the status card offers the add dialog.
     assert ('data-bs-target="#add-device-modal"' in page.content.decode()) is cards_shown
-
-
-@pytest.mark.django_db
-def test_the_preference_form_posts_to_the_mapping_owner_not_a_hidden_lookup_member(client, librenms_server):
-    """The preference form of a member posts to the table owner, not to a sync member that the viewer may not see."""
-    from dcim.models import Device
-
-    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-
-    _chassis, (owner, hidden_member) = make_virtual_chassis_members("preference-owner")
-    # The owner holds the table: an OOB link on the preferred server and a host on the other server.
-    seed_mapping(owner, SERVER_KEY, oob=6694, preferred=True)
-    seed_mapping(owner, SECONDARY_KEY, own=6695)
-    # The host of the preferred server is on another member, so that member is the lookup device.
-    seed_mapping(hidden_member, SERVER_KEY, own=6693)
-    _register_device(librenms_server, 6693, "preference-owner-librenms")
-    user = make_user_with_perms("preference-owner", [("view", Device)], constraints={"pk": owner.pk})
-    user = grant(user, "change", Device, constraints={"pk": owner.pk})
-    client.force_login(user)
-
-    page = client.get(_sync_url(owner))
-
-    content = page.content.decode()
-    preference_url = "plugins:netbox_librenms_plugin:set_preferred_server"
-    assert page.context["mapping_owner_pk"] == owner.pk
-    assert page.context["can_manage_server_preference"] is True
-    assert f'action="{reverse(preference_url, args=[owner.pk])}"' in content
-    assert reverse(preference_url, args=[hidden_member.pk]) not in content
-
-
-@pytest.mark.django_db
-def test_the_remove_form_posts_only_to_the_owner_of_the_mapping_table(logged_in_client, librenms_server):
-    """Each member page posts Remove of a stale mapping to the owner of the mapping table."""
-    _chassis, (owner, lookup_member) = make_virtual_chassis_members("remove-owner")
-    seed_mapping(owner, SERVER_KEY, oob=6690, preferred=True)
-    seed_mapping(owner, SECONDARY_KEY, own=6691)
-    seed_mapping(owner, "retired-server", own=6692)
-    # The host of the preferred server is on the other member, which also holds a stale mapping of its own.
-    seed_mapping(lookup_member, SERVER_KEY, own=6689)
-    seed_mapping(lookup_member, "retired-server", own=6688)
-    _register_device(librenms_server, 6689, "remove-owner-librenms")
-    remove_url = "plugins:netbox_librenms_plugin:remove_server_mapping"
-
-    lookup_page = logged_in_client.get(_sync_url(lookup_member)).content.decode()
-    owner_page = logged_in_client.get(_sync_url(owner)).content.decode()
-
-    # The table of each page shows the mappings of the owner, so Remove must not post to the other member.
-    assert reverse(remove_url, args=[lookup_member.pk]) not in lookup_page
-    assert f'action="{reverse(remove_url, args=[owner.pk])}"' in owner_page
-    assert f'action="{reverse(remove_url, args=[owner.pk])}"' in lookup_page
 
 
 def _dual_stack_device(name, librenms_id, *, dns_names=("", "")):

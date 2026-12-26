@@ -971,9 +971,8 @@ def test_a_refresh_clears_only_the_planned_owner_snapshot_after_owner_change(cli
     assert replacement_coordinator.status("default")["modules"]["snapshot_available"]
     assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
     paths = [request["path"] for request in live_librenms.server.requests]
-    assert paths
-    # The discovery looks for the planned owner, not for the member that took its place.
-    assert (f"/api/v0/devices/{planned.name}" in paths) is (phase == "discovery")
+    # The planned device holds the chassis mapping no more, so the discovery asks for neither device.
+    assert bool(paths) is (phase != "discovery")
     assert all(str(OOB_ID) not in path and replacement.name not in path for path in paths)
 
 
