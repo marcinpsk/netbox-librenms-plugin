@@ -74,7 +74,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
     partial_template_name = "netbox_librenms_plugin/_ipaddress_sync_content.html"
 
     def get_object(self, pk):
-        return self.restrict_object_or_404(self.model, pk=pk)
+        return self.visible_object_or_404(self.model, pk=pk)
 
     def _prepare_context(self, request, obj, server_key):
         """Return the tab context of the stored snapshot, or None when there is no snapshot to show."""
@@ -322,16 +322,16 @@ class SingleIPAddressVerifyView(NetBoxObjectPermissionMixin, LibreNMSPermissionM
             Http404: If no permitted Device or VirtualMachine matches the request.
         """
         if object_type == "device":
-            return self.restrict_object_or_404(Device, pk=object_id)
+            return self.visible_object_or_404(Device, pk=object_id)
         elif object_type == "virtualmachine":
-            return self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            return self.visible_object_or_404(VirtualMachine, pk=object_id)
         else:
             # Try to find object without knowing its type (scoped to the caller's viewable objects).
-            obj = self.restricted_queryset(Device).filter(pk=object_id).first()
+            obj = self.visible_queryset(Device).filter(pk=object_id).first()
             if obj:
                 return obj
 
-            obj = self.restricted_queryset(VirtualMachine).filter(pk=object_id).first()
+            obj = self.visible_queryset(VirtualMachine).filter(pk=object_id).first()
             if obj:
                 return obj
 

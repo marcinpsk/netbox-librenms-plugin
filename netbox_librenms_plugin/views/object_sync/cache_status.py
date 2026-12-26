@@ -48,7 +48,7 @@ class SyncCacheStatusView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         if error := self.require_object_permissions_json("GET"):
             return error
 
-        obj = self.restrict_object_or_404(model, pk=pk)
+        obj = self.visible_object_or_404(model, pk=pk)
         server_key = request.GET.get("server_key")
         if not server_key or server_key not in mapped_device_servers(obj, active_server=server_key):
             raise Http404("LibreNMS server is not mapped to this object.")
@@ -80,7 +80,7 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         self.required_object_permissions = {"GET": [("view", model)]}
         if error := self.require_object_permissions_json("GET"):
             return None, error
-        return self.restrict_object_or_404(model, pk=pk), None
+        return self.visible_object_or_404(model, pk=pk), None
 
     @staticmethod
     def _tab_view(object_type, tab):

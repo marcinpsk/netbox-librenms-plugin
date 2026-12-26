@@ -12,8 +12,8 @@ Limits: the scan reads direct chains and the simple local aliases they start (``
 IPAddress.objects`` and ``rows = obj.interfaces`` are flagged where they are bound). It does not
 follow calls between functions, ``getattr``, a manager reached through another related object or
 through an expression (``self.get_interfaces(obj).model.objects``), or ``restricted_queryset()``.
-A second scan covers one ``restricted_queryset()`` call: a view-only ``Device`` lookup in the writers of the
-four tabs, which would refuse a chassis member that the tab and its Verify accept.
+A second scan covers the view-only lookup of a Device or a VirtualMachine in the handlers of the tabs, which
+would refuse a chassis member that the tab and its Verify accept.
 The ``Interface``/``VMInterface`` rule covers only the IP tab modules: in the other modules about 14
 functions read interfaces on purpose (attribution catalogs, locked writers, name collision checks),
 and a list of that size would hide a new read rather than show it.
@@ -271,21 +271,45 @@ def test_the_sync_tab_modules_read_addresses_vrfs_and_interfaces_through_the_vie
     assert allowed_seen == set(ALLOWED)
 
 
-ROW_WRITERS = ("cables", "interfaces", "ip_addresses", "modules")
+# The handlers of the tabs: a tab names each object that they look up, and a change grant shows it too.
+TAB_HANDLERS = (
+    "views/base/cables_view.py",
+    "views/base/interfaces_view.py",
+    "views/base/ip_addresses_view.py",
+    "views/base/modules_view.py",
+    "views/base/vlan_table_view.py",
+    "views/object_sync/cache_status.py",
+    "views/object_sync/devices.py",
+    "views/sync/cables.py",
+    "views/sync/interfaces.py",
+    "views/sync/ip_addresses.py",
+    "views/sync/modules.py",
+    "views/sync/vlans.py",
+)
+VIEW_DEFAULT_LOOKUPS = {"restricted_queryset", "restrict_object_or_404"}
 
 
-def _view_only_device_lookups(source):
-    """Return the line of each ``restricted_queryset(Device)`` call with no action or with the ``"view"`` action."""
+def _is_page_object_model(node):
+    """Return whether *node* names the model of a page object: ``Device``, ``VirtualMachine`` or ``<x>.model``."""
+    if isinstance(node, ast.Name):
+        return node.id in {"Device", "VirtualMachine"}
+    return isinstance(node, ast.Attribute) and node.attr == "model"
+
+
+def _view_only_owner_lookups(source):
+    """Return the line of each view-only lookup of a Device or a VirtualMachine: no action, or the ``"view"`` action."""
     return [
         node.lineno
         for node in ast.walk(ast.parse(source))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "restricted_queryset"
+        and node.func.attr in VIEW_DEFAULT_LOOKUPS
         and node.args
-        and isinstance(node.args[0], ast.Name)
-        and node.args[0].id == "Device"
-        and all(isinstance(action, ast.Constant) and action.value == "view" for action in node.args[1:])
+        and _is_page_object_model(node.args[0])
+        and all(
+            isinstance(action, ast.Constant) and action.value == "view"
+            for action in (*node.args[1:2], *(word.value for word in node.keywords if word.arg == "action"))
+        )
     ]
 
 
@@ -294,15 +318,21 @@ def _view_only_device_lookups(source):
     [
         ("self.restricted_queryset(Device).filter(pk=1)", [1]),
         ('self.restricted_queryset(Device, "view").first()', [1]),
+        ("self.restrict_object_or_404(Device, pk=1)", [1]),
+        ('self.restrict_object_or_404(VirtualMachine, action="view", pk=1)', [1]),
+        ("self.restrict_object_or_404(self.model, pk=1)", [1]),
         ('self.restricted_queryset(Device, "change").first()', []),
+        ('self.restrict_object_or_404(Device, "change", pk=1)', []),
+        ("self.restrict_object_or_404(ModuleType, pk=1)", []),
+        ("self.visible_object_or_404(Device, pk=1)", []),
         ("self.visible_queryset(Device).first()", []),
     ],
 )
-def test_the_row_writer_scan_finds_only_a_view_only_device_lookup(source, lines):
-    assert _view_only_device_lookups(source) == lines
+def test_the_tab_handler_scan_finds_only_a_view_only_owner_lookup(source, lines):
+    assert _view_only_owner_lookups(source) == lines
 
 
-@pytest.mark.parametrize("module", ROW_WRITERS)
-def test_a_row_writer_reads_a_device_through_the_scope_of_its_tab(module):
-    source = (PACKAGE / "views" / "sync" / f"{module}.py").read_text(encoding="utf-8")
-    assert _view_only_device_lookups(source) == [], "Use visible_queryset(Device)."
+@pytest.mark.parametrize("module", TAB_HANDLERS)
+def test_a_tab_handler_reads_a_device_through_the_scope_of_its_tab(module):
+    source = (PACKAGE / module).read_text(encoding="utf-8")
+    assert _view_only_owner_lookups(source) == [], "Use visible_queryset() or visible_object_or_404()."

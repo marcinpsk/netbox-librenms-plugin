@@ -465,6 +465,7 @@ class WriteScope:
 RESTRICTED_BAY_LABEL = "restricted module bay"
 RESTRICTED_TYPE_LABEL = "restricted module type"
 RESTRICTED_DEVICE_TYPE_LABEL = "restricted device type"
+HIDDEN_MANUFACTURER_LABEL = "a manufacturer outside your view scope"
 
 
 def _withhold_member_row(row):
@@ -487,13 +488,13 @@ class ModuleDisplay:
     display withholds its name, pk and URL. ``prefetch`` reads each model once for the pks that it did not read yet.
     """
 
-    # kind -> (model name, name field, label); a Module or a Manufacturer has no label, so only ``shows`` reads it.
+    # kind -> (model name, name field, label); a Module has no label, so only ``shows`` reads it.
     _KINDS = {
         "bay": ("ModuleBay", "name", RESTRICTED_BAY_LABEL),
         "type": ("ModuleType", "model", RESTRICTED_TYPE_LABEL),
         "device_type": ("DeviceType", "model", RESTRICTED_DEVICE_TYPE_LABEL),
         "module": ("Module", "pk", None),
-        "manufacturer": ("Manufacturer", "name", None),
+        "manufacturer": ("Manufacturer", "name", HIDDEN_MANUFACTURER_LABEL),
     }
 
     def __init__(self, view, **pks):
@@ -1211,7 +1212,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def get_object(self, pk):
         """Retrieve the object (Device)."""
-        return self.restrict_object_or_404(self.model, pk=pk)
+        return self.visible_object_or_404(self.model, pk=pk)
 
     def get_table(self, data, obj):
         """Return the table class. Subclasses must override this method."""
@@ -1764,8 +1765,14 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         type_ids += [row.get("model_incomplete_target_pk") for row in table_data]
         device_type_ids = [row.get("device_type_incomplete_target_pk") for row in table_data]
         module_ids = [row.get("installed_module_id") for row in table_data]
+        manufacturer_ids = [row["built_in"]["manufacturer_id"] for row in table_data if row.get("built_in")]
         return ModuleDisplay(
-            self, bay_ids=bay_ids, type_ids=type_ids, device_type_ids=device_type_ids, module_ids=module_ids
+            self,
+            bay_ids=bay_ids,
+            type_ids=type_ids,
+            device_type_ids=device_type_ids,
+            module_ids=module_ids,
+            manufacturer_ids=manufacturer_ids,
         )
 
     def _show_viewable_objects(self, table_data, shown, writable):
@@ -1806,6 +1813,8 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 # The Fix Device Type badge names the device type and posts its pk.
                 for key in [key for key in row if key.startswith("device_type_incomplete")]:
                     del row[key]
+            if row.get("built_in"):
+                row["built_in"]["manufacturer_shown"] = shown.shows("manufacturer", row["built_in"]["manufacturer_id"])
             if row.get("serial_conflict_visible"):
                 row["serial_conflict_bay_name"] = shown.name("bay", row["serial_conflict_module"].module_bay_id)
 

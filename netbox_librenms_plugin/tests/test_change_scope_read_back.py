@@ -30,6 +30,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
+    get,
     make_request,
     make_user_with_perms,
     move_offer_fields,
@@ -769,6 +770,39 @@ def test_a_merge_whose_winner_leaves_the_change_scope_rolls_back_the_donor_too(c
 # ---------------------------------------------------------------------------
 # The mark-built-in action of the modules tab
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("part_number", ["", "OTHER-PN"], ids=["modal", "rule-link"])
+@pytest.mark.parametrize("manufacturer_grant", [None, "change"])
+def test_the_built_in_mark_names_the_manufacturer_only_to_a_user_who_may_see_it(part_number, manufacturer_grant):
+    from dcim.models import DeviceType, Manufacturer
+
+    from netbox_librenms_plugin.models import InventoryIgnoreRule
+    from netbox_librenms_plugin.tests.test_fixed_platform_built_in_units import (
+        SLOT_1,
+        controls,
+        ixr_device,
+        user_with,
+    )
+    from netbox_librenms_plugin.views.sync.modules import MarkBuiltInView
+
+    name = f"rb-mark-vendor-{manufacturer_grant}-{bool(part_number)}"
+    device = ixr_device(name, part_number=part_number)
+    manufacturer = device.device_type.manufacturer
+    user = grant(grant(user_with(name), "change", DeviceType), "add", InventoryIgnoreRule)
+    if manufacturer_grant:
+        user = grant(user, manufacturer_grant, Manufacturer)
+
+    control = controls(device, user=user).get(SLOT_1)
+
+    if part_number:
+        # The link gives the manufacturer pk to the rule form.
+        assert (control is not None) is (manufacturer_grant is not None)
+        return
+    response = get(MarkBuiltInView(), make_request("get", control[2], user=user), pk=device.pk)
+    assert response.status_code == 200
+    assert (manufacturer.name in response.content.decode()) is (manufacturer_grant is not None)
 
 
 @pytest.mark.django_db

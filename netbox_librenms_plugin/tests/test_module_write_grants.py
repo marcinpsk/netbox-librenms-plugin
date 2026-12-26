@@ -11,6 +11,7 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_modules_sn
 
 import json
 import re
+from html import unescape
 from copy import deepcopy
 from urllib.parse import parse_qs, urlsplit
 
@@ -4482,7 +4483,7 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
     client, vc_grants, device_type_grant
 ):
     """The Fix Device Type badge names the device type and posts its pk, so a hidden device type has no badge."""
-    from dcim.models import DeviceType, ModuleBayTemplate
+    from dcim.models import DeviceType, ModuleBay, ModuleBayTemplate
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant
 
@@ -4501,6 +4502,18 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
     assert ('data-action="fix-device-type"' in row) is shown
     assert (page.device_type.model in row) is shown
     assert (f"target_pk={page.device_type.pk}&" in row.replace("&amp;", "&")) is shown
+    if shown:
+        # The badge opens the modal, and the modal posts the bay, for each device type that the badge names.
+        user = grant(user, "add", ModuleBay)
+        client.force_login(user)
+        url = unescape(re.search(r'data-action="fix-device-type".*?hx-get="([^"]+)"', row, flags=re.S).group(1))
+        modal = client.get(url)
+        assert modal.status_code == 200, modal.content.decode()
+        client.post(
+            url.partition("?")[0],
+            {"target_kind": "device_type", "target_pk": page.device_type.pk, "name": "Fan Tray 9"},
+        )
+        assert ModuleBayTemplate.objects.filter(device_type=page.device_type, name="Fan Tray 9").exists()
 
 
 @pytest.mark.parametrize(

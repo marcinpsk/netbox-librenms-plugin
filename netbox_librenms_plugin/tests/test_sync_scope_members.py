@@ -1343,3 +1343,188 @@ def test_the_cable_sync_cables_a_selected_member_that_the_user_may_only_change(c
     local.refresh_from_db()
     remote_port.refresh_from_db()
     assert local.cable_id is not None and local.cable_id == remote_port.cable_id, response.content.decode()
+
+
+@pytest.mark.parametrize("action", ["vlan-verify", "vlan-overrides", "picker", "create"])
+def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_change(client, default_server, action):
+    """The verify answers with the actions of the selected member, so each of them reads the member in the same scope."""
+    from dcim.models import Cable, Device, Interface
+    from ipam.models import VLAN, VLANGroup
+
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import (
+        link_row,
+        port_row,
+        seed_cables_snapshot,
+        seed_interfaces_snapshot,
+    )
+
+    page, member = _chassis(f"action-change-member-{action}")
+    remote = make_device(f"action-change-member-{action}-far")
+    seed_mapping(page, "default", own=14321)
+    seed_mapping(remote, "default", own=14322)
+    local = make_interface(member, "Ethernet2/1", iface_type="1000base-t")
+    seed_interfaces_snapshot(page, [_interface_port(965, "Ethernet2/1")], server_key="default")
+    seed_cables_snapshot(
+        page,
+        [link_row(965, "Ethernet9", local_port="Ethernet2/1", remote_port_id=9965, remote_hostname=remote.name)],
+        [port_row(965, "Ethernet2/1", device_id=14321, if_descr=None)],
+        {14322: [port_row(9965, "Ethernet9", device_id=14322, if_descr=None)]},
+        server_key="default",
+    )
+    grants = [(verb, model) for model in (Interface, Cable) for verb in ("view", "add", "change")]
+    user = _change_only_member_user(
+        f"action-change-member-{action}-user", page, member, *grants, ("view", VLAN), ("view", VLANGroup)
+    )
+    client.force_login(grant(user, "view", Device, constraints={"pk": remote.pk}))
+    base, row = (
+        "plugins:netbox_librenms_plugin",
+        {"row_id": "965", "server_key": "default", "expected_local_id": local.pk},
+    )
+
+    if action == "vlan-verify":
+        body = {"device_id": member.pk, "interface_name": "Ethernet2/1", "vlan_type": "U", "vid": "10"}
+        response = client.post(reverse(f"{base}:verify_vlan_group"), json.dumps(body), content_type="application/json")
+    elif action == "vlan-overrides":
+        body = {"device_id": member.pk, "vid_group_map": {"10": ""}, "server_key": "default"}
+        url = reverse(f"{base}:save_vlan_group_overrides")
+        response = client.post(url, json.dumps(body), content_type="application/json")
+    else:
+        response = client.get(reverse(f"{base}:cable_remote_{action}", args=[member.pk]), row)
+
+    assert response.status_code == 200, response.content.decode()
+
+
+def test_the_rebind_of_a_verified_row_binds_an_interface_of_a_member_that_the_user_may_only_change(
+    client, default_server
+):
+    """The verify of a change-only member gives a Rebind button whose URL names that member."""
+    from dcim.models import Interface
+
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+
+    page, member = _chassis("rebind-change-member")
+    seed_mapping(page, "default", own=14331)
+    holder = make_interface(member, "Ethernet2/1", iface_type="1000base-t")
+    seed_mapping(holder, "default", own=9966, save=True)
+    seed_interfaces_snapshot(page, [_interface_port(966, "Ethernet2/1")], server_key="default")
+    client.force_login(
+        _change_only_member_user("rebind-change-member-user", page, member, ("view", Interface), ("change", Interface))
+    )
+    body = {
+        "device_id": member.pk,
+        "origin_device_id": page.pk,
+        "server_key": "default",
+        "port_id": 966,
+        "interface_name_field": "ifName",
+    }
+    verified = client.post(
+        reverse("plugins:netbox_librenms_plugin:verify_interface"), json.dumps(body), content_type="application/json"
+    )
+    rebind_url = reverse(
+        "plugins:netbox_librenms_plugin:rebind_interface_port",
+        kwargs={"object_type": "device", "object_id": member.pk},
+    )
+    assert rebind_url in json.dumps(verified.json())
+
+    client.post(
+        f"{rebind_url}?interface_name_field=ifName",
+        {"server_key": "default", "rebind_one": "966", "rebind_expected_port_966": "9966"},
+    )
+
+    holder.refresh_from_db()
+    assert read_mapping(holder).own_id("default") == 966
+
+
+def test_the_bay_mapping_of_a_member_row_accepts_a_member_that_the_user_may_only_change(client):
+    from dcim.models import ModuleBay
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_module_bay
+
+    page, member = _chassis("bay-map-change-member")
+    make_module_bay(member, "RE0")
+    client.force_login(
+        _change_only_member_user(
+            "bay-map-change-member-user", page, member, ("view", ModuleBay), ("add", ModuleBayMapping)
+        )
+    )
+    url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[member.pk])
+    row = {"mode": "map_existing", "librenms_name": "Routing Engine 0", "librenms_class": "module"}
+
+    opened = client.get(url, row)
+    client.post(url, {**row, "name": "RE0", "mapping_kind": "exact"})
+
+    assert opened.context["available_bay_names"] == ["RE0"]
+    assert ModuleBayMapping.objects.get().netbox_bay_name == "RE0"
+
+
+def test_the_platform_create_takes_a_manufacturer_that_the_user_may_only_change(client, servers):
+    """The modal offers a change-only manufacturer, so the create accepts it."""
+    from dcim.models import Manufacturer, Platform
+
+    page = make_device("platform-change-vendor")
+    vendor = page.device_type.manufacturer
+    seed_mapping(page, "primary", own=14341)
+    servers.primary.register_device_row(14341, 14341, os="vendoros", version="1.0", hostname="lnms-14341")
+    user = _page_only_user("platform-change-vendor-user", page)
+    user = grant(user, "add", Platform)
+    client.force_login(grant(user, "change", Manufacturer, constraints={"pk": vendor.pk}))
+
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:create_and_assign_platform", args=[page.pk]),
+        {
+            "server_key": "primary",
+            "platform_name": "Vendor OS",
+            "manufacturer": vendor.pk,
+            "librenms_os": "vendoros",
+            "librenms_version": "1.0",
+        },
+    )
+
+    assert Platform.objects.get(name="Vendor OS").manufacturer == vendor
+
+
+def test_the_platform_row_counts_a_member_that_the_user_may_only_change(client, servers):
+    """The sync writes every member, so a change-only member that differs keeps the chassis from "synced"."""
+    from dcim.models import Platform
+
+    page, member = _chassis("platform-change-member")
+    platform = Platform.objects.create(name="vendoros", slug="vendoros")
+    page.platform = platform
+    page.save()
+    seed_mapping(page, "primary", own=14351)
+    _register(servers.primary, 14351, inventory=_stack(page.serial, member.serial))
+    servers.primary.register_device_row(14351, 14351, os="vendoros", version="1.0", hostname="lnms-14351")
+    client.force_login(_change_only_member_user("platform-change-member-user", page, member, ("view", Platform)))
+
+    info = client.get(_sync_url(page), {"server_key": "primary"}).context["platform_info"]
+
+    assert info["assessment"].state == "current"
+    assert (info["chassis_members"], info["chassis_pending"]) == (2, 1)
+
+
+def test_the_merge_winner_is_read_and_checked_in_one_query():
+    """A rename after a separate scope check would show the new name of a winner that the user may not see now."""
+    from dcim.models import Device
+    from django.db import connection
+
+    from netbox_librenms_plugin.utils import build_migrated_context
+
+    winner, donor = make_device("winner-shown-name"), make_device("winner-race-donor")
+    seed_mapping(donor, "default", migrated_to=winner.pk)
+    user = make_user_with_perms("winner-race-user", [("view", Device)], constraints={"name": winner.name})
+    context = build_migrated_context(donor, "default", user=user)
+
+    def rename_after_a_device_read(execute, sql, params, many, wrapper_context):
+        result = execute(sql, params, many, wrapper_context)
+        if sql.startswith("SELECT") and 'FROM "dcim_device"' in sql:
+            with connection.cursor() as cursor:
+                cursor.execute("UPDATE dcim_device SET name = 'winner-hidden-name' WHERE id = %s", [winner.pk])
+        return result
+
+    with connection.execute_wrapper(rename_after_a_device_read):
+        shown = context["migrated_to_winner"]
+        assert not shown or shown.name == "winner-shown-name"

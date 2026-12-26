@@ -1317,7 +1317,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
         if error := self.require_all_permissions("POST"):
             return error
 
-        initial_device = self.restrict_object_or_404(Device, pk=pk)
+        initial_device = self.visible_object_or_404(Device, pk=pk)
         page_path = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[initial_device.pk])
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
@@ -1333,7 +1333,7 @@ class SyncCablesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libre
             if origin_device_id is None:
                 messages.error(request, "A valid cable page device is required.")
                 return redirect(redirect_url)
-            origin_device = self.restrict_object_or_404(Device, pk=origin_device_id)
+            origin_device = self.visible_object_or_404(Device, pk=origin_device_id)
             same_device = origin_device.pk == initial_device.pk
             same_chassis = (
                 origin_device.virtual_chassis_id is not None
@@ -1557,7 +1557,7 @@ class CableRemoteCreateView(SyncCablesView):
             if not request.htmx:
                 return error
             messages.error(request, error.content.decode(error.charset))
-            obj = self.restrict_object_or_404(Device, pk=pk)
+            obj = self.visible_object_or_404(Device, pk=pk)
             return self._sync_response(request, obj, getattr(self, "_post_server_key", None), "", close_modal=True)
         obj = context["object"]
         server_key = context["server_key"]
@@ -1688,7 +1688,7 @@ class CableRemoteCreateView(SyncCablesView):
             tuple[dict | None, HttpResponse | None]: The template/action context, or the refusal.
 
         """
-        obj = self.restrict_object_or_404(Device, pk=pk)
+        obj = self.visible_object_or_404(Device, pk=pk)
         server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
             return None, HttpResponse("Selected LibreNMS server is no longer configured.", status=400)

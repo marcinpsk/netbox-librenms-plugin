@@ -469,6 +469,15 @@ class NetBoxObjectPermissionMixin:
         """Return the *model* rows that the request user may see: a view or a change grant shows a row."""
         return visible_to(model.objects.all(), self.request.user)
 
+    def visible_object_or_404(self, model, **kwargs):
+        """
+        Resolve one object that the request user may see, or answer 404 as for an object that does not exist.
+
+        A sync tab names its page object, and each chassis member that a row belongs to, in the URLs of its
+        actions. Each handler of a tab resolves that object here, so it takes every object that the tab shows.
+        """
+        return get_object_or_404(self.visible_queryset(model), **kwargs)
+
     # This is the canonical permission helper trusted by the import-disclosure rule.
     # nosemgrep: import-disclosure-sanitizer-shadow
     def restrict_object_or_404(self, model, action="view", select_related=(), **kwargs):

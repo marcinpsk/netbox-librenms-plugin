@@ -3805,12 +3805,9 @@ def build_migrated_context(obj, server_key: str = "default", *, user=None) -> di
     def visible_winner():
         if user is None:
             raise TypeError("build_migrated_context() needs the viewer to read the merge winner.")
-        from netbox_librenms_plugin.import_utils.disclosure import visible_pks
+        from netbox_librenms_plugin.sync_view_scope import visible_to
 
-        # A viewer may see the winner through view or change.
-        if not visible_pks(Device, [marker.device_id], user):
-            return None
-        return Device.objects.filter(pk=marker.device_id).first()
+        return visible_to(Device.objects.all(), user).filter(pk=marker.device_id).first()
 
     # Defer the row fetch until a template reads the winner (cable/module/VLAN never do), saving a
     # query per HTMX refresh.
