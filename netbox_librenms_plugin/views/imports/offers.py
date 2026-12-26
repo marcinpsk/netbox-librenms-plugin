@@ -59,6 +59,7 @@ from netbox_librenms_plugin.server_mappings import (
     merge_geometry,
     merge_links,
     promote_to_host,
+    prefetch_mappings,
     read_mapping,
 )
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
@@ -786,7 +787,7 @@ class ImportOffers(Mapping):
         donor_sync = get_librenms_sync_device(donor, server_key=self._server) or donor
         if not self._is_changeable(winner_sync, donor_sync):
             return _withheld(NOT_CHANGEABLE)
-        if any(read_mapping(device).legacy.is_legacy for device in (winner_sync, donor_sync)):
+        if any(read_mapping(device).legacy.is_legacy for device in prefetch_mappings((winner_sync, donor_sync))):
             return _withheld(CONVERT_FIRST)
         if winner_sync.pk == donor_sync.pk:
             return _withheld(SAME_SYNC_DEVICE)
