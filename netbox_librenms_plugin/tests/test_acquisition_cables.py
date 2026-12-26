@@ -19,9 +19,10 @@ SENSORS_PATH = "/api/v0/resources/sensors"
 
 
 def _device(name, *, own=HOST_ID, oob=None):
-    from netbox_librenms_plugin.tests.conftest import make_device, map_device_to_librenms
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
-    return map_device_to_librenms(make_device(name), own, server_key="default", oob=oob)
+    return seed_mapping(make_device(name), own=own, oob=oob, oob_type="idrac")
 
 
 def _serve(server, device_id=HOST_ID, *, links=()):
@@ -101,7 +102,7 @@ def test_an_oob_failure_does_not_block_host_rows(live_librenms):
     _serve(live_librenms.server, OOB_ID)
     live_librenms.server.register(f"/api/v0/devices/{OOB_ID}/ports", {"status": "error"}, status=500)
 
-    snapshot = _acquire(_device("acq-cable-oob-fail", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-oob-fail", oob=OOB_ID))
 
     assert set(blocked_scopes(snapshot, Resource.CABLES)) == {"oob"}
     assert is_ready(snapshot, Resource.CABLES)
@@ -113,7 +114,7 @@ def test_oob_rows_stay_ready_when_host_ports_fail(live_librenms):
     _serve(live_librenms.server, OOB_ID)
     live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/ports", {"status": "error"}, status=500)
 
-    snapshot = _acquire(_device("acq-cable-host-fail", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-host-fail", oob=OOB_ID))
 
     assert set(blocked_scopes(snapshot, Resource.CABLES)) == {"host"}
     assert is_ready(snapshot, Resource.CABLES)
@@ -123,7 +124,7 @@ def test_oob_rows_stay_ready_when_host_ports_fail(live_librenms):
 def test_an_oob_only_mapping_has_no_host_scope(live_librenms):
     _serve(live_librenms.server, OOB_ID)
 
-    snapshot = _acquire(_device("acq-cable-oob-only", own=None, oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-oob-only", own=None, oob=OOB_ID))
 
     assert snapshot.resources[Resource.CABLES].host is None
     assert snapshot.value(Resource.CABLES, "ports", MappingRole.OOB) == PORTS
@@ -238,7 +239,7 @@ def test_an_oob_only_owner_with_failed_oob_rows_has_no_ready_scope(live_librenms
     _serve(live_librenms.server, OOB_ID)
     live_librenms.server.register(f"/api/v0/devices/{OOB_ID}/ports", {"status": "error"}, status=500)
 
-    snapshot = _acquire(_device("acq-cable-oob-only-fails", own=None, oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-oob-only-fails", own=None, oob=OOB_ID))
 
     assert not is_ready(snapshot, Resource.CABLES)
 
@@ -249,7 +250,7 @@ def test_a_neighbour_shared_by_host_and_oob_is_requested_once(live_librenms):
     _serve(live_librenms.server, OOB_ID, links=LINKS)
     _serve(live_librenms.server, NEIGHBOUR_ID)
 
-    snapshot = _acquire(_device("acq-cable-shared-neighbour", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-shared-neighbour", oob=OOB_ID))
 
     assert snapshot.value(Resource.CABLES, f"neighbour_ports:{NEIGHBOUR_ID}", MappingRole.OOB) == PORTS
     paths = [r["path"] for r in live_librenms.server.requests]
@@ -272,7 +273,7 @@ def test_host_and_oob_neighbours_share_one_budget(live_librenms, monkeypatch):
     live_librenms.server.register(f"/api/v0/devices/{NEIGHBOUR_ID}/ports", spend_the_budget)
     monkeypatch.setattr(resources, "monotonic", lambda: clock[0])
 
-    snapshot = _acquire(_device("acq-cable-shared-budget", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-shared-budget", oob=OOB_ID))
 
     assert snapshot.record(Resource.CABLES, f"neighbour_ports:{NEIGHBOUR_ID}").obtained
     omitted = snapshot.record(Resource.CABLES, f"neighbour_ports:{NEIGHBOUR_ID + 1}", MappingRole.OOB)
@@ -310,7 +311,7 @@ def test_each_neighbour_request_uses_only_the_remaining_budget(live_librenms, mo
 
     monkeypatch.setattr(HTTPAdapter, "send", record_timeout)
 
-    snapshot = _acquire(_device("acq-cable-remaining-budget", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-remaining-budget", oob=OOB_ID))
 
     assert snapshot.record(Resource.CABLES, f"neighbour_ports:{NEIGHBOUR_ID + 1}", MappingRole.OOB).obtained
     assert timeouts == [5.0]
@@ -339,7 +340,7 @@ def test_neighbour_budget_cannot_skip_the_oob_mappings_own_ports(live_librenms, 
     _serve(live_librenms.server, OOB_ID)
     monkeypatch.setattr(resources, "REMOTE_ALIAS_FETCH_BUDGET_SECONDS", 0.0)
 
-    snapshot = _acquire(_device("acq-cable-oob-neighbour", oob={"id": OOB_ID, "type": "idrac"}))
+    snapshot = _acquire(_device("acq-cable-oob-neighbour", oob=OOB_ID))
 
     assert snapshot.value(Resource.CABLES, "ports", MappingRole.OOB) == PORTS
     assert "oob" not in blocked_scopes(snapshot, Resource.CABLES)
@@ -347,62 +348,59 @@ def test_neighbour_budget_cannot_skip_the_oob_mappings_own_ports(live_librenms, 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("cables_first", [True, False])
-def test_an_omitted_neighbour_is_still_requested_for_another_resources_owner(live_librenms, monkeypatch, cables_first):
+def test_an_omitted_neighbour_is_not_requested_for_another_resource_of_the_owner(
+    live_librenms, monkeypatch, cables_first
+):
+    """Every resource of a chassis has the master as its source, so no other resource needs the omitted neighbour."""
     from netbox_librenms_plugin.acquisition import resources
     from netbox_librenms_plugin.acquisition.coordinator import acquire
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
-    _vc, (master, member) = make_virtual_chassis_members("acq-cable-budget-vc")
+    _vc, (master, _member) = make_virtual_chassis_members("acq-cable-budget-vc")
     seed_mapping(master, "default", own=HOST_ID)
-    seed_mapping(member, "default", own=NEIGHBOUR_ID)
     _serve(live_librenms.server, links=LINKS)
     _serve(live_librenms.server, NEIGHBOUR_ID)
-    live_librenms.server.register(f"/api/v0/devices/{NEIGHBOUR_ID}/ip", {"status": "ok", "addresses": []})
-    live_librenms.server.register(
-        f"/api/v0/devices/{NEIGHBOUR_ID}", {"status": "ok", "devices": [{"device_id": NEIGHBOUR_ID}]}
-    )
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/ip", {"status": "ok", "addresses": []})
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}", {"status": "ok", "devices": [{"device_id": HOST_ID}]})
     monkeypatch.setattr(resources, "REMOTE_ALIAS_FETCH_BUDGET_SECONDS", 0.0)
     requested = [Resource.CABLES, Resource.IP_ADDRESSES]
     if not cables_first:
         requested.reverse()
 
-    snapshot = acquire(plan_acquisition(member, server_key="default", resources=requested))
+    snapshot = acquire(plan_acquisition(master, server_key="default", resources=requested))
 
     assert is_ready(snapshot, Resource.IP_ADDRESSES)
     assert snapshot.value(Resource.IP_ADDRESSES, "ports") == PORTS
-    assert snapshot.value(Resource.CABLES, f"neighbour_ports:{NEIGHBOUR_ID}") == PORTS
     paths = [request["path"] for request in live_librenms.server.requests]
-    assert paths.count(f"/api/v0/devices/{NEIGHBOUR_ID}/ports") == 1
+    assert paths.count(f"/api/v0/devices/{HOST_ID}/ports") == 1
+    assert f"/api/v0/devices/{NEIGHBOUR_ID}/ports" not in paths
 
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("disconnect", [False, True])
-def test_an_attempted_failed_neighbour_is_not_requested_again_for_another_resource(live_librenms, disconnect):
+def test_an_attempted_failed_neighbour_is_requested_once_for_every_resource_of_the_owner(live_librenms, disconnect):
     from netbox_librenms_plugin.acquisition.coordinator import acquire
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
-    _vc, (master, member) = make_virtual_chassis_members("acq-cable-failed-vc")
+    _vc, (master, _member) = make_virtual_chassis_members("acq-cable-failed-vc")
     seed_mapping(master, "default", own=HOST_ID)
-    seed_mapping(member, "default", own=NEIGHBOUR_ID)
     _serve(live_librenms.server, links=LINKS)
     path = f"/api/v0/devices/{NEIGHBOUR_ID}/ports"
     if disconnect:
         live_librenms.server.register_disconnect(path)
     else:
         live_librenms.server.register(path, {"status": "error"}, status=500)
-    live_librenms.server.register(f"/api/v0/devices/{NEIGHBOUR_ID}/ip", {"status": "ok", "addresses": []})
-    live_librenms.server.register(
-        f"/api/v0/devices/{NEIGHBOUR_ID}", {"status": "ok", "devices": [{"device_id": NEIGHBOUR_ID}]}
-    )
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/ip", {"status": "ok", "addresses": []})
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}", {"status": "ok", "devices": [{"device_id": HOST_ID}]})
 
     snapshot = acquire(
-        plan_acquisition(member, server_key="default", resources=[Resource.CABLES, Resource.IP_ADDRESSES])
+        plan_acquisition(master, server_key="default", resources=[Resource.CABLES, Resource.IP_ADDRESSES])
     )
 
-    assert not is_ready(snapshot, Resource.IP_ADDRESSES)
-    assert snapshot.record(Resource.IP_ADDRESSES, "ports").received_at is not None
+    # The failed neighbour blocks no other resource of the owner.
+    assert is_ready(snapshot, Resource.IP_ADDRESSES)
     paths = [request["path"] for request in live_librenms.server.requests]
     assert paths.count(f"/api/v0/devices/{NEIGHBOUR_ID}/ports") == 1
 
@@ -411,7 +409,11 @@ def test_an_attempted_failed_neighbour_is_not_requested_again_for_another_resour
 def test_an_absent_host_and_invalid_oob_mapping_keep_distinct_response_outcomes(live_librenms):
     from netbox_librenms_plugin.acquisition.snapshot import SourceSnapshot
 
-    snapshot = _acquire(_device("acq-cable-absent-invalid", own=None, oob={"id": "bad-id", "type": "idrac"}))
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
+
+    device = make_device("acq-cable-absent-invalid")
+    snapshot = _acquire(seed_stored_mapping(device, {"default": {"oob": {"id": "bad-id", "type": "idrac"}}}, save=True))
 
     assert snapshot.resources[Resource.CABLES].host is None
     assert snapshot.to_payload()["schema"] == 3

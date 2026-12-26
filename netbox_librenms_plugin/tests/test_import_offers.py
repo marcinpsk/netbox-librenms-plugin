@@ -205,7 +205,7 @@ def name_match_with_another_serial(server):
 
 
 def name_match_with_a_legacy_id(server):
-    make_device("legacy.example.net", librenms_cf=HOST_ID)
+    seed_stored_mapping(make_device("legacy.example.net"), HOST_ID, save=True)
     serve(server, hostname="legacy.example.net")
 
 
@@ -263,12 +263,12 @@ def address_match_at_an_oob_ip_that_is_also_primary(server):
 
 
 def legacy_id_with_the_serial(server):
-    make_device("legacy.example.net", serial=SERIAL, librenms_cf=ROW_ID)
+    seed_stored_mapping(make_device("legacy.example.net", serial=SERIAL), ROW_ID, save=True)
     serve(server, hostname="legacy.example.net", serial=SERIAL)
 
 
 def legacy_id_without_the_serial(server):
-    make_device("legacy.example.net", librenms_cf=ROW_ID)
+    seed_stored_mapping(make_device("legacy.example.net"), ROW_ID, save=True)
     serve(server, hostname="legacy.example.net")
 
 

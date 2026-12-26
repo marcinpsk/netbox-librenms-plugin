@@ -110,9 +110,7 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
         response = client.get(reverse("plugins:netbox_librenms_plugin:device_status_list"), {"site": winner.site_id})
 
     statuses = {row.pk: row.librenms_status for row in response.context["table"].data.data}
-    assert {pk: statuses[pk] for pk in (device.pk for device in retired)} == dict.fromkeys(
-        (device.pk for device in retired), False
-    )
+    assert [device.name for device in retired if statuses[device.pk]] == []
     assert not [request for request in librenms_server.requests if "status-retired" in request["path"]]
     # One query finds the retired chassis, and one loads the members for the chassis links.
     member_reads = [query for query in queries if '"virtual_chassis_id" IN (' in query["sql"]]

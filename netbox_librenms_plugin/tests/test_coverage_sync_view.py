@@ -307,7 +307,7 @@ class TestSyncPageRouting:
 
     def test_bare_integer_mapping_is_marked_as_legacy(self, logged_in_client, settings, librenms_server):
         _configure_servers(settings, librenms_server, SERVER_KEY)
-        device = make_device("sync-legacy", serial="LEGACY-SERIAL", librenms_cf=6611)
+        device = seed_stored_mapping(make_device("sync-legacy", serial="LEGACY-SERIAL"), 6611, save=True)
         _register_device(librenms_server, 6611, device.name, serial=device.serial)
 
         response = logged_in_client.get(_sync_url(device))
@@ -2456,8 +2456,8 @@ def test_the_field_rows_show_a_match_to_a_user_whom_the_writers_refuse(client, l
     from netbox_librenms_plugin.views.sync.device_fields import FIELD_CHANGE_REFUSAL, FIELD_WRITE_REFUSAL
 
     device_id = 6762 + ["plugin-view-only", "device-view-only"].index(grant_set)
-    device = make_device(
-        f"sync-field-match-{grant_set}", serial="MATCH-GRANT-SERIAL", librenms_cf={SERVER_KEY: device_id}
+    device = seed_mapping(
+        make_device(f"sync-field-match-{grant_set}", serial="MATCH-GRANT-SERIAL"), SERVER_KEY, own=device_id
     )
     _register_device(librenms_server, device_id, device.name, serial="MATCH-GRANT-SERIAL")
     if grant_set == "plugin-view-only":
