@@ -268,6 +268,27 @@ class TestSingleIPAddressVerify:
         assert response.status_code == 200
         assert response.json()["status"] == "success"
 
+    @pytest.mark.parametrize("vm_view", [True, False], ids=["vm-view-elsewhere", "no-vm-view"])
+    def test_an_id_without_a_type_reads_no_model_that_the_user_may_not_view(self, client, vm_view):
+        """A Device and a VM with one ID: the hidden Device does not let the request through to the VM."""
+        from dcim.models import Device
+        from virtualization.models import VirtualMachine
+
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        device = make_device("ip-verify-shared-id")
+        VirtualMachine.objects.filter(pk=make_vm("ip-verify-shared-id").pk).update(id=device.pk)
+        vm = VirtualMachine.objects.get(pk=device.pk)
+        _set_librenms_id(vm, 5203)
+        seed_ip_snapshot(vm, [ip_address_row("198.18.52.11", 5204)], [{"port_id": 5204, "ifName": "eth0"}])
+        user = make_user_with_perms("ip-verify-shared-id-user", [("change", VirtualMachine)])
+        user = grant(user, "view", Device, constraints={"name": "Other"})
+        client.force_login(grant(user, "view", VirtualMachine, constraints={"name": "Other"}) if vm_view else user)
+
+        response = self._post(client, {"device_id": vm.pk, "ip_address": "198.18.52.11/24"})
+
+        assert response.status_code == (200 if vm_view else 404)
+
     def test_blank_object_id_is_rejected(self, client):
         """A blank object id is reported as missing, not as invalid."""
         _login(client, "ip-verify-blank-id-user")

@@ -176,7 +176,7 @@ class UpdateDeviceLocationView(LibreNMSPermissionMixin, NetBoxObjectPermissionMi
             return error
 
         # The device must hold its own mapping: only the chassis master names the LibreNMS device of a chassis.
-        device = ensure_mapping_owner(self.restrict_object_or_404(Device, pk=pk))
+        device = ensure_mapping_owner(self.page_object_or_404(Device, pk=pk))
 
         # Rebind the API client to the POSTed server before resolving the per-server
         # librenms_id and writing the location, so a multi-server user acting on a

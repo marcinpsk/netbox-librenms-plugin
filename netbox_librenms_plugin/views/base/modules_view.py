@@ -1212,7 +1212,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
 
     def get_object(self, pk):
         """Retrieve the object (Device)."""
-        return self.visible_object_or_404(self.model, pk=pk)
+        return self.page_object_or_404(self.model, pk=pk)
 
     def get_table(self, data, obj):
         """Return the table class. Subclasses must override this method."""

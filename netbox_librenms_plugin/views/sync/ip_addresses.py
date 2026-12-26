@@ -21,7 +21,10 @@ from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.assessment.ip_addresses import ip_assignment_ports
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_rules import PortSyncBlocked, interface_rules_for_request
-from netbox_librenms_plugin.interface_sync import resolve_or_create_interface_from_port
+from netbox_librenms_plugin.interface_sync import (
+    require_new_interface_in_scope,
+    resolve_or_create_interface_from_port,
+)
 from netbox_librenms_plugin.ip_addressing import parse_address_with_prefix
 from netbox_librenms_plugin.ip_rules import ip_rules_for_request
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
@@ -1119,7 +1122,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         raise ValueError(VIEW_SCOPE_REFUSAL)
                     interface = target.interface if isinstance(target, VisibleInterface) else None
 
-                    if interface is None and create_missing_interfaces:
+                    interface_created = interface is None and create_missing_interfaces
+                    if interface_created:
                         interface, interface_creation_state = self._create_interface_for_ip(
                             obj,
                             ip_data,
@@ -1244,6 +1248,12 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             if self._set_primary_ip(obj, ip_obj, interface):
                                 if ip_actions is not None:
                                     self._require_saved_in_scope(ip_obj, request.user, *ip_actions)
+                                if interface_created:
+                                    require_new_interface_in_scope(
+                                        interface,
+                                        self.restricted_queryset(type(interface), "add"),
+                                        self.restricted_queryset(type(interface), "change"),
+                                    )
                                 row_results.append(("primary_set", display_address))
                                 row_mutations.add(row_id)
                         except _PrimaryIPNotEligible:

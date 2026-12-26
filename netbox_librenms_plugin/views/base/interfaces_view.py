@@ -95,7 +95,7 @@ class BaseInterfaceTableView(
     def get_object(self, pk):
         """Retrieve the object (Device or VirtualMachine) the user may view."""
         # The plugin gate is model-level only, so scope the lookup or any pk is reachable.
-        return self.visible_object_or_404(self.model, pk=pk)
+        return self.page_object_or_404(self.model, pk=pk)
 
     def get_interfaces(self, obj):
         """

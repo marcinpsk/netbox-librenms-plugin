@@ -1231,10 +1231,14 @@ class LibreNMSModuleTable(tables.Table):
                     "add-carrier-rule",
                     "btn-outline-info",
                     format_html(' href="{}?{}"', base_url, qs),
-                    "Open the Carrier Auto-Install Rule create form pre-filled"
-                    " with this device's manufacturer, the orphan child class/name"
-                    " and the device's empty bay names so you only need to pick the"
-                    " carrier ModuleType",
+                    "Open the Carrier Auto-Install Rule create form pre-filled with "
+                    + ("this device's manufacturer, " if manufacturer_pk else "")
+                    + "the orphan child class/name and the device's empty bay names"
+                    + (
+                        " so you only need to pick the carrier ModuleType"
+                        if manufacturer_pk
+                        else ". Pick the carrier ModuleType, and a manufacturer unless the rule is for all vendors"
+                    ),
                     "mdi-puzzle-plus-outline",
                     "Add Carrier Rule",
                 )
