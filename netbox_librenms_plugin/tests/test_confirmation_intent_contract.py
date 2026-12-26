@@ -38,7 +38,8 @@ SERVERS = {
     "other": {"librenms_url": "https://other-librenms.example.com", "api_token": "test-token"},
 }
 VLAN_PERMISSIONS = [("view", Device), ("view", VLAN), ("view", VLANGroup), ("add", VLAN), ("change", VLAN)]
-_STALE = re.compile(r"^VLAN (\d+): .*\(([^)]*)\)")
+# One message names every VLAN of a refused group.
+_STALE = re.compile(r"^(VLAN \d+(?:, VLAN \d+)*): .*\(([^)]*)\)")
 _IP_STALE = re.compile(r"^IP address (\S+): .*\(([^)]*)\)")
 
 
@@ -674,7 +675,7 @@ def _stale_paths(response, vid):
     return {
         path
         for text in message_texts(response)
-        if (match := _STALE.match(text)) and int(match.group(1)) == vid
+        if (match := _STALE.match(text)) and f"VLAN {vid}" in match.group(1).split(", ")
         for path in match.group(2).split(", ")
     }
 

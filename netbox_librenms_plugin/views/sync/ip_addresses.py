@@ -81,7 +81,7 @@ from netbox_librenms_plugin.utils import (
     syncable_interface_name,
     exception_text_for,
 )
-from netbox_librenms_plugin.views.base.draft_views import STALE_ROW, DraftSubmitMixin
+from netbox_librenms_plugin.views.base.draft_views import STALE_ROWS, DraftSubmitMixin
 from netbox_librenms_plugin.views.object_sync.devices import DeviceLibreNMSSyncView
 from netbox_librenms_plugin.views.object_sync.vms import VMLibreNMSSyncView
 from netbox_librenms_plugin.views.mixins import (
@@ -326,8 +326,7 @@ class SyncIPAddressesView(
             return self.tab_answer(request, obj)
 
         force_intents, intent_errors, intent_rows = self._load_force_intents(request, obj, object_type, post_server_key)
-        draft = claim = approved = None
-        withdrawn = frozenset()
+        draft = claim = approved = approval = None
         confirming = self._is_confirmation(request)
         if confirming and not request.POST.get("force_all") and not request.POST.getlist("force_conflict"):
             return self.nothing_checked_answer(request, self.get_ip_tab_url(obj))
@@ -356,16 +355,18 @@ class SyncIPAddressesView(
         try:
             if claim is not None:
                 assessment = ip_rows(request, obj, post_server_key, snapshot, claim.entries)
-                verification = self._verified_claim(request, obj, post_server_key, claim, assessment)
+                offered = IP_DRAFT.offered(assessment.rows)
+                tokens = [entry.evidence for entry in claim.entries.values() if entry.intent is Intent.ON]
+                verification = IP_DRAFT.verify_tokens(request, obj, post_server_key, tokens, offered)
                 if not disclosure.covers(claim.entries, verification.approved):
                     return self.undisclosed(draft, claim)
-                approved, withdrawn = self.approved_rows(
-                    request, obj, post_server_key, claim, assessment.rows, verification
-                )
+                approval = self.approved_rows(request, obj, post_server_key, claim, offered, verification)
+                approved = approval.operations
                 selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
             if not selected:
                 if claim is not None:
-                    self.settle(request, draft, claim, withdrawn)
+                    self.settle(request, draft, claim, approval.withdrawn)
+                    self.report_refusals(request, approval)
                     if not any(entry.intent is Intent.ON for entry in claim.entries.values()):
                         messages.error(request, "No IP addresses selected for synchronization.")
                     return self.tab_answer(request, obj, draft)
@@ -398,7 +399,9 @@ class SyncIPAddressesView(
                 draft.restore(claim, claim.entries)
             raise
         # A row that wrote nothing, a choice and an exclusion stay in the draft for the next submit.
-        self.settle(request, draft, claim, results["written"] | withdrawn)
+        consumed = results["written"] | (approval.withdrawn if approval is not None else frozenset())
+        self.settle(request, draft, claim, consumed)
+        self.report_refusals(request, approval)
         self.display_sync_results(request, results)
         for error in dict.fromkeys(intent_errors.values()):
             messages.error(request, error)
@@ -505,9 +508,8 @@ class SyncIPAddressesView(
         if draft is None or shown != (draft.draft_id, draft.revision):
             return None, {}
         assessment = ip_rows(request, obj, server_key, snapshot, draft.entries())
-        verification = IP_DRAFT.verify_tokens(
-            request, obj, server_key, [request.POST.get("evidence") or ""], assessment.rows
-        )
+        tokens = [request.POST.get("evidence") or ""]
+        verification = IP_DRAFT.verify_tokens(request, obj, server_key, tokens, IP_DRAFT.offered(assessment.rows))
         return assessment, {key: operation for key, operation in verification.approved.items() if key == row_id}
 
     @staticmethod
@@ -528,12 +530,6 @@ class SyncIPAddressesView(
         signed_owner = owner.pk if owner is not None and owner.virtual_chassis_id is not None else None
         if signed_owner != approval.assumptions.owner:
             raise _ApprovedRowChanged("assumptions.owner")
-
-    @staticmethod
-    def _verified_claim(request, obj, server_key, claim, assessment):
-        """Verify the token of each claimed selected row against the row as it is now."""
-        tokens = [entry.evidence for entry in claim.entries.values() if entry.intent is Intent.ON]
-        return IP_DRAFT.verify_tokens(request, obj, server_key, tokens, assessment.rows)
 
     @staticmethod
     def _interface_identity(interface):
@@ -1557,7 +1553,7 @@ class SyncIPAddressesView(
         for warning in results["warnings"]:
             messages.warning(request, warning)
         for address, path in results["changed"]:
-            messages.warning(request, STALE_ROW.format(f"IP address {address}", path))
+            messages.warning(request, STALE_ROWS.format(f"IP address {address}", path))
         if results["created"]:
             messages.success(request, f"Created IP addresses: {', '.join(results['created'])}")
         if results["updated"]:

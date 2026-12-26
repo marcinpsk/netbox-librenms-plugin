@@ -1006,6 +1006,24 @@ def test_an_approval_of_one_interface_name_creates_no_interface_of_another(clien
     assert not IPAddress.objects.filter(address=row).exists()
 
 
+def test_a_write_that_fails_says_nothing_of_the_refused_rows(client, tab, before_the_writer):
+    """The whole claim goes back, so a text about a row that left the selection would be false."""
+    draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+    IPAddressMapping.objects.create(prefix="198.18.60.10/32")
+
+    def broken():
+        raise RuntimeError("the database is gone")
+
+    before_the_writer.append(broken)
+    client.raise_request_exception = False
+    response = _submit(client, tab, {**draft, "checked": json.dumps([NO_INTERFACE_ROW])})
+
+    assert response.status_code == 500
+    assert _messages(response) == []
+    after = ip_tab(client, tab)
+    assert (after.checked, after.rows[CREATE_ROW]["data-evidence-changed"]) == ([NO_INTERFACE_ROW], "true")
+
+
 def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkeypatch):
     import time
 

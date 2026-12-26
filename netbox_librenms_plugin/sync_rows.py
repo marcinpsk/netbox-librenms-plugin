@@ -164,7 +164,11 @@ class DraftTab:
         ]
         return verified[0] if len(verified) == 1 else None
 
-    def verify_tokens(self, request, obj, server_key, tokens, rows):
+    def offered(self, rows):
+        """Return the operation that each assessed row offers now, or None, by row key."""
+        return {row[self.key_field]: row.get("operation") for row in rows if row[self.key_field] is not None}
+
+    def verify_tokens(self, request, obj, server_key, tokens, offered):
         """
         Verify *tokens* against the operations that the rows offer now.
 
@@ -177,21 +181,20 @@ class DraftTab:
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
             tokens (Iterable[str]): The tokens of the selected rows.
-            rows (Iterable[dict]): The assessed rows; each ``operation`` is what the row offers now, or None.
+            offered (dict): What each row offers now, from :meth:`offered`.
 
         Returns:
             RowVerification: The approved operations by row key, and the refusals.
 
         """
         context = intent.context_for(request.user, obj, server_key)
-        current = {row[self.key_field]: row.get("operation") for row in rows if row[self.key_field] is not None}
         tokens = [token for token in tokens if token]
         if context is None or not tokens:
             return RowVerification({})
 
         def rebuild(approved):
             return [
-                (operation, current.get(self.operation_key(operation)) or intent.Unavailable(ROW_UNAVAILABLE))
+                (operation, offered.get(self.operation_key(operation)) or intent.Unavailable(ROW_UNAVAILABLE))
                 for operation in approved
             ]
 

@@ -9,6 +9,7 @@ window changed it, or a data refresh replaced it); then nothing changed.
 """
 
 import json
+from dataclasses import dataclass
 
 from dcim.models import Device
 from django.contrib import messages
@@ -27,12 +28,28 @@ from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxO
 
 # The page of the submit did not show each row that the submit would write.
 UNDISCLOSED_SELECTION = "The tab did not show every selected row, so nothing was synced. Review the tab and sync again."
-# A selected row that a submit refuses; the names in brackets are the changed facts, or the reason of the group.
-STALE_ROW = "{}: it changed after you selected it ({}), so it was not synced. Select the row again."
-UNAPPROVED_ROW = "{}: its approval is missing or too old, so it was not synced. Select the row again."
-WITHDRAWN_ROW = "{}: it cannot be synced now ({}), so it is no longer selected."
-BLOCKED_ROW = "{}: it was not synced, because it depends on {}, which was not synced."
-UNORDERED_ROWS = "{}: these changes depend on each other and cannot apply together ({}). Sync them one at a time."
+# The selected rows that a submit refuses for one reason; the names in brackets are the changed facts, or the
+# reason of the group.
+STALE_ROWS = "{}: not synced, changed after the selection ({}). Select again."
+UNAPPROVED_ROWS = "{}: not synced, the approval is missing or too old. Select again."
+WITHDRAWN_ROWS = "{}: cannot be synced now ({}), so no longer selected."
+BLOCKED_ROWS = "{}: not synced, because of a dependency on {}, which was not synced."
+UNORDERED_ROWS = "{}: not synced, because these changes depend on each other ({}). Sync them one at a time."
+
+
+@dataclass(frozen=True)
+class ApprovedRows:
+    """
+    What a bulk submit does with the selected rows of its claim.
+
+    ``operations`` holds the approved operation of each row by row key. ``withdrawn`` holds the keys of the rows
+    that offer no operation now: the user cannot unselect these, so the submit takes them off the selection.
+    ``refusals`` holds one text per reason, which is true once the draft is settled.
+    """
+
+    operations: dict
+    withdrawn: frozenset
+    refusals: tuple
 
 
 def owner_model(object_type):
@@ -248,11 +265,11 @@ class DraftSubmitMixin:
         disclosure = self.draft_tab.disclosure(request.POST)
         return draft.claim(str(request.POST.get("draft_id")), self.posted_revision(request)), disclosure
 
-    def approved_rows(self, request, obj, server_key, claim, rows, verification):
+    def approved_rows(self, request, obj, server_key, claim, offered, verification):
         """
-        Return what a bulk submit does with each claimed selected row, and tell the user why it refuses a row.
+        Return what a bulk submit does with each claimed selected row, and why it refuses a row.
 
-        A row that changed nothing itself can be refused with its dependency group: its message names the
+        A row that changed nothing itself can be refused with its dependency group: its text names the
         rows that it depends on.
 
         Args:
@@ -260,42 +277,50 @@ class DraftSubmitMixin:
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
             claim (Claim): The claim of the submit.
-            rows (Iterable[dict]): The assessed rows, with the choices of the claim.
-            verification (RowVerification): The verification of the claimed tokens against *rows*.
+            offered (dict): What each row offers now with the choices of the claim, from ``DraftTab.offered``.
+            verification (RowVerification): The verification of the claimed tokens against *offered*.
 
         Returns:
-            tuple[dict, frozenset]: The approved operations by row key, and the keys of the selected rows that offer
-                no operation now. The user cannot unselect these, so the submit takes them off the selection.
+            ApprovedRows: The rows by outcome, and the texts of the refused rows.
 
         """
         tab = self.draft_tab
-        rows = list(rows)
-        current = {row[tab.key_field]: row.get("operation") for row in rows}
         problems = {
-            key: tab.selection_problem(request, obj, server_key, entry, current.get(key))
+            key: tab.selection_problem(request, obj, server_key, entry, offered.get(key))
             for key, entry in claim.entries.items()
             if entry.intent is Intent.ON and key not in verification.approved
         }
-        unordered = {}
+        # The row keys of each reason: the text, the detail that it names, and the group that has it.
+        refused = {}
         for key, problem in problems.items():
-            label = tab.row_label(key)
             if problem == "withdrawn":
-                messages.warning(request, WITHDRAWN_ROW.format(label, ROW_UNAVAILABLE))
+                reason = (WITHDRAWN_ROWS, ROW_UNAVAILABLE, None)
             elif problem == "changed":
-                alone = tab.verify_tokens(request, obj, server_key, [claim.entries[key].evidence], rows)
-                paths = [path for _keys, changed in alone.stale for path in changed]
-                messages.warning(request, STALE_ROW.format(label, ", ".join(paths)))
+                alone = tab.verify_tokens(request, obj, server_key, [claim.entries[key].evidence], offered)
+                reason = (STALE_ROWS, ", ".join(path for _keys, changed in alone.stale for path in changed), None)
             elif problem is not None:
-                messages.warning(request, UNAPPROVED_ROW.format(label))
+                reason = (UNAPPROVED_ROWS, "", None)
             else:
                 keys, paths = next(group for group in verification.stale if key in group[0])
-                if causes := [tab.row_label(other) for other in keys if problems[other] is not None]:
-                    messages.warning(request, BLOCKED_ROW.format(label, ", ".join(causes)))
+                if causes := [other for other in keys if problems[other] is not None]:
+                    reason = (BLOCKED_ROWS, ", ".join(map(tab.row_label, causes)), None)
                 else:
-                    unordered[keys] = paths
-        for keys, paths in unordered.items():
-            messages.warning(request, UNORDERED_ROWS.format(", ".join(map(tab.row_label, keys)), ", ".join(paths)))
-        return verification.approved, frozenset(key for key, problem in problems.items() if problem == "withdrawn")
+                    reason = (UNORDERED_ROWS, ", ".join(paths), keys)
+            refused.setdefault(reason, []).append(key)
+        return ApprovedRows(
+            operations=verification.approved,
+            withdrawn=frozenset(key for key, problem in problems.items() if problem == "withdrawn"),
+            refusals=tuple(
+                text.format(", ".join(map(tab.row_label, keys)), detail)
+                for (text, detail, _group), keys in refused.items()
+            ),
+        )
+
+    @staticmethod
+    def report_refusals(request, approval):
+        """Tell the user which rows a settled submit refused; *approval* is None for a submit without a claim."""
+        for text in approval.refusals if approval is not None else ():
+            messages.warning(request, text)
 
     @staticmethod
     def undisclosed(draft, claim):

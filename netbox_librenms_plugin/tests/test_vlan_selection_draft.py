@@ -501,6 +501,66 @@ class TestTheSubmit:
         select_rows(client, device, "vlans", ["310"])
         assert "data-selection-cleared" not in _tab(client, device).html
 
+    def test_the_rows_that_are_refused_for_one_reason_share_one_message(self, client, device):
+        rows = [{"vlan_vlan": vid, "vlan_name": f"Net {vid}"} for vid in (320, 321, 322)]
+        seed_vlans(device, [*SOURCE, *rows])
+        state = select_rows(client, device, "vlans", ["300", "320", "321", "322"])
+        for vid in (320, 321, 322):
+            VLAN.objects.create(vid=vid, name=f"Other {vid}")
+
+        response = _post(client, device, state)
+
+        (refusal,) = [text for text in message_texts(response) if "VLAN 32" in text]
+        assert all(f"VLAN {vid}" in refusal for vid in (320, 321, 322))
+
+    def test_a_write_that_fails_says_nothing_of_the_refused_rows(self, client, device, monkeypatch):
+        """The whole claim goes back, so a text about a row that left the selection would be false."""
+        _group_a, group_b = device.groups
+        seed_vlans(device, [*SOURCE, {"vlan_vlan": 320, "vlan_name": "Guests"}])
+        state = select_rows(client, device, "vlans", ["310", "320"], choices={"310": scope_choice(group_b.pk)})
+        group_b.delete()
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("the database is gone")
+
+        client.raise_request_exception = False
+        with monkeypatch.context() as patch:
+            patch.setattr(VLAN, "save", broken)
+            response = _post(client, device, state)
+
+        assert response.status_code == 500
+        assert message_texts(response) == []
+        after = _tab(client, device)
+        assert (after.checked, after.rows["310"]["data-evidence-changed"]) == (["320"], "true")
+
+    def test_one_submit_settles_a_written_a_refused_a_withdrawn_and_a_hidden_row(self, client, device):
+        _group_a, group_b = device.groups
+        VLAN.objects.filter(vid=300).update(name="Desk users")
+        names = {290: "Desk guests", 300: "Desk users", 310: "Desk voice", 320: "Storage"}
+        seed_vlans(device, [{"vlan_vlan": vid, "vlan_name": name} for vid, name in names.items()])
+        choice = scope_choice(group_b.pk)
+        select_rows(client, device, "vlans", ["290", "300", "310", "320"], choices={"310": choice})
+        VLAN.objects.filter(vid=300).update(name="Changed")
+        VLAN.objects.create(vid=320, name="Changed too")
+        group_b.delete()
+        shown = _tab(client, device, vlans_q="Desk")
+        assert (shown.checked, shown.table["data-draft-hidden"]) == (["290"], "1")
+
+        response = _post(client, device, draft_state(shown))
+
+        assert VLAN.objects.filter(vid=290, name="Desk guests").exists()
+        assert sorted(VLAN.objects.filter(vid__in=(300, 310, 320)).values_list("vid", "name")) == [
+            (300, "Changed"),
+            (320, "Changed too"),
+        ]
+        after = _tab(client, device, vlans_q="Desk")
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+        # The hidden row was refused, so it stays selected; the withdrawn row and the written row do not.
+        assert after.table["data-draft-hidden"] == "1"
+        assert after.checked == []
+        marked = [key for key, attrs in after.rows.items() if "data-evidence-changed" in attrs]
+        assert marked == ["300"]
+
 
 class TestTheRowAction:
     """``sync_one`` writes only the row as its page shows it."""
@@ -615,3 +675,20 @@ def test_a_failure_after_the_commit_keeps_the_written_row_out_of_the_selection(c
     assert after.checked == []
     assert "data-evidence-changed" not in after.rows["310"]
     assert _shown_scope(_row_html(after.html, "310")) == scope_choice(device.groups[1].pk)
+
+
+def test_a_stale_group_of_a_dialog_gets_one_message_for_all_its_rows(client, device):
+    """The two changes are confirmed together, and only VLAN 300 changed, so no text says that VLAN 310 did."""
+    group_a, _group_b = device.groups
+    VLAN.objects.filter(vid=300).update(name="Voice")
+    chosen = {"310": scope_choice(group_a.pk)}
+    select_rows(client, device, "vlans", [], choices=chosen)
+    shown = _tab(client, device)
+    tokens = [shown.rows[key]["data-evidence"] for key in ("300", "310")]
+    VLAN.objects.filter(vid=300).update(name="Phones")
+
+    response = sync(client, device, tokens, confirm=True)
+
+    (refusal,) = [text for text in message_texts(response) if "VLAN 3" in text]
+    assert "VLAN 300" in refusal and "VLAN 310" in refusal and "target" in refusal
+    assert not VLAN.objects.filter(vid=310).exists()
