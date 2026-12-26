@@ -1259,7 +1259,7 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         if device.pk not in interfaces_by_device:
             grouped = {}
             interfaces = (
-                self.restricted_queryset(Interface)
+                self.visible_queryset(Interface)
                 .filter(device=device, module__isnull=False)
                 .only("id", "module_id", "name", "type")
                 .order_by("name", "pk")
@@ -3251,7 +3251,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
         row["device_empty_bay_names"] = [name for name, bay in empty_bays if bay_shown(bay)]
         # A mapping to a name that another bay of the row's scope carries leaves the row ambiguous.
         all_bays = getattr(self, "_current_all_bays", None) or device_bays
-        row["mappable_bay_names"] = [name for name, _ in empty_bays if len(_bays_named(all_bays, name)) == 1]
+        row["mappable_bay_names"] = [
+            name for name, bay in empty_bays if bay_shown(bay) and len(_bays_named(all_bays, name)) == 1
+        ]
 
         rules = getattr(self, "_carrier_install_rules", None) or []
         if not rules:

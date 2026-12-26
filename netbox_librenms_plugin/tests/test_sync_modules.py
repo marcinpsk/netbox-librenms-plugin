@@ -3292,6 +3292,47 @@ def test_unmatched_inventory_offers_existing_bay_mapping_on_the_sync_page(client
     assert "librenms_name=Routing+Engine+0" in str(response.context["module_sync"]["table"].rows[0].get_cell("actions"))
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("bay_grant", ["change", "other-device", None])
+def test_a_row_offers_the_bay_mapping_only_for_a_bay_that_the_modal_lists(client, settings, bay_grant):
+    from dcim.models import Device, ModuleBay
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    TestModulesActionResponse()._configure_server(settings)
+    device = make_device_with_module_bays("map-bay-scope", ["RE0"])
+    other = make_device_with_module_bays("map-bay-scope-other", ["RE0"])
+    item = {
+        "entPhysicalIndex": 71,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Routing Engine 0",
+        "entPhysicalDescr": "Routing Engine 0",
+        "entPhysicalModelName": "ROUTING-CARD",
+        "entPhysicalSerialNum": "ROUTING-1",
+        "entPhysicalContainedIn": 0,
+    }
+    seed_mapped_modules(device, [item], server_key="prod", librenms_id=9202)
+    cache.set("librenms_device_info_prod_9202", (True, {"device_id": 9202, "hostname": device.name}), 300)
+    user = make_user_with_perms("map-bay-scope-user", [("view", Device), ("add", ModuleBayMapping)])
+    if bay_grant is not None:
+        action, bays = ("change", device) if bay_grant == "change" else ("view", other)
+        user = grant(user, action, ModuleBay, constraints={"device_id": bays.pk})
+    client.force_login(user)
+
+    page = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
+        {"tab": "modules", "server_key": "prod"},
+    )
+    modal = _map_existing_modal(client, device)
+
+    listed = modal.context["available_bay_names"] if modal.status_code == 200 else []
+    assert listed == (["RE0"] if bay_grant == "change" else [])
+    assert (b'data-action="map-existing-bay"' in page.content) is bool(listed)
+
+
 def _map_existing_modal(client, device, **params):
     """GET the map-existing modal for *device*, returning the response."""
     from django.urls import reverse

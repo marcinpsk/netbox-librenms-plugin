@@ -465,6 +465,17 @@ class TestModuleInterfaceTypeMismatchDiscovery:
 
         assert self._view(user)._find_module_interface_type_mismatches(module) == []
 
+    def test_an_interface_that_the_user_may_only_change_is_compared(self):
+        from dcim.models import Interface
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        device, module = _module_with_templates("type-discovery-change-only", [("Ethernet1", "10gbase-x-sfpp")])
+        interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms("type-discovery-change-only-user", [("change", Interface)], plugin_write=False)
+
+        assert self._view(user)._find_module_interface_type_mismatches(module) == [interface]
+
     def test_two_modules_on_one_device_use_one_interface_query(self):
         from dcim.models import Interface, InterfaceTemplate
         from django.db import connection

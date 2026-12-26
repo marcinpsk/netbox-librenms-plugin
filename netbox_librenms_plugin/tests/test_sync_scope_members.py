@@ -1429,11 +1429,14 @@ def test_the_rebind_of_a_verified_row_binds_an_interface_of_a_member_that_the_us
     )
     assert rebind_url in json.dumps(verified.json())
 
-    client.post(
+    rebound = client.post(
         f"{rebind_url}?interface_name_field=ifName",
         {"server_key": "default", "rebind_one": "966", "rebind_expected_port_966": "9966"},
+        follow=True,
     )
 
+    # The redirect ends on the sync page of the member, which the user may see too.
+    assert rebound.status_code == 200
     holder.refresh_from_db()
     assert read_mapping(holder).own_id("default") == 966
 
@@ -1459,6 +1462,30 @@ def test_the_bay_mapping_of_a_member_row_accepts_a_member_that_the_user_may_only
 
     assert opened.context["available_bay_names"] == ["RE0"]
     assert ModuleBayMapping.objects.get().netbox_bay_name == "RE0"
+
+
+@pytest.mark.parametrize("grant_on_type", ["view", "change", None])
+def test_the_model_fix_opens_and_posts_for_a_module_type_that_the_user_may_see(client, grant_on_type):
+    from dcim.models import Device, ModuleBay, ModuleBayTemplate, ModuleType
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type
+
+    page = make_device("fix-model-page")
+    module_type = make_module_type("FIX-MODEL")
+    user = make_user_with_perms("fix-model-user", [("view", Device), ("add", ModuleBay), ("add", ModuleBayTemplate)])
+    if grant_on_type is not None:
+        user = grant(user, grant_on_type, ModuleType)
+    client.force_login(user)
+    url = reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk])
+    target = {"target_kind": "module_type", "target_pk": module_type.pk, "name": "PIC 0"}
+
+    opened = client.get(url, target)
+    client.post(url, target)
+
+    assert opened.status_code == (404 if grant_on_type is None else 200)
+    assert ModuleBayTemplate.objects.filter(module_type=module_type, name="PIC 0").exists() is (
+        grant_on_type is not None
+    )
 
 
 def test_the_platform_create_takes_a_manufacturer_that_the_user_may_only_change(client, servers):

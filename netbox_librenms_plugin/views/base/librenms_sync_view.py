@@ -204,9 +204,9 @@ class BaseLibreNMSSyncView(
             return exc.shown_to(self.request.user).public_message
 
     def get_object(self, pk):
-        """Retrieve the object the user may view (same seam as the base table views)."""
+        """Return the object that the user may see (same seam as the base table views)."""
         # The plugin gate is model-level only, so scope the lookup or any pk is reachable.
-        return self.restrict_object_or_404(self.model, pk=pk)
+        return self.visible_object_or_404(self.model, pk=pk)
 
     def get(self, request, pk, context=None):
         """Handle GET request for the LibreNMS sync view."""

@@ -951,7 +951,12 @@ class DeviceModuleTableView(BaseModuleTableView):
             can_replace_module=may(replace_permissions()),
             can_move_module=may(move_permissions()),
             can_update_module_serial=may(module_serial_permissions()),
-            can_add_module_bay_template=(has_write_permission and user.has_perm("dcim.add_modulebaytemplate")),
+            # The dialog also adds the bay to the device.
+            can_add_module_bay_template=(
+                has_write_permission
+                and user.has_perm("dcim.add_modulebaytemplate")
+                and user.has_perm("dcim.add_modulebay")
+            ),
             can_add_module_type=(has_write_permission and user.has_perm("dcim.add_moduletype")),
             can_add_carrier_rule=(
                 has_write_permission and user.has_perm("netbox_librenms_plugin.add_carrierautoinstallrule")
@@ -963,7 +968,6 @@ class DeviceModuleTableView(BaseModuleTableView):
                 has_write_permission
                 and user.has_perm("netbox_librenms_plugin.add_modulebaymapping")
                 and user.has_perm("dcim.view_device")
-                and user.has_perm("dcim.view_modulebay")
             ),
             can_add_module_type_mapping=(
                 has_write_permission and user.has_perm("netbox_librenms_plugin.add_moduletypemapping")
