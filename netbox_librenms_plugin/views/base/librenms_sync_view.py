@@ -11,7 +11,11 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from netbox.views import generic
 
-from netbox_librenms_plugin.assessment.mapping_lifecycle import LinkState, read_link_assessment
+from netbox_librenms_plugin.assessment.mapping_lifecycle import (
+    LinkState,
+    link_state_without_matching,
+    read_link_assessment,
+)
 from netbox_librenms_plugin.confirmation_intent import context_for
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row
@@ -688,13 +692,13 @@ class BaseLibreNMSSyncView(
         link = self._link_context(request, obj, _lookup_device)
         # A device that LibreNMS already has is linked, not added; an unanswered lookup proposes neither.
         # A chassis member is never added: the master holds the mapping of the chassis.
-        # A merged device has no own link on the server, also beside an OOB link: its host link went to the winner.
+        # The host link of a merged device went to the winner, and an entry that needs a repair is not replaced.
         show_add_device = (
             (_lookup_device is None or _lookup_device.pk == obj.pk)
             and not librenms_info["found_in_librenms"]
             and not device_info_unavailable
             and not self._host_not_read
-            and not read_mapping(_lookup_device or obj).merged(render_server_key)
+            and link_state_without_matching(_lookup_device or obj, render_server_key) in (None, LinkState.LINKED)
             and (link is None or link["state"] == LinkState.NO_MATCH.value)
         )
         selection = getattr(self, "_server_selection", None)

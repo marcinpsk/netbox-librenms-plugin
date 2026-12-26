@@ -23,18 +23,21 @@ def remote_name_candidates(hostname):
     return hostname, hostname.split(".")[0]
 
 
-def controller_link_ids(remote_ids, server_key):
-    """Return the IDs in *remote_ids* that a Device or VM stores as its OOB controller ID on *server_key*."""
+def hostless_link_ids(remote_ids, server_key):
+    """Return the IDs in *remote_ids* that a Device or VM stores for its OOB controller, or keeps after its merge."""
     remote_ids = {remote_id for remote_id in remote_ids if remote_id is not None}
     if not remote_ids:
         return set()
-    controller_ids = set()
+    hostless_ids = set()
     for model in (Device, VirtualMachine):
         holders = model.objects.filter(
-            identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
+            identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OWN, MappingRole.OOB))
         )
-        controller_ids.update(record.mapping.oob_id(server_key) for record in read_mappings(holders, fields=()))
-    return controller_ids & remote_ids
+        for record in read_mappings(holders, fields=()):
+            hostless_ids.add(record.mapping.oob_id(server_key))
+            if record.mapping.merged(server_key):
+                hostless_ids.add(record.mapping.own_id(server_key))
+    return hostless_ids & remote_ids
 
 
 def _matches(kind, value, server_key, catalog):
@@ -66,7 +69,7 @@ def resolve_remote_device(remote_device_id, hostname, *, server_key, queryset=No
     """
     Resolve an id, full name or short name; a hidden or ambiguous match stops resolution.
 
-    *catalog* is ``(by_name, by_id, visible_ids, controller_link_ids)``, preloaded for a page of rows.
+    *catalog* is ``(by_name, by_id, visible_ids, hostless_link_ids)``, preloaded for a page of rows.
     """
     remote_device_id = coerce_librenms_id(remote_device_id)
     if remote_device_id is not None:
@@ -74,8 +77,8 @@ def resolve_remote_device(remote_device_id, hostname, *, server_key, queryset=No
         ambiguous_id = f"Multiple devices found with the same LibreNMS ID: {remote_device_id}."
         if (result := _pick(id_matches, ambiguous_id, queryset, catalog)) is not None:
             return result
-        link_ids = catalog[3] if catalog is not None else controller_link_ids((remote_device_id,), server_key)
-        # The name of a controller names no neighbour: it can be the name of its host or of any device.
+        link_ids = catalog[3] if catalog is not None else hostless_link_ids((remote_device_id,), server_key)
+        # The name beside such an ID names no neighbour: it can be the name of the host, of the merged device or of any device.
         if remote_device_id in link_ids:
             return None, False, None
     name_matches = [_matches("name", name, server_key, catalog) for name in remote_name_candidates(hostname)]
