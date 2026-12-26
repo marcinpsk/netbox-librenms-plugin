@@ -14,6 +14,7 @@ from django.contrib.messages import get_messages
 from django.test import Client
 from django.urls import reverse
 from ipam.models import VRF, IPAddress
+from netaddr import IPNetwork
 
 from netbox_librenms_plugin.selection_draft import Assignment, Intent
 from netbox_librenms_plugin.sync_rows import signed_operation
@@ -484,7 +485,7 @@ class TestSetPrimaryIp:
 
     def test_the_switch_approves_the_management_address_that_the_page_showed(self, client, tab):
         interface = tab.interfaces.get(name="eth12")
-        shown = IPAddress.objects.create(address=MANAGEMENT_ROW, assigned_object=interface)
+        shown = IPAddress.objects.create(address=IPNetwork(MANAGEMENT_ROW), assigned_object=interface)
         state = ip_tab(client, tab)
         # Another operation replaces the address that the page shows, on the same interface.
         shown.delete()
@@ -793,7 +794,7 @@ def test_a_new_address_in_the_chosen_vrf_asks_to_select_the_row_again(client, ta
     blue = VRF.objects.create(name="evidence-blue")
     interface = tab.interfaces.get(name="eth10")
     IPAddress.objects.create(address=CREATE_ROW)
-    chosen = IPAddress.objects.create(address=CREATE_ROW, vrf=blue, assigned_object=interface)
+    chosen = IPAddress.objects.create(address=IPNetwork(CREATE_ROW), vrf=blue, assigned_object=interface)
     draft = select_ip_rows(client, tab, [CREATE_ROW], vrfs={CREATE_ROW: str(blue.pk)})
     # Another address takes the place of the one the row showed in blue, on the same interface.
     chosen.delete()
@@ -1239,7 +1240,7 @@ class TestTheWriterChecksTheApprovedRow:
         self, client, tab, before_the_writer
     ):
         interface = tab.interfaces.get(name="eth12")
-        approved = IPAddress.objects.create(address=MANAGEMENT_ROW, assigned_object=interface)
+        approved = IPAddress.objects.create(address=IPNetwork(MANAGEMENT_ROW), assigned_object=interface)
         draft = select_ip_rows(client, tab, [MANAGEMENT_ROW])
         replacement = {}
 
