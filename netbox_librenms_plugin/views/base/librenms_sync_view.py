@@ -59,6 +59,7 @@ from netbox_librenms_plugin.sync_cache import (
     SyncCacheConsistency,
     SyncTab,
     sync_cache_browser_contract,
+    withhold_unavailable_snapshots,
 )
 from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.utils import (
@@ -94,6 +95,15 @@ INTERFACE_NAME_SELECTOR_TABS = ("interfaces", "cables", "ipaddresses")
 LEGACY_ID_SERIAL_SHARED = (
     "More than one NetBox device holds this serial. Resolve the duplicate serial to convert the ID."
 )
+
+
+def shows_controller_rows_only(sync_device, server_key, librenms_id):
+    """Return whether only the stored controller of *sync_device* supplies rows, when its host ID is *librenms_id*."""
+    return (
+        librenms_id is None
+        and sync_device._meta.model_name == "device"
+        and read_mapping(sync_device).oob_id(server_key) is not None
+    )
 
 
 class BaseLibreNMSSyncView(
@@ -328,10 +338,9 @@ class BaseLibreNMSSyncView(
     @property
     def _controller_rows_only(self):
         """Whether only a stored controller supplies rows, which it does for every user."""
-        device = getattr(self, "_librenms_lookup_device", None)
-        if self._host_row is None or self.librenms_id is not None or device._meta.model_name != "device":
-            return False
-        return read_mapping(device).oob_id(self.librenms_api.server_key) is not None
+        return self._host_row is not None and shows_controller_rows_only(
+            self._librenms_lookup_device, self.librenms_api.server_key, self.librenms_id
+        )
 
     def _identity_context(self, lookup_device):
         """Return the banner context: each refused row of the page, or that nobody linked the host row."""
@@ -433,13 +442,10 @@ class BaseLibreNMSSyncView(
         # overwrite the choice, and an unchanged choice must not cost a write per page view.
         if posted_sync_tab in applicable_tab_names and active_sync_tab != remembered_sync_tab:
             save_user_pref(request, SYNC_TAB_PREFERENCE, active_sync_tab)
-        sync_tab_urls = {}
-        for sync_tab in applicable_tabs:
-            query = request.GET.copy()
-            query["tab"] = sync_tab.value
-            # The tab link adds the selected name field itself, so a copy here would grow per click.
-            query.pop("interface_name_field", None)
-            sync_tab_urls[sync_tab.value] = f"{request.path}?{query.urlencode()}"
+        page_query = SyncQuery.from_request(request)
+        sync_tab_urls = {
+            sync_tab.value: page_query.tab_url(request.path, sync_tab.value) for sync_tab in applicable_tabs
+        }
 
         # Add our specific context
         context.update(
@@ -617,17 +623,7 @@ class BaseLibreNMSSyncView(
 
         if sync_cache_status is not None:
             object_type = obj._meta.model_name
-            for sync_tab in applicable_tabs:
-                if sync_cache_status[sync_tab.value]["snapshot_available"]:
-                    continue
-                spec = TAB_SPECS[sync_tab]
-                tab_context = context.get(spec.context_name)
-                if isinstance(tab_context, dict):
-                    context[spec.context_name] = {
-                        **tab_context,
-                        spec.table_context_key: None,
-                        "cache_expiry": None,
-                    }
+            withhold_unavailable_snapshots(context, sync_cache_status, applicable_tabs)
             context.update(
                 {
                     "sync_cache_status": sync_cache_status,

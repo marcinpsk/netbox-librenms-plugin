@@ -551,9 +551,29 @@ class LibreNMSAPI:
         """
         return stored_librenms_id(obj, server_key or self.server_key)
 
-    def get_cached_librenms_id(self, obj, server_key=None):
-        """Return the LibreNMS ID cached for *obj* on the server, or None."""
-        return cache.get(librenms_id_cache_key(obj, server_key or self.server_key))
+    def get_cached_librenms_ids(self, objs, server_key=None):
+        """
+        Return the stored or cached LibreNMS ID of each of *objs* on the server, or None.
+
+        No identity rule covers an interface, so one cache read serves all of them; the caller passes only
+        interfaces (or their display records) without a stored ID. A Device or VM goes through
+        :func:`stored_librenms_id`.
+        """
+        from dcim.models import Device
+        from virtualization.models import VirtualMachine
+
+        server_key = server_key or self.server_key
+        objs = list(objs)
+        keys = {
+            index: librenms_id_cache_key(obj, server_key)
+            for index, obj in enumerate(objs)
+            if not isinstance(obj, (Device, VirtualMachine))
+        }
+        cached = cache.get_many(keys.values())
+        return [
+            cached.get(keys[index]) if index in keys else stored_librenms_id(obj, server_key)
+            for index, obj in enumerate(objs)
+        ]
 
     def get_librenms_id(self, obj, *, store, merged=None):
         """
