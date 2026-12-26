@@ -3963,6 +3963,9 @@ class BaseModuleTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjec
                 row["model_suggestion"] = suggestion
             if holder_hint:
                 row["holder_hint_present"] = True
+                row["carrier_rule_manufacturer"] = self._shown_manufacturer_pk(
+                    getattr(self, "_current_manufacturer", None)
+                )
             # Tag the root cause so the table can render a more specific status
             # badge: installed parent module has no bay templates at all.
             if scope_empty_installed_bays and not scope_uninstalled:

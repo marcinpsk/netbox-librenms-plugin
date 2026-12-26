@@ -1363,8 +1363,8 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
     # A change grant shows a bay or a type, but the Move and Install writers read only the view scope.
     if hidden.endswith("-change"):
         user = grant(user, "change", ModuleBay if hidden.startswith("bay") else ModuleType)
-    # Without the target pk, this grant makes the badge a link to the type URL.
-    view.request.user = grant(user, "add", ModuleBayTemplate)
+    # Without the target pk, these grants make the badge a link to the type URL.
+    view.request.user = grant(grant(user, "add", ModuleBayTemplate), "add", ModuleBay)
     view._active_server_key = "default"
     item = {"entPhysicalModelName": "LIBRENMS-PID", "entPhysicalDescr": "A card"}
     type_url = module_type.get_absolute_url()
