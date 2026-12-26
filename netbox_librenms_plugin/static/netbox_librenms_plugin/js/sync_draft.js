@@ -17,6 +17,10 @@
  * write with the draft revision of the last acknowledgement. A row's choice is a write too, after which
  * the row is read again (a row READ, which is not a navigation).
  *
+ * Every write states the rows that the page shows, and its answer names the number of selected rows that the
+ * page does not show: the notice above the table states it. A bulk submit states what the page showed when the
+ * user pressed it: the shown rows, the checked ones and that number.
+ *
  * Every element of a tab or its dialogs that posts carries data-draft-command, and that marker alone makes
  * its request a command of the writer. The value says what else the command does: "draft" names the user's
  * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
@@ -36,6 +40,7 @@
     const COMMAND = '[data-draft-command]';
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
+    const HIDDEN_HEADER = 'X-Draft-Hidden';
     const ROW_READ_EVENT = 'librenms:row-read';
     const ROW_STALE_EVENT = 'lnms-row-stale';
     const RESULTS_STALE_EVENT = 'lnms-results-stale';
@@ -84,6 +89,8 @@
         table: null,
         draftId: null,
         revision: null,
+        // The number of selected rows that the page does not show, as the last answer of the draft gave it.
+        hidden: 0,
         urls: {},
         // The operations that wait, in admission order; see admit().
         queue: [],
@@ -309,10 +316,10 @@
         return read.url ?? xhr.getResponseHeader(PAGE_URL_HEADER);
     }
 
-    // The revision that an answer of the draft names, or null when it names none (for example a login page).
-    function revisionOf(value) {
-        const revision = /^\d+$/.test(value ?? '') ? Number(value) : null;
-        return Number.isSafeInteger(revision) ? revision : null;
+    // The number that a header of a draft answer names, or null when it names none (for example a login page).
+    function numberOf(value) {
+        const number = /^\d+$/.test(value ?? '') ? Number(value) : null;
+        return Number.isSafeInteger(number) ? number : null;
     }
 
     // NetBox bundles htmx without a global, so its config is set through the meta that htmx reads on DOMContentLoaded.
@@ -340,8 +347,40 @@
     // THE DRAFT WRITER
     // ============================================
 
+    // The page holds the pane of every tab, so only the draft table of the active tab takes input.
     function draftTable() {
-        return document.querySelector(DRAFT_TABLE);
+        const activeTab = document.getElementById('librenms-sync-tabs')?.dataset.activeTab;
+        return (activeTab && document.getElementById(activeTab)?.querySelector(DRAFT_TABLE)) || null;
+    }
+
+    function rowKeys(boxes) {
+        return boxes.map((box) => box.closest('tr[data-row-key]')?.dataset.rowKey).filter(Boolean);
+    }
+
+    // The keys of the rows that the page shows, which each write states.
+    function shownKeys() {
+        const rows = draftTable()?.querySelectorAll('tbody tr[data-row-key]') || [];
+        return Array.from(rows).map((row) => row.dataset.rowKey).filter(Boolean);
+    }
+
+    // What the page shows now, as a bulk submit states it.
+    function disclosure() {
+        return {
+            shown: shownKeys(),
+            checked: rowKeys(selectableBoxes(draftTable()).filter((box) => box.checked)),
+            hidden: writer.hidden,
+        };
+    }
+
+    // The server renders both forms of the notice above the table; the page shows the one of the current number.
+    function showHidden(count) {
+        writer.hidden = count;
+        const notice = writer.table.closest('[data-sync-filter-tab]')?.querySelector('[data-hidden-selection]');
+        if (!notice) return;
+        notice.classList.toggle('d-none', count === 0);
+        notice.querySelector('[data-hidden-one]').classList.toggle('d-none', count !== 1);
+        notice.querySelector('[data-hidden-many]').classList.toggle('d-none', count === 1);
+        notice.querySelector('[data-hidden-count]').textContent = String(count);
     }
 
     function csrfToken() {
@@ -367,9 +406,11 @@
         writer.table = table;
         writer.draftId = table.dataset.draftId;
         writer.revision = older ? writer.revision : revision;
+        writer.hidden = Number(table.dataset.draftHidden);
         writer.urls = {
             selection: table.dataset.selectionUrl,
             choice: table.dataset.choiceUrl,
+            clear: table.dataset.clearUrl,
             management: table.dataset.managementUrl,
         };
         writer.stale = false;
@@ -478,6 +519,7 @@
         const body = new FormData();
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
+        body.set('shown', JSON.stringify(shownKeys()));
         Object.entries(fields).forEach(([name, value]) => body.set(name, value));
         fetch(op.kind === 'batch' ? writer.urls.selection : op.url, {
             method: 'POST',
@@ -486,11 +528,12 @@
             headers: { 'X-CSRFToken': csrfToken() },
         })
             .then((response) => {
-                const revision = response.ok ? revisionOf(response.headers.get(REVISION_HEADER)) : null;
-                if (revision !== null) {
-                    acknowledge(response, revision);
+                const revision = response.ok ? numberOf(response.headers.get(REVISION_HEADER)) : null;
+                const hidden = response.ok ? numberOf(response.headers.get(HIDDEN_HEADER)) : null;
+                if (revision !== null && hidden !== null) {
+                    acknowledge(response, revision, hidden);
                 } else if (response.ok) {
-                    // A success without a revision is no answer of the draft, for example a login page.
+                    // A success without these numbers is no answer of the draft, for example a login page.
                     failure(op);
                 } else if (response.status === 409) {
                     conflict();
@@ -503,8 +546,9 @@
             .finally(() => done(op));
     }
 
-    function acknowledge(response, revision) {
+    function acknowledge(response, revision, hidden) {
         writer.revision = revision;
+        showHidden(hidden);
         let events = {};
         try {
             events = JSON.parse(response.headers.get('HX-Trigger') || '{}');
@@ -738,15 +782,10 @@
         if (accepts(table)) takeInput(range);
     });
 
-    // Clear on the off-page notice clears the rows that the notice counts; the tab then shows the draft again.
+    // Clear clears every selected row that the page does not show; the answer gives the new number.
     document.addEventListener('click', function (event) {
-        const clear = event.target instanceof Element ? event.target.closest('[data-clear-offpage]') : null;
-        if (!clear || !accepts(draftTable())) return;
-        bumpInputEpoch();
-        const rows = tailBatch();
-        JSON.parse(clear.dataset.clearOffpage).forEach((key) => rows.set(key, { state: 'none', token: null }));
-        schedule();
-        readResults();
+        const clear = event.target instanceof Element ? event.target.closest('[data-clear-hidden]') : null;
+        if (clear && accepts(draftTable())) enqueue({ url: writer.urls.clear, fields: {} });
     });
 
     // The unload carries the row states that no batch carries yet; the server takes them only for the last
@@ -761,6 +800,7 @@
         body.set('csrfmiddlewaretoken', csrfToken());
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
+        body.set('shown', JSON.stringify(shownKeys()));
         body.set('assignments', JSON.stringify(Object.fromEntries(rows)));
         navigator.sendBeacon(writer.urls.selection, body);
         writer.queue = writer.queue.filter((op) => op.kind !== 'batch');
@@ -781,9 +821,9 @@
     /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
-     * The command keeps the path, the submit button and the form values of its start, and the evidence of the
-     * row that a row action syncs: the user approved what the page showed then, and htmx would post the form
-     * and the last clicked button as they are when the command runs.
+     * The command keeps the path, the submit button and the form values of its start, the evidence of the row
+     * that a row action syncs and the rows that a bulk submit showed: the user approved what the page showed
+     * then, and htmx would post the form and the last clicked button as they are when the command runs.
      *
      * @param {CustomEvent} event - The element's htmx:confirm event.
      * @param {string} command - The element's data-draft-command value.
@@ -799,11 +839,13 @@
             refuse();
             showMessage('The tab changed; the action was not sent. Check the row and try again.');
         };
+        const claims = command === 'draft' && isBulkSubmit(event);
         admit({
             kind: 'command',
             command,
             elt,
-            claims: command === 'draft' && isBulkSubmit(event),
+            claims,
+            disclosure: claims ? disclosure() : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
@@ -821,6 +863,13 @@
                 if (command === 'draft' && writer.stale) {
                     // The page waits for the draft that another window changed, so it writes nothing.
                     refuse();
+                    done(op);
+                    return;
+                }
+                if (op.claims && writer.hidden > op.disclosure.hidden) {
+                    // The input before the submit selected rows that the page does not show: the user sees the number first.
+                    refuse();
+                    showMessage('More selected rows are not shown on this page. Check their number and submit again.');
                     done(op);
                     return;
                 }
@@ -905,7 +954,7 @@
      */
     function finishCommand(op, xhr, succeeded) {
         if (writer.running !== op) return;
-        const revision = succeeded ? revisionOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
+        const revision = succeeded ? numberOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
         if (revision !== null) {
             writer.revision = revision;
         } else if (op.claims && op.xhr) {
@@ -964,6 +1013,11 @@
             op.values.forEach((value, name) => parameters.append(name, value));
             if (op.submitter) parameters.set(op.submitter.name, op.submitter.value);
             if (op.evidence !== null) parameters.set('evidence', op.evidence);
+            if (op.disclosure) {
+                parameters.set('shown', JSON.stringify(op.disclosure.shown));
+                parameters.set('checked', JSON.stringify(op.disclosure.checked));
+                parameters.set('hidden', String(op.disclosure.hidden));
+            }
         }
         if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {
             parameters.set('draft_id', writer.draftId);

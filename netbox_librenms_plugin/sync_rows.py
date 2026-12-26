@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from dcim.models import Interface
+from django.core.exceptions import BadRequest
 from django.template.loader import render_to_string
 from django.urls import reverse
 
@@ -29,7 +30,13 @@ from netbox_librenms_plugin.assessment.ip_addresses import (
     shown_vrf_id,
     vrf_address_ids,
 )
-from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent, SelectionDraft
+from netbox_librenms_plugin.selection_draft import (
+    Assignment,
+    DraftConflict,
+    Intent,
+    SelectionDraft,
+    hidden_selection,
+)
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.sync_filters import filter_sync_table, selection_scope
 from netbox_librenms_plugin.sync_query import SyncQuery
@@ -42,6 +49,8 @@ VRF_CHOICE = "vrf"
 ROWS_TEMPLATE = "netbox_librenms_plugin/inc/sync_table_rows.html"
 # The header of every draft command answer: the draft revision after the command.
 REVISION_HEADER = "X-Draft-Revision"
+# The header of every draft command answer: the number of selected rows that the page does not show.
+HIDDEN_HEADER = "X-Draft-Hidden"
 # The HX-Trigger events that tell the page's draft writer to read one row, or the tab's results, again.
 ROW_STALE_EVENT = "lnms-row-stale"
 RESULTS_STALE_EVENT = "lnms-results-stale"
@@ -57,6 +66,27 @@ class RowVerification:
     stale: tuple = ()
     # The tokens that refused before any comparison: invalid, expired, foreign or missing.
     invalid: int = 0
+
+
+@dataclass(frozen=True)
+class Disclosure:
+    """What the page of a bulk submit showed: its rows, the rows it showed as selected, and its count of hidden ones."""
+
+    shown: frozenset
+    checked: frozenset
+    hidden: int
+
+    def covers(self, entries, live):
+        """
+        Return whether the page disclosed every row that the submit would write.
+
+        Args:
+            entries (Mapping[str, Entry]): The claimed draft entries.
+            live (Iterable[str]): The keys of the selected rows that the submit would write.
+
+        """
+        shown_live = {key for key in live if key in self.shown}
+        return shown_live <= self.checked and hidden_selection(entries, self.shown) <= self.hidden
 
 
 @dataclass(frozen=True)
@@ -203,8 +233,48 @@ class DraftTab:
         )
         return query.url(path, {"server_key": server_key})
 
-    def bind(self, table, request, obj, server_key, draft):
-        """Give *table* the *draft* it shows and the URLs of the draft commands, for the page's draft writer."""
+    def row_keys(self, raw):
+        """
+        Return the row keys that a page states as a JSON list.
+
+        Raises:
+            ValueError: *raw* is not a JSON list of canonical row keys.
+
+        """
+        keys = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(keys, list) or not all(isinstance(key, str) and self.is_row_key(key) for key in keys):
+            raise ValueError("The request states no list of row keys.")
+        return frozenset(keys)
+
+    def disclosure(self, data):
+        """
+        Return the :class:`Disclosure` that a submit posts.
+
+        Raises:
+            BadRequest: The submit does not state what its page shows.
+
+        """
+        try:
+            hidden = int(data["hidden"])
+            if hidden < 0:
+                raise ValueError("A page hides no negative number of rows.")
+            return Disclosure(self.row_keys(data["shown"]), self.row_keys(data["checked"]), hidden)
+        except (KeyError, ValueError):
+            raise BadRequest("A submit states the rows that its page shows.") from None
+
+    def bind(self, table, request, obj, server_key, draft, shown):
+        """
+        Give *table* the *draft* it shows and the URLs of the draft commands, for the page's draft writer.
+
+        Args:
+            table (Table): The table of the tab.
+            request (HttpRequest): The request; its query goes into the command URLs.
+            obj (Device | VirtualMachine): The subject of the sync page.
+            server_key (str): The LibreNMS server of the tab.
+            draft (SelectionDraft): The draft the table shows.
+            shown (Container[str]): The keys of the rows that the page shows.
+
+        """
         query = SyncQuery.from_request(request)
         kwargs = {"object_type": obj._meta.model_name, "pk": obj.pk}
         for attribute, name in self.command_routes.items():
@@ -212,6 +282,7 @@ class DraftTab:
             table.attrs[attribute] = query.url(path, {"server_key": server_key})
         table.attrs["data-draft-id"] = draft.draft_id
         table.attrs["data-draft-revision"] = str(draft.revision)
+        table.attrs["data-draft-hidden"] = str(draft.hidden(shown))
 
 
 def signed_operation(token, policy):
@@ -242,6 +313,7 @@ IP_DRAFT = DraftTab(
     command_routes={
         "data-selection-url": "ip_selection",
         "data-choice-url": "ip_selection_choice",
+        "data-clear-url": "ip_selection_clear",
         "data-management-url": "ip_selection_management",
     },
     row_route="ip_row",
@@ -288,6 +360,13 @@ def read_ip_assessment(request, obj, snapshot, server_key, vrf_choices=None):
         if row.get("can_create_vrf"):
             row["vrf_create_url"] = create_vrf_url
     return replace(result, rows=rows)
+
+
+def shown_keys(table, filters, key_field):
+    """Return the row keys that the page of a configured *table* shows; an invalid filter shows no row."""
+    if not filters.is_valid:
+        return frozenset()
+    return frozenset(bound.record[key_field] for bound in table.page.object_list)
 
 
 def draft_vrf_choices(entries):
@@ -390,40 +469,13 @@ def ip_table(request, obj, server_key, assessment, draft):
     """
     _show_selection(request, obj, server_key, assessment.rows, draft.entries())
     table, filters, filtered_from = filter_sync_table(request, assessment.rows, IPAddressTable)
-    IP_DRAFT.bind(table, request, obj, server_key, draft)
     # Set Primary IP approves only these tokens, also of a management row that no page of the table shows.
     table.attrs["data-management-evidence"] = json.dumps(
         {row["row_id"]: row["evidence_token"] for row in assessment.rows if row.get("is_mgmt_ip") and selectable(row)}
     )
     table.configure(request)
+    IP_DRAFT.bind(table, request, obj, server_key, draft, shown_keys(table, filters, "row_id"))
     return table, filters, filtered_from
-
-
-def offpage_selection(table, rows, filters, entries):
-    """
-    Return the keys of the selected draft entries that the shown page of *table* does not show.
-
-    The page states their number above the table, and its Clear removes them: the user cannot see them
-    (they are on another page, or the filter excludes them). An entry whose row changed or left the
-    snapshot counts too, because the submit refuses it and keeps it in the draft. An invalid filter shows
-    no row at all.
-
-    Args:
-        table (IPAddressTable): The configured table of :func:`ip_table`.
-        rows (list[dict]): Every row of the snapshot, as :func:`ip_table` showed them.
-        filters (SyncFilters): The filters of :func:`ip_table`.
-        entries (dict[str, Entry]): The draft entries that :func:`ip_table` showed.
-
-    Returns:
-        list[str]: The row keys, in snapshot order, then the keys of rows that left the snapshot.
-
-    """
-    shown = {bound.record["row_id"] for bound in table.page.object_list} if filters.is_valid else set()
-    selected = {row_key for row_key, entry in entries.items() if entry.intent == Intent.ON}
-    # Two equal source rows share one key, and the draft holds the key once.
-    in_snapshot = list(dict.fromkeys(row["row_id"] for row in rows if row["row_id"] in selected))
-    gone = sorted(selected - set(in_snapshot))
-    return [row_key for row_key in [*in_snapshot, *gone] if row_key not in shown]
 
 
 def ip_row_html(request, obj, server_key, snapshot, draft, row_key):

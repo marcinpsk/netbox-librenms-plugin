@@ -364,3 +364,58 @@ def test_a_restore_tells_whether_another_mutation_came_after_the_claim():
 
     assert draft.changed_since_claim is True
     assert _intents(_open(user, device)) == {"ip-1": Intent.ON, "ip-2": Intent.ON}
+
+
+@pytest.mark.django_db
+def test_a_consumed_row_keeps_its_choices_unless_another_window_changed_it():
+    user, device = _user("draft-consumed"), make_device("draft-consumed")
+    draft = _open(user, device)
+    for index in (1, 2):
+        draft.choose(draft.draft_id, draft.revision, f"ip-{index}", "vrf", str(index))
+    rows = {f"ip-{index}": Assignment(Intent.ON, EVIDENCE) for index in (1, 2, 3)}
+    claim = draft.claim(draft.draft_id, draft.assign(draft.draft_id, draft.revision, rows))
+    window = _open(user, device)
+    window.choose(window.draft_id, window.revision, "ip-2", "vrf", "9")
+
+    draft.restore(claim, [], consumed=["ip-1", "ip-2", "ip-3"])
+
+    stored = _open(user, device).entries()
+    assert {key: (entry.intent, entry.evidence, dict(entry.choices)) for key, entry in stored.items()} == {
+        "ip-1": (Intent.NONE, None, {"vrf": "1"}),
+        "ip-2": (Intent.NONE, None, {"vrf": "9"}),
+    }
+
+
+@pytest.mark.django_db
+def test_a_release_takes_the_selection_of_a_written_row_and_keeps_its_choices():
+    user, device = _user("draft-release"), make_device("draft-release")
+    draft = _open(user, device)
+    draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
+    rows = {f"ip-{index}": Assignment(Intent.ON, EVIDENCE) for index in (1, 2, 3)}
+    revision = draft.assign(draft.draft_id, 1, rows)
+
+    draft.release(revision, ["ip-1", "ip-2"])
+
+    stored = _open(user, device)
+    assert _intents(stored) == {"ip-1": Intent.NONE, "ip-3": Intent.ON}
+    assert (stored.entries()["ip-1"].evidence, dict(stored.entries()["ip-1"].choices)) == (None, {"vrf": "7"})
+    assert (stored.revision, draft.revision) == (revision + 1, revision + 1)
+
+
+@pytest.mark.django_db
+def test_clear_takes_the_selection_of_the_rows_that_are_not_shown():
+    user, device = _user("draft-clear"), make_device("draft-clear")
+    draft = _open(user, device)
+    draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
+    rows = {f"ip-{index}": Assignment(Intent.ON, EVIDENCE) for index in (1, 2, 3)}
+    revision = draft.assign(draft.draft_id, 1, rows)
+    assert draft.hidden({"ip-3"}) == 2
+
+    assert draft.clear(draft.draft_id, revision, {"ip-3"}) == revision + 1
+
+    stored = _open(user, device)
+    assert _intents(stored) == {"ip-1": Intent.NONE, "ip-3": Intent.ON}
+    assert stored.entries()["ip-1"].evidence is None
+    assert stored.hidden({"ip-3"}) == 0
+    with pytest.raises(DraftConflict):
+        draft.clear(draft.draft_id, revision, set())

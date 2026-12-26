@@ -3,7 +3,8 @@ The draft endpoints that every sync tab on the server selection draft shares.
 
 A draft view resolves the subject, the server and the stored snapshot of one request. A draft command
 is a compare-and-set on the draft ID and the revision that the client acknowledged: it answers 204 with
-the new revision in ``X-Draft-Revision``, or 409 when the draft is not the one the client names (another
+the new revision in ``X-Draft-Revision`` and the count of selected rows that the page does not show in
+``X-Draft-Hidden``, or 409 when the draft is not the one the client names (another
 window changed it, or a data refresh replaced it); then nothing changed.
 """
 
@@ -19,7 +20,7 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
-from netbox_librenms_plugin.sync_rows import REVISION_HEADER
+from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, REVISION_HEADER
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 
 
@@ -87,11 +88,19 @@ class DraftCommandView(DraftView):
         except (KeyError, TypeError, ValueError):
             raise BadRequest("A draft command names its draft and revision.") from None
 
+    def shown(self, request):
+        """Return the row keys that the page of the command shows."""
+        try:
+            return self.draft_tab.row_keys(request.POST.get("shown"))
+        except ValueError:
+            raise BadRequest("A draft command states the rows that its page shows.") from None
+
     @staticmethod
-    def acknowledge(revision, trigger=None):
-        """Return the answer of an applied command."""
+    def acknowledge(draft, shown, trigger=None):
+        """Return the answer of an applied command: the state that it left in *draft*, for a page that shows *shown*."""
         response = HttpResponse(status=204)
-        response[REVISION_HEADER] = str(revision)
+        response[REVISION_HEADER] = str(draft.revision)
+        response[HIDDEN_HEADER] = str(draft.hidden(shown))
         if trigger is not None:
             response["HX-Trigger"] = json.dumps(trigger)
         return response
@@ -123,11 +132,12 @@ class DraftSelectionView(DraftCommandView):
     """Set the absolute selection state of rows in the user's draft; the page's unload beacon posts here too."""
 
     def post(self, request, object_type, pk):
-        """Apply one batch of row states: ``draft_id``, ``expected_revision`` and ``assignments`` (JSON)."""
+        """Apply one batch of row states: ``draft_id``, ``expected_revision``, ``shown`` and ``assignments`` (JSON)."""
         obj, server_key, snapshot, error = self.subject(request, object_type, pk)
         if error:
             return error
         draft_id, expected_revision = self.draft_version(request.POST)
+        shown = self.shown(request)
         assignments = self._parse_assignments(request, obj, server_key)
         if (draft := self.draft(request, obj, server_key, snapshot)) is None:
             return self.conflict()
@@ -135,10 +145,10 @@ class DraftSelectionView(DraftCommandView):
         held = draft.entries()
         assignments = {key: value for key, value in assignments.items() if value.intent == Intent.ON or key in held}
         try:
-            revision = draft.assign(draft_id, expected_revision, assignments)
+            draft.assign(draft_id, expected_revision, assignments)
         except DraftConflict:
             return self.conflict()
-        return self.acknowledge(revision)
+        return self.acknowledge(draft, shown)
 
     def _parse_assignments(self, request, obj, server_key):
         """
@@ -170,6 +180,25 @@ class DraftSelectionView(DraftCommandView):
                 else Assignment(intent)
             )
         return assignments
+
+
+class DraftClearView(DraftCommandView):
+    """Clear the selection of the rows that the page does not show, in the user's draft."""
+
+    def post(self, request, object_type, pk):
+        """Take the selection of every row outside ``shown``; the rows keep their choices."""
+        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
+        if error:
+            return error
+        draft_id, expected_revision = self.draft_version(request.POST)
+        shown = self.shown(request)
+        if (draft := self.draft(request, obj, server_key, snapshot)) is None:
+            return self.conflict()
+        try:
+            draft.clear(draft_id, expected_revision, shown)
+        except DraftConflict:
+            return self.conflict()
+        return self.acknowledge(draft, shown)
 
 
 class DraftRowView(DraftView):

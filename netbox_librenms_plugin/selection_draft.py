@@ -229,6 +229,10 @@ class SelectionDraft:
         """Return the rows of the draft by row key."""
         return {row_key: _entry(self._record, row_key) for row_key in self._record["entries"]}
 
+    def hidden(self, shown):
+        """Return the number of selected rows whose key is not in *shown*, whether a submit would take them or not."""
+        return hidden_selection(self.entries(), shown)
+
     def assign(self, draft_id, expected_revision, assignments):
         """
         Set the intent of each row, and return the new revision.
@@ -273,6 +277,25 @@ class SelectionDraft:
 
         return self._mutate(draft_id, expected_revision, change)
 
+    def clear(self, draft_id, expected_revision, shown):
+        """
+        Take the intent and the evidence of every row whose key is not in *shown*, and return the new revision.
+
+        The rows keep their choices.
+
+        Raises:
+            DraftConflict: If the stored draft has another id or revision.
+
+        """
+
+        def change(entries):
+            cleared = [key for key, entry in entries.items() if key not in shown and entry["intent"] != Intent.NONE]
+            for row_key in cleared:
+                _put(entries, row_key, _unselected(entries[row_key]))
+            return cleared
+
+        return self._mutate(draft_id, expected_revision, change)
+
     def claim(self, draft_id, expected_revision):
         """
         Take every entry out of the draft for one submit, and move the fence of each claimed row.
@@ -297,10 +320,11 @@ class SelectionDraft:
             fences=MappingProxyType(record["fences"]),
         )
 
-    def restore(self, claim, row_keys):
+    def restore(self, claim, row_keys, consumed=()):
         """
         Put back the claimed rows of *row_keys* that nothing changed since the claim, and return them.
 
+        A row of *consumed* (a written row) goes back with its choices only.
         A row is put back only into the same draft, and only while its fence is still the claim's: another
         change, claim or restore of the row moved it. Nothing is put back into a replaced draft.
         ``changed_since_claim`` tells whether another mutation came between the claim and this restore:
@@ -309,6 +333,7 @@ class SelectionDraft:
         Args:
             claim (Claim): The claim that took the rows.
             row_keys (Iterable[str]): Rows of the claim that were not written.
+            consumed (Iterable[str]): Rows of the claim that were written.
 
         Returns:
             frozenset[str]: The rows put back.
@@ -317,7 +342,8 @@ class SelectionDraft:
             KeyError: If a row key is not in the claim.
 
         """
-        row_keys = list(row_keys)
+        stored = {row_key: _unselected(_stored(claim.entries[row_key])) for row_key in consumed}
+        row_keys = [*row_keys, *(row_key for row_key, entry in stored.items() if entry["choices"])]
         if unknown := set(row_keys) - claim.fences.keys():
             raise KeyError(f"The claim has no rows {sorted(unknown)}.")
         with _locked(self._key):
@@ -331,7 +357,7 @@ class SelectionDraft:
                 return frozenset()
             revision = record["revision"] + 1
             for row_key in restored:
-                record["entries"][row_key] = _stored(claim.entries[row_key])
+                record["entries"][row_key] = stored.get(row_key) or _stored(claim.entries[row_key])
                 record["fences"][row_key] = revision
             record["revision"] = revision
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
@@ -340,9 +366,10 @@ class SelectionDraft:
 
     def release(self, expected_revision, row_keys):
         """
-        Take the rows out of the draft that a write outside a claim consumed: a row action or a confirmation.
+        Take the selection of the rows that a write outside a claim consumed: a row action or a confirmation.
 
-        The write made every approval of these rows stale, so they go at any revision of the draft.
+        The write made every approval of these rows stale, so it goes at any revision of the draft. The rows
+        keep their choices.
         ``changed_since_claim`` tells whether the draft was at another revision than *expected_revision*: then
         the new revision holds a change that the submitting page did not see.
 
@@ -357,7 +384,11 @@ class SelectionDraft:
                 self.changed_since_claim = True
                 return
             self.changed_since_claim = record["revision"] != expected_revision
-            released = [row_key for row_key in row_keys if record["entries"].pop(row_key, None) is not None]
+            released = [
+                key for key in row_keys if record["entries"].get(key, {}).get("intent", Intent.NONE) != Intent.NONE
+            ]
+            for row_key in released:
+                _put(record["entries"], row_key, _unselected(record["entries"][row_key]))
             if released:
                 record["revision"] += 1
                 record["fences"].update(dict.fromkeys(released, record["revision"]))
@@ -377,6 +408,16 @@ class SelectionDraft:
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
         return revision
+
+
+def hidden_selection(entries, shown):
+    """Return the number of selected rows of *entries* whose key is not in *shown*."""
+    return sum(entry.intent == Intent.ON and row_key not in shown for row_key, entry in entries.items())
+
+
+def _unselected(entry):
+    """Return the stored entry of a row without its intent and its evidence."""
+    return {**entry, "intent": Intent.NONE.value, "evidence": None}
 
 
 def _put(entries, row_key, entry):

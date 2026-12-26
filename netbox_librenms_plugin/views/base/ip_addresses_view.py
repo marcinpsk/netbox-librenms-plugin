@@ -24,7 +24,6 @@ from netbox_librenms_plugin.sync_rows import (
     ip_rows,
     ip_table,
     management_assignments,
-    offpage_selection,
     read_ip_assessment,
     seed_management_rows,
 )
@@ -34,7 +33,12 @@ from netbox_librenms_plugin.utils import (
     resolve_create_missing_interfaces,
     resolve_set_primary_ip,
 )
-from netbox_librenms_plugin.views.base.draft_views import DraftCommandView, DraftRowView, DraftSelectionView
+from netbox_librenms_plugin.views.base.draft_views import (
+    DraftClearView,
+    DraftCommandView,
+    DraftRowView,
+    DraftSelectionView,
+)
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
     LibreNMSAPIMixin,
@@ -79,7 +83,6 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
         cache_ttl = source_cache.remaining_ttl(obj, Resource.IP_ADDRESSES, server_key, snapshot=snapshot)
         cache_expiry = timezone.now() + timezone.timedelta(seconds=cache_ttl) if cache_ttl else None
         table, filters, filtered_from = ip_table(request, obj, server_key, assessment, draft)
-        offpage = offpage_selection(table, assessment.rows, filters, draft.entries())
 
         return {
             "table": table,
@@ -88,9 +91,8 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
             "filtered_from": filtered_from,
             # The data refresh replaced a draft that had rows, so the page says the selection is gone.
             "selection_cleared": cleared,
-            # The selected rows that the shown page does not show, which the submit takes too.
-            "offpage_selected": offpage,
-            "offpage_selected_json": json.dumps(offpage),
+            # The number of selected rows that the page does not show, which the submit takes too.
+            "hidden_selected": int(table.attrs["data-draft-hidden"]),
             # The draft of the table without the table, for a page that shows no row (an invalid filter).
             "draft_attrs": AttributeDict(
                 {name: value for name, value in table.attrs.items() if name.startswith("data-")}
@@ -234,6 +236,12 @@ class IPSelectionView(DraftSelectionView):
     draft_tab = IP_DRAFT
 
 
+class IPClearView(DraftClearView):
+    """Clear the selection of the IP rows that the page does not show, in the user's draft."""
+
+    draft_tab = IP_DRAFT
+
+
 class IPChoiceView(DraftCommandView):
     """Store the VRF that the user chose for one IP row, then name the row for the page to read again."""
 
@@ -245,6 +253,7 @@ class IPChoiceView(DraftCommandView):
         if error:
             return error
         draft_id, expected_revision = self.draft_version(request.POST)
+        shown = self.shown(request)
         row_key = self.canonical_row_key(request.POST.get("row"))
         vrf_id = parse_vrf_id(request.POST.get("value"))
         if (draft := self.draft(request, obj, server_key, snapshot)) is None:
@@ -259,10 +268,10 @@ class IPChoiceView(DraftCommandView):
         # The VRF that the row shows without a choice is no choice: the row then follows a later suggestion.
         value = None if vrf_id == shown_vrf_id(row) else "" if vrf_id is None else str(vrf_id)
         try:
-            revision = draft.choose(draft_id, expected_revision, row_key, VRF_CHOICE, value)
+            draft.choose(draft_id, expected_revision, row_key, VRF_CHOICE, value)
         except DraftConflict:
             return self.conflict()
-        return self.acknowledge(revision, {ROW_STALE_EVENT: {"key": row_key}})
+        return self.acknowledge(draft, shown, {ROW_STALE_EVENT: {"key": row_key}})
 
 
 class IPManagementView(DraftCommandView):
@@ -276,19 +285,20 @@ class IPManagementView(DraftCommandView):
         if error:
             return error
         draft_id, expected_revision = self.draft_version(request.POST)
+        shown = self.shown(request)
         selected = request.POST.get("selected")
         if selected not in ("on", "off"):
             raise BadRequest("Set Primary IP is on or off.")
         # The page sends the evidence it showed for the management rows; only that evidence is approved.
-        shown = self._parse_shown_evidence(request, obj, server_key) if selected == "on" else {}
+        evidence = self._parse_shown_evidence(request, obj, server_key) if selected == "on" else {}
         if (draft := self.draft(request, obj, server_key, snapshot)) is None:
             return self.conflict()
         rows = ip_rows(request, obj, server_key, snapshot, draft.entries()).rows
         try:
-            revision = draft.assign(draft_id, expected_revision, management_assignments(rows, selected == "on", shown))
+            draft.assign(draft_id, expected_revision, management_assignments(rows, selected == "on", evidence))
         except DraftConflict:
             return self.conflict()
-        return self.acknowledge(revision, {RESULTS_STALE_EVENT: None})
+        return self.acknowledge(draft, shown, {RESULTS_STALE_EVENT: None})
 
     def _parse_shown_evidence(self, request, obj, server_key):
         """

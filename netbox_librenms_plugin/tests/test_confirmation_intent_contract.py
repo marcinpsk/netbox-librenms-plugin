@@ -24,7 +24,13 @@ from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, ma
 from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import domain_state, ip_tab, make_user_with_perms
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    acknowledged,
+    domain_state,
+    draft_state,
+    ip_tab,
+    make_user_with_perms,
+)
 from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
 
 SERVERS = {
@@ -535,19 +541,14 @@ class _IPRowScenario:
             key = operation.identity.row if operation is not None else self.row
             # A repeated token goes to the other row, as a forged page could post it.
             assignments[self.other_row if key in assignments else key] = {"state": "on", "token": token}
-        revision = tab.table["data-draft-revision"]
+        state = draft_state(tab)
         if assignments:
             selected = self.client.post(
-                tab.table["data-selection-url"],
-                {
-                    "draft_id": tab.table["data-draft-id"],
-                    "expected_revision": revision,
-                    "assignments": json.dumps(assignments),
-                },
+                tab.table["data-selection-url"], {**state, "assignments": json.dumps(assignments)}
             )
             if selected.status_code != 204:
                 return selected
-            revision = selected["X-Draft-Revision"]
+            state = acknowledged(tab, selected, assignments)
         return self.client.post(
             reverse(
                 "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
@@ -555,8 +556,7 @@ class _IPRowScenario:
             ),
             {
                 "server_key": server_key,
-                "draft_id": tab.table["data-draft-id"],
-                "expected_revision": revision,
+                **state,
                 "create-missing-interfaces-toggle": "on",
             },
         )

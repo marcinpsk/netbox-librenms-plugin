@@ -11,6 +11,7 @@ from .base.interfaces_view import BaseInterfaceTableView
 from .base.ip_addresses_view import (
     BaseIPAddressTableView,
     IPChoiceView,
+    IPClearView,
     IPManagementView,
     IPRowView,
     IPSelectionView,

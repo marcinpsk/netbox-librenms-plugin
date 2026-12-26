@@ -21,6 +21,7 @@ from test_sync_cache_browser import _navigation_loader, _serve_page_scripts, _sy
 PAGE_URL = "https://plugin.example.com/dcim/devices/1/librenms-sync/"
 SELECTION_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/?server_key=default"
 CHOICE_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/choice/?server_key=default"
+CLEAR_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/clear/?server_key=default"
 MANAGEMENT_URL = (
     "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/management/?server_key=default"
 )
@@ -36,6 +37,8 @@ MESSAGES = '<div id="django-messages" hx-swap-oob="true"><div class="toast">Crea
 # The management rows: one that the page shows and one that no page shows.
 MANAGEMENT_ROW = ROWS[3]
 OFF_PAGE_MANAGEMENT_ROW = "198.18.0.9/24"
+# The answer to a submit whose page did not show the whole selection.
+UNDISCLOSED = "Nothing was synced."
 # The page of a blocked server selection: the page shell without the sync tabs.
 BLOCKED_BODY = '<div id="server-selection-blocked">Select a LibreNMS server.</div>'
 
@@ -81,6 +84,8 @@ class _DraftServer:
         # The rows that a row action synced, and the rows whose row action asks for a confirmation first.
         self.synced = set()
         self.conflicts = set()
+        # The rows that the bulk submits wrote.
+        self.written = set()
         # A migrated device's Move moved its IP to the winner.
         self.moved = False
         # The status of a page READ; a blocked server selection renders a page without the sync tabs.
@@ -112,6 +117,7 @@ class _DraftServer:
             f"{PAGE_URL}**": "page",
             SELECTION_URL: "selection",
             CHOICE_URL: "choice",
+            CLEAR_URL: "clear",
             MANAGEMENT_URL: "management",
             f"{ROW_URL}**": "row",
             f"{SUBMIT_URL}**": "submit",
@@ -132,7 +138,7 @@ class _DraftServer:
         request = route.request
         if (kind == "page" and request.headers.get("hx-request") == "true") or kind in ("row", "fragment", "filter"):
             self.reads.append(request.url)
-        elif kind in ("selection", "choice", "management"):
+        elif kind in ("selection", "choice", "clear", "management"):
             self.commands.append((kind, _form_fields(request)))
         elif kind in ("submit", "vrf"):
             self.submits.append(_form_fields(request))
@@ -211,8 +217,12 @@ class _DraftServer:
             return {"status": 200, "body": MESSAGES, "headers": headers}
         if int(fields["expected_revision"]) != self.revision:
             return {"status": 200, "body": "", "headers": headers}
+        shown, checked = set(json.loads(fields["shown"])), set(json.loads(fields["checked"]))
+        if self.checked & shown != checked or len(self.checked - shown) > int(fields["hidden"]):
+            return {"status": 409, "content_type": "text/plain", "body": UNDISCLOSED}
         # The claim takes the rows and the writer writes them all.
         self.revision += 1
+        self.written |= self.checked
         self.checked = set()
         if self.changed_during_submit:
             self.revision += 1
@@ -230,7 +240,8 @@ class _DraftServer:
             return {"status": status, "body": ""}
         if self.revision_headers:
             # An answer that is not the draft's (a proxy or a login page) applies nothing.
-            return {"status": 204, "body": "", "headers": {"X-Draft-Revision": self.revision_headers.pop(0)}}
+            headers = {"X-Draft-Revision": self.revision_headers.pop(0), "X-Draft-Hidden": "0"}
+            return {"status": 204, "body": "", "headers": headers}
         headers = {}
         if kind == "selection":
             for key, value in json.loads(fields["assignments"]).items():
@@ -239,6 +250,8 @@ class _DraftServer:
             self.vrfs[fields["row"]] = fields["value"]
             self.checked.discard(fields["row"])
             headers["HX-Trigger"] = json.dumps({"lnms-row-stale": {"key": fields["row"]}})
+        elif kind == "clear":
+            self.checked &= set(json.loads(fields["shown"]))
         else:
             # Set Primary IP selects or clears the management rows whose evidence the page showed.
             rows = set(json.loads(fields["evidence"]))
@@ -247,6 +260,7 @@ class _DraftServer:
             headers["HX-Trigger"] = json.dumps({"lnms-results-stale": None})
         self.revision += 1
         headers["X-Draft-Revision"] = str(self.revision)
+        headers["X-Draft-Hidden"] = str(len(self.checked - set(json.loads(fields["shown"]))))
         return {"status": 204, "body": "", "headers": headers}
 
     def change_elsewhere(self):
@@ -291,13 +305,12 @@ class _DraftServer:
         search = parse_qs(self.shown_query).get("ipaddresses_q", ["198.18"])[0]
         shown = [key for key in ROWS if search in key]
         rows = "".join(self.row(key) for key in shown)
-        offpage = sorted(self.checked - set(shown))
-        notice = (
-            f"<div data-offpage-selection>{len(offpage)} more selected rows"
-            f'<button type="button" data-clear-offpage="{escape(json.dumps(offpage))}">Clear</button></div>'
-            if offpage
-            else ""
-        )
+        hidden = len(self.checked - set(shown))
+        notice = f"""<style>.d-none {{ display: none }}</style>
+            <div class="{"" if hidden else "d-none"}" data-hidden-selection>
+              <span data-hidden-one class="{"" if hidden == 1 else "d-none"}">1 row</span>
+              <span data-hidden-many class="{"d-none" if hidden == 1 else ""}"><b data-hidden-count>{hidden}</b> rows</span>
+              <button type="button" data-clear-hidden>Clear</button></div>"""
         # The table's token of the shown row is older than the row's own: a row READ changed the row since.
         management = {
             MANAGEMENT_ROW: "token-from-the-table",
@@ -310,7 +323,7 @@ class _DraftServer:
                     hx-sync="#librenms-sync-nav:queue last">
                 <input id="filter-q" class="sync-filter-search" name="ipaddresses_q" value="{escape(search)}">
               </form>
-              <div id="ipaddress-sync-content-results">
+              <div id="ipaddress-sync-content-results" data-sync-filter-tab="ipaddresses">
               <output id="shown-query">{escape(self.shown_query)}</output>
               <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
                 data-draft-command="refresh">
@@ -326,6 +339,7 @@ class _DraftServer:
                 <table id="librenms-ipaddress-table" data-draft-id="{self.draft_id}"
                        data-draft-revision="{self.revision}" data-selection-url="{escape(SELECTION_URL)}"
                        data-choice-url="{escape(CHOICE_URL)}" data-management-url="{escape(MANAGEMENT_URL)}"
+                       data-clear-url="{escape(CLEAR_URL)}" data-draft-hidden="{hidden}"
                        data-management-evidence="{escape(json.dumps(management))}">
                   <thead><tr><th><input type="checkbox" class="toggle"></th><th>VRF</th><th>Status</th></tr></thead>
                   <tbody>{rows}</tbody>
@@ -354,7 +368,7 @@ class _DraftServer:
                      name="create-missing-interfaces-toggle" value="on">
               <span id="fragment-loader" class="d-none" data-fragment-loader hx-get="{FRAGMENT_URL}"
                     hx-trigger="librenms:load-fragment" hx-target="#ipaddress-sync-content" hx-swap="innerHTML"></span>
-              <div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div>
+              <div id="ipaddresses"><div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div></div>
             </div>
             <div id="htmx-modal" class="modal"><div class="modal-dialog"><div class="modal-content"
                 id="htmx-modal-content"></div></div></div>
@@ -542,9 +556,12 @@ def test_a_vrf_choice_is_a_command_and_the_row_is_read_again(page):
     row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
     expect(row).not_to_have_attribute("data-rendered", rendered)
     expect(row.locator("select")).to_have_value("9")
-    assert server.commands == [
-        ("choice", {"draft_id": "draft-1", "expected_revision": "5", "row": ROWS[1], "value": "9"})
-    ]
+    ((kind, fields),) = server.commands
+    assert json.loads(fields.pop("shown")) == list(ROWS)
+    assert (kind, fields) == (
+        "choice",
+        {"draft_id": "draft-1", "expected_revision": "5", "row": ROWS[1], "value": "9"},
+    )
     assert server.reads == [f"{ROW_URL}?key={ROWS[1]}"]
 
 
@@ -1396,18 +1413,115 @@ def test_a_row_action_that_a_refresh_replaced_while_it_waited_is_refused_and_inp
     assert (server.commands[0][1]["draft_id"], server.commands[0][1]["expected_revision"]) == ("draft-1+", "0")
 
 
-def test_clear_on_the_offpage_notice_clears_those_rows_and_reads_the_tab_again(page):
-    server = _DraftServer(page)
-    server.checked = {OFF_PAGE_MANAGEMENT_ROW}
-    server.open()
+def _hidden_notice(page):
+    return page.locator("[data-hidden-selection]")
 
-    page.click("[data-clear-offpage]")
+
+def test_clear_empties_the_hidden_selection_and_reads_no_tab(page):
+    server = _DraftServer(page)
+    server.checked = {ROWS[0], OFF_PAGE_MANAGEMENT_ROW, "198.18.0.8/24"}
+    server.open()
+    expect(_hidden_notice(page)).to_have_text("2 rows Clear", use_inner_text=True)
+
+    page.click("[data-clear-hidden]")
 
     server.wait_for_commands(1)
-    assert _assignments(server.commands[0][1]) == {OFF_PAGE_MANAGEMENT_ROW: "none"}
-    expect(page.locator("[data-offpage-selection]")).to_have_count(0)
-    assert _page_reads(server) == [f"{PAGE_URL}?tab=ipaddresses"]
-    assert server.checked == set()
+    ((kind, fields),) = server.commands
+    assert (kind, json.loads(fields["shown"]), fields["expected_revision"]) == ("clear", list(ROWS), "5")
+    expect(_hidden_notice(page)).to_be_hidden()
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert _page_reads(server) == []
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_submit_right_after_clear_writes_only_the_shown_rows(page):
+    server = _DraftServer(page)
+    server.checked = {ROWS[0], OFF_PAGE_MANAGEMENT_ROW}
+    server.open()
+    server.hold.add("clear")
+
+    page.click("[data-clear-hidden]")
+    page.click("#sync-selected")
+    server.wait_for_commands(1)
+    server.hold.clear()
+    server.release("clear")
+    server.wait_until(lambda: server.submits)
+
+    assert server.written == {ROWS[0]}
+
+
+def test_each_answer_of_the_draft_gives_the_number_of_hidden_selected_rows(page):
+    server = _DraftServer(page)
+    server.open()
+    expect(_hidden_notice(page)).to_be_hidden()
+    # Another tab of the user selected a row on another page, and this page read the draft since.
+    server.checked = {OFF_PAGE_MANAGEMENT_ROW}
+
+    _box(page, ROWS[0]).click()
+
+    expect(_hidden_notice(page)).to_have_text("1 row Clear", use_inner_text=True)
+    assert _page_reads(server) == []
+
+
+def test_a_submit_states_the_rows_that_the_page_showed_at_the_click(page):
+    server = _DraftServer(page)
+    server.checked = {ROWS[1], OFF_PAGE_MANAGEMENT_ROW}
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    page.click("#sync-selected")
+    # This click comes after the submit, so it is input for the next one.
+    _box(page, ROWS[2]).click()
+    server.wait_for_commands(1)
+    server.hold.clear()
+    server.release("selection")
+    server.wait_until(lambda: server.submits)
+
+    (submit,) = server.submits
+    assert json.loads(submit["shown"]) == list(ROWS)
+    assert json.loads(submit["checked"]) == [ROWS[0], ROWS[1]]
+    assert submit["hidden"] == "1"
+    assert server.written == {ROWS[0], ROWS[1], OFF_PAGE_MANAGEMENT_ROW}
+
+
+def test_a_submit_does_not_go_when_the_input_before_it_selects_a_hidden_row(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("management")
+
+    # Set Primary IP selects a management row that the page does not show.
+    page.check("#set-primary-ip-toggle-cb")
+    page.click("#sync-selected")
+    server.wait_for_commands(1)
+    server.hold.clear()
+    server.release("management")
+
+    expect(_hidden_notice(page)).to_have_text("1 row Clear", use_inner_text=True)
+    page.wait_for_function("!document.getElementById('sync-selected').disabled")
+    page.wait_for_timeout(300)
+    assert server.submits == []
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    assert server.submits[0]["hidden"] == "1"
+
+
+def test_a_submit_that_the_server_refuses_shows_the_reason_and_reads_the_tab(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    # The page does not know of the row that the draft holds.
+    server.checked.add(OFF_PAGE_MANAGEMENT_ROW)
+    server.wait_until(lambda: server.commands)
+
+    page.click("#sync-selected")
+
+    expect(page.locator("#htmx-modal-content")).to_contain_text(UNDISCLOSED)
+    expect(_hidden_notice(page)).to_have_text("1 row Clear", use_inner_text=True)
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert server.written == set()
 
 
 def test_a_page_read_keeps_the_messages_that_the_last_request_showed(page):

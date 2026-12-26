@@ -23,6 +23,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     ip_tab,
     read_ip_row,
     submit_ip_selection,
+    draft_state,
     switch_set_primary_ip,
     write_ip_rows,
 )
@@ -95,12 +96,11 @@ def _verify(client, device, address, vrf):
 
 def _choose(client, device, address, vrf_pk):
     """Post the VRF choice command of the row of *address* and return the response."""
-    table = ip_tab(client, device).table
+    tab = ip_tab(client, device)
     return client.post(
-        table["data-choice-url"],
+        tab.table["data-choice-url"],
         {
-            "draft_id": table["data-draft-id"],
-            "expected_revision": table["data-draft-revision"],
+            **draft_state(tab),
             "row": address,
             "value": vrf_pk,
         },
@@ -172,7 +172,7 @@ class TestTheTableShowsAnIgnoredAddress:
         )
 
         tab = ip_tab(client, device)
-        response = switch_set_primary_ip(client, tab.table, "on")
+        response = switch_set_primary_ip(client, tab, "on")
 
         assert response.status_code == 204
         assert tab.rows[LINK_LOCAL]["data-mgmt-ip"] == "true"

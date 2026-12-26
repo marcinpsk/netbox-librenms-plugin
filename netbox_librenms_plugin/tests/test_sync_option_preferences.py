@@ -27,6 +27,7 @@ from netbox_librenms_plugin.views.imports.actions import SaveUserPrefView
 from netbox_librenms_plugin.tests.view_test_helpers import (
     make_user_with_perms,
     read_ip_row,
+    shown_draft_tab,
     submit_ip_selection,
     switch_set_primary_ip,
 )
@@ -640,9 +641,8 @@ class TestRenderingTheIPMenu:
         assert response.status_code == 200
         html = response.content.decode()
         assert not [tag for tag in open_tags(html, "tr") if tag.get("data-mgmt-ip") == "true"]
-        (table,) = [tag for tag in open_tags(html, "table") if tag.get("id") == "librenms-ipaddress-table"]
         # Set Primary IP selects the management row on the server, also from a page that does not render it.
-        selected = switch_set_primary_ip(client, table, "on")
+        selected = switch_set_primary_ip(client, shown_draft_tab(html), "on")
         assert selected.status_code == 204
         row = read_ip_row(client, device, "198.18.41.8/24")
         assert "checked" in next(tag for tag in open_tags(row.html, "input") if tag.get("name") == "select")

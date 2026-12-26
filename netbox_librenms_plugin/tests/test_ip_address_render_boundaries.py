@@ -18,7 +18,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import ip_tab, make_request, make_view
+from netbox_librenms_plugin.tests.view_test_helpers import draft_state, ip_tab, make_request, make_view
 
 
 SERVER_KEY = "default"
@@ -244,13 +244,12 @@ class TestTheVrfChoiceRowKey:
         _login(client, "ip-verify-no-prefix-user")
         device = seed_mapping(make_device("ip-verify-no-prefix"), SERVER_KEY, own=5203)
         seed_ip_snapshot(device, [ip_address_row("198.18.52.30", 5204)], [{"port_id": 5204, "ifName": "eth0"}])
-        table = ip_tab(client, device).table
+        tab = ip_tab(client, device)
 
         response = client.post(
-            table["data-choice-url"],
+            tab.table["data-choice-url"],
             {
-                "draft_id": table["data-draft-id"],
-                "expected_revision": table["data-draft-revision"],
+                **draft_state(tab),
                 "row": "198.18.52.30",
                 "value": "",
             },

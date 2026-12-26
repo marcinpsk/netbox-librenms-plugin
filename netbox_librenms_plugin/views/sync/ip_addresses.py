@@ -13,7 +13,7 @@ from django.core import signing
 from django.core.exceptions import BadRequest, ValidationError
 from django.db import IntegrityError
 from django.db.models import Q
-from django.http import Http404
+from django.http import Http404, HttpResponse
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views import View
@@ -107,6 +107,8 @@ STALE_INTERFACE_REFUSAL = (
 SELECTION_CHANGED = (
     "The selection changed in another window, or the IP data was refreshed. Review the tab and sync again."
 )
+# The page of the submit did not show each row that the submit would write.
+UNDISCLOSED_SELECTION = "The tab did not show every selected row, so nothing was synced. Review the tab and sync again."
 # Selected rows whose evidence is not the evidence that the user approved; they are put back to select again.
 CHANGED_ROWS = "These IP addresses changed after you selected them, so they were not synced. Select them again: {}."
 # A selected row whose confirmation no longer matches the row; the paths name the changed facts.
@@ -289,8 +291,14 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         return any(request.POST.get(name) for name in ("force_all", "force_selected", "force_conflict"))
 
     @staticmethod
+    def _restore_unwritten(draft, claim, written):
+        """Put back the claimed rows that the submit did not write; a written row keeps only its choices."""
+        written = written & claim.entries.keys()
+        draft.restore(claim, claim.entries.keys() - written, consumed=written)
+
+    @staticmethod
     def _release_written(request, draft, written):
-        """Take the rows that a row action or a confirmation wrote out of the user's draft, and return the draft."""
+        """Take the selection of the rows that a row action or a confirmation wrote, and return the draft."""
         if draft is not None:
             draft.release(_posted_revision(request), written)
         return draft
@@ -384,8 +392,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         else:
             draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             try:
-                if draft is None:
-                    raise DraftConflict("A newer snapshot replaced the draft.")
+                if draft is None or "draft_id" not in request.POST:
+                    raise DraftConflict("A newer snapshot replaced the draft, or the page names none.")
+                disclosure = IP_DRAFT.disclosure(request.POST)
                 claim = draft.claim(str(request.POST.get("draft_id")), _posted_revision(request))
             except DraftConflict:
                 messages.error(request, SELECTION_CHANGED)
@@ -394,7 +403,11 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         try:
             if claim is not None:
                 assessment = ip_rows(request, obj, post_server_key, snapshot, claim.entries)
-                approved = self._approved_rows(request, obj, post_server_key, claim, assessment)
+                verification = self._verified_claim(request, obj, post_server_key, claim, assessment)
+                if not disclosure.covers(claim.entries, verification.approved):
+                    draft.restore(claim, claim.entries)
+                    return HttpResponse(UNDISCLOSED_SELECTION, status=409)
+                approved = self._approved_rows(request, claim, verification)
                 selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
             if not selected:
                 if claim is not None:
@@ -421,7 +434,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         except CommittedFollowUpError as exc:
             if claim is not None:
                 # The written rows committed and stay consumed; every other claimed row goes back.
-                draft.restore(claim, set(claim.entries) - exc.result["written"])
+                self._restore_unwritten(draft, claim, exc.result["written"])
             else:
                 self._release_written(request, draft, exc.result["written"])
             if exc.result["mutated"]:
@@ -435,7 +448,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             raise
         if claim is not None:
             # A row that wrote nothing, a choice and an exclusion stay in the draft for the next submit.
-            draft.restore(claim, set(claim.entries) - results["written"])
+            self._restore_unwritten(draft, claim, results["written"])
         else:
             draft = self._release_written(request, draft, results["written"])
         self.display_sync_results(request, results)
@@ -570,7 +583,13 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             raise _ApprovedRowChanged("assumptions.owner")
 
     @staticmethod
-    def _approved_rows(request, obj, server_key, claim, assessment):
+    def _verified_claim(request, obj, server_key, claim, assessment):
+        """Verify the token of each claimed selected row against the row as it is now."""
+        tokens = [entry.evidence for entry in claim.entries.values() if entry.intent is Intent.ON]
+        return verified_operations(request, obj, server_key, tokens, assessment.rows)
+
+    @staticmethod
+    def _approved_rows(request, claim, verification):
         """
         Return the verified operation of each claimed selected row whose token still matches the row, by row ID.
 
@@ -578,7 +597,6 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         with one message; the restore puts it back.
         """
         selected = {key: entry.evidence for key, entry in claim.entries.items() if entry.intent is Intent.ON}
-        verification = verified_operations(request, obj, server_key, list(selected.values()), assessment.rows)
         approved = {
             key: verification.approved[key] for key, token in selected.items() if token and key in verification.approved
         }

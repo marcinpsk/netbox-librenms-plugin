@@ -182,6 +182,7 @@ from .views import (
     CableRemoteCreateView,
     CreateVRFFromIPRowView,
     IPChoiceView,
+    IPClearView,
     IPManagementView,
     IPRowView,
     IPSelectionView,
@@ -472,7 +473,7 @@ urlpatterns = [
         CreateVRFFromIPRowView.as_view(),
         name="create_ip_row_vrf",
     ),
-    # The user's IP selection draft: row states (also the unload beacon), a row's VRF, Set Primary IP's rows
+    # The user's IP selection draft: row states (also the unload beacon), a row's VRF, Clear, Set Primary IP's rows
     path(
         "<str:object_type>/<int:pk>/ip-selection/",
         IPSelectionView.as_view(),
@@ -482,6 +483,11 @@ urlpatterns = [
         "<str:object_type>/<int:pk>/ip-selection/choice/",
         IPChoiceView.as_view(),
         name="ip_selection_choice",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/ip-selection/clear/",
+        IPClearView.as_view(),
+        name="ip_selection_clear",
     ),
     path(
         "<str:object_type>/<int:pk>/ip-selection/management/",
