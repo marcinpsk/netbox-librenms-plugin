@@ -178,8 +178,9 @@ def test_the_notice_stays_until_the_first_command_of_the_user():
 def test_each_command_of_the_user_takes_the_notice_away(command):
     user, device = _user("draft-command"), make_device("draft-command")
     draft = _open(user, device)
-    draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
+    draft.assign(draft.draft_id, 0, {"ip-1": Assignment(Intent.ON, EVIDENCE)})
     draft = _open(user, device, generation="g2")
+    assert draft.cleared is True
     arguments = {"assign": [{}], "choose": ["ip-1", "vrf", "7"], "clear": [set()], "claim": []}
 
     getattr(draft, command)(draft.draft_id, 0, *arguments[command])

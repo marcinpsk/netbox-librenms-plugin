@@ -199,7 +199,9 @@ class SelectionDraft:
             if published() != generation:
                 return cls(key, _new_record(scope, generation, fingerprint, cleared=False))
             cleared = bool(record and record["scope"] == scope) and (
-                bool(record["entries"]) if record["touched"] else record["cleared"]
+                any(entry["intent"] != Intent.NONE for entry in record["entries"].values())
+                if record["touched"]
+                else record["cleared"]
             )
             record = _new_record(scope, generation, fingerprint, cleared=cleared)
             cache.set(key, record, DRAFT_TTL_SECONDS)

@@ -501,6 +501,16 @@ class TestTheSubmit:
         select_rows(client, device, "vlans", ["310"])
         assert "data-selection-cleared" not in _tab(client, device).html
 
+    def test_a_refresh_after_a_sync_of_every_selected_row_gives_no_cleared_notice(self, client, device):
+        _group_a, group_b = device.groups
+        state = select_rows(client, device, "vlans", ["310"], choices={"310": scope_choice(group_b.pk)})
+        _post(client, device, state)
+        assert VLAN.objects.filter(vid=310, group=group_b).exists()
+
+        seed_vlans(device, SOURCE)
+
+        assert "data-selection-cleared" not in _tab(client, device).html
+
     def test_the_rows_that_are_refused_for_one_reason_share_one_message(self, client, device):
         rows = [{"vlan_vlan": vid, "vlan_name": f"Net {vid}"} for vid in (320, 321, 322)]
         seed_vlans(device, [*SOURCE, *rows])
