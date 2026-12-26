@@ -1814,7 +1814,7 @@ class TestInstallAndUpdateViews:
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
-        device = make_device("module-port-holder-scope", librenms_cf={"default": 3})
+        device = seed_mapping(make_device("module-port-holder-scope"), own=3)
         bay = make_module_bay(device, "Port Holder Bay")
         module = install_module(device, bay.name, "PORT-HOLDER-CARD", serial="SN-PORT-HOLDER-CARD")
         own = make_interface(device, "Te1/1/3")
@@ -1825,16 +1825,18 @@ class TestInstallAndUpdateViews:
             [("view", Module), ("view", ModuleBay), ("view", Interface), ("change", Interface)],
         )
         user = grant(user, "view", Device, constraints={"pk": device.pk})
-        item = _inventory_item(
-            78,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=43,
-            _librenms_ifname=own.name,
-        )
+        item = _inventory_item(78, module.module_type.model, bay.name, serial=module.serial)
         _view_unused, rendered = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 3, live_librenms, "update-module-interface", 78, user=user
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            3,
+            live_librenms,
+            "update-module-interface",
+            78,
+            user=user,
+            ports=[{"port_id": 43, "ifName": own.name}],
+            transceivers=[transceiver_row(78, port_id=43, model=module.module_type.model, serial="")],
         )
         # The page offers no write for a port that is held, so the other device takes the port after the render.
         seed_mapping(held, own=43)
