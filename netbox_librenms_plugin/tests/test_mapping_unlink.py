@@ -382,6 +382,31 @@ class TestStale:
         assert domain_state() == before
         assert "assumptions.linkable" in stale_paths(response, owner.name)
 
+    def test_clearing_ids_that_another_writer_replaced_is_refused(self, writer, server):
+        """The operator cleared the IDs that the form showed, not the ones that are stored now."""
+        owner, _interfaces = _linked("device", "stale-cleared-form")
+        shown = {"shown_own_id": "4100", "shown_oob_id": "4101", "shown_oob_type": "idrac"}
+        seed_mapping(_fresh(owner), "default", own=4199)
+        before = domain_state()
+
+        response = edit_mapping(writer, owner, own_id="", oob_id="", oob_type="", **shown)
+
+        assert response.status_code == 302
+        assert len(message_texts(response)) == 1
+        assert domain_state() == before
+
+    @pytest.mark.parametrize("kind", ["device", "vm"])
+    def test_an_unlink_of_custom_fields_that_became_unreadable_is_refused(self, writer, server, kind):
+        owner, _interfaces = _linked(kind, f"unlink-unreadable-{kind}")
+        type(owner).objects.filter(pk=owner.pk).update(custom_field_data=[])
+        before = domain_state()
+
+        response = unlink_page(writer, owner)
+
+        assert response.status_code == 302
+        assert len(message_texts(response)) == 1
+        assert domain_state() == before
+
     def test_a_server_removed_after_the_offer_is_stale(self, writer, server, settings):
         """The editor changes only a configured server, and its confirmation follows the same rule."""
         owner, _interfaces = _linked("device", "stale-server-removed")
