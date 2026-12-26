@@ -2678,7 +2678,7 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
         )
         template_types = _module_interface_type_targets(target_device, module)
         interfaces = (
-            self.restricted_queryset(Interface).filter(module=module, name__in=template_types).order_by("name", "pk")
+            self.visible_queryset(Interface).filter(module=module, name__in=template_types).order_by("name", "pk")
         )
         mismatches = [
             {
@@ -4104,9 +4104,7 @@ class AddBayTemplateView(
 
         from netbox_librenms_plugin.models import ModuleBayMapping
 
-        self.required_object_permissions = {
-            request.method: [("view", Device), ("view", ModuleBay), ("add", ModuleBayMapping)]
-        }
+        self.required_object_permissions = {request.method: [("view", Device), ("add", ModuleBayMapping)]}
         if error := self.require_all_permissions(request.method):
             return error
         device = self.visible_object_or_404(Device, pk=pk)
@@ -4115,7 +4113,7 @@ class AddBayTemplateView(
         available_bay_names = sorted(
             name
             for name in set(
-                ModuleBay.objects.restrict(request.user, "view")
+                self.visible_queryset(ModuleBay)
                 .filter(device=device, module__isnull=True, installed_module__isnull=True)
                 .values_list("name", flat=True)
             )

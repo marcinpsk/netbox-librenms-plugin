@@ -1679,7 +1679,8 @@ class TestModuleWriteViewPermissionDeclarations:
         assert response.status_code in {302, 403}
         declared = {(action, model.__name__) for action, model in view.required_object_permissions[method.upper()]}
         assert ("view", "Device") in declared
-        assert ("view", target_model) in declared
+        # The template target is read with view or change on it, so no single action is declared for it.
+        assert target_model not in {model for _action, model in declared}
 
 
 class TestImportMappingPermissionOrder:

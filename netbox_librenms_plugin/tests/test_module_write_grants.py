@@ -4494,6 +4494,9 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
     if device_type_grant != "none":
         user = grant(user, device_type_grant, DeviceType)
     client.force_login(user)
+    # The modal also adds the bay to the device, so the badge needs that permission too.
+    assert 'data-action="fix-device-type"' not in render(client, page)
+    client.force_login(grant(user, "add", ModuleBay))
 
     (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', render(client, page), flags=re.S)
 
@@ -4504,8 +4507,6 @@ def test_the_device_type_fix_names_and_posts_a_device_type_only_with_view_or_cha
     assert (f"target_pk={page.device_type.pk}&" in row.replace("&amp;", "&")) is shown
     if shown:
         # The badge opens the modal, and the modal posts the bay, for each device type that the badge names.
-        user = grant(user, "add", ModuleBay)
-        client.force_login(user)
         url = unescape(re.search(r'data-action="fix-device-type".*?hx-get="([^"]+)"', row, flags=re.S).group(1))
         modal = client.get(url)
         assert modal.status_code == 200, modal.content.decode()

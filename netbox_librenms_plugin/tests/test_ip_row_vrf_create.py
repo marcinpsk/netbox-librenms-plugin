@@ -375,6 +375,18 @@ class TestVRFVisibility:
 
         assert _selected_vrf(rows[RD_ROWS[0]], visible)
 
+    def test_a_vrf_that_the_user_may_only_change_is_listed_and_suggested(self, client, seeded):
+        from dcim.models import Device
+        from ipam.models import VRF
+
+        vrf = VRF.objects.create(name="Change only VRF", rd=RD_VRF[1])
+        owner = seeded("vrf-change-only-match")
+        client.force_login(make_user_with_perms("vrf-change-only-user", [("view", Device), ("change", VRF)]))
+
+        rows = _rows(client, owner)
+
+        assert _selected_vrf(rows[RD_ROWS[0]], vrf)
+
 
 class TestCreate:
     """The POST creates the VRF only; the row's normal suggestion then preselects it."""
