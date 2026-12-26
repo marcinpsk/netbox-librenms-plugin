@@ -15,7 +15,7 @@ from django.utils.html import escape
 from django.views import View
 
 from netbox_librenms_plugin.cable_scope import remote_name_candidates as _remote_name_candidates
-from netbox_librenms_plugin.cable_scope import controller_link_ids, resolve_remote_device
+from netbox_librenms_plugin.cable_scope import hostless_link_ids, resolve_remote_device
 from netbox_librenms_plugin.breakout_cables import (
     HIDDEN_REASONS,
     breakout_far_end,
@@ -457,7 +457,7 @@ class BaseCableTableView(
             devices_by_name,
             devices_by_librenms_id,
             visible_device_ids,
-            controller_link_ids(remote_ids, server_key),
+            hostless_link_ids(remote_ids, server_key),
         )
         return {
             id(link): resolve_remote_device(

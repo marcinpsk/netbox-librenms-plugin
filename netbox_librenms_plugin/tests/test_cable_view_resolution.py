@@ -859,8 +859,9 @@ def test_cable_name_resolution_work_is_bounded_by_rows(port_count, django_assert
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("found_by", ["name", "id"])
 @pytest.mark.parametrize("stored", ["before-refresh", "after-refresh"])
-def test_a_merged_neighbour_that_kept_its_own_id_is_no_far_end_host(client, live_librenms, stored):
+def test_a_merged_neighbour_that_kept_its_own_id_is_no_far_end_host(client, live_librenms, stored, found_by):
     """A hand edit kept the ID beside the merge marker; the retired device gets no interface and no cable."""
     from dcim.models import Cable, Interface
     from django.urls import reverse
@@ -868,14 +869,17 @@ def test_a_merged_neighbour_that_kept_its_own_id_is_no_far_end_host(client, live
     from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
 
-    subject = seed_mapping(make_device(f"merged-source-{stored}"), SERVER_KEY, own=6411)
-    neighbour = seed_mapping(make_device(f"merged-neighbour-{stored}"), SERVER_KEY, own=6412)
-    winner = make_device(f"merged-winner-{stored}")
+    case = f"{stored}-{found_by}"
+    subject = seed_mapping(make_device(f"merged-source-{case}"), SERVER_KEY, own=6411)
+    neighbour = seed_mapping(make_device(f"merged-neighbour-{case}"), SERVER_KEY, own=6412)
+    winner = make_device(f"merged-winner-{case}")
     marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
     merged = {"id": 6412, MIGRATED_TO_FIELD: marker}
     local = seed_mapping(make_interface(subject, "eth1"), SERVER_KEY, own=101)
     server = live_librenms.server
     link = link_row(101, "eth2", local_port="eth1", remote_port_id=201, remote_hostname=neighbour.name)
+    if found_by == "id":
+        link["remote_device_id"] = 6412
     server.register("/api/v0/devices/6411/links", {"status": "ok", "links": [link]})
     for device_id, port in (
         (6411, port_row(101, "eth1", device_id=6411)),
@@ -884,14 +888,15 @@ def test_a_merged_neighbour_that_kept_its_own_id_is_no_far_end_host(client, live
         server.register(f"/api/v0/devices/{device_id}/ports", {"status": "ok", "ports": [port]})
     if stored == "before-refresh":
         seed_malformed_entry(neighbour, SERVER_KEY, merged)
-    client.force_login(make_superuser(f"merged-{stored}"))
+    client.force_login(make_superuser(f"merged-{case}"))
     client.post(
         reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[subject.pk]),
         {"server_key": SERVER_KEY},
         HTTP_HX_REQUEST="true",
     )
-    read = "/api/v0/devices/6412/ports" in {request["path"] for request in server.requests}
-    assert read is (stored == "after-refresh")
+    if found_by == "name":
+        read = "/api/v0/devices/6412/ports" in {request["path"] for request in server.requests}
+        assert read is (stored == "after-refresh")
     if stored == "after-refresh":
         seed_malformed_entry(neighbour, SERVER_KEY, merged)
 

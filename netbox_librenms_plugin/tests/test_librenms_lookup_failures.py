@@ -568,3 +568,24 @@ def test_custom_fields_that_become_unreadable_during_the_lookup_block_the_editor
 
     assert response.status_code == 200
     assert response.context["mapping_editor"] == {"blocked": True}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("both_slots", [True, False])
+def test_a_missing_device_whose_id_is_the_controller_id_is_not_offered_for_adding(
+    client, librenms_server, settings, both_slots
+):
+    """The entry with one ID in both slots needs a repair; its host can be in LibreNMS under another ID."""
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    oob_id = ABSENT_DEVICE_ID if both_slots else ABSENT_DEVICE_ID + 1
+    device = make_device("librenms-404-both-slots")
+    seed_malformed_entry(device, server_key, {"id": ABSENT_DEVICE_ID, "oob": {"id": oob_id, "type": "idrac"}})
+    client.force_login(make_superuser("librenms-404-both-slots-user"))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]))
+
+    assert response.status_code == 200
+    assert not response.context["found_in_librenms"]
+    assert response.context["show_add_device"] is (not both_slots)
