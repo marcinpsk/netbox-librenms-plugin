@@ -729,11 +729,12 @@ class TestMergeView(_merge_harness()):
         assert read_mapping(Device.objects.get(pk=donor.pk)).migrated_to(self.server_key) is not None
         assert {obj.pk for obj in spy.prefetched.values()} >= {winner.pk, donor.pk}
         assert spy.reading_scopes() == {"post", "merge_links"}
-        # The view reads the locked pair itself; the dialog check and the save of one row read one object at a time.
+        # The offer and the view read a pair each; the dialog check and the save of one row read one object at a time.
         own_reads = [
             line
             for line in spy.unprefetched()
-            if " read in merge_links " in line or re.search(r" at (post|<genexpr>) \(actions\.py:", line)
+            if " read in merge_links " in line
+            or re.search(r" at (post|<genexpr>|_merge_offer) \((actions|offers)\.py:", line)
         ]
         assert not own_reads, "\n".join(own_reads)
 
