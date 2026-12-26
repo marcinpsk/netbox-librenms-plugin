@@ -1437,9 +1437,9 @@ class TestCheckAndCreateTheRemoteEnd:
         assert local_interface.cable is not None
         assert created.cable_id == local_interface.cable_id
 
-    @pytest.mark.parametrize("constrained", [True, False])
+    @pytest.mark.parametrize(("constraints", "created"), [({"cable__isnull": True}, 0), (None, 1)])
     def test_the_cable_does_not_move_the_new_interface_out_of_the_add_scope(
-        self, librenms_server, settings, constrained
+        self, librenms_server, settings, constraints, created
     ):
         from dcim.models import Cable, Device, Interface
 
@@ -1453,15 +1453,15 @@ class TestCheckAndCreateTheRemoteEnd:
             [("view", Device), ("view", Interface), ("change", Interface), ("view", Cable), ("add", Cable)],
         )
         user = grant(user, "change", Cable)
-        user = grant(user, "add", Interface, constraints={"cable__isnull": True} if constrained else None)
+        user = grant(user, "add", Interface, constraints=constraints)
 
         _logged_in(user).post(
             _remote_create_url(local_device),
             {"expected_local_id": local_interface.pk, "row_id": row_id, "server_key": server_key},
         )
 
-        assert Interface.objects.filter(device=remote_device).exists() is not constrained
-        assert Cable.objects.exists() is not constrained
+        assert Interface.objects.filter(device=remote_device).count() == created
+        assert Cable.objects.count() == created
 
     def test_the_create_records_the_port_binding_with_its_before_state(self, librenms_server, settings):
         """The port is bound by a second, partial save of the new interface, and its change record has the before-state."""

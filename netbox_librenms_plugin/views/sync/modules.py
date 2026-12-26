@@ -2812,12 +2812,12 @@ class ApplyModuleInterfaceTypesView(
             return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
             (interface,) = exc.args
-            # The change scope does not include view scope, so name the interface only when the viewer may see it.
-            if self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
-                detail = f"The updated interface {interface.name} is outside your change permission scope."
-            else:
-                detail = "An updated interface is outside your change permission scope."
-            messages.error(request, f"No interface types were changed. {detail}")
+            # The writer read the interface in the change scope, so the user may see it.
+            messages.error(
+                request,
+                "No interface types were changed. "
+                f"The updated interface {interface.name} is outside your change permission scope.",
+            )
             return _modules_action_response(request, page_device, server_key)
         except _ModuleActionRefused as exc:
             exc.report(request)

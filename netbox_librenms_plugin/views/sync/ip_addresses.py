@@ -1,4 +1,6 @@
 import logging
+from copy import deepcopy
+from dataclasses import dataclass, field
 
 import netaddr
 
@@ -22,7 +24,7 @@ from netbox_librenms_plugin.assessment.ip_addresses import ip_assignment_ports
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_rules import PortSyncBlocked, interface_rules_for_request
 from netbox_librenms_plugin.interface_sync import (
-    require_new_interfaces_in_scope,
+    require_interfaces_in_scope,
     resolve_or_create_interface_from_port,
 )
 from netbox_librenms_plugin.ip_addressing import parse_address_with_prefix
@@ -104,6 +106,16 @@ def _acquire_ip_host_lock(parsed, vrf) -> None:
 def vrf_create_lock_identity(name):
     """Return the advisory lock identity that serializes creating a VRF with *name*."""
     return f"netbox-librenms-plugin:vrf-create:{name}"
+
+
+@dataclass
+class _WrittenRows:
+    """The pks of the interfaces and the addresses that the rows of one IP sync wrote."""
+
+    interfaces: set = field(default_factory=set)
+    created_interfaces: set = field(default_factory=set)
+    # By the action that wrote the address.
+    addresses: dict = field(default_factory=lambda: {"add": set(), "change": set()})
 
 
 class _PrimaryIPNotEligible(Exception):
@@ -464,6 +476,19 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     state["interfaces_by_port_id"].setdefault(bound_id, []).append(interface)
         return state
 
+    def _require_written_rows_in_scope(self, written, interface_model):
+        """Refuse the current row when a row that this sync wrote is now outside the scope of its write."""
+        if written.interfaces:
+            require_interfaces_in_scope(
+                written.interfaces,
+                written.created_interfaces,
+                self.restricted_queryset(interface_model, "add"),
+                self.restricted_queryset(interface_model, "change"),
+            )
+        for action, pks in written.addresses.items():
+            if pks and self.restricted_queryset(IPAddress, action).filter(pk__in=pks).count() < len(pks):
+                raise ValueError(f"The result would be outside your {action} scope.")
+
     def _create_interface_for_ip(
         self,
         obj,
@@ -475,7 +500,14 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         *,
         attribution_ids,
     ):
-        """Create one missing interface from the snapshot port that owns an IP row; a later row resolves to it."""
+        """
+        Create one missing interface from the snapshot port that owns an IP row; a later row resolves to it.
+
+        Returns:
+            tuple: The interface, whether this call created it (else it updated one that the row did not resolve),
+                and the creation state for the next row.
+
+        """
         port = ip_row_port_record(cached_ports_by_id, ip_data.get("port_id"))
         if port is None or port.get("_source") == OOB_INVENTORY_SOURCE:
             raise ValueError("The cached LibreNMS port is missing or ambiguous. Refresh the IP data.")
@@ -519,7 +551,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             interface_model = VMInterface
 
         # Raises PortSyncBlocked before any write when the rules refuse the port for this owner.
-        interface = resolve_or_create_interface_from_port(
+        interface, created = resolve_or_create_interface_from_port(
             owner,
             port,
             rules=interface_rules_for_request(self.request),
@@ -532,7 +564,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         interface_creation_state["interfaces_by_port_id"].setdefault(
             normalize_librenms_port_id(port.get("port_id")), []
         ).append(interface)
-        return interface, interface_creation_state
+        return interface, created, interface_creation_state
 
     def _lock_target_interface(self, obj, interface, interface_creation_state=None, *, attribution_ids):
         """
@@ -1066,7 +1098,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         cached_ports_by_id = index_ip_port_records(assessment.ports_by_id)
         bound_ports_by_id = index_ip_port_records(assessment.bound_ports_by_id)
         interface_creation_state = None
-        created_interface_ids = set()
+        written = _WrittenRows()
         prelocked_host_locks = self._prelock_ip_hosts(
             scope,
             request,
@@ -1085,7 +1117,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             # The row outcomes publish only when the savepoint commits.
             row_results = []
             interface_creation_state_before_row = interface_creation_state
-            created_interface_ids_before_row = set(created_interface_ids)
+            written_before_row = deepcopy(written)
             interfaces_by_port_id_before_row = (
                 {key: list(value) for key, value in interface_creation_state["interfaces_by_port_id"].items()}
                 if interface_creation_state is not None
@@ -1125,7 +1157,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                     interface = target.interface if isinstance(target, VisibleInterface) else None
 
                     if interface is None and create_missing_interfaces:
-                        interface, interface_creation_state = self._create_interface_for_ip(
+                        interface, created, interface_creation_state = self._create_interface_for_ip(
                             obj,
                             ip_data,
                             cached_ports_by_id,
@@ -1134,7 +1166,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             interface_creation_state=interface_creation_state,
                             attribution_ids=attribution_ids,
                         )
-                        created_interface_ids.add(interface.pk)
+                        written.interfaces.add(interface.pk)
+                        if created:
+                            written.created_interfaces.add(interface.pk)
                         row_mutations.add(row_id)
 
                     if interface is not None:
@@ -1242,6 +1276,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         if outcome in {"created", "updated"}:
                             row_mutations.add(row_id)
 
+                    for ip_action in ip_actions or ():
+                        written.addresses[ip_action].add(ip_obj.pk)
+
                     # Primary-IP auto-match for the management IP. The no-interface case is
                     # handled above (the row was skipped before any write), so here the IP is
                     # guaranteed interface-assigned and can satisfy NetBox's primary constraint.
@@ -1255,20 +1292,15 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         except _PrimaryIPNotEligible:
                             row_results.append(("primary_interface_not_eligible", display_address))
 
-                    if created_interface_ids:
-                        # An address or the primary IP of this row can move each created interface out of the scopes.
-                        require_new_interfaces_in_scope(
-                            created_interface_ids,
-                            self.restricted_queryset(type(interface), "add"),
-                            self.restricted_queryset(type(interface), "change"),
-                        )
+                    # An address or the primary IP of this row can move a row that the sync wrote out of the scopes.
+                    self._require_written_rows_in_scope(written, type(interface))
 
             except Exception as exc:
                 if classify_conflict(exc):
                     raise
                 # The savepoint dropped the row's interface, so the catalog drops it too.
                 interface_creation_state = interface_creation_state_before_row
-                created_interface_ids = created_interface_ids_before_row
+                written = written_before_row
                 if interface_creation_state is not None:
                     interface_creation_state["interfaces_by_port_id"].clear()
                     interface_creation_state["interfaces_by_port_id"].update(interfaces_by_port_id_before_row)
