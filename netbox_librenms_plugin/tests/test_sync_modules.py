@@ -3552,8 +3552,8 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
         # view_modulebay is the permission the button gate missed.
         denied = make_user_with_perms("map-existing-denied", [("view", Device), ("add", ModuleBayMapping)])
         client.force_login(denied)
-        # Precondition: the modal really does refuse this user.
-        assert client.get(modal_url, modal_inputs).status_code == 302
+        # Precondition: the modal lists no bay for this user.
+        assert client.get(modal_url, modal_inputs).context["available_bay_names"] == []
         # Effect: so the row must not render a button that leads there.
         assert (
             b'data-action="map-existing-bay"'
@@ -6897,7 +6897,7 @@ def _hidden_bay_user(tag, device, hidden):
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
     from netbox_librenms_plugin.views.base.modules_view import install_permissions
 
-    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate)])
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate), ("add", ModuleBay)])
     for action, model in install_permissions():
         if model is not ModuleBay:
             user = grant(user, action, model)
@@ -7104,12 +7104,12 @@ def test_hidden_child_bays_give_no_fix_model_offer(settings):
 
 def _type_scoped_user(tag, visible_types, *, module_view=True):
     """Return a user who may write modules and bay templates, and may view only the types *visible_types*."""
-    from dcim.models import Module, ModuleBayTemplate, ModuleType
+    from dcim.models import Module, ModuleBay, ModuleBayTemplate, ModuleType
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
     from netbox_librenms_plugin.views.base.modules_view import install_permissions
 
-    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate)])
+    user = make_user_with_perms(f"{tag}-user", [("add", ModuleBayTemplate), ("add", ModuleBay)])
     if module_view:
         user = grant(user, "view", Module)
     for action, model in install_permissions():
@@ -7195,6 +7195,33 @@ def test_a_name_conflict_names_no_module_type_outside_the_view_scope(settings, m
 
     assert 'data-status="Name Conflict"' in rows[3]
     assert (leaf.model in rows[3]) is type_view
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("vendor_grant", ["view", "change", None])
+def test_the_carrier_rule_link_names_a_manufacturer_only_when_the_user_may_see_it(settings, vendor_grant):
+    from html import unescape
+
+    from dcim.models import Manufacturer
+
+    from netbox_librenms_plugin.models import CarrierAutoInstallRule
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type_with_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    configure_librenms_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("carrier-link-device", ["Slot 7", "Holder Bay"])
+    vendor = device.device_type.manufacturer
+    card = make_module_type_with_bays("CARRIER-LINK-CARD", manufacturer=vendor)
+    user = grant(_hidden_bay_user("carrier-link", device, []), "add", CarrierAutoInstallRule)
+    if vendor_grant is not None:
+        user = grant(user, vendor_grant, Manufacturer)
+
+    _html, rows = _render_rows(device, [_placement_row(4, 0, "Mystery Card", card.model, "CARRIER-LINK-SN")], user)
+
+    assert 'data-action="add-carrier-rule"' in rows[4]
+    assert (f"manufacturer={vendor.pk}&" in unescape(rows[4])) is (vendor_grant is not None)
 
 
 @pytest.mark.django_db

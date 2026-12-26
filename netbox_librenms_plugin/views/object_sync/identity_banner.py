@@ -46,7 +46,7 @@ class IdentityBannerView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObject
         """Check the stored links of the object, and render their banners."""
         if object_type not in _MODELS:
             raise Http404("Unsupported object type.")
-        obj = self.visible_object_or_404(_MODELS[object_type], pk=pk)
+        obj = self.page_object_or_404(_MODELS[object_type], pk=pk)
         banners = [banner for link in stored_links(obj) for banner in self._banners(obj, *link)]
         return render(request, "netbox_librenms_plugin/htmx/identity_banners.html", {"banners": banners})
 

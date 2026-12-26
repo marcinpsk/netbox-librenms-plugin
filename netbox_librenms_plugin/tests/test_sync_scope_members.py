@@ -1488,6 +1488,84 @@ def test_the_model_fix_opens_and_posts_for_a_module_type_that_the_user_may_see(c
     )
 
 
+@pytest.mark.parametrize("limited", ["bay", "template", "mapping", None])
+def test_the_model_fix_writes_nothing_outside_the_add_constraints(client, limited):
+    """The template of a device type also adds a bay to each device of the type, and maybe a bay mapping."""
+    from dcim.models import Device, DeviceType, ModuleBay, ModuleBayTemplate
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+
+    page = make_device("fix-model-add-scope")
+    other = make_device("fix-model-add-scope-other")
+    other.device_type = page.device_type
+    other.save()
+    user = make_user_with_perms("fix-model-add-scope-user", [("view", Device), ("view", DeviceType)])
+    constraints = {"bay": {"device_id": page.pk}, "template": {"name": "Other"}, "mapping": {"librenms_name": "Other"}}
+    for kind, model in (("bay", ModuleBay), ("template", ModuleBayTemplate), ("mapping", ModuleBayMapping)):
+        user = grant(user, "add", model, constraints=constraints[kind] if kind == limited else None)
+    client.force_login(user)
+
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+        {
+            "target_kind": "device_type",
+            "target_pk": page.device_type.pk,
+            "name": "Fan Tray 9",
+            "librenms_name": "FT-9",
+            "librenms_class": "fan",
+            "also_create_mapping": "1",
+        },
+    )
+
+    written = (
+        ModuleBay.objects.filter(device__in=[page, other]).count(),
+        ModuleBayTemplate.objects.count(),
+        ModuleBayMapping.objects.count(),
+    )
+    assert written == ((2, 1, 1) if limited is None else (0, 0, 0))
+
+
+def test_the_bay_mapping_of_a_row_is_not_saved_outside_the_add_constraints(client):
+    from dcim.models import Device, ModuleBay
+
+    from netbox_librenms_plugin.models import ModuleBayMapping
+    from netbox_librenms_plugin.tests.conftest import make_module_bay
+
+    page = make_device("bay-map-add-scope")
+    make_module_bay(page, "RE0")
+    user = make_user_with_perms("bay-map-add-scope-user", [("view", Device), ("view", ModuleBay)])
+    client.force_login(grant(user, "add", ModuleBayMapping, constraints={"netbox_bay_name": "RE1"}))
+
+    client.post(
+        reverse("plugins:netbox_librenms_plugin:add_bay_template", args=[page.pk]),
+        {"mode": "map_existing", "librenms_name": "Routing Engine 0", "name": "RE0", "mapping_kind": "exact"},
+    )
+
+    assert not ModuleBayMapping.objects.exists()
+
+
+@pytest.mark.parametrize("page_name", ["sync", "banner"])
+@pytest.mark.parametrize("view_elsewhere", [True, False])
+def test_a_page_opens_for_a_change_only_object_when_the_user_may_view_the_model(
+    client, default_server, page_name, view_elsewhere
+):
+    """Each tab request needs the view permission of the model, so the page needs it too."""
+    from dcim.models import Device
+
+    page = make_device("page-change-only")
+    user = make_user_with_perms("page-change-only-user", [("change", Device)], constraints={"pk": page.pk})
+    if view_elsewhere:
+        user = grant(user, "view", Device, constraints={"pk": 0})
+    client.force_login(user)
+    name, args = (
+        ("device_librenms_sync", [page.pk]) if page_name == "sync" else ("identity_banner", ["device", page.pk])
+    )
+
+    response = client.get(reverse(f"plugins:netbox_librenms_plugin:{name}", args=args))
+
+    assert response.status_code == (200 if view_elsewhere else 404)
+
+
 def test_the_platform_create_takes_a_manufacturer_that_the_user_may_only_change(client, servers):
     """The modal offers a change-only manufacturer, so the create accepts it."""
     from dcim.models import Manufacturer, Platform

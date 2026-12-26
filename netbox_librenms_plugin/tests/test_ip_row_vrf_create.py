@@ -314,21 +314,25 @@ class TestVRFVisibility:
         assert len(refusals) == 1
         assert "already has" not in refusals[0] and RD_VRF[0] not in refusals[0] and RD_VRF[1] not in refusals[0]
 
-    @pytest.mark.parametrize("hidden", [True, False], ids=["hidden", "viewable"])
+    @pytest.mark.parametrize("scope", ["hidden", "change", "viewable"])
     @pytest.mark.parametrize("rejected_by", ["unique-check", "constraint"])
     @pytest.mark.parametrize("rival_vanishes", [False, True], ids=["rival-stays", "rival-vanishes"])
     def test_an_rd_taken_after_the_locked_check_is_disclosed_only_to_a_viewer(
-        self, client, seeded, monkeypatch, hidden, rejected_by, rival_vanishes
+        self, client, seeded, monkeypatch, scope, rejected_by, rival_vanishes
     ):
         """No lock covers the RD, so a rival can commit between the check and the save, and go before the re-read."""
         from ipam.models import VRF
 
         from netbox_librenms_plugin.views.sync import ip_addresses
 
-        owner = seeded(f"vrf-rd-race-{hidden}-{rejected_by}-{rival_vanishes}")
+        hidden = scope == "hidden"
+        owner = seeded(f"vrf-rd-race-{scope}-{rejected_by}-{rival_vanishes}")
         if hidden:
             client = self._constrained_client(client, f"vrf-rd-race-{rejected_by}-{rival_vanishes}")
             grant(get_user(client), "add", VRF)
+        elif scope == "change":
+            client = self._constrained_client(client, f"vrf-rd-race-change-{rejected_by}-{rival_vanishes}")
+            grant(grant(get_user(client), "add", VRF), "change", VRF)
         else:
             client = _superuser_client(client)
         original = ip_addresses._vrf_collision_refusal

@@ -4,7 +4,7 @@ from urllib.parse import quote_plus
 
 from django.contrib import messages
 from django.contrib.auth.mixins import PermissionRequiredMixin
-from django.http import HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import get_script_prefix
 from django.utils.html import format_html
@@ -477,6 +477,12 @@ class NetBoxObjectPermissionMixin:
         actions. Each handler of a tab resolves that object here, so it takes every object that the tab shows.
         """
         return get_object_or_404(self.visible_queryset(model), **kwargs)
+
+    def page_object_or_404(self, model, **kwargs):
+        """Resolve the object of a page as its tab handlers do: they need the view permission of the model too."""
+        if not self.request.user.has_perm(get_permission_for_model(model, "view")):
+            raise Http404(f"No {model._meta.verbose_name} matches the given query.")
+        return self.visible_object_or_404(model, **kwargs)
 
     # This is the canonical permission helper trusted by the import-disclosure rule.
     # nosemgrep: import-disclosure-sanitizer-shadow

@@ -96,6 +96,7 @@ from netbox_librenms_plugin.sync_cache import (
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
     classify_conflict,
+    saved_all_in_scope,
     saved_in_scope,
     update_existing_row,
 )
@@ -3843,6 +3844,13 @@ class MoveModuleView(
         return _modules_action_response(request, page_device, server_key)
 
 
+BAY_REPAIR_OUTSIDE_SCOPE = "Nothing was added: a new row would be outside your add permission constraints."
+
+
+class _BayRepairOutOfScope(Exception):
+    """Roll back a bay repair whose new rows leave the add scope of the caller."""
+
+
 class AddBayTemplateView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
@@ -3916,12 +3924,12 @@ class AddBayTemplateView(
             instances: The existing instances whose complete Device scope is locked.
 
         Returns:
-            int: The number of module bays created on existing instances.
+            list[ModuleBay]: The module bays created on existing instances.
 
         """
         from dcim.models import ModuleBay
 
-        instantiated = 0
+        instantiated = []
         if target_kind == "device_type":
             for device in instances:
                 bay = bay_template.instantiate(device=device)
@@ -3929,7 +3937,7 @@ class AddBayTemplateView(
                     continue
                 bay.full_clean()
                 bay.save()
-                instantiated += 1
+                instantiated.append(bay)
         elif target_kind == "module_type":
             for module in instances:
                 bay = bay_template.instantiate(device=module.device, module=module)
@@ -3937,7 +3945,7 @@ class AddBayTemplateView(
                     continue
                 bay.full_clean()
                 bay.save()
-                instantiated += 1
+                instantiated.append(bay)
         return instantiated
 
     @staticmethod
@@ -4147,6 +4155,10 @@ class AddBayTemplateView(
                 with atomic_with_events():
                     mapping.full_clean()
                     mapping.save()
+                    if not saved_in_scope(mapping, request.user, "add"):
+                        raise _BayRepairOutOfScope
+            except _BayRepairOutOfScope:
+                messages.error(request, BAY_REPAIR_OUTSIDE_SCOPE)
             except (ValidationError, IntegrityError) as exc:
                 # It looks for a constraint name in the text; the page gets fixed text or exception_text_for.
                 # nosemgrep: caught-error-text  # noqa: ERA001
@@ -4410,7 +4422,11 @@ class AddBayTemplateView(
                 scope.validate()
                 if [instance.pk for instance in current] != [instance.pk for instance in instances]:
                     raise ValidationError("The bay template instances changed. Refresh Modules and try again.")
-                instantiated_count = self._instantiate_template_on_existing(bay_template, target_kind, current)
+                added = [
+                    bay_template,
+                    *self._instantiate_template_on_existing(bay_template, target_kind, current),
+                ]
+                instantiated_count = len(added) - 1
                 if will_add_mapping:
                     mapping = ModuleBayMapping(
                         librenms_name=mapping_libre_value,
@@ -4422,6 +4438,9 @@ class AddBayTemplateView(
                     mapping.full_clean()
                     mapping.save()
                     mapping_created = True
+                    added.append(mapping)
+                if not saved_all_in_scope(added, request.user, "add"):
+                    raise _BayRepairOutOfScope
             instantiate_note = ""
             if instantiated_count:
                 noun = "device" if target_kind == "device_type" else "module"
@@ -4441,6 +4460,8 @@ class AddBayTemplateView(
                 _schedule_module_cache_mutation(request, device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
+        except _BayRepairOutOfScope:
+            messages.error(request, BAY_REPAIR_OUTSIDE_SCOPE)
         except (ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise

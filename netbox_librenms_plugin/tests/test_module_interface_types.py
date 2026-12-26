@@ -291,6 +291,27 @@ class TestModuleInterfaceTypeTab:
         opened = response.status_code == 200 and not response.has_header("HX-Redirect")
         assert (button is not None, opened) == (missing_view is None, missing_view is None)
 
+    def test_the_preview_lists_an_interface_that_the_user_may_only_change(self, client, settings):
+        from dcim.models import Device, Interface, Module
+
+        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        configure_default_librenms_server(settings)
+        device, module = _module_with_templates("type-preview-change-only", [("Ethernet1", "10gbase-x-sfpp")])
+        interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms("type-preview-change-only", [("view", Device), ("view", Module)])
+        user = grant(user, "view", Interface, constraints={"name": "Management1"})
+        client.force_login(grant(user, "change", Interface))
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:module_interface_type_preview", kwargs={"pk": device.pk}),
+            {"module_id": module.pk, "server_key": "default", "selected_device_id": device.pk},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert [mismatch["interface"] for mismatch in response.context["mismatches"]] == [interface]
+
     @pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
     def test_the_preview_names_the_module_type_only_in_the_view_scope(self, client, settings, type_visible):
         """The preview loads the module through the Module scope; its type needs the ModuleType scope to be named."""
