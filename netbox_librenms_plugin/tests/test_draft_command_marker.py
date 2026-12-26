@@ -1,12 +1,18 @@
 """
-Guard: every element of the IP tab and its dialogs that posts carries ``data-draft-command``.
+Guards for the templates of the tabs on the draft (IP Addresses, VLANs), which ``sync_draft.js`` drives.
 
-The draft writer of the sync page (``sync_draft.js``) keys on that marker alone. A post that it does not see
-as a command neither waits for the draft writes nor makes the READs sent before it stale, so an older READ
-can show the tab from before the change. The scan reads the templates that the IP views name and every
-plugin template that they include. Limit: an include whose name is a variable is not followed.
+Every element that posts carries ``data-draft-command``. The draft writer keys on that marker alone: a post that
+it does not see as a command neither waits for the draft writes nor makes the READs sent before it stale, so an
+older READ can show the tab from before the change.
+
+No template of a tab holds a modal element. A READ replaces the tab content, and an open dialog in it would go
+with it and leave its backdrop: a dialog renders into ``#htmx-modal``, outside the tabs.
+
+The scan reads the templates that the views of each tab name, every plugin template that they include, and the
+markup that the tables of the tabs render in Python. Limit: an include whose name is a variable is not followed.
 """
 
+import ast
 import re
 from pathlib import Path
 
@@ -14,18 +20,48 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 TEMPLATES = PACKAGE / "templates"
-IP_VIEWS = (PACKAGE / "views/base/ip_addresses_view.py", PACKAGE / "views/sync/ip_addresses.py")
+TAB_VIEWS = {
+    "ipaddresses": ("views/base/ip_addresses_view.py", "views/sync/ip_addresses.py"),
+    "vlans": ("views/base/vlan_table_view.py", "views/sync/vlans.py"),
+}
 PLUGIN_TEMPLATE = re.compile(r"""["'](netbox_librenms_plugin/[\w/.-]+\.html)["']""")
 INCLUDE = re.compile(r"""\{%\s*include\s+["'](netbox_librenms_plugin/[\w/.-]+\.html)["']""")
 # One opening tag; a template tag inside it can hold ">".
 OPENING_TAG = re.compile(r"<[a-zA-Z][\w-]*((?:[^>{]|\{[^}]*\})*)>")
 POSTS = re.compile(r"""\bmethod\s*=\s*["']post["']|\bhx-(?:post|put|patch|delete)\s*=""", re.IGNORECASE)
 MARKER = re.compile(r"""\bdata-draft-command\s*=\s*["'](?:draft|confirm|action|refresh)["']""")
+MODAL = re.compile(r"""\bclass\s*=\s*(?:"[^"]*(?<![\w-])modal(?![\w-])|'[^']*(?<![\w-])modal(?![\w-]))""")
 
 
-def ip_tab_templates():
-    """Return the plugin templates that the IP views render, with every plugin template that they include."""
-    pending = {name for view in IP_VIEWS for name in PLUGIN_TEMPLATE.findall(view.read_text(encoding="utf-8"))}
+# The tables of the tabs on the draft, which render some posting elements in Python.
+TAB_TABLES = ("tables/vlans.py", "tables/ipaddresses.py", "tables/draft_rows.py")
+
+
+def python_markup(path):
+    """Return each string of the module *path*: a constant, or an f-string with each placeholder as ``{}``."""
+    return source_markup((PACKAGE / path).read_text(encoding="utf-8"))
+
+
+def source_markup(source):
+    """Return each string literal of the Python *source*; an f-string is one string, its placeholders ``{}``."""
+    tree = ast.parse(source)
+    in_fstring = {id(part) for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for part in node.values}
+    texts = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.JoinedStr):
+            texts.append("".join(part.value if isinstance(part, ast.Constant) else "{}" for part in node.values))
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in in_fstring:
+            texts.append(node.value)
+    return texts
+
+
+def tab_templates(tab):
+    """Return the plugin templates that the views of *tab* render, with every plugin template that they include."""
+    pending = {
+        name
+        for view in TAB_VIEWS[tab]
+        for name in PLUGIN_TEMPLATE.findall((PACKAGE / view).read_text(encoding="utf-8"))
+    }
     found = set()
     while pending:
         name = pending.pop()
@@ -33,6 +69,11 @@ def ip_tab_templates():
             found.add(name)
             pending.update(INCLUDE.findall((TEMPLATES / name).read_text(encoding="utf-8")))
     return found
+
+
+def modal_tags(text):
+    """Return each opening tag in *text* whose class names a modal."""
+    return [tag.group(0) for tag in OPENING_TAG.finditer(text) if MODAL.search(tag.group(1))]
 
 
 def unmarked_posting_tags(text):
@@ -44,19 +85,38 @@ def unmarked_posting_tags(text):
     ]
 
 
-def test_the_scan_reads_the_ip_tab_and_its_dialogs():
-    assert {
-        "netbox_librenms_plugin/_ipaddress_sync_content.html",
-        "netbox_librenms_plugin/inc/_ipaddress_sync_refresh.html",
-        "netbox_librenms_plugin/htmx/ip_address_conflicts.html",
-        "netbox_librenms_plugin/ip_address_conflicts_page.html",
-    } <= ip_tab_templates()
+@pytest.mark.parametrize(
+    ("tab", "templates"),
+    [
+        (
+            "ipaddresses",
+            {
+                "_ipaddress_sync_content.html",
+                "inc/_ipaddress_sync_refresh.html",
+                "htmx/ip_address_conflicts.html",
+                "ip_address_conflicts_page.html",
+            },
+        ),
+        (
+            "vlans",
+            {
+                "_vlan_sync_content.html",
+                "inc/_vlan_sync_refresh.html",
+                "htmx/vlan_conflicts.html",
+                "vlan_conflicts_page.html",
+            },
+        ),
+    ],
+)
+def test_the_scan_reads_the_tab_and_its_dialogs(tab, templates):
+    assert {f"netbox_librenms_plugin/{name}" for name in templates} <= tab_templates(tab)
 
 
-def test_every_element_that_posts_in_the_ip_tab_and_its_dialogs_is_a_draft_command():
+@pytest.mark.parametrize("tab", sorted(TAB_VIEWS))
+def test_every_element_that_posts_in_the_tab_and_its_dialogs_is_a_draft_command(tab):
     unmarked = {
         name: tags
-        for name in sorted(ip_tab_templates())
+        for name in sorted(tab_templates(tab))
         if (tags := unmarked_posting_tags((TEMPLATES / name).read_text(encoding="utf-8")))
     }
 
@@ -78,3 +138,45 @@ def test_every_element_that_posts_in_the_ip_tab_and_its_dialogs_is_a_draft_comma
 )
 def test_the_check_finds_an_element_that_posts_without_a_marker(markup, unmarked):
     assert bool(unmarked_posting_tags(markup)) is unmarked
+
+
+@pytest.mark.parametrize("path", TAB_TABLES)
+def test_every_element_that_posts_in_the_tables_of_the_tabs_is_a_draft_command(path):
+    unmarked = [tag for text in python_markup(path) for tag in unmarked_posting_tags(text)]
+
+    assert not unmarked, f"give each of these a data-draft-command marker (see sync_draft.js): {unmarked}"
+
+
+@pytest.mark.parametrize(
+    ("source", "unmarked"),
+    [
+        ("f'<button hx-post=\"{url}\">Sync</button>'", True),
+        ('f\'<button data-draft-command="action" hx-post="{url}">Sync</button>\'', False),
+        ("'<form method=\"post\">'", True),
+    ],
+)
+def test_the_table_scan_reads_an_f_string_as_one_markup(source, unmarked):
+    assert bool([tag for text in source_markup(source) for tag in unmarked_posting_tags(text)]) is unmarked
+
+
+@pytest.mark.parametrize("tab", sorted(TAB_VIEWS))
+def test_no_template_of_the_tab_holds_a_modal(tab):
+    modals = {
+        name: tags for name in sorted(tab_templates(tab)) if (tags := modal_tags((TEMPLATES / name).read_text("utf-8")))
+    }
+
+    assert not modals, f"render each of these on demand into #htmx-modal: {modals}"
+
+
+@pytest.mark.parametrize(
+    ("markup", "modal"),
+    [
+        ('<div class="modal fade" id="helpModal">', True),
+        ("<div id='helpModal' class='fade modal'>", True),
+        ('<div class="modal{% if wide %} modal-lg{% endif %}">', True),
+        ('<div class="{% if full_page %}card-header{% else %}modal-header{% endif %}">', False),
+        ('<button data-bs-dismiss="modal" class="btn">', False),
+    ],
+)
+def test_the_check_finds_a_modal(markup, modal):
+    assert bool(modal_tags(markup)) is modal

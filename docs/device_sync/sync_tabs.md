@@ -78,11 +78,11 @@ In the [filter](#filters), **Sync state** shows the synced addresses, the addres
 
 ## VLANs
 
-Available for Devices. This tab creates VLANs reported by LibreNMS. Each VLAN can use a suitable VLAN group based on NetBox scope, or remain global when no group is selected.
+Available for Devices. This tab creates VLANs reported by LibreNMS. Each VLAN can use a suitable VLAN group based on NetBox scope, or remain global when no group is selected. When NetBox has the VLAN in more than one suitable group, the row offers no change until you select a group or **No Group (Global)**.
 
 Interface VLAN assignments are handled by the Interfaces tab rather than this tab.
 
-A sync applies the change that the row showed. A changed group checks the row again, and Sync stays unavailable until the check answers. A rename of an existing VLAN asks for a confirmation first. When the VLAN, the group, the LibreNMS row or the proposed name changes after the page was shown, or the page is older than one hour, the row is not synced: the message names what changed, and a refresh shows the current state. Without JavaScript, **Review choices** shows the changes of the ticked rows with their groups first, and nothing changes until you apply them there.
+A sync applies the change that the row showed when you selected it. A changed group compares the row again and clears its checkbox, so select the row again. A synced row keeps its group until the next refresh. A rename of an existing VLAN asks for a confirmation first. When the VLAN, the group, the LibreNMS row or the proposed name changes after you selected the row, or the selection is older than one hour, the row is not synced: the message names it, and the row shows its current state to select again. Without JavaScript, **Review choices** shows the changes of the ticked rows with their groups first, and nothing changes until you apply them there.
 
 In the [filter](#filters), **Sync state** shows the VLANs that NetBox has with the same name, with another name, or does not have. A VLAN with an invalid or duplicate VID is in no state. On the Interfaces tab, the VLAN modal option that applies the groups to all interfaces saves them for the whole device, on every page and in every filter. If a group is outside the scope of an interface, that interface keeps its automatic selection.
 
