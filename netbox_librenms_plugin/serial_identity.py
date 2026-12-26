@@ -311,6 +311,15 @@ def is_identity(value, context: SerialContext) -> bool:
     return not context.unavailable and bool(context._key(value))
 
 
+def follows_plan(device, value: str | None, planned: str | None) -> bool:
+    """
+    Return whether a write that stores the text *value* on *device* does what its offer *planned*; None stores nothing.
+
+    A planned text that the Device has by now needs no write.
+    """
+    return value == planned or (value is None and device.serial == planned)
+
+
 def stored_form_differs(stored, incoming, context: SerialContext) -> bool:
     """Return whether *stored* names the hardware of *incoming* but is not the form a writer stores for it."""
     # The exact stored text: padding around a matching serial is another form too.
@@ -715,6 +724,11 @@ def assignment_lock(serials: Iterable, *, model, rules: SerialRules) -> None:
         acquire_advisory_transaction_lock(identity)
 
 
+def read_lock_rules(serials: Iterable, *, rules: SerialRules) -> None:
+    """Read each serial rule that ``assignment_lock`` reads for *serials*, so a page stops on the broken rule that stops the write."""
+    _probe_keys([_text(serial) for serial in serials], rules)
+
+
 @dataclass(frozen=True)
 class Assignment:
     """
@@ -751,9 +765,11 @@ def _share_locked_master_id(chassis_id, *, wait=True):
 
 def lock_chassis_of(device_pk) -> None:
     """
-    Take ``FOR SHARE`` on the chassis row of the Device *device_pk*; a writer calls it before the device row lock.
+    Take ``FOR SHARE`` on the chassis row of the Device *device_pk*; a writer calls it before it locks that row.
 
-    NetBox's chassis edit locks the chassis row before the member rows, so a writer takes the same order.
+    NetBox's chassis edit locks the chassis row before the member rows, and a writer of one member takes the same
+    order. An OOB attach that matched another member than the link holder locks the matched member first. PostgreSQL
+    then can end one of the two transactions as a deadlock, which saves nothing, and the user tries again.
     """
     from dcim.models import Device
 
@@ -956,8 +972,16 @@ def retype_conflict(device, device_type, *, rules: SerialRules, scope: RetypeSco
 
 
 def retype_held(device, device_type, *, rules: SerialRules) -> bool:
-    """Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks."""
-    return _retype_refused(device, device_type, rules=rules, scope=retype_scope(device))
+    """
+    Return whether ``retype_conflict`` refuses *device_type* on *device* now; a page reads it without locks.
+
+    Raises:
+        RuleConfigurationError: A serial rule that ``retype_lock`` reads for the write is broken.
+
+    """
+    scope = retype_scope(device)
+    read_lock_rules([serial for _pk, serial in (*scope.devices, *scope.modules)], rules=rules)
+    return _retype_refused(device, device_type, rules=rules, scope=scope)
 
 
 def _retype_refused(device, device_type, *, rules: SerialRules, scope: RetypeScope) -> bool:

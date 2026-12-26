@@ -605,6 +605,59 @@ def test_a_generic_controller_name_offers_both_roles(client, server):
     assert dialog.form(OOB) is not None
 
 
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_controller_whose_raw_hostname_names_the_host_is_attached(client, server):
+    """The import prefers the sysName, which names no Device; only the raw hostname matches."""
+    host = make_device("raw-edge.example")
+    serve(server, hostname="raw-edge.example", sysName="raw-edge-oob")
+    naming = {"use-sysname-toggle": "on"}
+    form = open_dialog(client, **naming).form(OOB)
+
+    post(client, OOB, **form.fields | naming)
+
+    assert read_mapping(Device.objects.get(pk=host.pk)).oob_id(SERVER) == ROW_ID
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client, server):
+    """The row has the role of the controller only by its serial: its name and OS name no controller type."""
+    host = make_device("platform-edge", serial=f"\u00a0{SERIAL}\u00a0")
+    serve(server, hostname="platform-edge-oob", serial=SERIAL)
+    dialog = open_dialog(client)
+    assert dialog.form(OOB) is not None
+
+    text = post(client, "create_platform_from_import", platform_name="Controller OS")
+
+    assert REFUSALS[Reason.OWN_CONTROLLER_ID] in text
+    assert not Platform.objects.filter(name="Controller OS").exists()
+    assert Device.objects.get(pk=host.pk).platform is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_host_at_a_shared_primary_and_oob_address_can_take_a_new_platform(client, server):
+    """The address is also the primary one, and nothing else names a controller."""
+    address_match_at_an_oob_ip_that_is_also_primary(server)
+
+    post(client, "create_platform_from_import", platform_name="Shared address OS")
+
+    assert Device.objects.get(name="by-address").platform.name == "Shared address OS"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_host_at_a_shared_primary_and_oob_address_keeps_its_field_actions(client, server):
+    Platform.objects.create(name="ios", slug="ios")
+    address_match_at_an_oob_ip_that_is_also_primary(server)
+
+    form = open_dialog(client).form(LINK, action="sync_platform")
+    post(client, LINK, **form.fields)
+
+    assert Device.objects.get(name="by-address").platform.name == "ios"
+
+
 def _drop_the_address(server):
     """Serve the row of the state again without an address."""
     (row,) = server.routes[f"GET /api/v0/devices/{ROW_ID}"][1]["devices"]
@@ -1738,11 +1791,11 @@ def test_a_merge_candidate_that_disappears_gives_a_refusal(client, server, gone,
     """The device goes after each of the queries that read the pair."""
     case = MergeCase(server)
     serve(server, **case.row)
-    pair, reads = {case.target.pk, case.donor.pk}, []
+    pair, reads = (case.target.pk, case.donor.pk), []
 
     def delete(execute, sql, params, many, context):
         result = execute(sql, params, many, context)
-        if '"dcim_device"."id" IN (' in sql and pair <= set(params or ()):
+        if '"dcim_device"."id" IN (' in sql and all(pk in (params or ()) for pk in pair):
             reads.append(sql)
             if len(reads) == read:
                 Device.objects.filter(pk=getattr(case, gone).pk).delete()
@@ -1764,6 +1817,20 @@ def test_a_modelled_controller_takes_the_controller_row_as_its_own_link(client, 
     serve(server, hostname=target.name, os="idrac", ip="")
 
     form = open_dialog(client, **{DECLARED: "controller"}).form(LINK, action="link")
+    post(client, LINK, **form.fields)
+
+    assert read_mapping(Device.objects.get(pk=target.pk)).own_id(SERVER) == ROW_ID
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize(("hostname", "action"), [("link.example.net", "link"), ("bmc-2.example.net", "update")])
+def test_a_modelled_controller_with_the_serial_of_its_row_takes_its_own_link(client, server, hostname, action):
+    target = _modelled_as_a_controller(LinkCase(server).target, by_platform=True)
+    Device.objects.filter(pk=target.pk).update(serial=SERIAL)
+    serve(server, hostname=hostname, os="idrac", serial=SERIAL)
+
+    form = open_dialog(client).form(LINK, action=action)
     post(client, LINK, **form.fields)
 
     assert read_mapping(Device.objects.get(pk=target.pk)).own_id(SERVER) == ROW_ID

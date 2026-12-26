@@ -1,6 +1,7 @@
 """What an import dialog shows, so that a request writes only what its user saw."""
 
 import json
+from dataclasses import astuple
 
 from dcim.models import Device
 from django.utils.crypto import constant_time_compare, salted_hmac
@@ -8,8 +9,10 @@ from django.utils.crypto import constant_time_compare, salted_hmac
 from netbox_librenms_plugin.import_plan import ImportRowIntent, import_row_fields
 from netbox_librenms_plugin.import_validation_helpers import LINKED_MATCHES, merge_candidate_pks
 from netbox_librenms_plugin.platform_versions import platform_version_tracking_enabled
+from netbox_librenms_plugin.serial_identity import SerialRules
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.views.imports.oob_ip import decide_oob_ip
+from netbox_librenms_plugin.views.imports.serials import serial_contexts, serial_state
 
 SHOWN_FIELD = "shown_digest"
 SHOWN_CHANGED = "The LibreNMS or NetBox data changed since the details were opened. Open the details again."
@@ -47,6 +50,7 @@ def shown_digest(request, row, validation, server_key) -> str:
     controller answer: the request brings its own.
     """
     device_type, platform = validation["device_type"]["device_type"], validation["platform"]["platform"]
+    serial_rules = SerialRules.load()
     shown = [
         # Only None is a missing fact: LibreNMS sends an all-digit serial as a JSON number, also 0.
         ["" if (value := row.get(fact)) is None else str(value).strip() for fact in SHOWN_FACTS],
@@ -57,6 +61,9 @@ def shown_digest(request, row, validation, server_key) -> str:
         [validation["resolved_name"], validation["suggested_name"]],
         platform_version_tracking_enabled(),
         _shown_oob_ip(request, row, validation, server_key),
+        astuple(serial_state(validation["existing_device"], row.get("serial"), rules=serial_rules, user=request.user)),
+        # A forced type change stores the serial under the rules that the new type gives.
+        serial_contexts(validation["existing_device"], device_type, row.get("serial"), rules=serial_rules),
     ]
     # Keyed, because the match can include an object that the user may not view.
     return salted_hmac(__name__, json.dumps(shown), algorithm="sha256").hexdigest()
