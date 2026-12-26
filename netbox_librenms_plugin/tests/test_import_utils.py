@@ -2150,7 +2150,10 @@ class TestRefreshExistingDeviceCrossModelIdWins:
         from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests.conftest import make_device
 
-        NormalizationRule.objects.create(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")
+        # clean() refuses a substitution template on a serial rule, so this rule is a legacy row.
+        NormalizationRule.objects.bulk_create(
+            [NormalizationRule(scope="serial", match_pattern=r"^VENDOR-PLACEHOLDER$", replacement="N/A")]
+        )
         make_device("rule-placeholder-host", serial="VENDOR-PLACEHOLDER")
         libre_device = {
             "device_id": 556,
