@@ -110,12 +110,14 @@ def _locked(key):
         yield
 
 
-def _new_record(scope, generation, fingerprint):
+def _new_record(scope, generation, fingerprint, *, cleared):
     return {
         "draft_id": secrets.token_hex(16),
         "scope": scope,
         "generation": generation,
         "fingerprint": fingerprint,
+        # Whether it replaced rows of the user, who was not told yet.
+        "cleared": cleared,
         "revision": 0,
         "entries": {},
         "fences": {},
@@ -147,11 +149,10 @@ def _stored(entry):
 class SelectionDraft:
     """One user's draft for one table of a sync tab; open it with :meth:`open`."""
 
-    def __init__(self, key, record, cleared):
+    def __init__(self, key, record):
         """Hold the draft read from the cache; use :meth:`open` instead."""
         self._key = key
         self._record = record
-        self.cleared = cleared
         # Set by restore() and release(): another mutation of the draft came after the page's revision.
         self.changed_since_claim = False
 
@@ -162,9 +163,9 @@ class SelectionDraft:
 
         A stored draft of another scope or generation is replaced by an empty one only while *generation*
         is the published one. A presentation of an older generation gets a detached empty draft, which is
-        never stored: every command on it conflicts, so it cannot replace the newer draft. ``cleared`` is
-        True only on the open that replaced a draft of the same scope that had entries (a data refresh), so
-        the page can tell the user once; a scope change starts empty with no notice.
+        never stored: every command on it conflicts, so it cannot replace the newer draft. A draft that replaced
+        one of the same scope that had entries (a data refresh) keeps that fact for :meth:`take_cleared`; a
+        scope change starts empty with no notice.
 
         Args:
             user (User): The signed-in user who owns the draft.
@@ -185,19 +186,19 @@ class SelectionDraft:
         record = cache.get(key)
         if _is_bound(record, scope, generation, fingerprint):
             cache.touch(key, DRAFT_TTL_SECONDS)
-            return cls(key, record, cleared=False)
+            return cls(key, record)
         with _locked(key):
             # Another request can have replaced it while this one waited for the lock.
             record = cache.get(key)
             if _is_bound(record, scope, generation, fingerprint):
                 cache.touch(key, DRAFT_TTL_SECONDS)
-                return cls(key, record, cleared=False)
+                return cls(key, record)
             if published() != generation:
-                return cls(key, _new_record(scope, generation, fingerprint), cleared=False)
-            cleared = bool(record and record["scope"] == scope and record["entries"])
-            record = _new_record(scope, generation, fingerprint)
+                return cls(key, _new_record(scope, generation, fingerprint, cleared=False))
+            cleared = bool(record and record["scope"] == scope and (record["entries"] or record["cleared"]))
+            record = _new_record(scope, generation, fingerprint, cleared=cleared)
             cache.set(key, record, DRAFT_TTL_SECONDS)
-        return cls(key, record, cleared)
+        return cls(key, record)
 
     @classmethod
     def find(cls, user, subject, tab, variant, server_key, scope, generation, fingerprint=None):
@@ -213,7 +214,18 @@ class SelectionDraft:
         if not _is_bound(record, scope, generation, fingerprint):
             return None
         cache.touch(key, DRAFT_TTL_SECONDS)
-        return cls(key, record, cleared=False)
+        return cls(key, record)
+
+    def take_cleared(self):
+        """Return whether this draft replaced rows of the user, once: the caller tells the user."""
+        if not self._record["cleared"]:
+            return False
+        with _locked(self._key):
+            record = cache.get(self._key)
+            if record is None or record["draft_id"] != self.draft_id or not record["cleared"]:
+                return False
+            cache.set(self._key, {**record, "cleared": False}, DRAFT_TTL_SECONDS)
+        return True
 
     @property
     def draft_id(self):

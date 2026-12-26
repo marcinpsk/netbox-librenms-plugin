@@ -329,7 +329,7 @@ class BaseVLANTableView(
             )
             vlan_table.configure(request)
             VLAN_DRAFT.bind(vlan_table, request, obj, server_key, draft, filters)
-            draft_state = draft_context(vlan_table, draft.cleared)
+            draft_state = draft_context(vlan_table, VLAN_DRAFT.take_cleared(request, draft))
 
         # Calculate cache TTL
         cache_ttl = source_cache.remaining_ttl(obj, Resource.VLANS, server_key, snapshot=snapshot)

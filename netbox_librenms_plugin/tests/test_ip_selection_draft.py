@@ -27,7 +27,7 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _ip_row, _serve_librenms_ip_rows
+from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _ip_row, _seed_ip_rows, _serve_librenms_ip_rows
 from netbox_librenms_plugin.tests import test_ip_row_vrf_create
 from netbox_librenms_plugin.views.sync.ip_addresses import SELECTION_CHANGED
 from netbox_librenms_plugin.tests.view_test_helpers import (
@@ -532,6 +532,21 @@ def test_a_data_refresh_clears_the_selection_and_says_so(client, live_librenms, 
     after = ip_tab(client, tab)
     assert not _checked(after, CREATE_ROW)
     assert "data-selection-cleared" not in after.html
+
+
+def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_ip_tab(client, tab):
+    select_ip_rows(client, tab, [CREATE_ROW])
+    _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+    page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[tab.pk])
+
+    other, first, second = [
+        client.get(page, {"tab": name, "server_key": SERVER_KEY}).content.decode()
+        for name in ("interfaces", "ipaddresses", "ipaddresses")
+    ]
+
+    # Each page renders the pane of the IP tab, but only the second one shows it to the user.
+    assert all('id="librenms-ipaddress-table"' in html for html in (other, first, second))
+    assert ["data-selection-cleared" in html for html in (other, first, second)] == [False, True, False]
 
 
 def test_a_filter_keeps_the_draft_and_another_name_field_has_its_own(client, tab):

@@ -48,6 +48,8 @@ from netbox_librenms_plugin.utils import get_interface_name_field, normalize_ip_
 # The draft choice that holds a row's VRF: "" is Global, else the VRF pk.
 VRF_CHOICE = "vrf"
 ROWS_TEMPLATE = "netbox_librenms_plugin/inc/sync_table_rows.html"
+# The request attribute that names the active tab of a full page, which renders the pane of every tab.
+ACTIVE_TAB_ATTRIBUTE = "librenms_active_sync_tab"
 # The header of every draft command answer: the draft revision after the command.
 REVISION_HEADER = "X-Draft-Revision"
 # The header of every draft command answer: the number of selected rows that the page does not show.
@@ -135,6 +137,12 @@ class DraftTab:
     def find(self, request, obj, server_key, snapshot):
         """Return the request user's stored draft of the snapshot that a command read, or None."""
         return SelectionDraft.find(*self._identity(request, obj, server_key, snapshot))
+
+    def take_cleared(self, request, draft):
+        """Return whether the page must say that *draft* replaced the user's rows: once, and only where the tab shows."""
+        if getattr(request, ACTIVE_TAB_ATTRIBUTE, self.tab.value) != self.tab.value:
+            return False
+        return draft.take_cleared()
 
     def authentic_operation(self, request, obj, server_key, token):
         """
@@ -309,7 +317,7 @@ def draft_context(table, cleared):
 
     Args:
         table (Table): The table that ``DraftTab.bind`` bound.
-        cleared (bool): Whether the data refresh replaced a draft that had rows.
+        cleared (bool): The result of ``DraftTab.take_cleared``.
 
     """
     return {

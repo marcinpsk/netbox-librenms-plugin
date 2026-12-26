@@ -74,7 +74,6 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
         """Return the tab context of one snapshot, assessed for the request user and selected by the user's draft."""
         source_cache.require_current(obj, Resource.IP_ADDRESSES, server_key, snapshot, user=request.user)
         draft = IP_DRAFT.open(request, obj, server_key, snapshot)
-        cleared = draft.cleared
         assessment = ip_rows(request, obj, server_key, snapshot, draft.entries())
         if not seed_management_rows(request, assessment, draft):
             # Another request changed the new draft first, so the tab shows the draft as it is now.
@@ -89,7 +88,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
             "filters": filters,
             # The row count before the filter, shown only while a filter narrows the table.
             "filtered_from": filtered_from,
-            **draft_context(table, cleared),
+            **draft_context(table, IP_DRAFT.take_cleared(request, draft)),
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": server_key,

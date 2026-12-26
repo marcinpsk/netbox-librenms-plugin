@@ -418,6 +418,20 @@ class TestTheSubmit:
         assert "data-evidence" not in after.rows["310"]
         assert _shown_scope(_row_html(after.html, "310")) == ""
 
+    def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_vlans_tab(self, client, device):
+        select_rows(client, device, "vlans", ["310"])
+        seed_vlans(device, SOURCE)
+        page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk])
+
+        other, first, second = [
+            client.get(page, {"tab": name, "server_key": SERVER_KEY}).content.decode()
+            for name in ("ipaddresses", "vlans", "vlans")
+        ]
+
+        # Each page renders the pane of the VLANs tab, but only the second one shows it to the user.
+        assert all('id="librenms-vlan-table"' in html for html in (other, first, second))
+        assert ["data-selection-cleared" in html for html in (other, first, second)] == [False, True, False]
+
 
 class TestTheRowAction:
     """``sync_one`` writes only the row as its page shows it."""
