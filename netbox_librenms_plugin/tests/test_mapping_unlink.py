@@ -68,7 +68,7 @@ def server(settings, librenms_server):
         },
     )
     # The IDs that the tests type into the editor.
-    for device_id in (4110, 4111, 4799):
+    for device_id in (4110, 4111, 4199, 4799):
         librenms_server.register_device_row(device_id, device_id)
     return librenms_server
 

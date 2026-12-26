@@ -99,7 +99,9 @@ def sync_page_url(obj, *, server_key=None, tab=None):
 
 def refused_interfaces_message(refused, user):
     """Return the refusal of a host change whose scope holds *refused* interface values; it names those *user* may see."""
-    visible = visible_pks(type(refused[0]), [row.pk for row in refused], user)
+    rows = type(refused[0]).objects.filter(pk__in=[row.pk for row in refused])
+    # A user who may only change an interface may see its name too.
+    visible = {pk for action in ("view", "change") for pk in rows.restrict(user, action).values_list("pk", flat=True)}
     # The name holds the name of the parent too, so a parent outside the view scope hides the interface.
     parent_model = type(refused[0].parent_object)
     visible_parents = visible_pks(parent_model, [row.parent_object.pk for row in refused], user)
@@ -249,7 +251,8 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
         cls = type(operation)
-        if server_key not in LibreNMSAPI.get_available_servers():
+        # An unlink stores no ID, so it also removes the entry of a server that is no longer configured.
+        if cls is not Unlink and server_key not in LibreNMSAPI.get_available_servers():
             return intent.Unavailable("server.configured")
         row = lock_host_change_owner(model, operation.identity.pk)
         if row is None or not changeable.filter(pk=row.pk).exists():
