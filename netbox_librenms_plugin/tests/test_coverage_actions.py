@@ -9846,8 +9846,6 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
 
     def test_vc_serials_needs_a_stored_id_of_the_master(self, client):
         """Without a stored link of the master the inventory assigns no serial."""
-        from netbox_librenms_plugin.views.sync.device_fields import VC_SERIALS_NO_LINK
-
         _vc, m1, _m2 = _two_member_vc("vc-serials-unlinked")
         client.force_login(make_superuser("vc-serials-unlinked-user"))
 
@@ -9856,7 +9854,7 @@ class TestMergeNetBoxDevicesViewVCSyncDevice(_MergeViewHarness):
             {"server_key": self.server_key, "librenms_serial_1": "UNLINKED-SERIAL", "member_id_1": str(m1.pk)},
         )
 
-        assert view_message_texts(response.wsgi_request, level="error") == [VC_SERIALS_NO_LINK]
+        assert view_message_texts(response.wsgi_request, level="error") == [f"Not linked to {self.server_key}."]
         m1.refresh_from_db()
         assert m1.serial != "UNLINKED-SERIAL"
 

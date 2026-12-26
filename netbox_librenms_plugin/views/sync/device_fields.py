@@ -14,7 +14,7 @@ from django.views import View
 from utilities.exceptions import PermissionsViolation
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import RowFacts, Signal, log_refusal, named_verdict, recheck
+from netbox_librenms_plugin.identity_rule import RowFacts, log_refusal, named_verdict, recheck
 from netbox_librenms_plugin.assessment.mapping_lifecycle import host_change_action
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
@@ -130,7 +130,6 @@ _REFUSAL_LEVELS = {
 VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
 VC_SERIALS_NO_CHASSIS = "Device is not part of a virtual chassis"
-VC_SERIALS_NO_LINK = "The virtual chassis stores no LibreNMS ID on this server."
 VC_INVENTORY_UNREADABLE = "Could not read the LibreNMS inventory."
 # The refusals that only a stale page or a hand-made post meets; format them with the names in braces.
 DEVICE_GONE = "Device no longer exists."
@@ -1050,8 +1049,6 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         checked = self.live_host_row(source)
         if refusal := self.host_row_refusal(source, checked):
             return refusal, None
-        if checked.signal is not Signal.STORED:
-            return VC_SERIALS_NO_LINK, None
         success, inventory = self.librenms_api.get_device_inventory(checked.device_id, missing_is_empty=True)
         if not success:
             return VC_INVENTORY_UNREADABLE, None
