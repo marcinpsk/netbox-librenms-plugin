@@ -2102,8 +2102,8 @@ def _page_html(
              data-status-url="https://plugin.example.com/status"
              data-server-key="primary"></div>
         <script id="librenms-sync-cache-initial" type="application/json">{state}</script>
-        <script id="librenms-sync-cache-contract" type="application/json">{contract_json}</script>
         <div id="librenms-sync-tabs" data-active-tab="{active_tab}">
+        <script id="librenms-sync-cache-contract" type="application/json">{contract_json}</script>
           <ul id="librenmsSync">
             <li><a id="interfaces-tab" class="nav-link {"active" if active_tab == "interfaces" else ""}"
                    data-tab="interfaces" href="https://plugin.example.com/page?tab=interfaces"
@@ -2269,7 +2269,9 @@ def test_outer_tab_navigation_uses_the_rendered_status_as_the_next_baseline(page
     page.evaluate(
         """payload => {
             const region = document.querySelector('#librenms-sync-tabs');
+            const contract = document.getElementById('librenms-sync-cache-contract').outerHTML;
             region.outerHTML = '<div id="librenms-sync-tabs" data-active-tab="ipaddresses">'
+                + contract
                 + '<script id="librenms-sync-rendered-status" type="application/json">'
                 + JSON.stringify(payload.status)
                 + '</script>'
@@ -3860,6 +3862,47 @@ def test_invalid_cache_contract_stops_status_requests_and_fails_closed(page, con
     assert page.locator("#interface-action").is_disabled()
     assert page.locator("#ip-action").is_disabled()
     assert page.locator("#modal-force-action").is_disabled()
+
+
+def test_a_page_with_one_tab_accepts_a_status_of_every_tab(page):
+    """A device with only a controller shows one tab, and the status endpoint answers for all of them."""
+    state = {"interfaces": _state("same-interfaces"), "ipaddresses": _state("same-ip")}
+    page.set_content(_page_html({"ipaddresses": state["ipaddresses"]}, active_tab="ipaddresses"))
+    page.evaluate(
+        """() => {
+            document.querySelectorAll("#interfaces, #interfaces-tab").forEach(node => node.remove());
+            const contract = document.getElementById("librenms-sync-cache-contract");
+            const parsed = JSON.parse(contract.textContent);
+            delete parsed.tabs.interfaces;
+            contract.textContent = JSON.stringify(parsed);
+        }"""
+    )
+    page.route("https://plugin.example.com/status?*", lambda route: route.fulfill(json={"tabs": state}))
+    _add_page_scripts(page)
+
+    page.evaluate("initializeSyncCacheConsistency(); checkSyncCacheStatus()")
+    page.wait_for_function("syncCacheController().checking === null")
+
+    assert page.evaluate("syncCacheController().lastCheckFailed") is False
+    assert page.locator("#ip-action").is_enabled()
+
+    # Another user links the host, and a tab link then brings the page with every tab.
+    page.evaluate(
+        """html => {
+            const answer = new DOMParser().parseFromString(html, "text/html").querySelector("#librenms-sync-tabs");
+            const status = document.getElementById("librenms-sync-cache-initial").cloneNode(true);
+            status.id = "librenms-sync-rendered-status";
+            answer.prepend(status);
+            document.querySelector("#librenms-sync-tabs").replaceWith(answer);
+            answer.dispatchEvent(new CustomEvent("htmx:afterSwap", {bubbles: true}));
+        }""",
+        _page_html(state),
+    )
+    state["interfaces"] = _state("cleared", state="invalidated", available=False)
+    page.evaluate("checkSyncCacheStatus()")
+    page.wait_for_function("syncCacheController().checking === null")
+
+    assert page.locator("#interface-action").count() == 0
 
 
 def test_fragment_failure_logs_the_http_status_and_clears_the_content(page):

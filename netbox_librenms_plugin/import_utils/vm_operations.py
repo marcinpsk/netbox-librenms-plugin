@@ -14,8 +14,9 @@ from ..import_validation_helpers import (
     apply_role_to_validation,
     vm_host_placement_issue,
 )
-from ..librenms_api import LibreNMSAPI, librenms_id_owned_message
+from ..librenms_api import LIBRENMS_ID_OWNED_MESSAGE, LibreNMSAPI
 from ..platform_versions import PlatformFacts, import_platform, platform_version_tracking_enabled
+from ..librenms_ids import row_identity_matches
 from ..server_mappings import (
     IDENTITY_BUSY_MESSAGE,
     IdentityBusy,
@@ -28,8 +29,9 @@ from .bulk_import import _is_job_cancelled
 from .device_operations import (
     _determine_device_name,
     _validate_and_insert,
-    fetch_device_with_cache,
+    get_librenms_device_by_id,
     import_platform_warnings,
+    new_object_verdict,
     validate_device_for_import,
 )
 from .permissions import require_permissions
@@ -87,6 +89,7 @@ def create_vm_from_librenms(
     role=None,
     actor=None,
     text_viewer=None,
+    declared=None,
 ):
     """
     Create a NetBox VirtualMachine from LibreNMS device data.
@@ -101,6 +104,7 @@ def create_vm_from_librenms(
         role: Optional NetBox device role. The validated role is used when this is None.
         actor: The synchronization actor; a missing version platform is created when they may add platforms.
         text_viewer: The user who reads the warning text, or None for saved text.
+        declared: What the user says a row without an address is.
 
     Returns:
         tuple: The created VirtualMachine, and the warnings of its platform (a list of str).
@@ -165,7 +169,7 @@ def create_vm_from_librenms(
             # The claim search is unrestricted and this helper takes no user, so it cannot check
             # who may see the owner. Naming it here would disclose an object outside the caller's
             # scope; the permission-checked callers name it through _visible_conflict_label().
-            raise ValueError(f"VM cannot be imported: {librenms_id_owned_message(librenms_device_id)}")
+            raise ValueError(f"VM cannot be imported: {LIBRENMS_ID_OWNED_MESSAGE}")
         platform_plan = import_platform(
             PlatformFacts.from_librenms(libre_device.get("os"), libre_device.get("version")),
             tracking=platform_version_tracking_enabled(),
@@ -181,7 +185,8 @@ def create_vm_from_librenms(
             comments=f"Imported from LibreNMS (device_id={librenms_device_id}) by netbox-librenms-plugin on {import_time}",
         )
         # The mapping goes on before the one save: a second save would log an update without a before-state.
-        persist_mapping(vm, assign_own(vm, server_key, librenms_device_id), write=_validate_and_insert)
+        verdict = new_object_verdict(vm, server_key, librenms_device_id, libre_device, declared)
+        persist_mapping(vm, assign_own(vm, server_key, librenms_device_id, verdict=verdict), write=_validate_and_insert)
 
     logger.info(f"Created VM {vm.name} (ID: {vm.pk}) from LibreNMS device {libre_device['device_id']}")
     return vm, import_platform_warnings(f"VM {librenms_device_id}", platform_plan, text_viewer)
@@ -210,7 +215,7 @@ def bulk_import_vms(
             and optional Device Role.
         api: LibreNMSAPI instance for device fetching.
         sync_options: Optional dict with use_sysname and strip_domain settings.
-        libre_devices_cache: Optional pre-fetched device data cache.
+        libre_devices_cache: Optional dict of the rows that this import already read live.
         job: Optional JobRunner instance for background job logging and cancellation.
         user: User performing the import (for permission checks). If job is provided,
             user is extracted from job.job.user if not explicitly passed.
@@ -264,10 +269,11 @@ def bulk_import_vms(
         log.info(f"Processing VM {idx} of {len(vm_ids)}")
 
         try:
-            # Fetch device data (uses cache helper)
-            libre_device = fetch_device_with_cache(vm_id, api, api.server_key, libre_devices_cache)
+            libre_device = (libre_devices_cache or {}).get(vm_id)
+            if not row_identity_matches(libre_device, vm_id):
+                libre_device = get_librenms_device_by_id(api, vm_id, use_cache=False)
 
-            if not libre_device:
+            if not row_identity_matches(libre_device, vm_id):
                 result["failed"].append(
                     {
                         "device_id": vm_id,
@@ -277,6 +283,7 @@ def bulk_import_vms(
                 log.error(f"Device {vm_id} not found in LibreNMS")
                 continue
 
+            declared = vm_imports[vm_id].get("declared")
             # Validate as VM
             validation = validate_device_for_import(
                 libre_device,
@@ -285,6 +292,7 @@ def bulk_import_vms(
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
+                declared=declared,
             )
 
             # Check if VM already exists
@@ -338,6 +346,7 @@ def bulk_import_vms(
                 server_key=api.server_key,
                 actor=user,
                 text_viewer=text_viewer,
+                declared=declared,
             )
             for warn_msg in platform_warnings:
                 result["warnings"].append(warn_msg)
