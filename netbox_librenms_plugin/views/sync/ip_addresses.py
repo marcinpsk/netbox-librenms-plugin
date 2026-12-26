@@ -112,10 +112,10 @@ def vrf_create_lock_identity(name):
 class _WrittenRows:
     """The pks of the interfaces and the addresses that the rows of one IP sync wrote."""
 
-    interfaces: set = field(default_factory=set)
-    created_interfaces: set = field(default_factory=set)
+    interface_ids: set = field(default_factory=set)
+    created_interface_ids: set = field(default_factory=set)
     # By the action that wrote the address.
-    addresses: dict = field(default_factory=lambda: {"add": set(), "change": set()})
+    address_ids: dict = field(default_factory=lambda: {"add": set(), "change": set()})
 
 
 class _PrimaryIPNotEligible(Exception):
@@ -478,14 +478,14 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
 
     def _require_written_rows_in_scope(self, written, interface_model):
         """Refuse the current row when a row that this sync wrote is now outside the scope of its write."""
-        if written.interfaces:
+        if written.interface_ids:
             require_interfaces_in_scope(
-                written.interfaces,
-                written.created_interfaces,
+                written.interface_ids,
+                written.created_interface_ids,
                 self.restricted_queryset(interface_model, "add"),
                 self.restricted_queryset(interface_model, "change"),
             )
-        for action, pks in written.addresses.items():
+        for action, pks in written.address_ids.items():
             if pks and self.restricted_queryset(IPAddress, action).filter(pk__in=pks).count() < len(pks):
                 raise ValueError(f"The result would be outside your {action} scope.")
 
@@ -1166,9 +1166,9 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             interface_creation_state=interface_creation_state,
                             attribution_ids=attribution_ids,
                         )
-                        written.interfaces.add(interface.pk)
+                        written.interface_ids.add(interface.pk)
                         if created:
-                            written.created_interfaces.add(interface.pk)
+                            written.created_interface_ids.add(interface.pk)
                         row_mutations.add(row_id)
 
                     if interface is not None:
@@ -1277,7 +1277,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                             row_mutations.add(row_id)
 
                     for ip_action in ip_actions or ():
-                        written.addresses[ip_action].add(ip_obj.pk)
+                        written.address_ids[ip_action].add(ip_obj.pk)
 
                     # Primary-IP auto-match for the management IP. The no-interface case is
                     # handled above (the row was skipped before any write), so here the IP is
