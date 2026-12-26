@@ -58,8 +58,6 @@ _INVALID_CONFIRMATION = "VLAN confirmation is invalid or has expired. Refresh th
 SELECTION_CHANGED = (
     "The selection changed in another window, or the VLAN data was refreshed. Review the tab and sync again."
 )
-# Selected rows whose token does not sign the operation that the row offers now; they go back to select again.
-CHANGED_ROWS = "These VLANs changed after you selected them, so they were not synced. Select them again: {}."
 # A row action of a page that does not show the row as it is now.
 ROW_CHANGED = "The VLAN changed after the page showed it, so it was not synced. Review the row and sync it again."
 
@@ -607,9 +605,10 @@ class SyncVLANsView(
     def _apply(self, request, obj, object_type, snapshot, draft, tokens, claim, disclosure):
         """Apply *tokens*, or the claimed selection, settle the draft, and answer with the outcome."""
         outcome = _VLANSyncOutcome()
+        withdrawn = frozenset()
         try:
             if claim is not None:
-                tokens, refusal = self._claimed_tokens(request, obj, snapshot, draft, claim, disclosure)
+                tokens, withdrawn, refusal = self._claimed_tokens(request, obj, snapshot, draft, claim, disclosure)
                 if refusal is not None:
                     return refusal
             self._apply_tokens(request, obj, tokens, outcome)
@@ -620,7 +619,7 @@ class SyncVLANsView(
                 self._schedule_cache_mutation(request, obj, outcome)
             raise
         # A row that wrote nothing and a disclosed rename stay in the draft for the next submit.
-        self.settle(request, draft, claim, outcome.written)
+        self.settle(request, draft, claim, outcome.written | withdrawn)
 
         for error in outcome.errors:
             messages.error(request, error)
@@ -680,38 +679,39 @@ class SyncVLANsView(
         if draft is None or shown != (draft.draft_id, draft.revision):
             return []
         token = request.POST.get("evidence") or ""
-        verification = self._verified(request, obj, snapshot, draft.entries(), [token])
+        rows = self._draft_rows(request, obj, snapshot, draft.entries())
+        verification = VLAN_DRAFT.verify_tokens(request, obj, self._post_server_key, [token], rows)
         return [token] if set(verification.approved) == {str(normalize_vlan_vid(raw_vid))} else []
 
-    def _verified(self, request, obj, snapshot, entries, tokens):
-        """Verify *tokens* against the rows that the tab shows with the draft *entries*."""
-        rows = self.vlan_rows(
+    def _draft_rows(self, request, obj, snapshot, entries):
+        """Return the rows that the tab shows with the draft *entries*."""
+        return self.vlan_rows(
             request, obj, self._post_server_key, snapshot, chosen_scopes(entries), self.vlan_scope(request, obj)
         )
-        return VLAN_DRAFT.verify_tokens(request, obj, self._post_server_key, tokens, rows)
 
     def _claimed_tokens(self, request, obj, snapshot, draft, claim, disclosure):
         """
-        Return the token of each claimed selected row that still signs what the row offers, and the refusal or None.
+        Return the token of each claimed selected row that still signs what the row offers.
 
-        A row that changed after the user selected it, or whose selection approves no token, is refused with
-        one message. A refusal of the whole submit puts the claim back.
+        Returns:
+            tuple[list, frozenset, HttpResponse | None]: The tokens, the selected rows that offer no operation now, and
+                the refusal of the whole submit, which settled the claim.
+
         """
         selected = {key: entry.evidence for key, entry in claim.entries.items() if entry.intent is Intent.ON}
-        verification = self._verified(request, obj, snapshot, claim.entries, selected.values())
+        rows = self._draft_rows(request, obj, snapshot, claim.entries)
+        verification = VLAN_DRAFT.verify_tokens(request, obj, self._post_server_key, selected.values(), rows)
         if not disclosure.covers(claim.entries, verification.approved):
-            return [], self.undisclosed(draft, claim)
+            return [], frozenset(), self.undisclosed(draft, claim)
         tokens = [token for key, token in selected.items() if key in verification.approved]
         self.required_object_permissions = {"POST": self._required_post_permissions(request, tokens)}
         if error := self.require_all_permissions("POST"):
             draft.restore(claim, claim.entries)
-            return [], error
-        changed = [key for key in selected if key not in verification.approved]
-        if changed:
-            messages.warning(request, CHANGED_ROWS.format(", ".join(changed)))
+            return [], frozenset(), error
+        _approved, withdrawn = self.approved_rows(request, obj, self._post_server_key, claim, rows, verification)
         if tokens:
-            return tokens, None
-        draft.restore(claim, claim.entries)
+            return tokens, withdrawn, None
+        self.settle(request, draft, claim, withdrawn)
         if not selected:
             messages.error(request, "No VLAN changes selected.")
-        return [], self._tab_answer(obj, draft)
+        return [], withdrawn, self._tab_answer(obj, draft)

@@ -16,6 +16,7 @@ from django.urls import reverse
 from ipam.models import VRF, IPAddress
 from netaddr import IPNetwork
 
+from netbox_librenms_plugin.models import IPAddressMapping
 from netbox_librenms_plugin.selection_draft import Assignment, Intent
 from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
@@ -547,6 +548,26 @@ def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_ip_tab(client, 
     # Each page renders the pane of the IP tab, but only the second one shows it to the user.
     assert all('id="librenms-ipaddress-table"' in html for html in (other, first, second))
     assert ["data-selection-cleared" in html for html in (other, first, second)] == [False, True, False]
+
+
+def test_a_selected_row_that_offers_nothing_now_is_marked_and_leaves_the_selection_with_a_submit(client, tab):
+    blue = VRF.objects.create(name="withdrawn-blue")
+    draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW], vrfs={CREATE_ROW: str(blue.pk)})
+    # The writer refuses an address that an IP mapping ignores.
+    IPAddressMapping.objects.create(prefix="198.18.60.10/32", vrf=blue)
+    shown = ip_tab(client, tab)
+    assert "data-evidence" not in shown.rows[CREATE_ROW]
+    assert not _checked(shown, CREATE_ROW)
+    assert shown.rows[CREATE_ROW]["data-evidence-changed"] == "true"
+
+    response = _submit(client, tab, {**draft, "checked": json.dumps([NO_INTERFACE_ROW])})
+
+    assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
+    after = ip_tab(client, tab)
+    assert "data-evidence-changed" not in after.rows[CREATE_ROW]
+    assert f'value="{blue.pk}" selected' in _row_html(after.html, CREATE_ROW)
+    # The other row wrote nothing, because its interface is missing, so it stays selected.
+    assert after.checked == [NO_INTERFACE_ROW]
 
 
 def test_a_filter_keeps_the_draft_and_another_name_field_has_its_own(client, tab):

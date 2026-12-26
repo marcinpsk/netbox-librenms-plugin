@@ -81,7 +81,7 @@ from netbox_librenms_plugin.utils import (
     syncable_interface_name,
     exception_text_for,
 )
-from netbox_librenms_plugin.views.base.draft_views import DraftSubmitMixin
+from netbox_librenms_plugin.views.base.draft_views import STALE_ROW, DraftSubmitMixin
 from netbox_librenms_plugin.views.object_sync.devices import DeviceLibreNMSSyncView
 from netbox_librenms_plugin.views.object_sync.vms import VMLibreNMSSyncView
 from netbox_librenms_plugin.views.mixins import (
@@ -106,10 +106,6 @@ STALE_INTERFACE_REFUSAL = (
 SELECTION_CHANGED = (
     "The selection changed in another window, or the IP data was refreshed. Review the tab and sync again."
 )
-# Selected rows whose evidence is not the evidence that the user approved; they are put back to select again.
-CHANGED_ROWS = "These IP addresses changed after you selected them, so they were not synced. Select them again: {}."
-# A selected row whose confirmation no longer matches the row; the paths name the changed facts.
-STALE_ROW = "IP address {}: it changed after you selected it ({}), so it was not synced. Select the row again."
 # A row action of a page that does not show the row as it is now.
 ROW_CHANGED = "The IP address changed after the page showed it, so it was not synced. Review the row and sync it again."
 
@@ -331,6 +327,7 @@ class SyncIPAddressesView(
 
         force_intents, intent_errors, intent_rows = self._load_force_intents(request, obj, object_type, post_server_key)
         draft = claim = approved = None
+        withdrawn = frozenset()
         confirming = self._is_confirmation(request)
         if confirming and not request.POST.get("force_all") and not request.POST.getlist("force_conflict"):
             return self.nothing_checked_answer(request, self.get_ip_tab_url(obj))
@@ -362,11 +359,13 @@ class SyncIPAddressesView(
                 verification = self._verified_claim(request, obj, post_server_key, claim, assessment)
                 if not disclosure.covers(claim.entries, verification.approved):
                     return self.undisclosed(draft, claim)
-                approved = self._approved_rows(request, claim, verification)
+                approved, withdrawn = self.approved_rows(
+                    request, obj, post_server_key, claim, assessment.rows, verification
+                )
                 selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
             if not selected:
                 if claim is not None:
-                    draft.restore(claim, claim.entries)
+                    self.settle(request, draft, claim, withdrawn)
                     if not any(entry.intent is Intent.ON for entry in claim.entries.values()):
                         messages.error(request, "No IP addresses selected for synchronization.")
                     return self.tab_answer(request, obj, draft)
@@ -399,7 +398,7 @@ class SyncIPAddressesView(
                 draft.restore(claim, claim.entries)
             raise
         # A row that wrote nothing, a choice and an exclusion stay in the draft for the next submit.
-        self.settle(request, draft, claim, results["written"])
+        self.settle(request, draft, claim, results["written"] | withdrawn)
         self.display_sync_results(request, results)
         for error in dict.fromkeys(intent_errors.values()):
             messages.error(request, error)
@@ -535,29 +534,6 @@ class SyncIPAddressesView(
         """Verify the token of each claimed selected row against the row as it is now."""
         tokens = [entry.evidence for entry in claim.entries.values() if entry.intent is Intent.ON]
         return IP_DRAFT.verify_tokens(request, obj, server_key, tokens, assessment.rows)
-
-    @staticmethod
-    def _approved_rows(request, claim, verification):
-        """
-        Return the verified operation of each claimed selected row whose token still matches the row, by row ID.
-
-        A row that changed after the user selected it, or whose selection approves no token, is refused
-        with one message; the restore puts it back.
-        """
-        selected = {key: entry.evidence for key, entry in claim.entries.items() if entry.intent is Intent.ON}
-        approved = {
-            key: verification.approved[key] for key, token in selected.items() if token and key in verification.approved
-        }
-        named = set()
-        for row_ids, paths in verification.stale:
-            for row_id in row_ids:
-                named.add(row_id)
-                messages.warning(request, STALE_ROW.format(row_id.partition("@")[0], ", ".join(paths)))
-        # A row without a token, or with one that refused before any comparison, has no changed facts to name.
-        changed = [key.partition("@")[0] for key in selected if key not in approved and key not in named]
-        if changed:
-            messages.warning(request, CHANGED_ROWS.format(", ".join(changed)))
-        return approved
 
     @staticmethod
     def _interface_identity(interface):
@@ -1581,7 +1557,7 @@ class SyncIPAddressesView(
         for warning in results["warnings"]:
             messages.warning(request, warning)
         for address, path in results["changed"]:
-            messages.warning(request, STALE_ROW.format(address, path))
+            messages.warning(request, STALE_ROW.format(f"IP address {address}", path))
         if results["created"]:
             messages.success(request, f"Created IP addresses: {', '.join(results['created'])}")
         if results["updated"]:

@@ -6,6 +6,7 @@ from django.utils.html import format_html
 _SELECTION_PROBLEMS = {
     "pending": "Not approved yet: select it again",
     "changed": "Changed since you selected it: select it again",
+    "withdrawn": "It cannot be synced now: the next sync takes it off the selection",
     "expired": "You selected it too long ago: select it again",
 }
 

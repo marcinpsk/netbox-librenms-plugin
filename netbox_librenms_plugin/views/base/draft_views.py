@@ -22,11 +22,17 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
-from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, RESULTS_STALE_EVENT, REVISION_HEADER
+from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, RESULTS_STALE_EVENT, REVISION_HEADER, ROW_UNAVAILABLE
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 
 # The page of the submit did not show each row that the submit would write.
 UNDISCLOSED_SELECTION = "The tab did not show every selected row, so nothing was synced. Review the tab and sync again."
+# A selected row that a submit refuses; the names in brackets are the changed facts, or the reason of the group.
+STALE_ROW = "{}: it changed after you selected it ({}), so it was not synced. Select the row again."
+UNAPPROVED_ROW = "{}: its approval is missing or too old, so it was not synced. Select the row again."
+WITHDRAWN_ROW = "{}: it cannot be synced now ({}), so it is no longer selected."
+BLOCKED_ROW = "{}: it was not synced, because it depends on {}, which was not synced."
+UNORDERED_ROWS = "{}: these changes depend on each other and cannot apply together ({}). Sync them one at a time."
 
 
 def owner_model(object_type):
@@ -242,28 +248,77 @@ class DraftSubmitMixin:
         disclosure = self.draft_tab.disclosure(request.POST)
         return draft.claim(str(request.POST.get("draft_id")), self.posted_revision(request)), disclosure
 
+    def approved_rows(self, request, obj, server_key, claim, rows, verification):
+        """
+        Return what a bulk submit does with each claimed selected row, and tell the user why it refuses a row.
+
+        A row that changed nothing itself can be refused with its dependency group: its message names the
+        rows that it depends on.
+
+        Args:
+            request (HttpRequest): The submit.
+            obj (Device | VirtualMachine): The subject of the sync page.
+            server_key (str): The LibreNMS server of the tab.
+            claim (Claim): The claim of the submit.
+            rows (Iterable[dict]): The assessed rows, with the choices of the claim.
+            verification (RowVerification): The verification of the claimed tokens against *rows*.
+
+        Returns:
+            tuple[dict, frozenset]: The approved operations by row key, and the keys of the selected rows that offer
+                no operation now. The user cannot unselect these, so the submit takes them off the selection.
+
+        """
+        tab = self.draft_tab
+        rows = list(rows)
+        current = {row[tab.key_field]: row.get("operation") for row in rows}
+        problems = {
+            key: tab.selection_problem(request, obj, server_key, entry, current.get(key))
+            for key, entry in claim.entries.items()
+            if entry.intent is Intent.ON and key not in verification.approved
+        }
+        unordered = {}
+        for key, problem in problems.items():
+            label = tab.row_label(key)
+            if problem == "withdrawn":
+                messages.warning(request, WITHDRAWN_ROW.format(label, ROW_UNAVAILABLE))
+            elif problem == "changed":
+                alone = tab.verify_tokens(request, obj, server_key, [claim.entries[key].evidence], rows)
+                paths = [path for _keys, changed in alone.stale for path in changed]
+                messages.warning(request, STALE_ROW.format(label, ", ".join(paths)))
+            elif problem is not None:
+                messages.warning(request, UNAPPROVED_ROW.format(label))
+            else:
+                keys, paths = next(group for group in verification.stale if key in group[0])
+                if causes := [tab.row_label(other) for other in keys if problems[other] is not None]:
+                    messages.warning(request, BLOCKED_ROW.format(label, ", ".join(causes)))
+                else:
+                    unordered[keys] = paths
+        for keys, paths in unordered.items():
+            messages.warning(request, UNORDERED_ROWS.format(", ".join(map(tab.row_label, keys)), ", ".join(paths)))
+        return verification.approved, frozenset(key for key, problem in problems.items() if problem == "withdrawn")
+
     @staticmethod
     def undisclosed(draft, claim):
         """Put back the whole claim, and return the refusal of a submit whose page did not show each row."""
         draft.restore(claim, claim.entries)
         return HttpResponse(UNDISCLOSED_SELECTION, status=409)
 
-    def settle(self, request, draft, claim, written):
+    def settle(self, request, draft, claim, consumed):
         """
-        Take the *written* rows out of the selection; every other row of a claim goes back. A row keeps its choices.
+        Take the *consumed* rows out of the selection; every other row of a claim goes back. A row keeps its choices.
 
         Args:
             request (HttpRequest): The submit.
             draft (SelectionDraft | None): The draft of the snapshot, or None when none is stored.
             claim (Claim | None): The claim of a bulk submit.
-            written (Set[str]): The keys of the rows that the submit wrote.
+            consumed (Set[str]): The keys of the rows that the submit wrote, or that offer no operation now.
 
         """
         if claim is not None:
-            consumed = written & claim.entries.keys()
+            consumed = consumed & claim.entries.keys()
             draft.restore(claim, claim.entries.keys() - consumed, consumed=consumed)
         elif draft is not None:
-            draft.release(self.posted_revision(request), written)
+            draft.release(self.posted_revision(request), consumed)
 
     @staticmethod
     def name_revision(response, draft):

@@ -50,6 +50,8 @@ VRF_CHOICE = "vrf"
 ROWS_TEMPLATE = "netbox_librenms_plugin/inc/sync_table_rows.html"
 # The request attribute that names the active tab of a full page, which renders the pane of every tab.
 ACTIVE_TAB_ATTRIBUTE = "librenms_active_sync_tab"
+# The path that a submit names for a row that offers no operation now.
+ROW_UNAVAILABLE = "row.unavailable"
 # The header of every draft command answer: the draft revision after the command.
 REVISION_HEADER = "X-Draft-Revision"
 # The header of every draft command answer: the number of selected rows that the page does not show.
@@ -109,6 +111,8 @@ class DraftTab:
     operation_key: Callable[[object], str]
     # The field of an assessed row that holds its row key, or None for a row without an identity.
     key_field: str
+    # Returns the name of a row in a message, by its row key.
+    row_label: Callable[[str], str]
     # The route name of each draft command, by the table attribute that carries its URL.
     command_routes: dict[str, str]
     # The route name of the row read.
@@ -195,7 +199,7 @@ class DraftTab:
 
         def rebuild(approved):
             return [
-                (operation, current.get(self.operation_key(operation)) or intent.Unavailable("row.unavailable"))
+                (operation, current.get(self.operation_key(operation)) or intent.Unavailable(ROW_UNAVAILABLE))
                 for operation in approved
             ]
 
@@ -222,20 +226,22 @@ class DraftTab:
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
             entry (Entry): The draft entry of a selected row.
-            operation (object): The operation that the row offers now.
+            operation (object): The operation that the row offers now, or None.
 
         Returns:
             str | None: ``"pending"`` when the entry approves no evidence, ``"expired"`` when its token is too old,
-                ``"changed"`` when its token signs another operation than the one the row offers.
+                ``"changed"`` when its token signs another operation than the one the row offers, ``"withdrawn"``
+                when the row offers none.
 
         """
+        if operation is None:
+            return "withdrawn"
         if entry.evidence is None:
             return "pending"
-        if signed_operation(entry.evidence, self.policy) != operation:
-            return "changed"
-        if self.authentic_operation(request, obj, server_key, entry.evidence) is None:
+        signed = self.authentic_operation(request, obj, server_key, entry.evidence)
+        if signed is None:
             return "expired"
-        return None
+        return None if signed == operation else "changed"
 
     def row_url(self, query, obj, server_key, row_key):
         """Return the row read URL of one row: the page query and the server on the row route."""
@@ -280,7 +286,7 @@ class DraftTab:
         for row in rows:
             key = row[self.key_field]
             entry = entries.get(key)
-            on = entry is not None and entry.intent == Intent.ON and selectable(row)
+            on = entry is not None and entry.intent == Intent.ON
             row["selection_problem"] = (
                 self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
             )
@@ -356,6 +362,7 @@ IP_DRAFT = DraftTab(
     is_row_key=_is_ip_row_key,
     operation_key=lambda operation: operation.identity.row,
     key_field="row_id",
+    row_label=lambda key: f"IP address {key.partition('@')[0]}",
     command_routes={
         "data-selection-url": "ip_selection",
         "data-choice-url": "ip_selection_choice",

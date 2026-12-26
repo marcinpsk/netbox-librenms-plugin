@@ -38,7 +38,8 @@ GROUP_CHOICE = "group"
 
 def _is_vlan_row_key(value):
     """Return whether *value* is the key of a VLAN row: its canonical VID as text."""
-    return isinstance(value, str) and str(normalize_vlan_vid(value)) == value
+    vid = normalize_vlan_vid(value) if isinstance(value, str) else None
+    return vid is not None and str(vid) == value
 
 
 VLAN_DRAFT = DraftTab(
@@ -54,6 +55,7 @@ VLAN_DRAFT = DraftTab(
     is_row_key=_is_vlan_row_key,
     operation_key=lambda operation: str(operation.identity.vid),
     key_field="row_key",
+    row_label=lambda key: f"VLAN {key}",
     command_routes={
         "data-selection-url": "vlan_selection",
         "data-choice-url": "vlan_selection_choice",

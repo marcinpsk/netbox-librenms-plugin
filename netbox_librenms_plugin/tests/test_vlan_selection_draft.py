@@ -18,7 +18,12 @@ from ipam.models import VLAN, VLANGroup
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, scope_choice
 from netbox_librenms_plugin.sync_rows import signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
-from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_superuser
+from netbox_librenms_plugin.tests.conftest import (
+    configure_default_librenms_server,
+    make_device,
+    make_superuser,
+    make_vm,
+)
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import (
     answers_in_place,
@@ -185,13 +190,43 @@ class TestTheTab:
 
         assert _controls((Path(__file__).parent / "browser" / "vlan_rows.html").read_text()) == _controls(rows)
 
-    def test_only_a_device_has_the_draft_views(self, client, device):
-        for name, kwargs in (("vlan_selection", {}), ("vlan_selection_clear", {}), ("vlan_selection_choice", {})):
-            url = reverse(
-                f"plugins:netbox_librenms_plugin:{name}",
-                kwargs={"object_type": "virtualmachine", "pk": device.pk, **kwargs},
-            )
-            assert client.post(f"{url}?server_key={SERVER_KEY}", draft_state(_tab(client, device))).status_code == 404
+    @pytest.mark.parametrize(
+        ("name", "method", "kwargs"),
+        [
+            ("vlan_selection", "post", {}),
+            ("vlan_selection_clear", "post", {}),
+            ("vlan_selection_choice", "post", {}),
+            ("vlan_row", "get", {"row_key": "300"}),
+        ],
+    )
+    def test_only_a_device_has_the_draft_views(self, client, device, name, method, kwargs):
+        machine = seed_mapping(make_vm("vlan-draft-vm"), SERVER_KEY, own=4701)
+        url = reverse(
+            f"plugins:netbox_librenms_plugin:{name}",
+            kwargs={"object_type": "virtualmachine", "pk": machine.pk, **kwargs},
+        )
+        fields = {
+            **draft_state(_tab(client, device)),
+            "row": "300",
+            "value": GLOBAL,
+            "assignments": json.dumps({"300": {"state": "none"}}),
+        }
+
+        def status():
+            query = fields if method == "post" else None
+            return getattr(client, method)(f"{url}?server_key={SERVER_KEY}", query).status_code
+
+        assert status() == 404
+        # A VM holds no VLAN snapshot, so only the missing permission tells the row read of a VM from the refusal.
+        client.force_login(make_user_with_perms("vlan-draft-device-reader", [("view", Device)]))
+        assert status() == 404
+
+    @pytest.mark.parametrize("value", ["None", "", "0", "0300", "4095"])
+    def test_a_command_refuses_a_row_key_that_is_no_canonical_vid(self, client, device, value):
+        shown = _tab(client, device)
+        fields = {**draft_state(shown), "assignments": json.dumps({value: {"state": "none"}})}
+
+        assert client.post(shown.table["data-selection-url"], fields).status_code == 400
 
 
 class TestTheHiddenSelection:
@@ -398,7 +433,7 @@ class TestTheSubmit:
         assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
         assert after.checked == ["300"]
 
-    def test_a_row_whose_group_the_user_can_no_longer_view_is_put_back(self, client, device):
+    def test_a_row_whose_group_the_user_can_no_longer_view_leaves_the_selection(self, client, device):
         from users.models import ObjectPermission
 
         _group_a, group_b = device.groups
@@ -408,6 +443,8 @@ class TestTheSubmit:
         client.force_login(user)
         state = select_rows(client, device, "vlans", ["310"], choices={"310": scope_choice(group_b.pk)})
         ObjectPermission.objects.filter(name="vlan-draft-group-view").delete()
+        shown = _tab(client, device)
+        assert (shown.checked, shown.rows["310"]["data-evidence-changed"]) == ([], "true")
 
         response = _post(client, device, state)
 
@@ -417,6 +454,39 @@ class TestTheSubmit:
         after = _tab(client, device)
         assert "data-evidence" not in after.rows["310"]
         assert _shown_scope(_row_html(after.html, "310")) == ""
+        # The user cannot unselect such a row, so the submit did.
+        assert "data-evidence-changed" not in after.rows["310"]
+        assert after.table["data-draft-hidden"] == "0"
+        grant(user, "view", VLANGroup, name="vlan-draft-group-view-again")
+        assert _shown_scope(_row_html(_tab(client, device).html, "310")) == scope_choice(group_b.pk)
+
+    def test_a_row_that_waits_for_a_changed_row_is_refused_with_its_own_reason(self, client, device):
+        group_a, _group_b = device.groups
+        # The rename of VLAN 300 frees the name that VLAN 310 takes, so the two rows are one group of changes.
+        VLAN.objects.filter(vid=300).update(name="Voice")
+        state = select_rows(client, device, "vlans", ["300", "310"], choices={"310": scope_choice(group_a.pk)})
+        VLAN.objects.filter(vid=300).update(name="Phones")
+
+        response = _post(client, device, state)
+
+        changed, waits = sorted(text for text in message_texts(response) if "not synced" in text)
+        assert (changed.startswith("VLAN 300: "), "target" in changed) == (True, True)
+        assert waits.startswith("VLAN 310: ") and "VLAN 300" in waits
+        assert "target" not in waits
+        assert not VLAN.objects.filter(vid=310).exists()
+        after = _tab(client, device)
+        assert (after.checked, after.rows["300"]["data-evidence-changed"]) == (["310"], "true")
+
+    def test_an_exchange_of_two_names_is_not_told_as_a_change(self, client, device):
+        group_a, _group_b = device.groups
+        VLAN.objects.filter(vid=300).update(name="Voice")
+        VLAN.objects.create(vid=310, name="Users", group=group_a)
+
+        response = _post(client, device, select_rows(client, device, "vlans", ["300", "310"]))
+
+        (refusal,) = [text for text in message_texts(response) if "VLAN 300" in text]
+        assert "VLAN 310" in refusal and "schedule.cycle" in refusal
+        assert _tab(client, device).checked == ["300", "310"]
 
     def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_vlans_tab(self, client, device):
         select_rows(client, device, "vlans", ["310"])
