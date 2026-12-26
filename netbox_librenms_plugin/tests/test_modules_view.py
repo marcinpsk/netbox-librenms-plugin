@@ -79,6 +79,22 @@ def _bare_view(view_class):
     return view
 
 
+def _as_superuser(view):
+    """Give *view* a request of a superuser, so its warnings read real permissions and name every object."""
+    from django.test import RequestFactory
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser
+
+    view.request = RequestFactory().get("/")
+    view.request.user = make_superuser()
+    return view
+
+
+def _shown_to_all(obj):
+    """Let the user see every bay and module type; the tests of a pure suggestion read no permission."""
+    return True
+
+
 def _make_view():
     """Instantiate BaseModuleTableView bypassing __init__."""
     from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
@@ -2301,6 +2317,94 @@ class TestPostInventoryRefresh:
         assert optic.get("_librenms_port_id") == 42
         assert optic["entPhysicalModelName"] == "SFP-10G-LR"
         assert optic["entPhysicalSerialNum"] == "TAG OPTIC-7"
+
+    def test_an_entity_with_a_bool_serial_takes_no_optic_data(self, librenms_server, server_keys):
+        """Junos names the port ifIndex as the optic index; a control card there with a JSON false serial is no optic."""
+        server_key, _ = server_keys
+        device = _mapped_device("bool-serial-card", server_key)
+        card = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "Routing Engine 0",
+            "entPhysicalModelName": "RE-S-1800X4",
+            "entPhysicalSerialNum": False,
+            "entPhysicalContainedIn": 0,
+        }
+        # A port entity that reports no serial at all still takes the optic data.
+        port = {"entPhysicalIndex": 60, "entPhysicalClass": "port", "entPhysicalName": "xe-0/0/1"}
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[card, port],
+            transceivers=[
+                {"entity_physical_index": index, "port_id": port_id, "model": "SFP-10G-SR", "serial": f"OPTIC-{index}"}
+                for index, port_id in ((50, 42), (60, 43))
+            ],
+            ports=[
+                {"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"},
+                {"port_id": 43, "ifIndex": 60, "ifName": "xe-0/0/1"},
+            ],
+        )
+
+        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
+
+        assert (rows[50]["model"], rows[50]["serial"], rows[50]["librenms_port_id"]) == ("RE-S-1800X4", "-", None)
+        assert (rows[60]["serial"], rows[60]["librenms_port_id"]) == ("OPTIC-60", 43)
+
+    def test_the_optic_entity_at_its_index_takes_the_optic_data_when_its_child_port_names_the_port(
+        self, librenms_server, server_keys
+    ):
+        """A module entity at the transceiver index with its port below it (IOS XE) takes the optic serial and port."""
+        server_key, _ = server_keys
+        device = _mapped_device("optic-with-child-port", server_key)
+        optic = {
+            "entPhysicalIndex": 50,
+            "entPhysicalClass": "module",
+            "entPhysicalName": "subslot 0/0 transceiver 4",
+            "entPhysicalModelName": "SFP-10G-SR",
+            "entPhysicalContainedIn": 0,
+        }
+        port = {
+            "entPhysicalIndex": 51,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "Te0/0/4",
+            "ifIndex": 5,
+            "entPhysicalContainedIn": 50,
+        }
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[optic, port],
+            transceivers=[{"entity_physical_index": 50, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-50"}],
+            ports=[{"port_id": 42, "ifIndex": 5, "ifName": "Te0/0/4"}],
+        )
+
+        rows = {row["ent_physical_index"]: row for row in _refresh_module_rows(device, server_key)}
+
+        assert (rows[50]["serial"], rows[50]["librenms_port_id"]) == ("OPTIC-50", 42)
+        assert rows.get(51, {}).get("serial") in (None, "-")
+
+    def test_an_optic_keeps_its_own_row_when_the_port_entity_has_a_bool_serial(self, librenms_server, server_keys):
+        """A port entity that the port ifIndex names but that has a JSON false serial leaves the optic its own row."""
+        server_key, _ = server_keys
+        device = _mapped_device("bool-serial-port", server_key)
+        port = {
+            "entPhysicalIndex": 77,
+            "entPhysicalClass": "port",
+            "entPhysicalName": "xe-0/0/0",
+            "entPhysicalSerialNum": False,
+            "ifIndex": 50,
+        }
+        self._register_successful_refresh(
+            librenms_server,
+            inventory=[port],
+            transceivers=[{"entity_physical_index": 90, "port_id": 42, "model": "SFP-10G-SR", "serial": "OPTIC-90"}],
+            ports=[{"port_id": 42, "ifIndex": 50, "ifName": "xe-0/0/0"}],
+        )
+
+        rows = _refresh_module_rows(device, server_key)
+
+        assert [
+            (row["ent_physical_index"], row["librenms_port_id"]) for row in rows if row["serial"] == "OPTIC-90"
+        ] == [(90, 42)]
 
     def test_post_deduplicates_optics_with_the_device_manufacturer_serial_rules(self, librenms_server, server_keys):
         import sys
@@ -5606,6 +5710,51 @@ class TestHolderEntitiesAreNotRows:
         assert cage["entPhysicalIndex"] not in depths
         assert depths[900001] == 0
 
+    @pytest.mark.parametrize("skipped", [False, True], ids=["fan-row", "skipped-fan"])
+    def test_a_synthetic_optic_never_nests_below_a_fan_named_like_its_path(self, librenms_server, server_key, skipped):
+        """A fan holds no optic: "Fan 1/1" is no parent of optic 1/1/1, so a skip rule on the fan keeps the optic."""
+        from netbox_librenms_plugin.models import InventoryIgnoreRule
+
+        shape = self._shape()
+        recording = deepcopy(shape.recording)
+        inventory, transceivers, ports = self._responses(recording)
+        fan = {
+            **deepcopy(next(e for e in inventory if e["entPhysicalIndex"] in shape.fans)),
+            "entPhysicalIndex": 900000,
+            "entPhysicalContainedIn": 0,
+            "entPhysicalName": "Fan 1/1",
+            "entPhysicalSerialNum": "SN-FAN-1",
+        }
+        inventory.append(fan)
+        with_optic = {t["port_id"] for t in transceivers}
+        port = next(p for p in ports if p["port_id"] not in with_optic)
+        port["ifName"] = "1/1/1"
+        # No entity carries this ifIndex, so the API row becomes a synthetic optic.
+        port["ifIndex"] = 999999999
+        transceivers.append(
+            {
+                **deepcopy(transceivers[0]),
+                "entity_physical_index": 900001,
+                "port_id": port["port_id"],
+                "serial": "SN-SYN-1",
+            }
+        )
+        if skipped:
+            InventoryIgnoreRule.objects.create(
+                name="Skip one fan",
+                match_type=InventoryIgnoreRule.MATCH_ENDS_WITH,
+                pattern=fan["entPhysicalName"],
+                action=InventoryIgnoreRule.ACTION_SKIP,
+                require_serial_match_parent=False,
+            )
+        librenms_server.load_recording(recording)
+        device = self._mapped_device(f"nxos-optic-beside-fan-{skipped}", shape, server_key)
+
+        depths = {row["ent_physical_index"]: row["depth"] for row in _refresh_module_rows(device, server_key)}
+
+        assert (fan["entPhysicalIndex"] in depths) is (not skipped)
+        assert depths[900001] == 0
+
     def test_a_juniper_line_card_container_with_a_serial_keeps_its_row_and_bay(self):
         from netbox_librenms_plugin.data_shapes.recordings_store import load_recording
         from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay
@@ -6065,7 +6214,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_name"] == r"^0/(\d+)$"
@@ -6074,12 +6223,30 @@ class TestSuggestBayMapping:
         assert sug["example_item"] == "0/0"
         assert sug["example_bay"] == "Slot 0"
 
+    def test_a_hidden_bay_is_never_named_and_still_counts_for_uniqueness(self):
+        from collections import ChainMap
+
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
+        hidden, shown = SimpleNamespace(name="Slot 0"), SimpleNamespace(name="Slot 0")
+
+        def bay_shown(bay):
+            return bay is shown
+
+        assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": hidden}, bay_shown=bay_shown) is None
+        # The hidden bay shares the name, so a mapping to "Slot 0" would leave the row ambiguous.
+        # The shown bay comes first, so a lookup of the first bay alone would suggest it.
+        scope = ChainMap({"Slot 0": shown}, {"Slot 0": hidden})
+        assert BaseModuleTableView._suggest_bay_mapping(item, scope, bay_shown=bay_shown) is None
+        assert BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": shown}, bay_shown=bay_shown) is not None
+
     def test_no_suggestion_when_no_bay_with_matching_trailing_number(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 7")  # trailing 7, not 0
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 7": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 7": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_item_has_no_trailing_number(self):
@@ -6087,14 +6254,14 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Mainboard", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_module_bays_empty(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_no_suggestion_when_scope_preserved(self):
@@ -6103,7 +6270,9 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "TenGigE0/0/0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, scope_preserved=True)
+        sug = BaseModuleTableView._suggest_bay_mapping(
+            item, {"Slot 0": bay}, scope_preserved=True, bay_shown=_shown_to_all
+        )
         assert sug is None
 
     def test_no_suggestion_for_fan_when_only_slot_bays_exist(self):
@@ -6112,7 +6281,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/FT0", "entPhysicalClass": "fan"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_suggestion_for_fan_when_fan_named_bay_exists(self):
@@ -6121,7 +6290,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/FT0", "entPhysicalClass": "fan"}
         bay = SimpleNamespace(name="Fan Tray 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Fan Tray 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Fan Tray 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert "Fan Tray" in sug["netbox_bay_name"]
 
@@ -6131,7 +6300,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "0/PT0-PM0", "entPhysicalClass": "powerSupply"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_suggests_letter_trail_for_carrier_child_bays(self):
@@ -6140,7 +6309,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Slot A", "entPhysicalClass": "cpmModule"}
         bay = SimpleNamespace(name="CPM A")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"CPM A": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"CPM A": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_name"] == r"^Slot\ ([A-Za-z]+)$"
@@ -6155,7 +6324,7 @@ class TestSuggestBayMapping:
 
         item = {"entPhysicalName": "Slot A", "entPhysicalClass": "cpmModule"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
 
@@ -6171,7 +6340,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "container",
         }
         bays = {"MIC 0": object(), "RE 0": object(), "RE 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["netbox_bay_name"] == "MIC \\1"
@@ -6192,7 +6361,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalDescr": "no class hint here",
             "entPhysicalClass": "container",
         }
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_class_with_no_matching_bay_returns_none(self):
@@ -6204,7 +6373,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "container",
         }
         # Device only has MIC 0 — no FPC 5 bay → no suggestion
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"MIC 0": object()}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_fallback_preferred_over_none_for_module_class(self):
@@ -6217,7 +6386,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "module",
         }
         bays = {"MIC 0": object(), "MIC 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "MIC 1"
 
@@ -6232,7 +6401,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalModelName": "JNP10008-FTC2",
         }
         bays = {"Fan Tray 0": object(), "Fan Tray 1": object(), "FPC 0": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["is_regex"] is True
         assert sug["librenms_class"] == "fan"
@@ -6256,7 +6425,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "fan",
         }
         bays = {"Fan Tray 0": object(), "Fan Tray 1": object()}
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_descr_trail_fallback_respects_class_filter(self):
@@ -6269,7 +6438,7 @@ class TestSuggestBayMappingFromDescr:
             "entPhysicalClass": "fan",
         }
         bays = {"Slot 0": object(), "Slot 1": object()}  # no fan-named bays
-        sug = BaseModuleTableView._suggest_bay_mapping(item, bays)
+        sug = BaseModuleTableView._suggest_bay_mapping(item, bays, bay_shown=_shown_to_all)
         assert sug is None
 
 
@@ -6386,14 +6555,18 @@ class TestNoTypeWarningHints:
     def test_includes_model_name(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": "ASR-9904-FAN"})
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": "ASR-9904-FAN"}, type_shown=_shown_to_all, maker_shown=_shown_to_all
+        )
         assert "ASR-9904-FAN" in msg
         assert "ModuleType" in msg
 
     def test_handles_missing_model_name(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": ""})
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": ""}, type_shown=_shown_to_all, maker_shown=_shown_to_all
+        )
         assert msg  # non-empty string
 
 
@@ -6404,7 +6577,7 @@ class TestBuildRowModelWarning:
     def _view(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        v = _bare_view(BaseModuleTableView)
+        v = _as_superuser(_bare_view(BaseModuleTableView))
         v._device_manufacturer = None
         return v
 
@@ -7650,7 +7823,7 @@ class TestScopePreservedAcrossIntegratedContainer:
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView, DeviceIdentity
         from netbox_librenms_plugin.serial_identity import plain_context
 
-        view = _bare_view(BaseModuleTableView)
+        view = _as_superuser(_bare_view(BaseModuleTableView))
         view._device_manufacturer = None
         view._current_device_bays = {}
         # Exact mapping so XIOM matches its bay → parent_module_id is set →
@@ -7776,7 +7949,10 @@ class TestModuleTypeAmbiguityWarning:
         a = self._candidate("XIOM-x2-s36-800g-qsfpdd", "Nokia", pk=1)
         b = self._candidate("XMA2-s", "Nokia", pk=2)
         msg = BaseModuleTableView._build_no_type_warning(
-            {"entPhysicalModelName": "3HE18883AARB01"}, ambiguity_candidates=[a, b]
+            {"entPhysicalModelName": "3HE18883AARB01"},
+            ambiguity_candidates=[a, b],
+            type_shown=_shown_to_all,
+            maker_shown=_shown_to_all,
         )
         assert "3HE18883AARB01" in msg
         assert "2 ModuleTypes" in msg
@@ -7786,7 +7962,9 @@ class TestModuleTypeAmbiguityWarning:
     def test_warning_unchanged_when_no_ambiguity(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        msg = BaseModuleTableView._build_no_type_warning({"entPhysicalModelName": "X"}, ambiguity_candidates=[])
+        msg = BaseModuleTableView._build_no_type_warning(
+            {"entPhysicalModelName": "X"}, ambiguity_candidates=[], type_shown=_shown_to_all, maker_shown=_shown_to_all
+        )
         assert "ModuleTypes sharing" not in msg
         assert "No NetBox ModuleType matches 'X'" in msg
 
@@ -7819,12 +7997,12 @@ class TestModuleTypeAmbiguityWarning:
 
 @pytest.mark.django_db
 class TestBuildRowAmbiguityWiring:
-    """_build_row populates module_type_ambiguity and suppresses module_type_create when ambiguous."""
+    """_build_row names the ambiguous candidates and suppresses module_type_create when ambiguous."""
 
     def _view(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
-        view = _bare_view(BaseModuleTableView)
+        view = _as_superuser(_bare_view(BaseModuleTableView))
         view._device_manufacturer = None
         view._norm_rules_type = None
         return view
@@ -7863,18 +8041,8 @@ class TestBuildRowAmbiguityWiring:
             manufacturer=device.device_type.manufacturer,
         )
         assert row["status"] == "No Type"
-        assert "ModuleTypes sharing" in row["model_warning"]
-        assert len(row["module_type_ambiguity"]) == 2
-        candidates_by_manufacturer = {
-            candidate["manufacturer"]: candidate for candidate in row["module_type_ambiguity"]
-        }
         for candidate in (candidate_a, candidate_b):
-            assert candidates_by_manufacturer[candidate.manufacturer.name] == {
-                "pk": candidate.pk,
-                "model": candidate.model,
-                "manufacturer": candidate.manufacturer.name,
-                "url": candidate.get_absolute_url(),
-            }
+            assert candidate.manufacturer.name in row["model_warning"]
         # When ambiguous we must NOT offer to create yet another duplicate.
         assert "module_type_create" not in row
         assert "type_suggestion" not in row
@@ -7902,7 +8070,6 @@ class TestBuildRowAmbiguityWiring:
             manufacturer=manufacturer,
         )
         assert row["status"] == "No Type"
-        assert "module_type_ambiguity" not in row
         assert row["module_type_create"]["model"] == "BRAND-NEW"
 
 
@@ -8004,7 +8171,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "Sfm 1", "entPhysicalClass": "fabricModule"}
         bay = SimpleNamespace(name="Card 1")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": bay}, bay_shown=_shown_to_all)
         assert sug is None
 
     def test_sfm_matches_sfm_named_bay(self):
@@ -8012,7 +8179,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "Sfm 1", "entPhysicalClass": "fabricModule"}
         bay = SimpleNamespace(name="SFM 1")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"SFM 1": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"SFM 1": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "SFM 1"
 
@@ -8024,7 +8191,9 @@ class TestSuggestBayMappingTokenOverlap:
         card_bay = SimpleNamespace(name="Card 1")
         # Card listed first in dict insertion order — ensures token overlap, not
         # iteration order, drives the choice.
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Card 1": card_bay, "SFM 1": sfm_bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(
+            item, {"Card 1": card_bay, "SFM 1": sfm_bay}, bay_shown=_shown_to_all
+        )
         assert sug is not None
         assert sug["example_bay"] == "SFM 1"
 
@@ -8034,7 +8203,7 @@ class TestSuggestBayMappingTokenOverlap:
 
         item = {"entPhysicalName": "0/0", "entPhysicalClass": "module"}
         bay = SimpleNamespace(name="Slot 0")
-        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay})
+        sug = BaseModuleTableView._suggest_bay_mapping(item, {"Slot 0": bay}, bay_shown=_shown_to_all)
         assert sug is not None
         assert sug["example_bay"] == "Slot 0"
 
@@ -8045,6 +8214,30 @@ class TestBuildNoBayWarningHolderHint:
 
         msg = BaseModuleTableView._build_no_bay_warning({}, {"Slot 1": object()}, holder_hint="Tip: empty bays exist.")
         assert "Tip: empty bays exist." in msg
+
+
+@pytest.mark.django_db
+def test_the_carrier_rule_prefill_names_only_the_empty_bays_that_the_user_may_see():
+    """The Add Carrier Rule link pre-fills the empty bay names, so a hidden empty bay stays out of the list."""
+    from dcim.models import ModuleBay
+    from django.test import RequestFactory
+
+    from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+    device = make_device_with_module_bays("carrier-prefill-scope", ["Open Bay", "Zebra Bay"])
+    shown = ModuleBay.objects.get(device=device, name="Open Bay")
+    view = _bare_view(BaseModuleTableView)
+    view.request = RequestFactory().get("/")
+    view.request.user = make_user_with_perms("carrier-prefill", [("view", ModuleBay)], constraints={"pk": shown.pk})
+    view._current_device_bays = {bay.name: bay for bay in device.modulebays.all()}
+    view._carrier_install_rules = []
+    row = {"status": "No Bay"}
+
+    view._apply_carrier_install_rules(row, {"entPhysicalName": "CPM A", "entPhysicalClass": "cpmModule"}, device)
+
+    assert row["device_empty_bay_names"] == ["Open Bay"]
 
 
 class TestBuildHolderInstallHintNarrowing:
@@ -8811,6 +9004,59 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
 
 
 @pytest.mark.django_db
+def test_a_refresh_shows_one_optic_when_two_records_report_the_serial_of_a_matched_port(
+    client, settings, librenms_server
+):
+    """The first record matches a serial-holding port by index; a second record of that serial adds no row."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import bind_librenms_server, make_device, make_superuser
+
+    bind_librenms_server(settings, librenms_server, server_key="default")
+    device = make_device("optic-serial-matched-port", librenms_cf={"default": 9360})
+    librenms_server.inventory_response(
+        9360,
+        [
+            {
+                "entPhysicalIndex": 20,
+                "entPhysicalName": "Eth9",
+                "entPhysicalClass": "port",
+                "entPhysicalContainedIn": 0,
+                # A BUILTIN port is a holder until the transceiver record gives it a model.
+                "entPhysicalModelName": "BUILTIN",
+                "entPhysicalSerialNum": "MATCHED-SERIAL-01",
+            }
+        ],
+    )
+    librenms_server.register(
+        "/api/v0/devices/9360/transceivers",
+        {
+            "status": "ok",
+            "transceivers": [
+                {"entity_physical_index": 20, "model": "SFP-10G-SR", "serial": "MATCHED-SERIAL-01", "port_id": 9},
+                {"entity_physical_index": 30, "model": "SFP-10G-SR", "serial": "MATCHED-SERIAL-01", "port_id": 10},
+            ],
+        },
+    )
+    librenms_server.register(
+        "/api/v0/devices/9360/ports",
+        {"status": "ok", "ports": [{"port_id": 9, "ifName": "Eth9"}, {"port_id": 10, "ifName": "Eth10"}]},
+    )
+    client.force_login(make_superuser("optic-serial-matched-port-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_module_sync", args=[device.pk]),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    rows = list(response.context["module_sync"]["table"].data)
+    # The optic is the matched port at index 20, not a synthetic row of the second record.
+    assert [row["ent_physical_index"] for row in rows if row.get("model") == "SFP-10G-SR"] == [20]
+
+
+@pytest.mark.django_db
 def test_vc_inventory_ignore_rules_follow_each_attributed_member(client, settings):
     """VC rows must use the attributed member's manufacturer rules and device serial."""
     from dcim.models import Manufacturer, VirtualChassis
@@ -9444,7 +9690,8 @@ def test_the_missing_inventory_class_alert_names_a_member_only_to_its_viewer(
     assert module_sync["devices_without_inventory_class"] == ([master, member] if shown else [master])
     assert module_sync["hidden_devices_without_inventory_class"] == (0 if shown else 1)
     # The alert counts a hidden member, so the viewer learns that one more member has no admitted class.
-    assert ('data-hidden-member-count="1"' in alert) is (not shown)
+    hidden_count = re.search(r'data-hidden-member-count="(\d+)">(\d+)\b', alert)
+    assert (hidden_count.groups() if hidden_count else None) == (None if shown else ("1", "1"))
 
 
 @pytest.mark.django_db
