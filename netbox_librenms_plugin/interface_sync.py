@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from typing import NamedTuple
 
-from dcim.models import Device, Interface, MACAddress
+from dcim.models import Device, Interface, MACAddress, Module
 from django.db import transaction
 from virtualization.models import VirtualMachine, VMInterface
 
@@ -34,7 +34,13 @@ from netbox_librenms_plugin.utils import (
     convert_speed_to_kbps,
     interface_name_rejection_reason,
 )
-from netbox_librenms_plugin.transactions import first_at_version, row_changed, save_at_version
+from netbox_librenms_plugin.transactions import (
+    first_at_version,
+    outside_change_scope,
+    row_changed,
+    row_savepoint,
+    save_at_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -91,20 +97,81 @@ def interface_rows_outside_scope(written, created, *, addable_queryset, changeab
     return refused
 
 
-class InterfaceWrites:
-    """
-    The Interface and VMInterface rows that one sync of *user* created or changed while ``collect_interface_writes`` runs.
+def recorded_component_models():
+    """Return the models whose writes ``collect_component_writes`` records: Module, each component that a module can carry, and VMInterface."""
+    from dcim.models.device_components import ModularComponentModel
+    from django.apps import apps
 
-    The receivers ``record_interface_save`` (``post_save``) and ``record_tagged_vlan_change``
-    (``m2m_changed``) record the rows, so every save and every tagged-VLAN change is recorded, also
-    one that NetBox makes. ``write_interface_row`` also records the channel children that NetBox
-    renames after the commit.
+    modular = [model for model in apps.get_app_config("dcim").get_models() if issubclass(model, ModularComponentModel)]
+    return (Module, *modular, VMInterface)
+
+
+class ComponentWrites:
+    """
+    The module and component rows that one write of *user* created or changed while ``collect_component_writes`` runs.
+
+    The receivers ``record_component_save`` (``post_save``) and ``record_tagged_vlan_change``
+    (``m2m_changed``) record the rows of ``recorded_component_models``, so every save and every
+    tagged-VLAN change is recorded, also one that NetBox makes. ``record_renamed_channel_children``
+    also records the channel children that NetBox renames after the commit.
     """
 
     def __init__(self, user):
         self.user = user
-        self.written = defaultdict(set)
         self.created = defaultdict(set)
+        # The rows with a write that is not their creation.
+        self.changed = defaultdict(set)
+        # The rows that the running ``creation`` block created; None outside it.
+        self._creation = None
+
+    @property
+    def written(self):
+        """Return the pks of the rows that the block created or changed, by model."""
+        written = {
+            model: self.created.get(model, set()) | self.changed.get(model, set())
+            for model in self.created.keys() | self.changed.keys()
+        }
+        return {model: pks for model, pks in written.items() if pks}
+
+    def record(self, model, pks, *, created=False):
+        """Record the rows *pks* of *model*, which a write *created* or changed."""
+        if created:
+            self.created[model].update(pks)
+            if self._creation is not None:
+                self._creation[model].update(pks)
+        elif self._creation is not None:
+            # NetBox saves a row again while it creates it, for example to set the parent of a module's interface.
+            self.changed[model].update(set(pks) - self._creation[model])
+        else:
+            self.changed[model].update(pks)
+
+    @contextmanager
+    def savepoint(self):
+        """Run the block in ``row_savepoint``, and keep the rows that it records only when its writes stay."""
+        outer = self.created, self.changed
+        self.created, self.changed = defaultdict(set), defaultdict(set)
+        kept = stays = False
+        try:
+            with row_savepoint():
+                yield
+                stays = not transaction.get_rollback()
+            # A failed release raises when the savepoint exits, so only a clean exit keeps the rows.
+            kept = stays
+        finally:
+            block, (self.created, self.changed) = (self.created, self.changed), outer
+            if kept:
+                for recorded, block_rows in zip(outer, block, strict=True):
+                    for model, pks in block_rows.items():
+                        recorded[model].update(pks)
+
+    @contextmanager
+    def creation(self):
+        """Count each later save of a row that the block creates as part of the row's creation, while the block runs."""
+        self._creation = defaultdict(set)
+        try:
+            yield
+        finally:
+            self._creation = None
 
     def outside_scope(self, selected):
         """
@@ -136,15 +203,35 @@ class InterfaceWrites:
             refused += [(model, pk, actions) for pk, actions in outside.items()]
         return refused
 
+    def module_write_outside_scope(self):
+        """
+        Return the model and pk of each row that a module write left outside the user's scope now, one query per check.
 
-# The writes of the sync that runs now; None outside ``collect_interface_writes``.
-_active_writes = ContextVar("librenms_interface_writes", default=None)
+        A changed row must be in the change scope, and a created Module in the add scope. A row that
+        the block only created as a component of a new module is not checked, as NetBox does not
+        check the components that a new module creates. A row that the block deleted is not checked.
+        """
+        checks = [(model, changed, "change") for model, changed in self.changed.items()]
+        checks.append((Module, self.created.get(Module, set()), "add"))
+        refused = []
+        for model, pks, action in checks:
+            if not pks:
+                continue
+            outside = model.objects.filter(pk__in=pks).exclude(
+                pk__in=model.objects.restrict(self.user, action).values("pk")
+            )
+            refused += [(model, pk) for pk in outside.values_list("pk", flat=True)]
+        return refused
+
+
+# The writes of the sync that runs now; None outside ``collect_component_writes``.
+_active_writes = ContextVar("librenms_component_writes", default=None)
 
 
 @contextmanager
-def collect_interface_writes(user):
-    """Record the Interface and VMInterface rows that the block writes for *user*, and yield the ``InterfaceWrites``."""
-    writes = InterfaceWrites(user)
+def collect_component_writes(user):
+    """Record the component rows that the block writes for *user*, and yield the ``ComponentWrites``."""
+    writes = ComponentWrites(user)
     token = _active_writes.set(writes)
     try:
         yield writes
@@ -152,18 +239,43 @@ def collect_interface_writes(user):
         _active_writes.reset(token)
 
 
+def component_creation():
+    """
+    Return the ``creation`` block of the running collection, for a save that creates components.
+
+    Raises:
+        RuntimeError: No collection runs, so no final check reads the components that the save changes.
+
+    """
+    if (writes := _active_writes.get()) is None:
+        raise RuntimeError("A write that creates components must run in collect_component_writes.")
+    return writes.creation()
+
+
+@contextmanager
+def component_row_savepoint():
+    """Run the block in ``row_savepoint``; in a collection, a block that rolls back records no row."""
+    if (writes := _active_writes.get()) is None:
+        with row_savepoint():
+            yield
+    else:
+        with writes.savepoint():
+            yield
+
+
 def _has_channels(model):
     """Return whether *model* has NetBox's ``channels`` field: an Interface of NetBox 4.7 or later."""
     return any(field.name == "channels" for field in model._meta.concrete_fields)
 
 
-def _record_renamed_channel_children(row, old_name):
+def record_renamed_channel_children(row, old_name):
     """
-    Record the channel children that NetBox renames after the commit, when the write renames *row*.
+    Record the channel children that NetBox renames after the commit, when a write renames *row* from *old_name*.
 
-    NetBox's ``InterfaceChannelRenameMixin`` renames them in ``on_commit``, after the final check,
-    so the check must read them now. This is NetBox's rule: each child of a row with channels whose
-    name is ``<old name>:<channel ID>`` and whose new name fits the name column.
+    Each write that renames an interface calls it. NetBox's ``InterfaceChannelRenameMixin`` renames
+    the children in ``on_commit``, after the final check, so the check must read them now. This is
+    NetBox's rule: each child of a row with channels whose name is ``<old name>:<channel ID>`` and
+    whose new name fits the name column.
 
     Raises:
         RuntimeError: The model has channels, but not the rename rule of NetBox that this mirrors.
@@ -187,15 +299,13 @@ def _record_renamed_channel_children(row, old_name):
         for child in row.child_interfaces.filter(channel_id__isnull=False).only("pk", "name", "channel_id")
         if child.name == f"{old_name}:{child.channel_id}" and len(f"{row.name}:{child.channel_id}") <= max_length
     }
-    writes.written[type(row)].update(children)
+    writes.record(type(row), children)
 
 
-def record_interface_save(sender, instance, created, **kwargs):
-    """``post_save`` receiver: record a saved Interface or VMInterface row."""
+def record_component_save(sender, instance, created, **kwargs):
+    """``post_save`` receiver: record a saved row of ``recorded_component_models``."""
     if (writes := _active_writes.get()) is not None:
-        writes.written[sender].add(instance.pk)
-        if created:
-            writes.created[sender].add(instance.pk)
+        writes.record(sender, {instance.pk}, created=created)
 
 
 def record_tagged_vlan_change(sender, instance, action, reverse, model, pk_set, using, **kwargs):
@@ -204,14 +314,12 @@ def record_tagged_vlan_change(sender, instance, action, reverse, model, pk_set, 
         return
     if not reverse:
         if action in ("post_add", "post_remove", "post_clear"):
-            writes.written[type(instance)].add(instance.pk)
+            writes.record(type(instance), {instance.pk})
     elif action in ("post_add", "post_remove"):
-        writes.written[model].update(pk_set)
+        writes.record(model, pk_set)
     elif action == "pre_clear":
         # A clear from the VLAN side names no rows, so read them before the clear.
-        writes.written[model].update(
-            model.objects.using(using).filter(tagged_vlans=instance).values_list("pk", flat=True)
-        )
+        writes.record(model, model.objects.using(using).filter(tagged_vlans=instance).values_list("pk", flat=True))
 
 
 def _owner_filter(interface):
@@ -264,10 +372,11 @@ def write_interface_row(interface, apply, *, fresh_read_queryset, created=False)
     checks it and puts it on the row before the column diff. With no changed column, nothing is
     locked, written or serialized. With a changed column, the change log's before-state is the
     state of the fresh read, and the row is saved only when no other operation changed it since the
-    fresh read (``save_at_version``). A row that this sync created is private to its transaction,
-    so it is written without a fresh read, and its before-state is its state as created. When the
-    write renames the row, the channel children that NetBox renames after the commit are recorded
-    for the final check of the interface sync.
+    fresh read (``save_at_version``). After that save, *fresh_read_queryset* must still find the
+    row, as NetBox's edit views read the saved row again. A row that this sync created is private
+    to its transaction, so it is written without a fresh read, and its before-state is its state as
+    created. When the write renames the row, the channel children that NetBox renames after the
+    commit are recorded for the final check of the interface sync.
 
     Args:
         interface (Interface | VMInterface): The interface as the caller read it.
@@ -284,6 +393,8 @@ def write_interface_row(interface, apply, *, fresh_read_queryset, created=False)
     Raises:
         ConcurrentRowChange: The row left its owner or *fresh_read_queryset*, or another operation
             changed it after the fresh read.
+        PermissionsViolation: The saved row is outside *fresh_read_queryset*; the caller's
+            transaction must roll back.
 
     """
     if created:
@@ -301,7 +412,7 @@ def write_interface_row(interface, apply, *, fresh_read_queryset, created=False)
     def write(row, _mapping_fields=frozenset()):
         changed_columns = {field.column for field in changed_fields(row, fresh)}
         if row.name != fresh.name:
-            _record_renamed_channel_children(row, fresh.name)
+            record_renamed_channel_children(row, fresh.name)
         if changed_columns:
             # A created row gets this second save too: its MAC needs the row's pk, and the row needs the MAC's pk.
             keep_change_log_before_state(row, fresh)
@@ -309,6 +420,8 @@ def write_interface_row(interface, apply, *, fresh_read_queryset, created=False)
                 row.save()
             else:
                 save_at_version(row, version=version, changed_columns=changed_columns, name=interface.name)
+                if not fresh_read_queryset.filter(pk=row.pk).exists():
+                    raise outside_change_scope(row)
         return InterfaceWrite(row, bool(changed_columns) or result.changed_elsewhere)
 
     if result.mapping_change is None:

@@ -5,6 +5,7 @@ import json
 import logging
 import re
 from collections import ChainMap, Counter
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import NamedTuple
 from urllib.parse import quote_plus, urlsplit
@@ -18,10 +19,16 @@ from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils.html import escape
 from django.views import View
-from utilities.exceptions import AbortRequest
+from utilities.exceptions import AbortRequest, PermissionsViolation
 
 from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import type_change_refusal
+from netbox_librenms_plugin.interface_sync import (
+    collect_component_writes,
+    component_creation,
+    component_row_savepoint,
+    record_renamed_channel_children,
+)
 from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents, inventory_row_key
 from netbox_librenms_plugin.inventory_tree import entity_number, is_entity_index
 from netbox_librenms_plugin.inventory_policy import load_inventory_policy
@@ -88,7 +95,6 @@ from netbox_librenms_plugin.sync_cache import (
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
     classify_conflict,
-    row_savepoint,
     saved_in_scope,
     update_existing_row,
 )
@@ -694,8 +700,15 @@ def _authorize_adoptable_module_components(module, component_querysets):
     return expected_ids
 
 
-def _save_module_with_expected_component_adoption(module, expected_ids):
-    """Save a module and verify that NetBox adopted only the expected components."""
+def _save_module_with_expected_component_adoption(module, expected_ids, component_querysets):
+    """
+    Save a module and verify that NetBox adopted only the expected components, each still in its change scope.
+
+    Returns:
+        tuple[int, set[int]]: The number of adopted components and the IDs of the interfaces that the save created.
+
+    """
+    from dcim.models import Interface
     from django.db.models.signals import post_save
 
     component_models = tuple(spec[2] for spec in _module_component_specs())
@@ -717,7 +730,8 @@ def _save_module_with_expected_component_adoption(module, expected_ids):
         for component_model in component_models:
             post_save.connect(capture_component_save, sender=component_model, weak=False)
         try:
-            module.save()
+            with component_creation():
+                module.save()
         finally:
             for component_model in component_models:
                 post_save.disconnect(capture_component_save, sender=component_model)
@@ -733,14 +747,18 @@ def _save_module_with_expected_component_adoption(module, expected_ids):
                 None,
             )
             raise _ModuleComponentAdoptionUnavailable(diverged)
-    return sum(len(ids) for ids in actual_ids.values())
+        # A constrained change grant decides on the adopted components as saved.
+        for component_model, ids in actual_ids.items():
+            if component_querysets[component_model].filter(pk__in=ids).count() != len(ids):
+                raise _ModuleComponentAdoptionUnavailable(component_model)
+    return sum(len(ids) for ids in actual_ids.values()), created_ids[Interface]
 
 
 def _save_module_with_scoped_component_adoption(module, component_querysets):
-    """Authorize, lock, and save every component NetBox can adopt."""
+    """Authorize, lock, and save every component NetBox can adopt; return what the save adopted and created."""
     with atomic_with_events():
         expected_ids = _authorize_adoptable_module_components(module, component_querysets)
-        return _save_module_with_expected_component_adoption(module, expected_ids)
+        return _save_module_with_expected_component_adoption(module, expected_ids, component_querysets)
 
 
 def _adopt_existing_template_interfaces(device, module, interfaces):
@@ -760,12 +778,22 @@ def _adopt_existing_template_interfaces(device, module, interfaces):
         }
 
     adopted_names = []
-    with atomic_with_events():
-        for interface in adoptable:
-            interface.snapshot()
-            interface.module = module
-            interface.save(update_fields=["module", "last_updated"])
-            adopted_names.append(interface.name)
+    try:
+        with atomic_with_events():
+            for interface in adoptable:
+                interface.snapshot()
+                interface.module = module
+                interface.save(update_fields=["module", "last_updated"])
+                adopted_names.append(interface.name)
+            # A constrained change grant decides on the adopted interfaces as saved.
+            if interfaces.filter(pk__in=[interface.pk for interface in adoptable]).count() != len(adoptable):
+                raise PermissionsViolation
+    except PermissionsViolation:
+        return {
+            "status": "skipped",
+            "refused": True,
+            "reason": "the adopted interfaces are outside your change permission constraints",
+        }
 
     return {
         "status": "bound",
@@ -811,11 +839,34 @@ def _module_interface_update_message(bind_result, location):
     return f"Updated interface {interface_name} for {location}."
 
 
+def _adopt_name_conflict(conflict, interface, module, changeable_interfaces, deletable_interfaces, result):
+    """Adopt the standalone *conflict* into *module* and delete the generated *interface* in one row savepoint."""
+    conflict.snapshot()
+    conflict.module = module
+    try:
+        with component_row_savepoint():
+            conflict.save(update_fields=["module", "last_updated"])
+            if not changeable_interfaces.filter(pk=conflict.pk).exists():
+                raise PermissionsViolation
+            # The adoption can also end the delete grant, so the grant decides again on the state after it.
+            if not deletable_interfaces.filter(pk=interface.pk).exists():
+                raise PermissionsViolation
+            interface.delete()
+    except Exception as exc:
+        if classify_conflict(exc):
+            raise
+        result["skipped"] += 1
+        return
+    result["adopted"] += 1
+    result["removed"] += 1
+
+
 def _normalize_module_interface_names_for_vc_member(
     device,
     module,
     changeable_interfaces,
     deletable_interfaces,
+    created_interface_ids,
 ):
     """
     Normalize module interface names to the selected VC member position.
@@ -824,13 +875,15 @@ def _normalize_module_interface_names_for_vc_member(
     when installing onto non-member-1 devices by rewriting names to the member's
     vc_position (e.g., Te3/1/1). If a standalone interface with the rewritten
     name already exists, it is adopted into the module and the newly-created
-    conflicting interface is removed.
+    conflicting interface is removed. An interface that the install did not
+    create is never removed: its rename onto a taken name is skipped.
 
     Args:
         device (Device): The selected virtual chassis member that owns the installed module.
         module (Module): The newly installed module whose interfaces are normalized.
         changeable_interfaces (QuerySet): The permission-scoped change queryset.
         deletable_interfaces (QuerySet): The permission-scoped delete queryset.
+        created_interface_ids (set[int]): The IDs of the interfaces that the module save created.
 
     Returns:
         dict[str, int]: The counts of renamed, adopted, removed, and skipped interfaces.
@@ -853,7 +906,6 @@ def _normalize_module_interface_names_for_vc_member(
 
     module_interfaces = list(Interface.objects.filter(device=device, module=module).order_by("pk"))
     changeable_interface_ids = set(changeable_interfaces.filter(device=device).values_list("pk", flat=True))
-    deletable_interface_ids = set(deletable_interfaces.filter(device=device).values_list("pk", flat=True))
 
     for interface in module_interfaces:
         if interface.pk not in changeable_interface_ids:
@@ -870,39 +922,34 @@ def _normalize_module_interface_names_for_vc_member(
         conflict = Interface.objects.filter(device=device, name=desired_name).exclude(pk=interface.pk).first()
         if conflict is not None:
             if getattr(conflict, "module_id", None) is None:
-                if conflict.pk not in changeable_interface_ids:
+                if conflict.pk not in changeable_interface_ids or interface.pk not in created_interface_ids:
                     result["skipped"] += 1
                     continue
-                if interface.pk not in deletable_interface_ids:
+                # An adoption must not start the delete grant of the interface that it replaces.
+                if not deletable_interfaces.filter(pk=interface.pk).exists():
                     result["skipped"] += 1
                     continue
-                conflict.snapshot()
-                conflict.module = module
-                conflict.save(update_fields=["module", "last_updated"])
-                result["adopted"] += 1
-                try:
-                    with row_savepoint():
-                        interface.delete()
-                    result["removed"] += 1
-                except Exception as exc:
-                    if classify_conflict(exc):
-                        raise
-                    result["skipped"] += 1
+                _adopt_name_conflict(conflict, interface, module, changeable_interfaces, deletable_interfaces, result)
             else:
                 result["skipped"] += 1
             continue
 
         interface.snapshot()
-        interface.name = desired_name
+        old_name, interface.name = interface.name, desired_name
         try:
-            with row_savepoint():
+            with component_row_savepoint():
                 interface.full_clean()
                 interface.save(update_fields=["name", "_name", "last_updated"])
-            result["renamed"] += 1
+                # A rename out of a constrained change grant rolls back and counts as skipped.
+                if not changeable_interfaces.filter(pk=interface.pk).exists():
+                    raise PermissionsViolation
         except Exception as exc:
             if classify_conflict(exc):
                 raise
             result["skipped"] += 1
+        else:
+            record_renamed_channel_children(interface, old_name)
+            result["renamed"] += 1
 
     return result
 
@@ -1034,8 +1081,6 @@ def _module_may_own_interface(device, module_pk, name):
     return get_module_adoptable_interface_names(device, module).may_move(name)
 
 
-# Its own savepoint: callers catch a non-conflict error and keep their transaction.
-@row_savepoint()
 def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces):
     """
     Bind LibreNMS ``port_id`` to the best matching NetBox interface.
@@ -1058,6 +1103,16 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
         LibreNMSPortBindingBusy: Another open transaction holds the claim on the port.
 
     """
+    try:
+        return _bind_interface_librenms_id_in_savepoint(device, item, module_pk, server_key, interfaces)
+    except PermissionsViolation as exc:
+        return {"status": "skipped", "reason": str(exc)}
+
+
+# Its own savepoint: callers catch a non-conflict error and keep their transaction.
+@component_row_savepoint()
+def _bind_interface_librenms_id_in_savepoint(device, item, module_pk, server_key, interfaces):
+    """Bind the port as ``_bind_interface_librenms_id`` describes; a bind out of the change scope raises."""
     port_id, interface_names = _get_item_port_identity(item)
     if not port_id:
         return None
@@ -1120,6 +1175,8 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
         persist_mapping(candidate, assign_port(candidate, server_key, port_id), write=save)
     else:
         save(candidate)
+    if not interfaces.filter(pk=candidate.pk).exists():
+        raise PermissionsViolation(f"{candidate.name} would be outside your change permission constraints")
     return {"status": "bound", "interface": candidate.name, "port_id": port_id, "changed": True}
 
 
@@ -1189,7 +1246,7 @@ def _never_installable_reason(item):
 
 
 class _ModuleActionRefused(Exception):
-    """Leave a module write transaction with no write kept, with the text the page shows."""
+    """Leave a module write transaction and roll back its writes, with the text the page shows."""
 
     def __init__(self, message, level=messages.ERROR):
         self.message = message
@@ -1199,6 +1256,21 @@ class _ModuleActionRefused(Exception):
     def report(self, request):
         """Queue the refusal text on *request*."""
         messages.add_message(request, self.level, self.message)
+
+
+MODULE_WRITE_OUTSIDE_SCOPE = (
+    "Nothing was changed: a module or a component that this write saved is outside your permission constraints."
+)
+
+
+@contextmanager
+def _module_writes_stay_in_scope(user):
+    """Refuse the block when a module or a component that it wrote is outside *user*'s scope at its end."""
+    with collect_component_writes(user) as writes:
+        yield
+        # The final write check: a later write can move a row out of the scope after its own check.
+        if writes.module_write_outside_scope():
+            raise _ModuleActionRefused(MODULE_WRITE_OUTSIDE_SCOPE)
 
 
 class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
@@ -1262,7 +1334,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         indexed = bool(request.POST.get("ent_index"))
 
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 bind_item = None
                 incoming = None
                 serial = ""
@@ -1329,12 +1401,15 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     serial=serial,
                     status="active",
                 )
-                adopted_components = _save_module_with_scoped_component_adoption(module, changeable_components)
+                adopted_components, created_interface_ids = _save_module_with_scoped_component_adoption(
+                    module, changeable_components
+                )
                 vc_adjustments = _normalize_module_interface_names_for_vc_member(
                     target_device,
                     module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
                 # In the install's transaction: a lock conflict in the bind rolls back the install too.
                 bind_result = None
@@ -1420,6 +1495,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             self._install_branch(request, page_device, server_key, parent_index)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
+        except _ModuleActionRefused as exc:
+            exc.report(request)
         except ValidationError as exc:
             if classify_conflict(exc):
                 raise
@@ -1514,7 +1591,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         installed_for = {}
 
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 holder_of_by_device = {}
                 for (index, *_columns), (item, target_id) in zip(grant.rows, entries, strict=True):
                     target_device = targets[target_id]
@@ -1738,7 +1815,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         # Install (lock bay to prevent concurrent installs)
         try:
             # A savepoint whose events stay only when it succeeds: a failure here won't abort the parent tx.
-            with row_savepoint():
+            with component_row_savepoint():
                 locked_bay = (
                     module_bays.select_for_update(of=("self",))
                     .select_related("installed_module")
@@ -1760,12 +1837,15 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     serial=stored_form(incoming, Module),
                     status="active",
                 )
-                adopted_components = _save_module_with_scoped_component_adoption(module, changeable_components)
+                adopted_components, created_interface_ids = _save_module_with_scoped_component_adoption(
+                    module, changeable_components
+                )
                 vc_adjustments = _normalize_module_interface_names_for_vc_member(
                     device,
                     module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
         except _ModuleComponentAdoptionUnavailable as exc:
             return {
@@ -1965,7 +2045,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         installed, skipped, failed = [], [], []
         bound_any = False
         try:
-            with atomic_with_events():
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_INSTALL_SELECTED, request.POST.get("inventory_binding")
                 )
@@ -2131,6 +2211,18 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         ]
 
 
+def _save_module_serial(module, serial, user):
+    """Save *serial* on the locked *module*; refuse a serial that moves it out of *user*'s change scope."""
+    module.snapshot()
+    module.serial = serial
+    module.full_clean()
+    module.save(update_fields=["serial", "last_updated"])
+    if not saved_in_scope(module, user, "change"):
+        raise _ModuleActionRefused(
+            "Nothing was changed: the updated module is outside your change permission constraints."
+        )
+
+
 class UpdateModuleSerialView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
@@ -2237,10 +2329,7 @@ class UpdateModuleSerialView(
                     held=assignment is not None and assignment.conflict is not None,
                 ):
                     raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
-                module.snapshot()
-                module.serial = assignment.value
-                module.full_clean()
-                module.save(update_fields=["serial", "last_updated"])
+                _save_module_serial(module, assignment.value, request.user)
             shown = ModuleDisplay(self, bay_ids=[module.module_bay_id], type_ids=[module.module_type_id])
             messages.success(
                 request,
@@ -2298,10 +2387,10 @@ class UpdateModuleInterfaceView(
         module = self.restrict_object_or_404(Module, "view", pk=module_id, device=target_device)
 
         bind_result = None
-        adoption_failed = False
+        adoption_warning = None
         try:
-            # One transaction: a lock conflict in the bind or the adoption rolls back both, and their events.
-            with atomic_with_events():
+            # One transaction: a lock conflict or a final scope refusal rolls back the bind and the adoption.
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_UPDATE_INTERFACE, request.POST.get("inventory_binding")
                 )
@@ -2319,7 +2408,7 @@ class UpdateModuleInterfaceView(
                 granted.grant.require(action_target=installed_module_target(module.pk, module.module_bay_id))
                 bind_item = granted.row(granted.grant.ent_index)
                 self._require_row_module(target_device, module, bind_item, granted.policy.serial_identity_rules)
-                bind_result, adoption_failed = self._bind_and_adopt(
+                bind_result, adoption_warning = self._bind_and_adopt(
                     target_device, module, bind_item, server_key, changeable_interfaces
                 )
         except ValidationError as exc:
@@ -2335,12 +2424,8 @@ class UpdateModuleInterfaceView(
         except _ModuleActionRefused as exc:
             exc.report(request)
             return _modules_action_response(request, page_device, server_key)
-        if adoption_failed:
-            messages.warning(
-                request,
-                "Primary interface binding succeeded, but adopting standalone "
-                "template interfaces failed; see server logs for details.",
-            )
+        if adoption_warning:
+            messages.warning(request, adoption_warning)
 
         if bind_result is None:
             messages.error(request, "No LibreNMS interface identity is available for this row.")
@@ -2372,7 +2457,7 @@ class UpdateModuleInterfaceView(
     def _bind_and_adopt(target_device, module, bind_item, server_key, changeable_interfaces):
         """Bind the row's LibreNMS port and adopt the module's standalone template interfaces; return the outcome."""
         bind_result = None
-        adoption_failed = False
+        adoption_warning = None
         # The missing-server guard above already returned, so a resolved primary is always bound.
         try:
             bind_result = _bind_interface_librenms_id(
@@ -2427,10 +2512,15 @@ class UpdateModuleInterfaceView(
                             "reason": "unexpected error while associating interface to installed module",
                         }
                     else:
-                        adoption_failed = True
+                        adoption_warning = (
+                            "Primary interface binding succeeded, but adopting standalone "
+                            "template interfaces failed; see server logs for details."
+                        )
                 else:
                     if bind_result is None:
                         bind_result = adopt_result
+                    elif adopt_result.get("refused"):
+                        adoption_warning = f"Primary interface binding succeeded, but {adopt_result['reason']}."
                     elif adopt_result.get("status") == "bound":
                         bind_result = {
                             "status": "bound",
@@ -2443,7 +2533,7 @@ class UpdateModuleInterfaceView(
                             "adopted_count": (bind_result.get("adopted_count") or 0)
                             + (adopt_result.get("adopted_count") or 0),
                         }
-        return bind_result, adoption_failed
+        return bind_result, adoption_warning
 
 
 def _module_interface_type_targets(device, module):
@@ -2568,9 +2658,11 @@ class ApplyModuleInterfaceTypesView(
 ):
     """Apply selected module interface-template types after checking preview state."""
 
-    def _assert_updated_interface_change_scope(self, interface, outcome):
-        if outcome == "updated" and not saved_in_scope(interface, self.request.user, "change"):
-            raise _InterfaceChangeScopeViolation(interface.name)
+    def _assert_updated_interfaces_change_scope(self, interfaces):
+        """Refuse the update when an updated interface is outside the change scope; call it after the last write."""
+        for interface in interfaces:
+            if not saved_in_scope(interface, self.request.user, "change"):
+                raise _InterfaceChangeScopeViolation(interface)
 
     def post(self, request, pk):  # noqa: C901
         from dcim.models import Device, Interface, Module
@@ -2625,6 +2717,7 @@ class ApplyModuleInterfaceTypesView(
                     .order_by("name", "pk")
                 )
                 unavailable_count = len(interface_ids) - len(interfaces)
+                updated = []
                 for interface in interfaces:
                     template_type = template_types.get(interface.name)
                     outcome, reason = _apply_module_interface_type(
@@ -2633,11 +2726,14 @@ class ApplyModuleInterfaceTypesView(
                         request.POST.get(f"current_type_{interface.pk}"),
                         request.POST.get(f"template_type_{interface.pk}"),
                     )
-                    self._assert_updated_interface_change_scope(interface, outcome)
+                    if outcome == "updated":
+                        updated.append(interface)
                     if reason is not None:
                         validation_failures.append((interface.name, reason))
                     else:
                         outcomes[outcome].append(interface.name)
+                # A later type change can move an interface out of the scope after its own write.
+                self._assert_updated_interfaces_change_scope(updated)
         except ValidationError as exc:
             if classify_conflict(exc):
                 raise
@@ -2646,10 +2742,13 @@ class ApplyModuleInterfaceTypesView(
             messages.error(request, _module_write_failure(exc, Module, request.user))
             return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
-            messages.error(
-                request,
-                f"No interface types were changed. The updated interface is outside your change permission scope: {exc}.",
-            )
+            (interface,) = exc.args
+            # The change scope does not include view scope, so name the interface only when the viewer may see it.
+            if self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
+                detail = f"The updated interface {interface.name} is outside your change permission scope."
+            else:
+                detail = "An updated interface is outside your change permission scope."
+            messages.error(request, f"No interface types were changed. {detail}")
             return _modules_action_response(request, page_device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
@@ -3211,7 +3310,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             bind_result = None
             adopted_components = 0
             vc_adjustments = {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 0}
-            with atomic_with_events():
+            with atomic_with_events(), _module_writes_stay_in_scope(request.user):
                 granted = _authorize_module_grant(
                     self, page_device, server_key, ACTION_REPLACE_MODULE, request.POST.get("inventory_binding")
                 )
@@ -3366,15 +3465,17 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 installed_module.delete()
 
                 # Install fresh module from LibreNMS data
-                adopted_components = _save_module_with_expected_component_adoption(
+                adopted_components, created_interface_ids = _save_module_with_expected_component_adoption(
                     new_module,
                     expected_component_ids,
+                    changeable_components,
                 )
                 vc_adjustments = _normalize_module_interface_names_for_vc_member(
                     target_device,
                     new_module,
                     changeable_interfaces,
                     deletable_interfaces,
+                    created_interface_ids,
                 )
                 # In the replace's transaction: a lock conflict in the bind rolls back the replace too.
                 if server_key:
@@ -3624,6 +3725,8 @@ class MoveModuleView(
                     )
                 except Module.DoesNotExist:
                     raise _ModuleActionRefused(MODULE_GONE) from None
+                except PermissionsViolation:
+                    raise _ModuleActionRefused(MOVE_SAVED_OUTSIDE_CHANGE_SCOPE) from None
                 # A change constraint can name the old place, so the saved rows must still be in scope.
                 if not all_trees_in_scope(
                     authorized_modules(self, "change"), [module_subtree_serials(conflict_module.pk)]
@@ -4424,8 +4527,6 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         """Lock the target and its device type, write the plan in the caller's transaction, and return the rule."""
         from dcim.models import Device, DeviceType
 
-        from netbox_librenms_plugin.models import BUILT_IN_UNITS_RULE, InventoryIgnoreRule
-
         # A device type reassignment locks only the device row, so lock it first and check it still has the type.
         target = self.relock_scoped_row(Device, pk=plan.target.pk)
         if target is None or target.device_type_id != plan.device_type.pk:
@@ -4439,10 +4540,21 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             def apply(row):
                 row.part_number = plan.model
 
-            update_existing_row(self.restricted_queryset(DeviceType, "change").filter(pk=locked.pk), apply)
-            # A constrained grant decides on the saved row; a denial rolls the whole mark back.
-            if not saved_in_scope(locked, self.request.user, "change"):
-                raise _MarkBuiltInOutOfScope
+            try:
+                update_existing_row(self.restricted_queryset(DeviceType, "change").filter(pk=locked.pk), apply)
+            except PermissionsViolation:
+                # A constrained grant decides on the saved row; a denial rolls the whole mark back.
+                raise _MarkBuiltInOutOfScope from None
+        rule = self._write_rule(plan)
+        # The final write check: a new rule for the manufacturer can move the device type out of its change scope.
+        if plan.records_part_number and not saved_in_scope(locked, self.request.user, "change"):
+            raise _MarkBuiltInOutOfScope
+        return rule
+
+    def _write_rule(self, plan):
+        """Lock the plan's rule, or create the built-in rule of the manufacturer, and return it."""
+        from netbox_librenms_plugin.models import BUILT_IN_UNITS_RULE, InventoryIgnoreRule
+
         if plan.rule is not None:
             # A rule edit after the policy read must not leave a mark that no rule covers.
             rule = (
@@ -4480,6 +4592,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
             return _modules_action_response(request, page_device)
 
         try:
+            # A refusal rolls back the part number and the rule, and their events.
             with atomic_with_events():
                 plan = self._plan(page_device, server_key, request.POST, write=True)
                 self.required_object_permissions = {"POST": self._permissions(plan)}

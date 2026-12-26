@@ -74,20 +74,25 @@ class LibreNMSSyncConfig(PluginConfig):
         from django.db.models.signals import m2m_changed, post_save, pre_save
         from virtualization.models import VMInterface
 
-        from netbox_librenms_plugin.interface_sync import record_interface_save, record_tagged_vlan_change
+        from netbox_librenms_plugin.interface_sync import (
+            record_component_save,
+            record_tagged_vlan_change,
+            recorded_component_models,
+        )
         from netbox_librenms_plugin.transactions import lock_row_at_version
 
+        # The interface sync and the module writes check the scope of every row that they wrote, from the writes.
+        for model in recorded_component_models():
+            post_save.connect(
+                record_component_save,
+                sender=model,
+                dispatch_uid=f"netbox_librenms_plugin_written_row_{model._meta.label_lower}",
+            )
         for model in (Interface, VMInterface):
             pre_save.connect(
                 lock_row_at_version,
                 sender=model,
                 dispatch_uid=f"netbox_librenms_plugin_row_version_{model._meta.label_lower}",
-            )
-            # The interface sync checks the scope of every row that it wrote, from the writes themselves.
-            post_save.connect(
-                record_interface_save,
-                sender=model,
-                dispatch_uid=f"netbox_librenms_plugin_written_row_{model._meta.label_lower}",
             )
             m2m_changed.connect(
                 record_tagged_vlan_change,

@@ -58,6 +58,7 @@ class TestInstallSerialRulePreloading:
         # Each row carries the bay that the table placed it in, so no bay matcher runs.
         from dcim.models import Interface, Module, ModuleBay
 
+        from netbox_librenms_plugin.interface_sync import collect_component_writes
         from netbox_librenms_plugin.module_grants import Placement
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
         from netbox_librenms_plugin.views.sync.modules import InstallBranchView, _module_component_specs
@@ -79,27 +80,29 @@ class TestInstallSerialRulePreloading:
             rules=kwargs.get("serial_rules"),
         ).lock_module_types([module_type.pk])
         results = []
-        for item, bay in zip(items, bays, strict=True):
-            result = InstallBranchView._install_single(
-                device,
-                item,
-                module_type,
-                write_scope=scope,
-                placement=Placement(bay.pk),
-                installed_for={},
-                naming_map=index_map,
-                ancestry_map=index_map,
-                module_bays=ModuleBay.objects.all(),
-                changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-                changeable_interfaces=Interface.objects.all(),
-                deletable_interfaces=Interface.objects.all(),
-                nameable=Module.objects.all(),
-                exact_mappings=[],
-                regex_mappings=[],
-                norm_rules_bay={},
-                **kwargs,
-            )
-            results.append(result["status"])
+        # The views run the installer in the final write check; these tests read the installer only.
+        with collect_component_writes(None):
+            for item, bay in zip(items, bays, strict=True):
+                result = InstallBranchView._install_single(
+                    device,
+                    item,
+                    module_type,
+                    write_scope=scope,
+                    placement=Placement(bay.pk),
+                    installed_for={},
+                    naming_map=index_map,
+                    ancestry_map=index_map,
+                    module_bays=ModuleBay.objects.all(),
+                    changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+                    changeable_interfaces=Interface.objects.all(),
+                    deletable_interfaces=Interface.objects.all(),
+                    nameable=Module.objects.all(),
+                    exact_mappings=[],
+                    regex_mappings=[],
+                    norm_rules_bay={},
+                    **kwargs,
+                )
+                results.append(result["status"])
         return results
 
     @staticmethod
@@ -251,6 +254,7 @@ def _run_install_single(device, item, index_map, module_types):
     """Run the shared installer against unrestricted real model querysets, placed in the bay named like the item."""
     from dcim.models import Interface, Module, ModuleBay
 
+    from netbox_librenms_plugin.interface_sync import collect_component_writes
     from netbox_librenms_plugin.module_grants import Placement
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
     from netbox_librenms_plugin.views.sync.modules import (
@@ -264,24 +268,26 @@ def _run_install_single(device, item, index_map, module_types):
     ).lock_module_types(module_type.pk for module_type in module_types.values())
     bay = ModuleBay.objects.filter(device=device, name=item["entPhysicalName"]).first()
     allowed = {module_type.pk for module_type in module_types.values()}
-    return InstallBranchView._install_single(
-        device,
-        item,
-        _resolve_install_module_type(device, item, module_types, allowed),
-        write_scope=scope,
-        placement=Placement(bay.pk if bay else None),
-        installed_for={},
-        naming_map=index_map,
-        ancestry_map=index_map,
-        module_bays=ModuleBay.objects.all(),
-        changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
-        changeable_interfaces=Interface.objects.all(),
-        deletable_interfaces=Interface.objects.all(),
-        nameable=Module.objects.all(),
-        exact_mappings=[],
-        regex_mappings=[],
-        norm_rules_bay={},
-    )
+    # The views run the installer in the final write check; this test reads the installer only.
+    with collect_component_writes(None):
+        return InstallBranchView._install_single(
+            device,
+            item,
+            _resolve_install_module_type(device, item, module_types, allowed),
+            write_scope=scope,
+            placement=Placement(bay.pk if bay else None),
+            installed_for={},
+            naming_map=index_map,
+            ancestry_map=index_map,
+            module_bays=ModuleBay.objects.all(),
+            changeable_components={model: model.objects.all() for _, _, model in _module_component_specs()},
+            changeable_interfaces=Interface.objects.all(),
+            deletable_interfaces=Interface.objects.all(),
+            nameable=Module.objects.all(),
+            exact_mappings=[],
+            regex_mappings=[],
+            norm_rules_bay={},
+        )
 
 
 class TestInventoryCacheContract:
@@ -2495,6 +2501,7 @@ class TestVirtualChassisInterfaceNormalization:
             module,
             Interface.objects.all(),
             Interface.objects.all(),
+            set(Interface.objects.filter(module=module).values_list("pk", flat=True)),
         )
 
         interface.refresh_from_db()
@@ -2518,6 +2525,7 @@ class TestVirtualChassisInterfaceNormalization:
             module,
             Interface.objects.all(),
             Interface.objects.all(),
+            set(Interface.objects.filter(module=module).values_list("pk", flat=True)),
         )
 
         standalone.refresh_from_db()
@@ -2552,7 +2560,7 @@ class TestVirtualChassisInterfaceNormalization:
         with pytest.raises(OperationalError) as caught, transaction.atomic():
             with failing_statement(lambda sql, params: sql.startswith(statement), "40P01"):
                 _normalize_module_interface_names_for_vc_member(
-                    device, module, Interface.objects.all(), Interface.objects.all()
+                    device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
                 )
 
         assert classify_conflict(caught.value)
@@ -2569,7 +2577,7 @@ class TestVirtualChassisInterfaceNormalization:
 
         with failing_statement(lambda sql, params: sql.startswith('UPDATE "dcim_interface"'), "23505"):
             result = _normalize_module_interface_names_for_vc_member(
-                device, module, Interface.objects.all(), Interface.objects.all()
+                device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
             )
 
         assert result == {"renamed": 0, "adopted": 0, "removed": 0, "skipped": 1}
@@ -2587,7 +2595,7 @@ class TestVirtualChassisInterfaceNormalization:
         from netbox_librenms_plugin.views.sync.modules import _normalize_module_interface_names_for_vc_member
 
         device, module, interface = self._member_module_interface(f"normalize-event-{fails}", "Te1/1/5")
-        make_interface(device, "Te2/1/5")
+        standalone = make_interface(device, "Te2/1/5")
         request = make_request("post", user=make_superuser(f"normalize-event-user-{fails}"))
         request.id = uuid4()
         request_token, queue_token = current_request.set(request), events_queue.set({})
@@ -2598,7 +2606,7 @@ class TestVirtualChassisInterfaceNormalization:
         try:
             with failing_statement(target_delete, "23503") as failed:
                 result = _normalize_module_interface_names_for_vc_member(
-                    device, module, Interface.objects.all(), Interface.objects.all()
+                    device, module, Interface.objects.all(), Interface.objects.all(), {interface.pk}
                 )
             queued = {(event["object_type"].model, event["object_id"]) for event in events_queue.get().values()}
         finally:
@@ -2610,6 +2618,10 @@ class TestVirtualChassisInterfaceNormalization:
         assert (result["skipped"], result["removed"]) == ((1, 0) if fails else (0, 1))
         assert Interface.objects.filter(pk=interface.pk).exists() is fails
         assert (("interface", interface.pk) in queued) is (not fails)
+        # A failed DELETE also rolls back the adoption of the standalone interface.
+        standalone.refresh_from_db()
+        assert standalone.module_id == (None if fails else module.pk)
+        assert (("interface", standalone.pk) in queued) is (not fails)
 
     @pytest.mark.parametrize(
         ("counts", "expected"),
