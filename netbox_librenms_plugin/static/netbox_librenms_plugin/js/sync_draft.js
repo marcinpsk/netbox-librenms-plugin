@@ -112,8 +112,12 @@
     };
     // The key of the row whose control opened the last dialog, or null.
     let dialogOpener = null;
-    // True from the close of that dialog until the next page READ, whose swap can remove the focused control.
-    let returnsFocus = false;
+    // The navigation that waited when that dialog closed: its swap can remove the control that got the focus.
+    let focusNav = null;
+    // The request of the last command answer that opens a dialog of a page that the user left, or null.
+    let leftDialog = null;
+    // The number of times that the user left the shown page: a link click, or Back and Forward.
+    let departures = 0;
 
     function idle() {
         return !writer.queue.length && !writer.running;
@@ -346,7 +350,10 @@
         document.body.removeEventListener('htmx:load', takeHistory);
         if (!document.getElementById(LOADER_ID)) return;
         // Replace htmx's handler and keep no reference to it, so no history snapshot is ever installed.
-        window.onpopstate = () => closeDialog(() => navigate(window.location.href, 'none'));
+        window.onpopstate = () => {
+            departures += 1;
+            closeDialog(() => navigate(window.location.href, 'none'));
+        };
         writeHistory(namedPageUrl(), 'replace');
     }
 
@@ -374,7 +381,10 @@
 
     // Give the focus that a closed dialog or a swap dropped to the row that opened the dialog, else to the active tab.
     function returnFocus() {
-        if (document.activeElement && document.activeElement !== document.body) return;
+        const focused = document.activeElement;
+        // The browser takes the focus out of a closed dialog only at its next rendering.
+        const dropped = !focused || focused === document.body || Boolean(focused.closest(`${DIALOG}:not(.show)`));
+        if (!dropped) return;
         const row = dialogOpener && rowByKey(dialogOpener);
         const control = row?.querySelector('button[name="sync_one"]:not(:disabled)')
             || row?.querySelector(`${ROW_CHECKBOX}:not(:disabled)`)
@@ -792,7 +802,14 @@
             const shown = writer.choices.get(key)
                 ?? (Array.from(control.options).find((option) => option.defaultSelected) || control.options[0])?.value;
             // TomSelect can announce the value the row shows already; only a new value is a choice.
-            if (control.value === shown || !accepts(table)) return;
+            if (control.value === shown) return;
+            if (!control.value && control.dataset.draftChoice === 'group') {
+                // The Backspace key of TomSelect empties the select; an empty group is no choice.
+                if (control.tomselect) control.tomselect.setValue(shown, true);
+                else control.value = shown;
+                return;
+            }
+            if (!accepts(table)) return;
             writer.choices.set(key, control.value);
             enqueue({ url: writer.urls.choice, row: key, fields: { row: key, value: control.value } });
         } else if (control.matches('#set-primary-ip-toggle-cb') && draftTable()) {
@@ -893,6 +910,7 @@
             values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
             // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
             row: submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+            departures,
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
             run: (op) => {
@@ -1037,6 +1055,7 @@
         const link = event.target instanceof Element ? event.target.closest(NAVIGATION_LINKS) : null;
         if (!link) return;
         event.preventDefault();
+        departures += 1;
         navigate(link.href, 'push');
     });
 
@@ -1128,6 +1147,8 @@
             dialogOpener = isCommandAnswer(event.detail)
                 ? writer.running.row
                 : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+            const left = isCommandAnswer(event.detail) && writer.running.departures !== departures;
+            leftDialog = left ? event.detail.xhr : null;
         }
         if (read?.region) {
             // Decided here, not in beforeOnLoad: the fragment loader reads the request outcome, and only a swap is held.
@@ -1169,6 +1190,12 @@
         if (pageSwap && event.detail.target.id !== MERGE_BANNER_ID) event.detail.shouldSwap = false;
     });
 
+    // htmx parses an answer as if no script ran, so the controls in a <noscript> become real ones. This runs before
+    // every other listener of the swap.
+    document.addEventListener('htmx:afterSwap', function () {
+        document.querySelectorAll('#librenms-sync-tabs noscript').forEach((fallback) => fallback.remove());
+    }, true);
+
     // A swap can bring a new draft table (a READ, a filter or a data refresh) or a new row (a row READ). The
     // writer takes it when htmx inserts it, in the same task, so no input on it comes before (htmx settles it later).
     document.addEventListener('htmx:afterSwap', function (event) {
@@ -1182,11 +1209,14 @@
     });
 
     document.addEventListener('htmx:afterSettle', function (event) {
+        // librenms_sync.js opened the dialog in its listener of this event, which runs first.
+        if (leftDialog && event.detail.xhr === leftDialog) {
+            closeDialog(() => showMessage('An action needs your confirmation, but you left its page. Go back and start it again.'));
+        }
         const read = reads.get(event.detail.xhr);
         if (!read?.accepted) return;
         if (!read.rowKey) {
-            if (returnsFocus) returnFocus();
-            returnsFocus = false;
+            if (read.navEpoch === focusNav) returnFocus();
             return;
         }
         rowByKey(read.rowKey)?.dispatchEvent(new CustomEvent('librenms:row-swapped', { bubbles: true }));
@@ -1194,7 +1224,7 @@
 
     document.addEventListener('hidden.bs.modal', function (event) {
         if (event.target !== document.querySelector(DIALOG) || !document.getElementById(LOADER_ID)) return;
-        returnsFocus = true;
+        focusNav = pendingNav;
         returnFocus();
     });
 

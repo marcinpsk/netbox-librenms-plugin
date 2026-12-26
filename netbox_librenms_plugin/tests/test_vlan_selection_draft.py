@@ -8,6 +8,7 @@ VLAN groups and the object permissions are real.
 import json
 import re
 from html import unescape
+from pathlib import Path
 
 import pytest
 from dcim.models import Device, Site
@@ -84,6 +85,24 @@ def _normalized_row(html):
     return re.sub(r"\s+", " ", re.sub(r'data-evidence="([^"]+)"', payload, html)).strip()
 
 
+def _controls(html):
+    """Return the attributes of each element of the row that a script reads, without the texts for the user."""
+    texts = {"class", "title", "style"}
+    return {
+        tag: [{name: value for name, value in attrs.items() if name not in texts} for attrs in open_tags(html, tag)]
+        for tag in ("tr", "td", "input", "noscript", "select", "option", "button")
+    }
+
+
+def _portable_row(html, groups):
+    """Return the row markup with a fixed token, row read URL and group values, one line per row."""
+    html = re.sub(r'data-evidence="[^"]+"', 'data-evidence="token"', html)
+    html = re.sub(r'hx-get="[^"]+"', 'hx-get="/vlan-row/"', html)
+    for index, group in enumerate(groups, start=1):
+        html = html.replace(f'value="{scope_choice(group.pk)}"', f'value="group-{index}"')
+    return re.sub(r"\s+", " ", html).strip()
+
+
 @pytest.fixture
 def device(client, settings):
     """
@@ -143,6 +162,28 @@ class TestTheTab:
         assert _choose(client, shown, "300", scope_choice(group_b.pk)).status_code == 204
 
         assert _operation(_tab(client, device), "300").choices.group == group_b.pk
+
+    def test_the_group_select_is_required_only_on_a_row_with_a_scope(self, client, device):
+        """A required select has no clear button; on a row without a scope it would stop the submit of the form."""
+        _group_a, group_b = device.groups
+        VLAN.objects.create(vid=300, name="Users", group=group_b)
+        shown = _tab(client, device)
+
+        required = {
+            row_key: "required" in open_tags(_row_html(shown.html, row_key), "select")[0] for row_key in shown.rows
+        }
+
+        assert required == {"300": False, "310": True}
+
+    def test_the_rows_of_the_browser_tests_are_the_rows_of_the_tab(self, client, device):
+        """tests/browser/vlan_rows.html holds two rows with a scope around one without; no Django runs there."""
+        VLAN.objects.create(vid=300, name="Users", group=device.groups[1])
+        seed_vlans(device, [{"vlan_vlan": 290, "vlan_name": "Guests"}, *SOURCE])
+        shown = _tab(client, device)
+
+        rows = "\n".join(_portable_row(_row_html(shown.html, key), device.groups) for key in ("290", "300", "310"))
+
+        assert _controls((Path(__file__).parent / "browser" / "vlan_rows.html").read_text()) == _controls(rows)
 
     def test_only_a_device_has_the_draft_views(self, client, device):
         for name, kwargs in (("vlan_selection", {}), ("vlan_selection_clear", {}), ("vlan_selection_choice", {})):

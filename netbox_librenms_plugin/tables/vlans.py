@@ -299,10 +299,12 @@ class LibreNMSVLANTable(tables.Table):
             ],
         )
         # sync_draft.js sends a new scope as the row's draft choice; a page without JavaScript posts it for its review.
+        # A required select gets no clear button; without a scope, "required" would stop the submit of the form.
         select_html = format_html(
             '<select name="vlan_group_{}" class="form-select form-select-sm vlan-sync-group-select"'
-            ' data-draft-choice="group">{}</select>',
+            ' data-draft-choice="group"{}>{}</select>',
             record.get("vlan_id"),
+            " required" if shown else "",
             options_html,
         )
 

@@ -4539,18 +4539,17 @@ function initializeSyncFormSpinners() {
             spinner.style.height = '1rem';
             button.disabled = true;
         });
-        // A failed htmx submit swaps nothing, so the form stays and its button must work again.
-        HTMX_FAILURE_EVENTS.forEach(function (eventName) {
-            form.addEventListener(eventName, function () {
-                spinner.classList.add('d-none');
-                button.disabled = false;
-            });
-        });
-        // An answer that opens a dialog keeps the form too. A redirect leaves the page.
-        form.addEventListener('htmx:afterRequest', function (event) {
-            if (event.detail.xhr.getResponseHeader('HX-Redirect')) return;
+        // The events of another element in the form, such as a row that reads itself again, bubble here too.
+        const restore = function (event) {
+            if (event.target !== form) return;
             spinner.classList.add('d-none');
             button.disabled = false;
+        };
+        // A failed htmx submit swaps nothing, so the form stays and its button must work again.
+        HTMX_FAILURE_EVENTS.forEach((eventName) => form.addEventListener(eventName, restore));
+        // An answer that opens a dialog keeps the form too. A redirect leaves the page.
+        form.addEventListener('htmx:afterRequest', function (event) {
+            if (!event.detail.xhr.getResponseHeader('HX-Redirect')) restore(event);
         });
     });
 

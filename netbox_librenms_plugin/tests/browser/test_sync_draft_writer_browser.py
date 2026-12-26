@@ -11,6 +11,7 @@ import json
 from email.parser import BytesParser
 from email.policy import HTTP
 from html import escape
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -37,6 +38,8 @@ MESSAGES = '<div id="django-messages" hx-swap-oob="true"><div class="toast">Crea
 # The management rows: one that the page shows and one that no page shows.
 MANAGEMENT_ROW = ROWS[3]
 OFF_PAGE_MANAGEMENT_ROW = "198.18.0.9/24"
+# Rows of the VLAN table; the row 300 has no single scope. test_vlan_selection_draft.py compares them with the tab.
+VLAN_ROWS = (Path(__file__).parent / "vlan_rows.html").read_text()
 # The answer to a submit whose page did not show the whole selection.
 UNDISCLOSED = "Nothing was synced."
 # The page of a blocked server selection: the page shell without the sync tabs.
@@ -110,6 +113,8 @@ class _DraftServer:
         self.revision_headers = []
         # True drops every row READ before it reaches the server.
         self.abort_rows = False
+        # The markup of the table rows, or None to render the rows of the draft.
+        self.rows_html = None
         self.errors = []
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         _serve_page_scripts(page)
@@ -297,6 +302,7 @@ class _DraftServer:
                   data-draft-command="confirm">
               <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
               <input type="checkbox" name="force_conflict" value="{key}" checked>
+              <button id="cancel-change" type="button" data-bs-dismiss="modal">Cancel</button>
               <button id="confirm-change" type="submit" name="force_selected" value="1">Force selected</button>
             </form>"""
 
@@ -304,7 +310,7 @@ class _DraftServer:
         """Render the IP tab content: the refresh button and the sync form with the draft table."""
         search = parse_qs(self.shown_query).get("ipaddresses_q", ["198.18"])[0]
         shown = [key for key in ROWS if search in key]
-        rows = "".join(self.row(key) for key in shown)
+        rows = self.rows_html or "".join(self.row(key) for key in shown)
         hidden = len(self.checked - set(shown))
         notice = f"""<style>.d-none {{ display: none }}</style>
             <div class="{"" if hidden else "d-none"}" data-hidden-selection>
@@ -475,6 +481,61 @@ def test_select_all_and_a_shift_range_set_rows_in_one_batch_each(page):
     for key in ROWS[:3]:
         expect(_box(page, key)).to_be_checked()
     expect(_box(page, ROWS[3])).not_to_be_checked()
+
+
+def _open_vlan_rows(page):
+    """Open a page with the VLAN rows and swap it once: htmx parses an answer as if no script ran."""
+    server = _DraftServer(page)
+    server.rows_html = VLAN_ROWS
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    return server
+
+
+def test_select_all_skips_a_row_that_offers_no_selection_after_a_swap(page):
+    server = _open_vlan_rows(page)
+
+    page.check("th input.toggle")
+    server.wait_for_commands(1)
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+
+    on = {"state": "on", "token": "token"}
+    assert json.loads(server.commands[0][1]["assignments"]) == {"290": on, "310": on}
+    assert json.loads(server.submits[0]["checked"]) == ["290", "310"]
+    assert "review_choices" not in server.submits[0]
+
+
+def test_a_shift_range_skips_a_row_that_offers_no_selection_after_a_swap(page):
+    server = _open_vlan_rows(page)
+
+    _box(page, "290").click()
+    server.wait_for_commands(1)
+    _box(page, "310").click(modifiers=["Shift"])
+    server.wait_for_commands(2)
+
+    assert _assignments(server.commands[1][1]) == {"290": "on", "310": "on"}
+
+
+def test_an_emptied_group_select_shows_its_group_again_and_sends_no_choice(page):
+    server = _open_vlan_rows(page)
+
+    # The Backspace key of TomSelect adds an empty option and selects it.
+    shown = page.evaluate(
+        """() => {
+            const select = document.querySelector('tr[data-row-key="310"] select');
+            const before = select.value;
+            select.add(new Option('', ''));
+            select.value = '';
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+            return [before, select.value];
+        }"""
+    )
+    page.wait_for_timeout(300)
+
+    assert shown[0] and shown[0] == shown[1]
+    assert server.commands == []
 
 
 def test_a_shift_range_starts_at_the_last_clicked_row_also_after_the_table_was_read_again(page):
@@ -1322,6 +1383,86 @@ def test_the_sync_button_works_again_after_the_dialog_of_its_row_is_cancelled(pa
 
     expect(page.locator("#sync-selected")).to_be_enabled()
     expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+
+
+@pytest.mark.parametrize("status", [200, 500])
+def test_the_sync_button_stays_disabled_when_a_row_read_ends_during_the_submit(page, status):
+    server = _DraftServer(page)
+    server.open()
+    page.evaluate("initializeSyncFormSpinners()")
+    server.hold |= {"row", "submit"}
+    page.locator(f'tr[data-row-key="{ROWS[0]}"] select').select_option("5")
+    server.wait_until(lambda: server.held)
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    ended = "document.body.addEventListener('htmx:afterRequest', () => { window.__rowReadEnded = true; }, {once: true})"
+    page.evaluate(ended)
+
+    if status == 200:
+        server.release("row")
+    else:
+        server.held.pop(0)[1].fulfill(status=status, body="")
+    page.wait_for_function("window.__rowReadEnded")
+
+    expect(page.locator("#sync-selected")).to_be_disabled()
+    server.release("submit")
+    expect(page.locator("#sync-selected")).to_be_enabled()
+
+
+def test_cancel_in_a_dialog_whose_opener_was_replaced_returns_the_focus_to_the_row(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    rendered = row.get_attribute("data-rendered")
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    page.evaluate("document.body.dispatchEvent(new CustomEvent('lnms-results-stale', {bubbles: true}))")
+    expect(row).not_to_have_attribute("data-rendered", rendered)
+
+    page.click("#cancel-change")
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert _focus(page) == [ROWS[1], "sync_one"]
+
+
+def test_a_page_click_after_a_cancelled_dialog_does_not_focus_the_row_of_the_dialog(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    page.click("#cancel-change")
+    assert _focus(page) == [ROWS[1], "sync_one"]
+
+    # The page links of NetBox have no ID, so htmx does not give the focus back to the link after the swap.
+    page.evaluate("document.getElementById('page-2').removeAttribute('id')")
+    page.click("a[data-op-link]")
+    page.wait_for_url("**ipaddresses_page=2")
+    _wait_for_htmx(page, "refresh")
+
+    assert _focus(page) == ""
+
+
+def test_an_answer_that_asks_for_a_confirmation_opens_no_dialog_over_the_page_of_back(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.held)
+
+    page.go_back()
+    server.release("submit")
+
+    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    # The user learns that the sync did not happen.
+    expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    assert server.synced == set()
+    assert server.errors == []
 
 
 def test_the_focus_goes_to_the_tab_when_its_page_does_not_show_the_row_of_the_dialog(page):
