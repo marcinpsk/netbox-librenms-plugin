@@ -946,7 +946,7 @@ def test_concurrent_cross_model_port_claim_refuses_without_partial_writes(settin
 
     with bounded_executor(max_workers=1) as executor:
         with transaction.atomic():
-            held = resolve_or_create_interface_from_port(
+            held, _created = resolve_or_create_interface_from_port(
                 winner,
                 _port(9301, "eth0"),
                 rules=InterfaceRuleMatcher(()),

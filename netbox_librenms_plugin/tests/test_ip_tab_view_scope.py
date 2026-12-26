@@ -20,12 +20,12 @@ from virtualization.models import VirtualMachine, VMInterface
 
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
-    transactional_db_with_all_apps,
     make_device,
     make_interface,
     make_ip,
     make_virtual_chassis_members,
     make_vm,
+    transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
@@ -740,6 +740,63 @@ class TestTheWriterRefusesWhatTheActorCannotView:
         assert Interface.objects.filter(device=device).count() == min(written, 1)
         device.refresh_from_db()
         assert (device.primary_ip4_id is not None) is (constrained is None)
+
+    @pytest.mark.parametrize(
+        ("constraints", "primary_set"), [({"interface__device__primary_ip4__isnull": True}, False), (None, True)]
+    )
+    def test_the_primary_ip_of_a_later_row_keeps_an_earlier_address_in_the_add_scope(
+        self, client, settings, constraints, primary_set
+    ):
+        """The first row creates an address, and the second row makes an assigned address the primary IP."""
+        _servers(settings, SERVER_KEY)
+        device, (eth1,) = _device("ip-scope-later-primary", "eth1")
+        make_ip("198.18.117.10/24", assigned_object=eth1)
+        _seed(
+            device,
+            [("198.18.117.9", 24, 7117, "eth1"), ("198.18.117.10", 24, 7117, "eth1")],
+            management_ip="198.18.117.10",
+        )
+        user = make_user_with_perms(
+            "ip-scope-later-primary-user",
+            [("view", Device), ("change", Device), ("view", Interface), ("change", IPAddress)],
+        )
+        client.force_login(grant(user, "add", IPAddress, constraints=constraints))
+
+        _sync(client, device, ["198.18.117.9/24", "198.18.117.10/24"], **{"set-primary-ip-toggle": "on"})
+
+        # The later row is the one that breaks the scope, so only that row is rolled back.
+        assert IPAddress.objects.filter(address="198.18.117.9/24").count() == 1
+        device.refresh_from_db()
+        assert (device.primary_ip4_id is not None) is primary_set
+
+    def test_an_interface_that_the_create_finds_on_a_member_needs_no_add_grant(self, client, settings):
+        """Two members hold the name, so the row resolves no interface; the port position then names member 2."""
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+        _servers(settings, SERVER_KEY)
+        _vc, members = make_virtual_chassis_members("ip-scope-found-member", count=3)
+        page = seed_mapping(members[0], SERVER_KEY, own=42)
+        found = make_interface(members[1], "Ethernet2/1", iface_type="1000base-t")
+        make_interface(members[2], "Ethernet2/1", iface_type="1000base-t")
+        port = {
+            "port_id": 7118,
+            "ifName": "Ethernet2/1",
+            "ifDescr": "Ethernet2/1",
+            "ifType": "ethernetCsmacd",
+            "ifSpeed": 10**9,
+        }
+        seed_ip_snapshot(
+            page, [ip_address_row("198.18.118.10", 7118, 24)], [port], device={"ip": ""}, server_key=SERVER_KEY
+        )
+        user = make_user_with_perms(
+            "ip-scope-found-member-user",
+            [("view", Device), ("view", Interface), ("change", Interface), ("add", IPAddress), ("change", IPAddress)],
+        )
+        client.force_login(grant(user, "add", Interface, constraints={"device_id": page.pk}))
+
+        _sync(client, page, ["198.18.118.10/24"], **{"create-missing-interfaces-toggle": "on"})
+
+        assert IPAddress.objects.get(address="198.18.118.10/24").assigned_object == found
 
     def test_a_confirmed_vrf_move_out_of_the_view_scope_rolls_back(self, client, settings):
         _servers(settings, SERVER_KEY)

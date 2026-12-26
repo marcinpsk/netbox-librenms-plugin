@@ -8,6 +8,7 @@ from django.http import Http404, JsonResponse
 from django.urls import reverse
 from django.utils import timezone
 from django.views import View
+from utilities.permissions import get_permission_for_model
 from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin import source_cache
@@ -294,14 +295,16 @@ class SingleIPAddressVerifyView(NetBoxObjectPermissionMixin, LibreNMSPermissionM
             return [("view", Device)]
         if object_type == "virtualmachine":
             return [("view", VirtualMachine)]
+        models = (Device, VirtualMachine)
         try:
-            if Device.objects.filter(pk=object_id).exists():
-                return [("view", Device)]
-            if VirtualMachine.objects.filter(pk=object_id).exists():
-                return [("view", VirtualMachine)]
+            holders = [model for model in models if model.objects.filter(pk=object_id).exists()]
         except (ValueError, TypeError):
-            pass
-        return [("view", Device), ("view", VirtualMachine)]
+            holders = []
+        if not holders:
+            return [("view", model) for model in models]
+        # A Device and a VM can share the ID: the gate needs the view permission of one of them.
+        viewable = [model for model in holders if self.request.user.has_perm(get_permission_for_model(model, "view"))]
+        return [("view", (viewable or holders)[0])]
 
     def _get_object(self, object_id, object_type=None):
         """
