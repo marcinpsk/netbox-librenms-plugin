@@ -21,7 +21,7 @@ from ipam.models import VLAN, VRF, IPAddress, VLANGroup
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.tests import link_intent_helpers as links
 from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device, make_interface
-from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import domain_state, ip_tab, make_user_with_perms
@@ -531,7 +531,7 @@ class _IPRowScenario:
         tab = ip_tab(self.client, subject, server_key=server_key)
         assignments = {}
         for token in tokens:
-            operation = signed_operation(token)
+            operation = signed_operation(token, IP_DRAFT.policy)
             key = operation.identity.row if operation is not None else self.row
             # A repeated token goes to the other row, as a forged page could post it.
             assignments[self.other_row if key in assignments else key] = {"state": "on", "token": token}
@@ -604,9 +604,9 @@ class _IPRowScenario:
     def other_subject(self):
         other = self.linked(f"other-subject-{self.tag}")
         # The other subject offers the same operation for the row, so only the subject check can refuse the token.
-        assert signed_operation(ip_tab(self.client, other).rows[self.row]["data-evidence"]) == signed_operation(
-            self.mint()
-        )
+        assert signed_operation(
+            ip_tab(self.client, other).rows[self.row]["data-evidence"], IP_DRAFT.policy
+        ) == signed_operation(self.mint(), IP_DRAFT.policy)
         return other
 
     def prepare_server(self, server_key):

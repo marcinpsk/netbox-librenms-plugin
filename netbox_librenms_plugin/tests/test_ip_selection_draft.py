@@ -17,7 +17,7 @@ from ipam.models import VRF, IPAddress
 from netaddr import IPNetwork
 
 from netbox_librenms_plugin.selection_draft import Assignment, Intent
-from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
@@ -129,7 +129,7 @@ def _normalized_row(html):
     """Return the row markup with its whitespace collapsed and its token replaced by the operation that it signs."""
 
     def payload(match):
-        return f'data-evidence="{signed_operation(unescape(match.group(1)))!r}"'
+        return f'data-evidence="{signed_operation(unescape(match.group(1)), IP_DRAFT.policy)!r}"'
 
     return re.sub(r"\s+", " ", re.sub(r'data-evidence="([^"]+)"', payload, html)).strip()
 
@@ -320,7 +320,6 @@ class TestTheBulkSubmit:
         assert ip_tab(client, tab).rows[CREATE_ROW]["data-evidence-changed"] == "true"
 
     def test_a_selection_without_evidence_is_refused(self, client, tab):
-        from netbox_librenms_plugin.sync_rows import open_ip_draft
 
         state = ip_tab(client, tab)
         request = client.get(unescape(state.rows[CREATE_ROW]["hx-get"])).wsgi_request
@@ -328,7 +327,7 @@ class TestTheBulkSubmit:
         from netbox_librenms_plugin.acquisition.registry import Resource
 
         snapshot = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
-        draft = open_ip_draft(request, tab, SERVER_KEY, snapshot)
+        draft = IP_DRAFT.open(request, tab, SERVER_KEY, snapshot)
         revision = draft.assign(draft.draft_id, draft.revision, {CREATE_ROW: Assignment(Intent.ON)})
 
         client.post(
@@ -625,7 +624,6 @@ def test_a_selected_entry_whose_row_left_the_snapshot_is_counted_and_cleared(cli
 
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
     ip_tab(client, tab)
@@ -633,7 +631,7 @@ def test_a_selected_entry_whose_row_left_the_snapshot_is_counted_and_cleared(cli
     request = make_request(
         "get", {"server_key": SERVER_KEY}, user=get_user_model().objects.get(username="ip-draft-user")
     )
-    stored = find_ip_draft(request, tab, SERVER_KEY, source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY))
+    stored = IP_DRAFT.find(request, tab, SERVER_KEY, source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY))
     # An approval of a row that the current snapshot does not have, as an evidence token of an older one gives.
     stored.assign(
         stored.draft_id, stored.revision, {gone: Assignment(Intent.ON, "ip_address:token-of-an-older-snapshot")}
@@ -658,7 +656,6 @@ def test_a_selected_entry_whose_row_left_the_snapshot_is_counted_and_cleared(cli
 def test_a_selected_key_of_two_equal_source_rows_is_counted_once(client):
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
     from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
@@ -670,7 +667,7 @@ def test_a_selected_key_of_two_equal_source_rows_is_counted_once(client):
     seed_ip_snapshot(device, rows, [{"port_id": 31, "ifName": "Ethernet31"}, {"port_id": 32, "ifName": "Ethernet32"}])
     key = "198.18.31.1/24@31"
     ip_tab(client, device)
-    stored = find_ip_draft(
+    stored = IP_DRAFT.find(
         make_request("get", {"server_key": SERVER_KEY}, user=user),
         device,
         SERVER_KEY,
@@ -786,7 +783,6 @@ def test_a_command_starts_no_draft(client, tab):
 def test_a_presentation_of_an_older_snapshot_keeps_the_newer_draft(client, tab):
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import open_ip_draft
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
     older = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
@@ -801,7 +797,7 @@ def test_a_presentation_of_an_older_snapshot_keeps_the_newer_draft(client, tab):
     user = refreshed.wsgi_request.user
 
     # A page READ that read the snapshot before the refresh opens its draft after it.
-    open_ip_draft(make_request("get", {"server_key": SERVER_KEY}, user=user), tab, SERVER_KEY, older)
+    IP_DRAFT.open(make_request("get", {"server_key": SERVER_KEY}, user=user), tab, SERVER_KEY, older)
 
     assert _checked(ip_tab(client, tab), CREATE_ROW)
 
@@ -1062,7 +1058,7 @@ def test_an_approval_of_one_chassis_member_creates_no_interface_on_another(clien
     # The name names no member; the description names member 1.
     _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
     token = ip_tab(client, page).rows[row]["data-evidence"]
-    assert signed_operation(token).assumptions.owner == page.pk
+    assert signed_operation(token, IP_DRAFT.policy).assumptions.owner == page.pk
     # A refresh: the description now names member 2.
     _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
 
@@ -1139,7 +1135,7 @@ def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
 
     # "007" is port 7, so both rows show and sign the name of port 7, which a created interface takes.
     for row in ("198.18.65.10/24", "198.18.65.20/24"):
-        assert signed_operation(state.rows[row]["data-evidence"]).assumptions.interface_name == "eth65"
+        assert signed_operation(state.rows[row]["data-evidence"], IP_DRAFT.policy).assumptions.interface_name == "eth65"
     draft = _post_token_into(client, state, "198.18.65.10/24", state.rows["198.18.65.10/24"]["data-evidence"])
     response = _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
     created = Interface.objects.filter(device=device).first()
@@ -1375,7 +1371,6 @@ def test_a_submit_answer_names_no_revision_when_another_window_changed_the_draft
 ):
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
     draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
@@ -1385,7 +1380,7 @@ def test_a_submit_answer_names_no_revision_when_another_window_changed_the_draft
     def other_window_selects():
         request = make_request("get", {"server_key": SERVER_KEY}, user=user)
         snapshot = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
-        stored = find_ip_draft(request, tab, SERVER_KEY, snapshot)
+        stored = IP_DRAFT.find(request, tab, SERVER_KEY, snapshot)
         stored.assign(stored.draft_id, stored.revision, {MANAGEMENT_ROW: Assignment(Intent.ON, token)})
 
     before_the_writer.append(other_window_selects)

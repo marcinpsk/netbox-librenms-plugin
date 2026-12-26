@@ -43,9 +43,9 @@ from netbox_librenms_plugin.sync_cache import (
 )
 from netbox_librenms_plugin.sync_query import page_query_url
 from netbox_librenms_plugin.sync_rows import (
+    IP_DRAFT,
     RESULTS_STALE_EVENT,
     REVISION_HEADER,
-    find_ip_draft,
     ip_rows,
     read_ip_assessment,
     verified_operations,
@@ -371,18 +371,18 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             # A conflict intent applies only with its confirmation; a plain submit or a row action writes none.
             force_intents = {}
         if confirming:
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             assessment = read_ip_assessment(request, obj, snapshot, post_server_key)
             selected = dict.fromkeys(self._confirmed_rows(request, force_intents))
         elif sync_one := request.POST.get("sync_one"):
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             assessment, approved = self._displayed_row(request, obj, post_server_key, snapshot, sync_one, draft)
             if not approved:
                 messages.error(request, ROW_CHANGED)
                 return self.tab_answer(request, obj)
             selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
         else:
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             try:
                 if draft is None:
                     raise DraftConflict("A newer snapshot replaced the draft.")

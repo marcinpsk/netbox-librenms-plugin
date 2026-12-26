@@ -8,6 +8,7 @@ from netbox.tables.columns import ToggleColumn
 from netbox_librenms_plugin.assessment.ip_addresses import ViewBlock, offers_selection, shown_vrf_id
 from netbox_librenms_plugin.constants import MATCHING, MISMATCHED, NOT_IN_NETBOX
 from netbox_librenms_plugin.sync_filters import EMPTY_CELL_VALUES, FilterColumn, FilterSpec, cell_text
+from netbox_librenms_plugin.tables.draft_rows import draft_row_attrs, with_problem_marker
 from netbox_librenms_plugin.utils import paginate_sync_table, rule_block_html, rule_block_label
 
 # The sync-state filter value of each row status; every other status is unclassified.
@@ -30,19 +31,6 @@ class _StatusCell(NamedTuple):
     sync_state: str | None
     label: str
     markup: str
-
-
-# The marker of a selected row whose evidence changed since the user selected it.
-_SELECTION_PROBLEMS = {
-    "pending": "Not approved yet: select it again",
-    "changed": "Changed since you selected it: select it again",
-    "expired": "You selected it too long ago: select it again",
-}
-
-
-def _row_read_attribute(value):
-    """Return a row read attribute for a row with a read URL, and leave a row without one bare."""
-    return lambda record: value if record.get("row_read_url") else None
 
 
 class IPAddressTable(tables.Table):
@@ -94,16 +82,7 @@ class IPAddressTable(tables.Table):
             "data-interface": lambda record: record["row_id"],
             "data-name": lambda record: record["ip_with_mask"],
             "data-mgmt-ip": lambda record: "true" if record.get("is_mgmt_ip") else "",
-            "data-row-key": lambda record: record["row_id"],
-            "data-evidence": lambda record: record.get("evidence_token") or None,
-            "data-evidence-changed": lambda record: "true" if record.get("selection_problem") else None,
-            # sync_draft.js reads the row again with this request; the attributes stop the form's hx-* from applying.
-            "hx-get": lambda record: record.get("row_read_url") or None,
-            "hx-trigger": _row_read_attribute("librenms:row-read"),
-            "hx-target": _row_read_attribute("this"),
-            "hx-swap": _row_read_attribute("outerHTML"),
-            "hx-sync": _row_read_attribute("this:replace"),
-            "hx-params": _row_read_attribute("none"),
+            **draft_row_attrs(lambda record: record["row_id"]),
         }
 
     selection = ToggleColumn(
@@ -240,13 +219,7 @@ class IPAddressTable(tables.Table):
 
     def render_selection(self, value, bound_column, record):
         """Render the row checkbox, with a marker when the submit would refuse the user's selection of the row."""
-        checkbox = bound_column.column.render(value, bound_column, record)
-        if (problem := record.get("selection_problem")) is None:
-            return checkbox
-        marker = (
-            '{0}<i class="mdi mdi-alert-circle-outline text-warning ms-1" role="img" title="{1}" aria-label="{1}"></i>'
-        )
-        return format_html(marker, checkbox, _SELECTION_PROBLEMS[problem])
+        return with_problem_marker(bound_column.column.render(value, bound_column, record), record)
 
     def text_status(self, record):
         """Return the visible text of the status cell: the action, the rule pill or the row state."""

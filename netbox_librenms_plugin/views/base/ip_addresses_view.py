@@ -4,43 +4,37 @@ import logging
 from dcim.models import Device
 from django.contrib import messages
 from django.core.exceptions import BadRequest
-from django.http import Http404, HttpResponse
+from django.http import Http404
 from django.utils import timezone
 from django.views import View
 from django_tables2.utils import AttributeDict
-from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
-from netbox_librenms_plugin.server_mappings import mapped_device_servers, read_mapping
+from netbox_librenms_plugin.selection_draft import DraftConflict
+from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, request_actor_id
 from netbox_librenms_plugin.sync_filters import parse_table_filters
 from netbox_librenms_plugin.sync_rows import (
+    IP_DRAFT,
     RESULTS_STALE_EVENT,
-    REVISION_HEADER,
     ROW_STALE_EVENT,
     VRF_CHOICE,
-    authentic_operation,
-    find_ip_draft,
     ip_row_html,
     ip_rows,
     ip_table,
     management_assignments,
     offpage_selection,
-    open_ip_draft,
-    peek_ip_draft,
     read_ip_assessment,
     seed_management_rows,
 )
 from netbox_librenms_plugin.sync_view_scope import VRF_UNAVAILABLE, SyncViewScope, parse_vrf_id
 from netbox_librenms_plugin.tables.ipaddresses import IPAddressTable
 from netbox_librenms_plugin.utils import (
-    normalize_ip_sync_row_id,
     resolve_create_missing_interfaces,
     resolve_set_primary_ip,
 )
+from netbox_librenms_plugin.views.base.draft_views import DraftCommandView, DraftRowView, DraftSelectionView
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
     LibreNMSAPIMixin,
@@ -75,12 +69,12 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
     def _snapshot_context(self, request, obj, snapshot, server_key):
         """Return the tab context of one snapshot, assessed for the request user and selected by the user's draft."""
         source_cache.require_current(obj, Resource.IP_ADDRESSES, server_key, snapshot, user=request.user)
-        draft = open_ip_draft(request, obj, server_key, snapshot)
+        draft = IP_DRAFT.open(request, obj, server_key, snapshot)
         cleared = draft.cleared
         assessment = ip_rows(request, obj, server_key, snapshot, draft.entries())
         if not seed_management_rows(request, assessment, draft):
             # Another request changed the new draft first, so the tab shows the draft as it is now.
-            draft = open_ip_draft(request, obj, server_key, snapshot)
+            draft = IP_DRAFT.open(request, obj, server_key, snapshot)
             assessment = ip_rows(request, obj, server_key, snapshot, draft.entries())
         cache_ttl = source_cache.remaining_ttl(obj, Resource.IP_ADDRESSES, server_key, snapshot=snapshot)
         cache_expiry = timezone.now() + timezone.timedelta(seconds=cache_ttl) if cache_ttl else None
@@ -234,184 +228,16 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
         return self.render_sync_partial(request, obj, server_key, {"ip_sync": context})
 
 
-def _owner_model(object_type):
-    """Return the model of a sync subject URL's ``object_type``."""
-    if object_type == "device":
-        return Device
-    if object_type == "virtualmachine":
-        return VirtualMachine
-    raise Http404("Unsupported sync object type.")
+class IPSelectionView(DraftSelectionView):
+    """Set the absolute selection state of IP rows in the user's draft."""
+
+    draft_tab = IP_DRAFT
 
 
-def _canonical_row_key(value):
-    """Return *value* when it is the canonical ID of an IP row."""
-    try:
-        if normalize_ip_sync_row_id(value) == value:
-            return value
-    except ValueError:
-        pass
-    raise BadRequest("The request names no valid IP row.")
-
-
-def _parse_assignments(request, raw, obj, server_key):
-    """
-    Return the assignments that a selection request posts: ``{row_key: {"state", "token"}}`` as JSON.
-
-    A selection carries the row's confirmation-intent token, and the token must sign the operation of
-    this row for this user, subject and server.
-
-    Raises:
-        BadRequest: The body is not such a JSON object.
-
-    """
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError):
-        raise BadRequest("The assignments are not JSON.") from None
-    if not isinstance(data, dict) or not data:
-        raise BadRequest("The assignments name no row.")
-    assignments = {}
-    for row_key, value in data.items():
-        _canonical_row_key(row_key)
-        try:
-            intent = Intent(value["state"])
-            token = value["token"] if intent is Intent.ON else None
-        except (KeyError, TypeError, ValueError):
-            raise BadRequest(f"The assignment of IP row {row_key} is not valid.") from None
-        assignments[row_key] = (
-            Assignment(intent, _row_evidence(request, row_key, token, obj, server_key))
-            if intent is Intent.ON
-            else Assignment(intent)
-        )
-    return assignments
-
-
-def _parse_shown_evidence(request, raw, obj, server_key):
-    """
-    Return the token of each management row that the page showed: ``{row_key: token}`` as JSON.
-
-    Raises:
-        BadRequest: The body is not such a JSON object, or a token is not one of its row.
-
-    """
-    try:
-        data = json.loads(raw)
-    except (TypeError, ValueError):
-        raise BadRequest("The shown evidence is not JSON.") from None
-    if not isinstance(data, dict):
-        raise BadRequest("The shown evidence is not a JSON object.")
-    return {_canonical_row_key(key): _row_evidence(request, key, token, obj, server_key) for key, token in data.items()}
-
-
-def _row_evidence(request, row_key, token, obj, server_key):
-    """
-    Return *token* when it signs the operation of the row *row_key* for this user, subject and server.
-
-    Raises:
-        BadRequest: The token is not such a token.
-
-    """
-    operation = authentic_operation(request, obj, server_key, token)
-    if operation is not None and operation.identity.row == row_key:
-        return token
-    raise BadRequest(f"The request carries no evidence of IP row {row_key}.")
-
-
-class _IPDraftView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
-    """
-    Resolve the subject, the server and the IP snapshot of one request on the user's IP selection draft.
-
-    The draft holds only the user's own selection, so the tab's view permissions are enough; the
-    submit checks the write permissions. The URL query names the server and the page query.
-    """
-
-    def subject(self, request, object_type, pk):
-        """
-        Return the subject, its server key and its IP snapshot (None when there is none), or an error response.
-
-        Raises:
-            Http404: The subject is outside the view scope, or the server is not mapped to it.
-
-        """
-        model = _owner_model(object_type)
-        self.required_object_permissions = {request.method: [("view", model)]}
-        if error := self.require_object_permissions_json(request.method):
-            return None, None, None, error
-        obj = self.visible_object_or_404(model, pk=pk)
-        server_key = request.GET.get("server_key")
-        # A key that names no configured server reads no cache namespace, also when a mapping names it.
-        if (
-            not isinstance(server_key, str)
-            or server_key not in LibreNMSAPI.get_available_servers()
-            or server_key not in mapped_device_servers(obj, active_server=server_key)
-        ):
-            raise Http404("LibreNMS server is not mapped to this object.")
-        return obj, server_key, source_cache.read(obj, Resource.IP_ADDRESSES, server_key), None
-
-
-class _IPDraftCommandView(_IPDraftView):
-    """
-    A command on the user's IP draft: a compare-and-set on the draft ID and revision that the client acknowledged.
-
-    It answers 204 with the new revision in ``X-Draft-Revision``, or 409 when the draft is not the one
-    the client names (another window changed it, or a data refresh replaced it); then nothing changed.
-    """
-
-    # The draft writer of the page reads only the status and the headers.
-    answers_json = True
-
-    @staticmethod
-    def draft_version(data):
-        """Return the draft ID and the expected revision that a command names."""
-        try:
-            return str(data["draft_id"]), int(data["expected_revision"])
-        except (KeyError, TypeError, ValueError):
-            raise BadRequest("A draft command names its draft and revision.") from None
-
-    @staticmethod
-    def acknowledge(revision, trigger=None):
-        """Return the answer of an applied command."""
-        response = HttpResponse(status=204)
-        response[REVISION_HEADER] = str(revision)
-        if trigger is not None:
-            response["HX-Trigger"] = json.dumps(trigger)
-        return response
-
-    @staticmethod
-    def conflict():
-        """Return the answer of a command that named another draft or revision."""
-        return HttpResponse(status=409)
-
-    @staticmethod
-    def draft(request, obj, server_key, snapshot):
-        """Return the stored draft of the snapshot that the command read; None (a conflict) when a newer one replaced it."""
-        return find_ip_draft(request, obj, server_key, snapshot) if snapshot is not None else None
-
-
-class IPSelectionView(_IPDraftCommandView):
-    """Set the absolute selection state of IP rows in the user's draft; the page's unload beacon posts here too."""
-
-    def post(self, request, object_type, pk):
-        """Apply one batch of row states: ``draft_id``, ``expected_revision`` and ``assignments`` (JSON)."""
-        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
-        if error:
-            return error
-        draft_id, expected_revision = self.draft_version(request.POST)
-        assignments = _parse_assignments(request, request.POST.get("assignments"), obj, server_key)
-        if (draft := self.draft(request, obj, server_key, snapshot)) is None:
-            return self.conflict()
-        # A clear of a row that the draft does not hold stores no row; the batch still takes one revision.
-        held = draft.entries()
-        assignments = {key: value for key, value in assignments.items() if value.intent == Intent.ON or key in held}
-        try:
-            revision = draft.assign(draft_id, expected_revision, assignments)
-        except DraftConflict:
-            return self.conflict()
-        return self.acknowledge(revision)
-
-
-class IPChoiceView(_IPDraftCommandView):
+class IPChoiceView(DraftCommandView):
     """Store the VRF that the user chose for one IP row, then name the row for the page to read again."""
+
+    draft_tab = IP_DRAFT
 
     def post(self, request, object_type, pk):
         """Store ``value`` ("" is Global, else a VRF pk) as the VRF of the IP row ``row``."""
@@ -419,7 +245,7 @@ class IPChoiceView(_IPDraftCommandView):
         if error:
             return error
         draft_id, expected_revision = self.draft_version(request.POST)
-        row_key = _canonical_row_key(request.POST.get("row"))
+        row_key = self.canonical_row_key(request.POST.get("row"))
         vrf_id = parse_vrf_id(request.POST.get("value"))
         if (draft := self.draft(request, obj, server_key, snapshot)) is None:
             return self.conflict()
@@ -439,8 +265,10 @@ class IPChoiceView(_IPDraftCommandView):
         return self.acknowledge(revision, {ROW_STALE_EVENT: {"key": row_key}})
 
 
-class IPManagementView(_IPDraftCommandView):
+class IPManagementView(DraftCommandView):
     """Select the management rows that Set Primary IP takes in the user's draft, or clear them."""
+
+    draft_tab = IP_DRAFT
 
     def post(self, request, object_type, pk):
         """Select the management rows with the shown ``evidence`` when ``selected`` is ``on``; else clear them."""
@@ -452,9 +280,7 @@ class IPManagementView(_IPDraftCommandView):
         if selected not in ("on", "off"):
             raise BadRequest("Set Primary IP is on or off.")
         # The page sends the evidence it showed for the management rows; only that evidence is approved.
-        shown = (
-            _parse_shown_evidence(request, request.POST.get("evidence"), obj, server_key) if selected == "on" else {}
-        )
+        shown = self._parse_shown_evidence(request, obj, server_key) if selected == "on" else {}
         if (draft := self.draft(request, obj, server_key, snapshot)) is None:
             return self.conflict()
         rows = ip_rows(request, obj, server_key, snapshot, draft.entries()).rows
@@ -464,23 +290,31 @@ class IPManagementView(_IPDraftCommandView):
             return self.conflict()
         return self.acknowledge(revision, {RESULTS_STALE_EVENT: None})
 
+    def _parse_shown_evidence(self, request, obj, server_key):
+        """
+        Return the token of each management row that the page showed: ``{row_key: token}`` as JSON.
 
-class IPRowView(_IPDraftView):
+        Raises:
+            BadRequest: The body is not such a JSON object, or a token is not one of its row.
+
+        """
+        try:
+            data = json.loads(request.POST.get("evidence"))
+        except (TypeError, ValueError):
+            raise BadRequest("The shown evidence is not JSON.") from None
+        if not isinstance(data, dict):
+            raise BadRequest("The shown evidence is not a JSON object.")
+        return {
+            self.canonical_row_key(key): self.row_evidence(request, obj, server_key, key, token)
+            for key, token in data.items()
+        }
+
+
+class IPRowView(DraftRowView):
     """Answer one IP row as the tab's table renders it, for the page's row read."""
 
-    def get(self, request, object_type, pk, row_key):
-        """Render the ``<tr>`` of the IP row *row_key* from the stored snapshot and the user's draft."""
-        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
-        if error:
-            return error
-        if snapshot is None:
-            raise Http404("The IP snapshot is not available.")
-        # Only a load of the tab starts a draft: the user can have one of another scope in another window.
-        draft = peek_ip_draft(request, obj, server_key, snapshot)
-        html = ip_row_html(request, obj, server_key, snapshot, draft, row_key)
-        if html is None:
-            raise Http404("No current IP row has this key.")
-        response = HttpResponse(html)
-        # Per-viewer selection state.
-        response["Cache-Control"] = "no-store"
-        return response
+    draft_tab = IP_DRAFT
+
+    def row_html(self, *args):
+        """Return the ``<tr>`` of the IP row, or None when no current row has the key."""
+        return ip_row_html(*args)
