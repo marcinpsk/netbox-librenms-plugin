@@ -380,6 +380,24 @@ def test_a_merged_donor_acquires_nothing(live_librenms, oob, resource):
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("resource", ["interfaces", "ipaddresses", "vlans"])
+def test_a_host_id_that_is_the_oob_id_acquires_nothing(live_librenms, resource):
+    """Older code stored the controller ID in both slots; that ID names no host, so its rows are not the host's."""
+    from netbox_librenms_plugin.acquisition.coordinator import SubjectNotMapped, acquire
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    device = make_device(f"both-slots-{resource}")
+    seed_malformed_entry(device, SERVER_KEY, {"id": 505, "oob": {"id": 505, "type": "idrac"}})
+    _serve_ip_and_vlans(live_librenms.server, 505)
+
+    with pytest.raises(SubjectNotMapped):
+        acquire(plan_acquisition(device, server_key=SERVER_KEY, resources=[Resource(resource)]))
+    assert live_librenms.server.requests == []
+
+
+@pytest.mark.django_db
 def test_stored_identity_precedes_cached_identity(live_librenms):
     from django.core.cache import cache
     from netbox_librenms_plugin.acquisition.coordinator import acquire

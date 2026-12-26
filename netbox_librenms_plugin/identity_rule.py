@@ -142,13 +142,15 @@ class RowFacts:
         )
 
     def merged(self, other: "RowFacts") -> "RowFacts":
-        """Return these facts with the addresses and names of an earlier answer for the same device ID."""
+        """Return these facts, completed with those of an earlier answer for the same device ID."""
         if other.device_id != self.device_id:
             raise ValueError("Facts of two LibreNMS devices do not merge.")
         return replace(
             self,
             addresses=self.addresses | other.addresses,
             names=tuple(dict.fromkeys((*self.names, *other.names))),
+            os=self.os or other.os,
+            hardware=self.hardware or other.hardware,
         )
 
 

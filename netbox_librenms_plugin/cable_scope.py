@@ -30,7 +30,6 @@ def controller_link_ids(remote_ids, server_key):
         return set()
     controller_ids = set()
     for model in (Device, VirtualMachine):
-        # The OOB role also finds a host ID that the reader hides, because the reader hides only the OOB ID.
         holders = model.objects.filter(
             identity_q(model, server=server_key, identities=remote_ids, roles=(MappingRole.OOB,))
         )
@@ -44,7 +43,8 @@ def _matches(kind, value, server_key, catalog):
         return by_id.get(value, []) if kind == "id" else by_name.get(value.lower(), [])
     if kind == "id":
         id_q = identity_q(Device, server=server_key, identities=(value,), roles=(MappingRole.OWN,))
-        return list(Device.objects.filter(id_q).order_by("pk")[:2])
+        devices = Device.objects.filter(id_q).order_by("pk")
+        return [device for device in devices if read_mapping(device).host_id(server_key) is not None][:2]
     return list(Device.objects.filter(name__iexact=value).order_by("pk"))
 
 

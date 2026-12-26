@@ -856,3 +856,54 @@ def test_cable_name_resolution_work_is_bounded_by_rows(port_count, django_assert
         )
 
     assert names.examined <= 4 * port_count
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("found_by", ["name", "id"])
+@pytest.mark.parametrize("stored", ["before-refresh", "after-refresh"])
+def test_a_neighbour_that_stores_its_oob_id_as_its_own_id_is_no_far_end_host(client, live_librenms, stored, found_by):
+    """Older code stored the controller ID in both slots; that ID names no host to fetch ports from or cable to."""
+    from dcim.models import Cable, Interface
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    case = f"{stored}-{found_by}"
+    subject = seed_mapping(make_device(f"own-oob-source-{case}"), SERVER_KEY, own=6401)
+    neighbour = seed_mapping(make_device(f"own-oob-neighbour-{case}"), SERVER_KEY, own=6402)
+    corrupt = {"id": 6402, "oob": {"id": 6402, "type": "idrac"}}
+    local = seed_mapping(make_interface(subject, "eth1"), SERVER_KEY, own=100)
+    link = link_row(100, "eth2", local_port="eth1", remote_port_id=200, remote_hostname=neighbour.name)
+    if found_by == "id":
+        link["remote_device_id"] = 6402
+    server = live_librenms.server
+    server.register("/api/v0/devices/6401/links", {"status": "ok", "links": [link]})
+    for device_id, port in (
+        (6401, port_row(100, "eth1", device_id=6401)),
+        (6402, port_row(200, "eth2", device_id=6402)),
+    ):
+        server.register(f"/api/v0/devices/{device_id}/ports", {"status": "ok", "ports": [port]})
+    if stored == "before-refresh":
+        seed_malformed_entry(neighbour, SERVER_KEY, corrupt)
+    client.force_login(make_superuser(f"own-oob-{case}"))
+    refreshed = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[subject.pk]),
+        {"server_key": SERVER_KEY},
+        HTTP_HX_REQUEST="true",
+    )
+    (row,) = (row.record for row in refreshed.context["cable_sync"]["table"].rows)
+    assert bool(row.get("remote_create_url")) is (stored == "after-refresh")
+    if found_by == "name":
+        read = "/api/v0/devices/6402/ports" in {request["path"] for request in server.requests}
+        assert read is (stored == "after-refresh")
+    if stored == "after-refresh":
+        seed_malformed_entry(neighbour, SERVER_KEY, corrupt)
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:cable_remote_create", args=[subject.pk]),
+        {"server_key": SERVER_KEY, "row_id": "100", "expected_local_id": local.pk},
+    )
+
+    assert not Interface.objects.filter(device=neighbour).exists()
+    assert not Cable.objects.exists()
+    assert response.status_code in (404, 409)
