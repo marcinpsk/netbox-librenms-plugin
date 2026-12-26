@@ -73,6 +73,7 @@ from netbox_librenms_plugin.server_mappings import (
     persist_mapping,
     read_mapping,
     require_server_key,
+    require_shown_entry,
     save_mapping_fields,
     set_preference,
 )
@@ -1385,6 +1386,7 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows
         entry = host_entry(owner, server_key)
         unlink = host_change_action(entry, None, None, None, {}) if own_id is None and oob_id is None else None
         if unlink is not None:
+            require_shown_entry(entry, shown)
             raise _NeedsConfirmation(owner, *unlink)
         change = edit_server(
             owner,

@@ -1296,6 +1296,14 @@ def _edited_fields(entry) -> tuple:
     return (None, None, None) if entry is None else (entry.own_id, entry.oob_id, entry.oob_type or None)
 
 
+def require_shown_entry(entry, shown) -> None:
+    """Raise MappingChanged when *entry* is not the entry *shown* to the operator who edits it."""
+    if _edited_fields(entry) != _edited_fields(shown):
+        raise recorded_conflict(
+            MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
+        )
+
+
 def _named_id(raw, label):
     if raw is None:
         return None
@@ -1378,10 +1386,7 @@ def edit_server(
     if current.merged(server):
         raise ValueError(f"This object was merged into another device on server '{server}'.")
     _refuse_unwritable(current, server)
-    if _edited_fields(entry) != _edited_fields(shown):
-        raise recorded_conflict(
-            MappingChanged("The LibreNMS mapping changed after it was read. Refresh and try again.")
-        )
+    require_shown_entry(entry, shown)
     own = _named_id(own_id, "LibreNMS ID")
     oob = _named_id(oob_id, "OOB controller ID")
     if own is None and oob is None:
