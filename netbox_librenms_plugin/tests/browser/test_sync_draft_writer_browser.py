@@ -297,7 +297,7 @@ class _DraftServer:
     @staticmethod
     def confirmation(key):
         """Render the dialog that asks to confirm the change of one row."""
-        return f"""<div class="modal-header"><h5 class="modal-title">Confirm IP address changes</h5></div>
+        return f"""{MESSAGES}<div class="modal-header"><h5 class="modal-title">Confirm IP address changes</h5></div>
             <form hx-post="{SUBMIT_URL}" hx-target="#htmx-modal-content" hx-swap="innerHTML"
                   data-draft-command="confirm">
               <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
@@ -342,6 +342,7 @@ class _DraftServer:
               <form id="ipaddress-sync-form" method="post" action="{SUBMIT_URL}" hx-post="{SUBMIT_URL}"
                     hx-target="#htmx-modal-content" hx-swap="innerHTML" data-draft-command="draft">
                 <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
+                <noscript><button type="submit" name="review_choices" value="1">Review choices</button></noscript>
                 <table id="librenms-ipaddress-table" data-draft-id="{self.draft_id}"
                        data-draft-revision="{self.revision}" data-selection-url="{escape(SELECTION_URL)}"
                        data-choice-url="{escape(CHOICE_URL)}" data-management-url="{escape(MANAGEMENT_URL)}"
@@ -495,6 +496,7 @@ def _open_vlan_rows(page):
 
 def test_select_all_skips_a_row_that_offers_no_selection_after_a_swap(page):
     server = _open_vlan_rows(page)
+    expect(page.locator('[name="review_choices"]')).to_have_count(0)
 
     page.check("th input.toggle")
     server.wait_for_commands(1)
@@ -504,7 +506,6 @@ def test_select_all_skips_a_row_that_offers_no_selection_after_a_swap(page):
     on = {"state": "on", "token": "token"}
     assert json.loads(server.commands[0][1]["assignments"]) == {"290": on, "310": on}
     assert json.loads(server.submits[0]["checked"]) == ["290", "310"]
-    assert "review_choices" not in server.submits[0]
 
 
 def test_a_shift_range_skips_a_row_that_offers_no_selection_after_a_swap(page):
@@ -520,22 +521,28 @@ def test_a_shift_range_skips_a_row_that_offers_no_selection_after_a_swap(page):
 
 def test_an_emptied_group_select_shows_its_group_again_and_sends_no_choice(page):
     server = _open_vlan_rows(page)
-
-    # The Backspace key of TomSelect adds an empty option and selects it.
-    shown = page.evaluate(
-        """() => {
-            const select = document.querySelector('tr[data-row-key="310"] select');
-            const before = select.value;
-            select.add(new Option('', ''));
-            select.value = '';
-            select.dispatchEvent(new Event('change', { bubbles: true }));
-            return [before, select.value];
-        }"""
+    page.add_script_tag(path=str(Path(__file__).parent / "vendor" / "tom-select.base.min.js"))
+    page.evaluate("new TomSelect(document.querySelector('tr[data-row-key=\"310\"] select'), {})")
+    item = page.locator('tr[data-row-key="310"] .ts-control .item')
+    expect(item).to_have_attribute("data-value", "global")
+    changes = (
+        "window.__values = []; document.addEventListener('change', (e) => window.__values.push(e.target.value), true)"
     )
+    page.evaluate(changes)
+
+    page.click('tr[data-row-key="310"] .ts-control')
+    page.keyboard.press("Backspace")
     page.wait_for_timeout(300)
 
-    assert shown[0] and shown[0] == shown[1]
+    # TomSelect did empty the select, and the page put its group back.
+    assert page.evaluate("window.__values") == [""]
+    expect(item).to_have_attribute("data-value", "global")
+    expect(page.locator('tr[data-row-key="310"] select')).to_have_value("global")
     assert server.commands == []
+
+    page.click('tr[data-row-key="310"] .ts-dropdown [data-value="group-1"]')
+    server.wait_for_commands(1)
+    assert (server.commands[0][1]["row"], server.commands[0][1]["value"]) == ("310", "group-1")
 
 
 def test_a_shift_range_starts_at_the_last_clicked_row_also_after_the_table_was_read_again(page):
@@ -1444,25 +1451,123 @@ def test_a_page_click_after_a_cancelled_dialog_does_not_focus_the_row_of_the_dia
     assert _focus(page) == ""
 
 
-def test_an_answer_that_asks_for_a_confirmation_opens_no_dialog_over_the_page_of_back(page):
+def _leave(page, way):
+    """Leave page 2 of the tab by Back, or by a link."""
+    if way == "back":
+        # The page takes Back at its popstate event, which can come after go_back() returns.
+        page.evaluate("window.addEventListener('popstate', () => { window.__wentBack = true; }, {once: true})")
+        page.go_back()
+        page.wait_for_function("window.__wentBack")
+    else:
+        page.click("#cables-tab")
+
+
+def _leave_during_a_row_action(page, way, *, conflict=False):
+    """Start a row action on page 2, leave the page before its answer, and return the server that holds the answer."""
     server = _DraftServer(page)
-    server.conflicts.add(ROWS[1])
+    server.panes = True
+    if conflict:
+        server.conflicts.add(ROWS[1])
     server.open()
     page.click("#page-2")
     page.wait_for_url("**ipaddresses_page=2")
     server.hold.add("submit")
     _row_action(page, ROWS[1])
     server.wait_until(lambda: server.held)
+    _leave(page, way)
+    return server
 
-    page.go_back()
+
+def _expect_page_after(page, way):
+    query = "tab=ipaddresses" if way == "back" else "tab=cables"
+    expect(page.locator("#shown-query")).to_have_text(query)
+    # htmx settles an answer some time after its swap, and a dialog opens then.
+    page.wait_for_timeout(200)
+
+
+@pytest.mark.parametrize("way", ["back", "link"])
+def test_an_answer_that_asks_for_a_confirmation_opens_no_dialog_over_another_page(page, way):
+    server = _leave_during_a_row_action(page, way, conflict=True)
+
     server.release("submit")
 
-    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    _expect_page_after(page, way)
     expect(page.locator("#htmx-modal")).to_be_hidden()
-    # The user learns that the sync did not happen.
+    # The user learns that the sync did not happen, and what else the answer says.
     expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    expect(page.locator("#django-messages .toast")).to_have_count(1)
     assert server.synced == set()
     assert server.errors == []
+
+
+@pytest.mark.parametrize("way", ["back", "link"])
+def test_a_sync_that_opens_no_dialog_asks_for_nothing_after_the_user_left_its_page(page, way):
+    server = _leave_during_a_row_action(page, way)
+    # A dialog that the user opened on the page meanwhile.
+    page.evaluate("showModal(document.getElementById('htmx-modal'))")
+
+    server.release("submit")
+
+    _expect_page_after(page, way)
+    expect(page.locator("#django-messages .toast")).to_have_count(1)
+    expect(page.locator("[data-draft-notice]")).to_have_count(0)
+    expect(page.locator("#htmx-modal.show")).to_have_count(1)
+    assert server.synced == {ROWS[1]}
+    assert server.errors == []
+
+
+@pytest.mark.parametrize("way", ["back", "link"])
+@pytest.mark.parametrize("answer", ["refused", "failed", "lost"])
+def test_an_error_of_an_action_whose_page_the_user_left_opens_no_dialog(page, way, answer):
+    server = _leave_during_a_row_action(page, way)
+
+    _kind, route, _answer = server.held.pop()
+    if answer == "lost":
+        route.abort()
+    else:
+        status = 409 if answer == "refused" else 500
+        route.fulfill(status=status, content_type="text/plain", body=UNDISCLOSED)
+
+    notice = page.locator('[data-draft-notice="conflict"]')
+    expect(notice).to_be_visible()
+    if answer != "lost":
+        expect(notice).to_contain_text(UNDISCLOSED)
+    _expect_page_after(page, way)
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+
+
+def test_an_error_of_an_action_on_the_shown_page_opens_the_dialog(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.held)
+
+    server.held.pop()[1].fulfill(status=409, content_type="text/plain", body=UNDISCLOSED)
+
+    expect(page.locator("#htmx-modal.show")).to_contain_text(UNDISCLOSED)
+    expect(page.locator("[data-draft-notice]")).to_have_count(0)
+
+
+def test_the_focus_returns_to_the_row_also_when_input_replaces_the_read_after_the_dialog(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    server.hold.add("page")
+    page.click("#confirm-change")
+    server.wait_until(lambda: server.held)
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    # The input makes the READ too old, so the page reads the tab again.
+    page.evaluate("document.activeElement.blur(); librenmsSyncDraft.bumpInputEpoch()")
+    server.release("page")
+    server.wait_until(lambda: server.held)
+
+    server.release("page")
+
+    page.wait_for_function("document.activeElement !== document.body")
+    assert _focus(page)[0] == ROWS[1]
 
 
 def test_the_focus_goes_to_the_tab_when_its_page_does_not_show_the_row_of_the_dialog(page):

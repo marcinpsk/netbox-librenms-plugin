@@ -112,10 +112,8 @@
     };
     // The key of the row whose control opened the last dialog, or null.
     let dialogOpener = null;
-    // The navigation that waited when that dialog closed: its swap can remove the control that got the focus.
-    let focusNav = null;
-    // The request of the last command answer that opens a dialog of a page that the user left, or null.
-    let leftDialog = null;
+    // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
+    let returnsFocus = false;
     // The number of times that the user left the shown page: a link click, or Back and Forward.
     let departures = 0;
 
@@ -351,7 +349,7 @@
         if (!document.getElementById(LOADER_ID)) return;
         // Replace htmx's handler and keep no reference to it, so no history snapshot is ever installed.
         window.onpopstate = () => {
-            departures += 1;
+            leavePage();
             closeDialog(() => navigate(window.location.href, 'none'));
         };
         writeHistory(namedPageUrl(), 'replace');
@@ -377,6 +375,11 @@
             next();
         }, { once: true });
         closeHtmxModal();
+    }
+
+    function leavePage() {
+        departures += 1;
+        returnsFocus = false;
     }
 
     // Give the focus that a closed dialog or a swap dropped to the row that opened the dialog, else to the active tab.
@@ -1032,6 +1035,24 @@
         return writer.running?.kind === 'command' && writer.running.xhr === detail.xhr;
     }
 
+    // Whether the request is a command that the user started on a page that they left since.
+    function isLeftCommand(detail) {
+        return isCommandAnswer(detail) && writer.running.departures !== departures;
+    }
+
+    /**
+     * Show the error of a command as a page message when the user left its page.
+     *
+     * @param {XMLHttpRequest} xhr - The failed request.
+     * @param {string} text - The error.
+     * @returns {boolean} Whether the user left the page; else the caller shows the error.
+     */
+    function reportLeftError(xhr, text) {
+        const left = isLeftCommand({ xhr });
+        if (left) showMessage(text);
+        return left;
+    }
+
     document.addEventListener('htmx:afterRequest', function (event) {
         // A page READ whose swap did not happen leaves no flag behind for a later request.
         pageSwap = false;
@@ -1055,7 +1076,7 @@
         const link = event.target instanceof Element ? event.target.closest(NAVIGATION_LINKS) : null;
         if (!link) return;
         event.preventDefault();
-        departures += 1;
+        leavePage();
         navigate(link.href, 'push');
     });
 
@@ -1143,12 +1164,18 @@
     document.addEventListener('htmx:beforeSwap', function (event) {
         const read = reads.get(event.detail.xhr);
         const sender = event.detail.requestConfig.elt;
-        if (event.detail.target.closest(DIALOG) && !sender.closest(DIALOG)) {
-            dialogOpener = isCommandAnswer(event.detail)
-                ? writer.running.row
-                : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
-            const left = isCommandAnswer(event.detail) && writer.running.departures !== departures;
-            leftDialog = left ? event.detail.xhr : null;
+        if (event.detail.target.closest(DIALOG) && !htmxSwapsNothing(event.detail.xhr)) {
+            if (isLeftCommand(event.detail)) {
+                if (event.detail.shouldSwap) {
+                    // The dialog stays as it is; the out-of-band messages of the answer still show.
+                    event.detail.target = document.createElement('div');
+                    showMessage('An action needs your confirmation, but you left its page. Go back and start it again.');
+                }
+            } else if (!sender.closest(DIALOG)) {
+                dialogOpener = isCommandAnswer(event.detail)
+                    ? writer.running.row
+                    : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+            }
         }
         if (read?.region) {
             // Decided here, not in beforeOnLoad: the fragment loader reads the request outcome, and only a swap is held.
@@ -1209,14 +1236,11 @@
     });
 
     document.addEventListener('htmx:afterSettle', function (event) {
-        // librenms_sync.js opened the dialog in its listener of this event, which runs first.
-        if (leftDialog && event.detail.xhr === leftDialog) {
-            closeDialog(() => showMessage('An action needs your confirmation, but you left its page. Go back and start it again.'));
-        }
         const read = reads.get(event.detail.xhr);
         if (!read?.accepted) return;
         if (!read.rowKey) {
-            if (read.navEpoch === focusNav) returnFocus();
+            if (returnsFocus) returnFocus();
+            returnsFocus = false;
             return;
         }
         rowByKey(read.rowKey)?.dispatchEvent(new CustomEvent('librenms:row-swapped', { bubbles: true }));
@@ -1224,7 +1248,7 @@
 
     document.addEventListener('hidden.bs.modal', function (event) {
         if (event.target !== document.querySelector(DIALOG) || !document.getElementById(LOADER_ID)) return;
-        focusNav = pendingNav;
+        returnsFocus = pendingNav !== null;
         returnFocus();
     });
 
@@ -1253,5 +1277,5 @@
         });
     });
 
-    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch });
+    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch, reportLeftError });
 })();

@@ -4943,11 +4943,15 @@ function updateHtmxModalLabel() {
     }
 }
 
+// htmx fires its swap events on the target of an answer that swaps nothing too, and that answer can have closed the dialog.
+function htmxSwapsNothing(xhr) {
+    return xhr?.getResponseHeader('HX-Reswap') === 'none';
+}
+
 // Listen at document level so the handler fires regardless of which element
 // HTMX dispatches afterSettle on (swap target or ancestor).
 document.addEventListener('htmx:afterSettle', function (event) {
-    // htmx settles the target of an answer that swaps nothing too, and that answer can have closed the dialog.
-    if (event.detail.xhr?.getResponseHeader('HX-Reswap') === 'none') return;
+    if (htmxSwapsNothing(event.detail.xhr)) return;
     const htmxModal = document.getElementById('htmx-modal');
     if (htmxModal && (htmxModal === event.target || htmxModal.contains(event.target))) {
         updateHtmxModalLabel();
@@ -5015,27 +5019,27 @@ function showHtmxModalError(message) {
     showModal(document.getElementById('htmx-modal'));
 }
 
-function htmxModalErrorTarget(event) {
+// Show the error of a request for the dialog in it, or as a page message when the user left the page of the request.
+function reportHtmxModalError(event, message) {
     const modalContent = document.getElementById('htmx-modal-content');
-    return modalContent && event.detail.target === modalContent ? modalContent : null;
+    if (!modalContent || event.detail.target !== modalContent) return;
+    if (window.librenmsSyncDraft?.reportLeftError(event.detail.xhr, message)) return;
+    showHtmxModalError(message);
 }
 
 document.body.addEventListener('htmx:responseError', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError(xhrErrorMessage(event.detail.xhr));
+    reportHtmxModalError(event, xhrErrorMessage(event.detail.xhr));
 });
 
 // A request that never reaches the server (DNS, TLS, a redirect loop, a dropped connection) raises
 // sendError or timeout instead of responseError. Without these the click leaves no modal and no
 // message, so the button reads as dead.
 document.body.addEventListener('htmx:sendError', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError('Could not reach the server. The request failed before any response arrived.');
+    reportHtmxModalError(event, 'Could not reach the server. The request failed before any response arrived.');
 });
 
 document.body.addEventListener('htmx:timeout', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError('The request timed out before the server answered.');
+    reportHtmxModalError(event, 'The request timed out before the server answered.');
 });
 
 // Event delegation for interface relationship sync buttons.
