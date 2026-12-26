@@ -264,7 +264,7 @@ class VLANAssessment:
     invalid_rows: list
 
 
-def assess(snapshot, *, subject, groups, vlans, context, choices=None, vids=None):
+def assess(snapshot, *, subject, groups, vlans, context, choices=None):
     """
     Assess VLAN rows and offer each row's operation, without HTTP, cache access or writes.
 
@@ -275,7 +275,6 @@ def assess(snapshot, *, subject, groups, vlans, context, choices=None, vids=None
         vlans (Mapping[int, Iterable[VLAN]]): The NetBox VLANs that the user may view, by VID.
         context (IntentContext | None): The context the offers belong to. None offers nothing.
         choices (dict[int, str] | None): The choice value of the scope by VID, in place of the automatic rule.
-        vids (set | None): Assess only these VIDs.
 
     Returns:
         VLANAssessment: Each row carries ``confirmation_intent``, its token or None.
@@ -283,7 +282,7 @@ def assess(snapshot, *, subject, groups, vlans, context, choices=None, vids=None
     """
     source = snapshot.value(Resource.VLANS, "vlans")
     indexed, invalid = index_vlan_source_rows(source)
-    rows = compare_rows(source, groups=groups, vlans=vlans, subject=subject, choices=choices, vids=vids)
+    rows = compare_rows(source, groups=groups, vlans=vlans, subject=subject, choices=choices)
     for row in rows:
         operation = row["operation"]
         offered = context is not None and operation is not None and not isinstance(operation, intent.Unavailable)
@@ -292,7 +291,7 @@ def assess(snapshot, *, subject, groups, vlans, context, choices=None, vids=None
 
 
 def compare_vlan(netbox_vlan, name):
-    """Return the existence and name comparison used by the tab and verify endpoint."""
+    """Return whether the VLAN exists in NetBox, and whether its name is *name*."""
     return {
         "exists_in_netbox": netbox_vlan is not None,
         "netbox_vlan_name": netbox_vlan.name if netbox_vlan is not None else None,
@@ -300,7 +299,7 @@ def compare_vlan(netbox_vlan, name):
     }
 
 
-def compare_rows(librenms_vlans, *, groups, vlans, subject, choices=None, vids=None):
+def compare_rows(librenms_vlans, *, groups, vlans, subject, choices=None):
     """
     Compare LibreNMS VLANs against the NetBox VLANs available to the device.
 
@@ -310,7 +309,6 @@ def compare_rows(librenms_vlans, *, groups, vlans, subject, choices=None, vids=N
         vlans: The NetBox VLANs that the user may view, by VID
         subject: NetBox Device object
         choices: The choice value of the scope by VID, in place of the automatic rule
-        vids: Compare only the rows of these VIDs
 
     Adds comparison flags:
     - resolution: the ``VLANState`` of the VID, or None for a row without a usable VID
@@ -330,8 +328,6 @@ def compare_rows(librenms_vlans, *, groups, vlans, subject, choices=None, vids=N
     for vlan in librenms_vlans:
         raw_vid = vlan.get("vlan_vlan")
         canonical_vid = normalize_vlan_vid(raw_vid)
-        if vids is not None and canonical_vid not in vids:
-            continue
         if canonical_vid is None:
             vid_error = "Invalid VID"
         elif canonical_vid not in rows_by_vid:
