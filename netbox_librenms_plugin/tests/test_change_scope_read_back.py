@@ -597,7 +597,7 @@ def test_an_interface_move_that_the_primary_ip_transfer_takes_out_of_the_change_
 
     response = _post_move(client, "interface_move_to_winner", donor_interface.pk)
 
-    _assert_refused(response)
+    _assert_outside_change_scope(response, donor_interface)
     _assert_primary_ip_kept(donor, winner, donor_interface, address)
     assert flushed_events == []
 
@@ -618,7 +618,7 @@ def test_an_ip_move_that_the_primary_ip_transfer_takes_out_of_the_change_scope_i
 
     response = _post_move(client, "ipaddress_move_to_winner", address.pk)
 
-    _assert_refused(response)
+    _assert_outside_change_scope(response, address)
     _assert_primary_ip_kept(donor, winner, donor_interface, address)
     assert flushed_events == []
 

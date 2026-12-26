@@ -487,10 +487,6 @@ class _MoveResourceToWinnerView(_BaseMoveToWinnerView):
             return None, None, self._fail(request, "Device was deleted concurrently.", status=410)
         return donor, winner, err
 
-    def _moved_out_of_scope(self, moved):
-        """Return whether a moved interface or IP, as the move saved it, is outside the user's change scope."""
-        return any(not saved_in_scope(obj, self.request.user, "change") for obj in moved)
-
 
 def _addresses_on(interfaces):
     """Return the IP addresses assigned to *interfaces*, which an interface move re-homes with them."""
@@ -790,10 +786,8 @@ class MoveInterfaceToWinnerView(_MoveResourceToWinnerView):
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
                 # After the reconciliation: a new primary IP of the winner can move a row out of the scope.
                 moved = [interface, *dependents]
-                if self._moved_out_of_scope([*moved, *_addresses_on(moved)]):
-                    transaction.set_rollback(True)
-                    return self._fail(request, MOVE_OUT_OF_SCOPE, status=403)
-                if refusal := self._refuse_rows_outside_change_scope(request, [donor, winner]):
+                saved = [*moved, *_addresses_on(moved), donor, winner]
+                if refusal := self._refuse_rows_outside_change_scope(request, saved):
                     return refusal
 
             message = f"Moved interface '{interface.name}' to {winner.name}."
@@ -915,10 +909,7 @@ class MoveIPAddressToWinnerView(_MoveResourceToWinnerView):
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
                 # After the reconciliation: a new primary IP of the winner can move the address out of the scope.
-                if self._moved_out_of_scope([ip]):
-                    transaction.set_rollback(True)
-                    return self._fail(request, MOVE_OUT_OF_SCOPE, status=403)
-                if refusal := self._refuse_rows_outside_change_scope(request, [donor, winner]):
+                if refusal := self._refuse_rows_outside_change_scope(request, [ip, donor, winner]):
                     return refusal
 
             message = f"Moved IP {ip.address} to {winner.name} interface '{winner_iface.name}'."
