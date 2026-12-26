@@ -22,7 +22,7 @@ from netbox_librenms_plugin.tables.ipaddresses import IPAddressTable
 from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_view
+from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_view, read_ip_row
 
 SERVER_KEY = "default"
 DEVICE_ID = 6100
@@ -64,7 +64,7 @@ def _ip_view(request):
 
 def _assess(device, request=None):
     """Assess the stored snapshot of *device* as a superuser, through the IP table's own entry point."""
-    from netbox_librenms_plugin.views.base.ip_addresses_view import read_ip_assessment
+    from netbox_librenms_plugin.sync_rows import read_ip_assessment
 
     snapshot = source_cache.read(device, Resource.IP_ADDRESSES, SERVER_KEY)
     assert snapshot is not None
@@ -260,7 +260,7 @@ class TestIpRowInterfaceNames:
         assert assessment.rows[0]["ip_address"] == "198.18.9.9"
         assert assessment.rows[0].get("interface_name") is None
         # Only the ports the rows name are in the row map; a named port the snapshot lacks maps to None.
-        assert assessment.ports_by_id == {"4242": None}
+        assert assessment.ports_by_id == {4242: None}
 
     def test_a_port_bound_in_netbox_is_rule_evidence_and_not_a_row_port(self):
         """A port no row names stays out of the row map; a bound one is kept as evidence for the rules."""
@@ -271,8 +271,8 @@ class TestIpRowInterfaceNames:
 
         assessment = _assess(device)
 
-        assert assessment.ports_by_id == {"9000": ports[0]}
-        assert assessment.bound_ports_by_id == {"9001": ports[1]}
+        assert assessment.ports_by_id == {9000: ports[0]}
+        assert assessment.bound_ports_by_id == {9001: ports[1]}
 
     def test_a_failed_port_read_fails_the_refresh_and_a_render_does_not_retry_it(self, client, live_librenms, caplog):
         """Without the ports the rows cannot be named, so no snapshot is stored and the render stays off LibreNMS."""
@@ -362,22 +362,20 @@ class TestIpRowVrfSuggestions:
         assert tagged.get("suggested_vrf_id") is None
         assert "vrf_suggested_from" not in tagged
 
-    def test_a_suggestion_never_reaches_the_verify_path_as_a_netbox_vrf(self, live_librenms):
+    def test_a_suggestion_never_reaches_a_vrf_choice_as_a_netbox_vrf(self, client, live_librenms):
         """A suggestion preselects a dropdown. Read as the row's VRF it would report "Synced"."""
-        from netbox_librenms_plugin.views.base.ip_addresses_view import SingleIPAddressVerifyView
-
         target = VRF.objects.create(name="Suggested only", rd=_RD_VRF_RD)
         device = _acquired(live_librenms, "iosxe-subinterfaces")
-        rows = _assess(device).rows
+        tagged = _row_on(_assess(device).rows, _RD_PORT_ID)
+        client.force_login(make_superuser("ip-vrf-suggestion-user"))
 
-        assert _row_on(rows, _RD_PORT_ID)["suggested_vrf_id"] == target.pk
-        # NetBox holds no IPAddress for this row, so the verify path must still offer to create it.
-        verify = SingleIPAddressVerifyView()
-        _row, original_vrf_id, _port_id = verify._find_row(
-            rows, _RD_ADDRESS["ipv4_address"], _RD_ADDRESS["ipv4_prefixlen"]
-        )
-        assert original_vrf_id is None
-        assert verify._determine_status(False, False, original_vrf_id, target.pk) == "sync"
+        assert tagged["suggested_vrf_id"] == target.pk
+        # NetBox holds no IPAddress for this row, so it is not synced, also once the user chooses the VRF.
+        for vrf in (None, str(target.pk)):
+            row = read_ip_row(client, device, tagged["row_id"], vrf=vrf)
+            assert row.shown_vrf == str(target.pk)
+            assert "Synced" not in row.status
+            assert "text-success" not in row.status
 
     def test_unique_route_distinguisher_suggests_a_vrf(self, live_librenms):
         """A unique RD match takes precedence over the different VRF names."""
@@ -400,7 +398,7 @@ class TestIpRowVrfSuggestions:
         device = _acquired(live_librenms, "iosxe-subinterfaces")
         tagged = _row_on(_assess(device).rows, _RD_PORT_ID)
 
-        html = IPAddressTable([tagged], mgmt_row_vrfs={}).as_html(_request())
+        html = IPAddressTable([tagged]).as_html(_request())
 
         label = f"Suggested from LibreNMS VRF {_RD_VRF_NAME} by route distinguisher match"
         assert f'title="{label}"' in html
@@ -461,7 +459,7 @@ class TestIpRowVrfSuggestions:
 
     def test_ambiguous_route_distinguisher_does_not_suggest_a_vrf(self, live_librenms):
         """An RD claimed by two NetBox VRFs binds neither one."""
-        from netbox_librenms_plugin.assessment.ip_addresses import _index_snapshot_ports, _vrf_identities
+        from netbox_librenms_plugin.assessment.ip_addresses import _index_snapshot_ports, _port_key, _vrf_identities
         from netbox_librenms_plugin.sync_view_scope import match_vrf_identities
 
         first = VRF.objects.create(name="First RD claimant", rd=_RD_VRF_RD)
@@ -470,11 +468,12 @@ class TestIpRowVrfSuggestions:
         device = _acquired(live_librenms, "iosxe-subinterfaces")
         snapshot = source_cache.read(device, Resource.IP_ADDRESSES, SERVER_KEY)
         rows = snapshot.value(Resource.IP_ADDRESSES, "addresses")
-        ports_by_id, _bound = _index_snapshot_ports(snapshot.value(Resource.IP_ADDRESSES, "ports"), rows, set())
-        vrf_identities = _vrf_identities(ports_by_id, rows, snapshot.value(Resource.IP_ADDRESSES, "vrfs"))
+        keys = [_port_key(row["port_id"]) for row in rows]
+        ports_by_id, _bound = _index_snapshot_ports(snapshot.value(Resource.IP_ADDRESSES, "ports"), keys, set())
+        vrf_identities = _vrf_identities(ports_by_id, keys, snapshot.value(Resource.IP_ADDRESSES, "vrfs"))
 
-        assert str(_RD_PORT_ID) in vrf_identities
-        match = match_vrf_identities(vrf_identities, [first, second])[str(_RD_PORT_ID)]
+        assert _port_key(_RD_PORT_ID) in vrf_identities
+        match = match_vrf_identities(vrf_identities, [first, second])[_port_key(_RD_PORT_ID)]
 
         assert match.suggested is None
         assert match.blocks_create

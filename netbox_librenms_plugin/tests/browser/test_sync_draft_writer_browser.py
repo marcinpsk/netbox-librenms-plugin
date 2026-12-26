@@ -1,0 +1,2205 @@
+"""
+Browser checks of the selection draft writer of sync_draft.js on a page shaped like a NetBox sync page.
+
+HTMX loads in the head without a global, and the plugin scripts end the body. The test server keeps the
+draft (row states, VRF choices and the revision), answers the draft commands, and renders the page and
+single rows from it, so the page behaves as it does against the plugin. A test can hold any request, so
+it decides the order in which the answers arrive.
+"""
+
+import json
+from email.parser import BytesParser
+from email.policy import HTTP
+from html import escape
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
+from playwright.sync_api import expect
+
+from test_sync_cache_browser import _navigation_loader, _serve_page_scripts, _sync_document
+
+PAGE_URL = "https://plugin.example.com/dcim/devices/1/librenms-sync/"
+SELECTION_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/?server_key=default"
+CHOICE_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/choice/?server_key=default"
+MANAGEMENT_URL = (
+    "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-selection/management/?server_key=default"
+)
+ROW_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-row/"
+SUBMIT_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/sync-ip-addresses/"
+FRAGMENT_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/sync-cache-fragment/ipaddresses/"
+REFRESH_URL = "https://plugin.example.com/plugins/librenms_plugin/devices/1/ipaddress-sync/"
+FILTER_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/sync-tab-filter/ipaddresses/"
+MOVE_URL = "https://plugin.example.com/plugins/librenms_plugin/ip-addresses/7/move-to-winner/"
+VRF_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-row-vrf/"
+ROWS = ("198.18.0.1/24", "198.18.0.2/24", "198.18.0.3/24", "198.18.0.4/24")
+MESSAGES = '<div id="django-messages" hx-swap-oob="true"><div class="toast">Created IP addresses</div></div>'
+# The management rows: one that the page shows and one that no page shows.
+MANAGEMENT_ROW = ROWS[3]
+OFF_PAGE_MANAGEMENT_ROW = "198.18.0.9/24"
+# The page of a blocked server selection: the page shell without the sync tabs.
+BLOCKED_BODY = '<div id="server-selection-blocked">Select a LibreNMS server.</div>'
+
+
+def _form_fields(request):
+    """Return the fields of a multipart or urlencoded POST body."""
+    content_type = request.headers.get("content-type", "")
+    body = request.post_data_buffer or b""
+    if content_type.startswith("multipart/form-data"):
+        message = BytesParser(policy=HTTP).parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
+        return {
+            part.get_param("name", header="content-disposition"): part.get_content() for part in message.iter_parts()
+        }
+    return {key: values[0] for key, values in parse_qs(body.decode()).items()}
+
+
+class _DraftServer:
+    """
+    Keep one draft and serve the page, the row reads, the tab fragment and the draft commands from it.
+
+    The server handles each request when it arrives, as the plugin does; a held request only delays its answer.
+    """
+
+    def __init__(self, page):
+        self.page = page
+        self.revision = 5
+        self.draft_id = "draft-1"
+        self.checked = set()
+        self.vrfs = dict.fromkeys(ROWS, "")
+        self.renders = 0
+        self.hold = set()
+        self.held = []
+        self.commands = []
+        self.reads = []
+        self.submits = []
+        self.answers = {}
+        # The VRFs that another window deleted: a choice of one is refused (404) every time.
+        self.deleted_vrfs = set()
+        # The submit answer names no revision, as after another window's change during the submit.
+        self.changed_during_submit = False
+        # False renders the page of a tab without a draft table.
+        self.shows_table = True
+        # The rows that a row action synced, and the rows whose row action asks for a confirmation first.
+        self.synced = set()
+        self.conflicts = set()
+        # A migrated device's Move moved its IP to the winner.
+        self.moved = False
+        # The status of a page READ; a blocked server selection renders a page without the sync tabs.
+        self.page_status = 200
+        self.filter_status = 200
+        # False answers a filter without its page URL, as a login page after the session ended does.
+        self.filter_page_url = True
+        # The revision header of a bulk submit answer; None names the draft's revision.
+        self.submit_revision = None
+        self.blocked = False
+        # True renders the cables pane for ?tab=cables; else every tab shows the IP pane.
+        self.panes = False
+        # The tab that the server remembers for a URL without one, and the server that the page names.
+        self.remembered_tab = "ipaddresses"
+        self.server_key = ""
+        # The Set Primary IP toggle, as the page query keeps it.
+        self.primary = False
+        # The query of the page READ or filter that rendered the shown content.
+        self.shown_query = "tab=ipaddresses"
+        # An answer of the next row READ instead of the row, and the revision header of the next draft command's answer.
+        self.row_answers = []
+        self.revision_headers = []
+        # True drops every row READ before it reaches the server.
+        self.abort_rows = False
+        self.errors = []
+        page.on("pageerror", lambda error: self.errors.append(str(error)))
+        _serve_page_scripts(page)
+        routes = {
+            f"{PAGE_URL}**": "page",
+            SELECTION_URL: "selection",
+            CHOICE_URL: "choice",
+            MANAGEMENT_URL: "management",
+            f"{ROW_URL}**": "row",
+            f"{SUBMIT_URL}**": "submit",
+            FRAGMENT_URL: "fragment",
+            REFRESH_URL: "refresh",
+            f"{FILTER_URL}**": "filter",
+            MOVE_URL: "move",
+            f"{VRF_URL}**": "vrf",
+        }
+        for url, kind in routes.items():
+            page.route(url, self._handler(kind))
+
+    def _handler(self, kind):
+        # Playwright passes the request as a second argument to a handler that takes two.
+        return lambda route: self._take(kind, route)
+
+    def _take(self, kind, route):
+        request = route.request
+        if (kind == "page" and request.headers.get("hx-request") == "true") or kind in ("row", "fragment", "filter"):
+            self.reads.append(request.url)
+        elif kind in ("selection", "choice", "management"):
+            self.commands.append((kind, _form_fields(request)))
+        elif kind in ("submit", "vrf"):
+            self.submits.append(_form_fields(request))
+        if kind == "row" and self.abort_rows:
+            route.abort()
+            return
+        answer = self._answer(kind, request)
+        if kind in self.hold:
+            self.held.append((kind, route, answer))
+        else:
+            route.fulfill(**answer)
+
+    def _answer(self, kind, request):
+        """Handle one request as the plugin does, and return its answer."""
+        if kind == "page":
+            status = (self.answers.get("page") or [self.page_status]).pop(0)
+            if request.headers.get("hx-request") == "true" and status != 200:
+                return {"status": status, "body": ""}
+            if self.blocked:
+                return {"status": 200, "content_type": "text/html", "body": _sync_document(BLOCKED_BODY)}
+            query = urlsplit(request.url).query
+            self.shown_query = query
+            tab = self.remembered_tab = parse_qs(query).get("tab", [self.remembered_tab])[0]
+            return {"status": 200, "content_type": "text/html", "body": _sync_document(self.body(tab))}
+        if kind == "row":
+            key = parse_qs(urlsplit(request.url).query)["key"][0]
+            body = self.row_answers.pop(0) if self.row_answers else self.row(key)
+            return {"status": 200, "content_type": "text/html", "body": body}
+        if kind == "fragment":
+            return {"status": 200, "content_type": "text/html", "body": self.content()}
+        if kind == "filter":
+            status = (self.answers.get("filter") or [self.filter_status]).pop(0)
+            if status != 200:
+                return {"status": status, "body": ""}
+            query = urlsplit(request.url).query
+            self.shown_query = query
+            return {
+                "status": 200,
+                "content_type": "text/html",
+                "body": self.content(),
+                "headers": {"X-Sync-Page-Url": f"{PAGE_URL}?{query}"} if self.filter_page_url else {},
+            }
+        if kind == "refresh":
+            # A data refresh starts the draft of the new snapshot.
+            self.draft_id, self.revision, self.checked = f"{self.draft_id}+", 0, set()
+            return {"status": 200, "content_type": "text/html", "body": self.content()}
+        if kind == "submit":
+            return self._submit(_form_fields(request))
+        if kind == "vrf":
+            return {
+                "status": 200,
+                "body": MESSAGES,
+                "headers": {"HX-Reswap": "none", "HX-Trigger": json.dumps({"lnms-results-stale": None})},
+            }
+        if kind == "move":
+            # The plugin's answer to an htmx move: the messages out of band, and the event that reads the tab again.
+            self.moved = True
+            headers = {"HX-Reswap": "none", "HX-Trigger": json.dumps({"lnms-results-stale": None})}
+            return {"status": 200, "body": MESSAGES, "headers": headers}
+        return self._command(kind, _form_fields(request))
+
+    def _submit(self, fields):
+        # The plugin's answer to an htmx sync: the messages out of band, and the event that reads the tab again.
+        headers = {"HX-Reswap": "none", "HX-Trigger": json.dumps({"lnms-results-stale": None})}
+        if "force_conflict" in fields:
+            self.synced.add(fields["force_conflict"])
+            # The written row leaves the draft.
+            self.revision += 1
+            closing = json.dumps({"lnms-results-stale": None, "closeModal": None})
+            headers.update({"HX-Trigger": closing, "X-Draft-Revision": str(self.revision)})
+            return {"status": 200, "body": MESSAGES, "headers": headers}
+        if fields.get("sync_one") in self.conflicts:
+            return {"status": 200, "content_type": "text/html", "body": self.confirmation(fields["sync_one"])}
+        if "sync_one" in fields:
+            self.synced.add(fields["sync_one"])
+            return {"status": 200, "body": MESSAGES, "headers": headers}
+        if int(fields["expected_revision"]) != self.revision:
+            return {"status": 200, "body": "", "headers": headers}
+        # The claim takes the rows and the writer writes them all.
+        self.revision += 1
+        self.checked = set()
+        if self.changed_during_submit:
+            self.revision += 1
+            return {"status": 200, "body": "", "headers": headers}
+        revision = self.submit_revision or str(self.revision)
+        return {"status": 200, "body": "", "headers": {**headers, "X-Draft-Revision": revision}}
+
+    def _command(self, kind, fields):
+        status = (self.answers.get(kind) or [204]).pop(0)
+        if kind == "choice" and fields["value"] in self.deleted_vrfs:
+            status = 404
+        if status == 204 and int(fields["expected_revision"]) != self.revision:
+            status = 409
+        if status != 204:
+            return {"status": status, "body": ""}
+        if self.revision_headers:
+            # An answer that is not the draft's (a proxy or a login page) applies nothing.
+            return {"status": 204, "body": "", "headers": {"X-Draft-Revision": self.revision_headers.pop(0)}}
+        headers = {}
+        if kind == "selection":
+            for key, value in json.loads(fields["assignments"]).items():
+                (self.checked.add if value["state"] == "on" else self.checked.discard)(key)
+        elif kind == "choice":
+            self.vrfs[fields["row"]] = fields["value"]
+            self.checked.discard(fields["row"])
+            headers["HX-Trigger"] = json.dumps({"lnms-row-stale": {"key": fields["row"]}})
+        else:
+            # Set Primary IP selects or clears the management rows whose evidence the page showed.
+            rows = set(json.loads(fields["evidence"]))
+            self.primary = fields["selected"] == "on"
+            (self.checked.update if fields["selected"] == "on" else self.checked.difference_update)(rows)
+            headers["HX-Trigger"] = json.dumps({"lnms-results-stale": None})
+        self.revision += 1
+        headers["X-Draft-Revision"] = str(self.revision)
+        return {"status": 204, "body": "", "headers": headers}
+
+    def change_elsewhere(self):
+        """Change the draft as another window of the user does."""
+        self.revision += 1
+
+    def row(self, key):
+        self.renders += 1
+        checked = " checked" if key in self.checked else ""
+        vrf = self.vrfs[key]
+        options = "".join(
+            f'<option value="{value}"{" selected" if value == vrf else ""}>{label}</option>'
+            for value, label in (("", "Global"), ("5", "Blue"), ("9", "Red"))
+        )
+        management = ' data-mgmt-ip="true"' if key == MANAGEMENT_ROW else ""
+        status = (
+            "Synced" if key in self.synced else f'<button type="submit" name="sync_one" value="{key}">Create</button>'
+        )
+
+        return f"""<tr data-row-key="{key}" data-evidence="token-{key}-{vrf}" data-rendered="{self.renders}"{management}
+            hx-get="{ROW_URL}?key={key}" hx-trigger="librenms:row-read" hx-target="this" hx-swap="outerHTML"
+            hx-sync="this:replace" hx-params="none">
+            <td data-col="selection"><input type="checkbox" name="select" value="{key}"{checked}></td>
+            <td data-col="vrf"><select class="form-select vrf-select">{options}</select>
+              <button type="submit" name="create_vrf" value="{key}" formaction="{VRF_URL}"
+                      data-confirm="Create the VRF of this row?">Create VRF</button></td>
+            <td data-col="status">{status}</td></tr>"""
+
+    @staticmethod
+    def confirmation(key):
+        """Render the dialog that asks to confirm the change of one row."""
+        return f"""<div class="modal-header"><h5 class="modal-title">Confirm IP address changes</h5></div>
+            <form hx-post="{SUBMIT_URL}" hx-target="#htmx-modal-content" hx-swap="innerHTML"
+                  data-draft-command="confirm">
+              <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
+              <input type="checkbox" name="force_conflict" value="{key}" checked>
+              <button id="confirm-change" type="submit" name="force_selected" value="1">Force selected</button>
+            </form>"""
+
+    def content(self):
+        """Render the IP tab content: the refresh button and the sync form with the draft table."""
+        rows = "".join(self.row(key) for key in ROWS)
+        offpage = sorted(self.checked - set(ROWS))
+        notice = (
+            f"<div data-offpage-selection>{len(offpage)} more selected rows"
+            f'<button type="button" data-clear-offpage="{escape(json.dumps(offpage))}">Clear</button></div>'
+            if offpage
+            else ""
+        )
+        # The table's token of the shown row is older than the row's own: a row READ changed the row since.
+        management = {
+            MANAGEMENT_ROW: "token-from-the-table",
+            OFF_PAGE_MANAGEMENT_ROW: f"token-{OFF_PAGE_MANAGEMENT_ROW}-",
+        }
+        return f"""<output id="shown-query">{escape(self.shown_query)}</output>
+              <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
+                data-draft-command="refresh">
+                Refresh</button>
+              <output id="revision">{self.revision}</output>
+              {notice}
+              <output id="moved">{"moved" if self.moved else "here"}</output>
+              <button id="move" type="button" data-draft-command="action" hx-post="{MOVE_URL}" hx-swap="none"
+                      hx-confirm="Move IP to the winner?">Move</button>
+              <form id="ipaddress-sync-form" method="post" action="{SUBMIT_URL}" hx-post="{SUBMIT_URL}"
+                    hx-target="#htmx-modal-content" hx-swap="innerHTML" data-draft-command="draft">
+                <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
+                <table id="librenms-ipaddress-table" data-draft-id="{self.draft_id}"
+                       data-draft-revision="{self.revision}" data-selection-url="{escape(SELECTION_URL)}"
+                       data-choice-url="{escape(CHOICE_URL)}" data-management-url="{escape(MANAGEMENT_URL)}"
+                       data-management-evidence="{escape(json.dumps(management))}">
+                  <thead><tr><th><input type="checkbox" class="toggle"></th><th>VRF</th><th>Status</th></tr></thead>
+                  <tbody>{rows}</tbody>
+                </table>
+                <button id="sync-selected" type="submit"><span class="spinner spinner-border d-none"></span>Sync</button>
+              </form>"""
+
+    def body(self, tab="ipaddresses"):
+        if self.panes and tab == "cables":
+            return f"""{_navigation_loader()}
+                <div id="librenms-sync-tabs" data-active-tab="cables">
+                  <a id="ipaddresses-tab" data-sync-nav data-op-link href="?tab=ipaddresses">IP Addresses</a>
+                  <form id="cables_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}" hx-trigger="submit"
+                        hx-target="#cables-pane" hx-swap="innerHTML" hx-sync="#librenms-sync-nav:queue last">
+                    <input name="cables_q" value="eth">
+                  </form>
+                  <div id="cables-pane">Cables<output id="shown-query">{escape(self.shown_query)}</output></div>
+                </div>"""
+        return f"""<div id="librenms-merge-banner">{"No address" if self.moved else "Transfer primary IPv4"}</div>
+            {_navigation_loader()}
+            <div id="librenms-sync-tabs" data-active-tab="ipaddresses" data-server-key="{self.server_key}">
+              <a id="cables-tab" data-sync-nav href="?tab=cables">Cables</a>
+              <a id="page-2" data-sync-nav data-op-link href="?tab=ipaddresses&amp;ipaddresses_page=2">2</a>
+              <input type="checkbox" id="set-primary-ip-toggle-cb"{" checked" if self.primary else ""}>
+              <input type="checkbox" id="create-missing-interfaces-toggle-cb" form="ipaddress-sync-form"
+                     name="create-missing-interfaces-toggle" value="on">
+              <form id="ipaddresses_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}"
+                    hx-trigger="submit, input delay:500ms from:#filter-q" hx-target="#ipaddress-sync-content" hx-swap="innerHTML" hx-sync="#librenms-sync-nav:queue last">
+                <input id="filter-q" class="sync-filter-search" name="ipaddresses_q" value="198.18">
+              </form>
+              <span id="fragment-loader" class="d-none" data-fragment-loader hx-get="{FRAGMENT_URL}"
+                    hx-trigger="librenms:load-fragment" hx-target="#ipaddress-sync-content" hx-swap="innerHTML"></span>
+              <div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div>
+            </div>
+            <div id="htmx-modal" class="modal"><div class="modal-dialog"><div class="modal-content"
+                id="htmx-modal-content"></div></div></div>
+            <div id="django-messages" hx-swap-oob="true"></div>"""
+
+    def open(self):
+        self.page.goto(f"{PAGE_URL}?tab=ipaddresses")
+        self.page.wait_for_function("history.state && history.state.lnmsSync === true")
+
+    def wait_until(self, condition):
+        """Let the page run until *condition* holds; the route handlers run while the page waits."""
+        for _attempt in range(100):
+            if condition():
+                return
+            self.page.wait_for_timeout(50)
+        raise AssertionError("the page did not get there")
+
+    def wait_for_commands(self, count):
+        self.wait_until(lambda: len(self.commands) >= count)
+
+    def release(self, kind):
+        """Answer the oldest held request of *kind*."""
+        index = next(i for i, (held_kind, _route, _answer) in enumerate(self.held) if held_kind == kind)
+        _kind, route, answer = self.held.pop(index)
+        route.fulfill(**answer)
+
+
+def _wait_for_htmx(page, element_id):
+    """Wait until htmx has bound the element that a swap brought: it binds after the swap settles."""
+    page.wait_for_function(
+        "id => Boolean(document.getElementById(id)?.['htmx-internal-data']?.listenerInfos)", arg=element_id
+    )
+
+
+def _box(page, key):
+    return page.locator(f'tr[data-row-key="{key}"] input[name="select"]')
+
+
+def _assignments(fields):
+    return {key: value["state"] for key, value in json.loads(fields["assignments"]).items()}
+
+
+def test_clicks_paint_at_once_and_one_batch_carries_them_with_their_tokens(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+
+    # Three clicks within the batch time; each checkbox shows its click before any answer.
+    painted = page.evaluate(
+        """keys => keys.map(key => {
+            const box = [...document.querySelectorAll('tr[data-row-key]')]
+                .find(row => row.dataset.rowKey === key).querySelector('input[name="select"]');
+            box.click();
+            return box.checked;
+        })""",
+        list(ROWS[:3]),
+    )
+    server.wait_for_commands(1)
+    page.wait_for_timeout(300)
+
+    assert painted == [True, True, True]
+
+    ((kind, fields),) = server.commands
+    assert kind == "selection"
+    assert (fields["draft_id"], fields["expected_revision"]) == ("draft-1", "5")
+    assert json.loads(fields["assignments"]) == {key: {"state": "on", "token": f"token-{key}-"} for key in ROWS[:3]}
+    assert server.errors == []
+
+
+def test_one_command_is_in_flight_and_the_next_expects_the_acknowledged_revision(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    _box(page, ROWS[1]).click()
+    page.wait_for_timeout(400)
+    assert len(server.commands) == 1
+    server.hold.clear()
+    server.release("selection")
+    server.wait_for_commands(2)
+
+    assert server.commands[1][1]["expected_revision"] == "6"
+    assert _assignments(server.commands[1][1]) == {ROWS[1]: "on"}
+
+
+def test_select_all_and_a_shift_range_set_rows_in_one_batch_each(page):
+    server = _DraftServer(page)
+    server.open()
+
+    page.check("th input.toggle")
+    server.wait_for_commands(1)
+    assert _assignments(server.commands[0][1]) == dict.fromkeys(ROWS, "on")
+    page.uncheck("th input.toggle")
+    server.wait_for_commands(2)
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(3)
+    _box(page, ROWS[2]).click(modifiers=["Shift"])
+    server.wait_for_commands(4)
+
+    assert _assignments(server.commands[3][1]) == {key: "on" for key in ROWS[:3]}
+    for key in ROWS[:3]:
+        expect(_box(page, key)).to_be_checked()
+    expect(_box(page, ROWS[3])).not_to_be_checked()
+
+
+def test_flush_resolves_with_the_last_acknowledged_revision(page):
+    server = _DraftServer(page)
+    server.open()
+
+    _box(page, ROWS[0]).click()
+    revision = page.evaluate("librenmsSyncDraft.flush()")
+
+    assert revision == 6
+    assert len(server.commands) == 1
+
+
+def test_a_navigation_sends_the_batch_first_and_then_reads_the_page(page):
+    server = _DraftServer(page)
+    server.open()
+    order = []
+    page.on(
+        "request",
+        lambda request: order.append(request.url) if request.method == "POST" or "tab=cables" in request.url else None,
+    )
+
+    _box(page, ROWS[0]).click()
+    page.click("#cables-tab")
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+
+    assert order == [SELECTION_URL, f"{PAGE_URL}?tab=cables"]
+    expect(_box(page, ROWS[0])).to_be_checked()
+
+
+def test_a_conflict_drops_the_unsent_input_and_shows_the_draft_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.change_elsewhere()
+
+    _box(page, ROWS[0]).click()
+    # The unsent input is dropped, so the page may read the draft again: flush resolves.
+    settled = page.evaluate("librenmsSyncDraft.flush().then(() => 'resolved', () => 'rejected')")
+
+    assert settled == "resolved"
+    expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    expect(page.locator("#revision")).to_have_text("6")
+    expect(_box(page, ROWS[0])).not_to_be_checked()
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "6"
+
+
+def test_a_failed_write_keeps_the_input_and_holds_navigation_until_a_retry_succeeds(page):
+    server = _DraftServer(page)
+    server.open()
+    server.answers["selection"] = [500, 500]
+
+    _box(page, ROWS[0]).click()
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    # The navigation tries the write again first, and the second failure keeps the page where it is.
+    page.click("#cables-tab")
+    server.wait_for_commands(2)
+    page.wait_for_timeout(300)
+
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    assert server.reads == []
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.click('[data-draft-notice="failed"] button')
+    server.wait_for_commands(3)
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert _assignments(server.commands[2][1]) == {ROWS[0]: "on"}
+    assert server.checked == {ROWS[0]}
+    page.click("#cables-tab")
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+
+
+def test_a_vrf_choice_is_a_command_and_the_row_is_read_again(page):
+    server = _DraftServer(page)
+    server.open()
+    rendered = page.locator(f'tr[data-row-key="{ROWS[1]}"]').get_attribute("data-rendered")
+
+    page.select_option(f'tr[data-row-key="{ROWS[1]}"] select', "9")
+
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    expect(row).not_to_have_attribute("data-rendered", rendered)
+    expect(row.locator("select")).to_have_value("9")
+    assert server.commands == [
+        ("choice", {"draft_id": "draft-1", "expected_revision": "5", "row": ROWS[1], "value": "9"})
+    ]
+    assert server.reads == [f"{ROW_URL}?key={ROWS[1]}"]
+
+
+def test_a_row_read_answer_after_a_later_input_is_dropped_and_the_row_is_read_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("row")
+    page.select_option(f'tr[data-row-key="{ROWS[1]}"] select', "5")
+    server.wait_until(lambda: server.held)
+    rendered = page.locator(f'tr[data-row-key="{ROWS[1]}"]').get_attribute("data-rendered")
+
+    _box(page, ROWS[2]).click()
+    server.release("row")
+    page.wait_for_timeout(300)
+    assert page.locator(f'tr[data-row-key="{ROWS[1]}"]').get_attribute("data-rendered") == rendered
+    server.hold.clear()
+    while server.held:
+        server.release("row")
+
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"]')).not_to_have_attribute("data-rendered", rendered)
+    expect(_box(page, ROWS[2])).to_be_checked()
+    assert [kind for kind, _fields in server.commands] == ["choice", "selection"]
+    assert len(server.reads) == 2
+
+
+def test_the_sync_submit_waits_for_the_batch_and_names_the_acknowledged_revision(page):
+    server = _DraftServer(page)
+    server.open()
+
+    _box(page, ROWS[0]).click()
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+
+    assert [kind for kind, _fields in server.commands] == ["selection"]
+    assert (server.submits[0]["draft_id"], server.submits[0]["expected_revision"]) == ("draft-1", "6")
+
+
+def test_a_submit_whose_input_is_not_saved_is_not_sent_and_its_button_works_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.answers["selection"] = [500]
+
+    _box(page, ROWS[0]).click()
+    page.click("#sync-selected")
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    expect(page.locator("#sync-selected")).to_be_enabled()
+    page.wait_for_timeout(300)
+    assert server.submits == []
+
+
+def test_set_primary_ip_is_a_command_and_the_page_is_read_again(page):
+    server = _DraftServer(page)
+    server.open()
+
+    page.check("#set-primary-ip-toggle-cb")
+
+    expect(page.locator("#revision")).to_have_text("6")
+    ((kind, fields),) = server.commands
+    assert kind == "management"
+    assert (fields["draft_id"], fields["expected_revision"], fields["selected"]) == ("draft-1", "5", "on")
+    assert server.reads == [f"{PAGE_URL}?tab=ipaddresses"]
+    # The page read again shows the management row as the command left it, on and then off.
+    expect(_box(page, MANAGEMENT_ROW)).to_be_checked()
+    page.uncheck("#set-primary-ip-toggle-cb")
+    expect(page.locator("#revision")).to_have_text("7")
+    assert server.commands[1][1]["selected"] == "off"
+    expect(_box(page, MANAGEMENT_ROW)).not_to_be_checked()
+
+
+def test_the_unload_prompt_asks_only_while_a_command_is_unanswered(page):
+    server = _DraftServer(page)
+    server.open()
+    prompt = """() => {
+        const event = new Event('beforeunload', {cancelable: true});
+        window.dispatchEvent(event);
+        return event.defaultPrevented;
+    }"""
+    server.hold.add("selection")
+
+    assert page.evaluate(prompt) is False
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    assert page.evaluate(prompt) is True
+    server.release("selection")
+    page.wait_for_function(f"() => !({prompt})()")
+
+
+def test_the_unload_beacon_carries_the_unsent_rows_with_the_csrf_token(page):
+    server = _DraftServer(page)
+    server.open()
+
+    _box(page, ROWS[3]).click()
+    # The page leaves before the batch time ends.
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
+    server.wait_for_commands(1)
+    page.wait_for_timeout(300)
+
+    ((kind, fields),) = server.commands
+    assert kind == "selection"
+    assert fields["csrfmiddlewaretoken"] == "csrf-test"
+    assert (fields["draft_id"], fields["expected_revision"]) == ("draft-1", "5")
+    assert _assignments(fields) == {ROWS[3]: "on"}
+
+
+def test_a_row_action_names_the_draft_revision_and_the_evidence_of_its_row(page):
+    server = _DraftServer(page)
+    server.open()
+
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] button[name="sync_one"]').click()
+    server.wait_until(lambda: server.submits)
+
+    (fields,) = server.submits
+    assert (fields["sync_one"], fields["draft_id"], fields["expected_revision"]) == (ROWS[1], "draft-1", "5")
+    assert fields["evidence"] == f"token-{ROWS[1]}-"
+
+
+def test_no_row_action_goes_while_the_page_waits_for_the_draft_of_another_window(page):
+    server = _DraftServer(page)
+    server.open()
+    server.change_elsewhere()
+    server.hold.add("page")
+
+    _box(page, ROWS[0]).click()
+    expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] button[name="sync_one"]').click()
+    page.wait_for_timeout(300)
+
+    assert server.submits == []
+    server.hold.clear()
+    server.release("page")
+    expect(page.locator("#revision")).to_have_text("6")
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] button[name="sync_one"]').click()
+    server.wait_until(lambda: server.submits)
+    assert server.submits[0]["expected_revision"] == "6"
+
+
+def test_input_during_a_bulk_submit_waits_for_the_claim_and_takes_its_revision(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    _box(page, ROWS[0]).click()
+
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    _box(page, ROWS[2]).click()
+    page.wait_for_timeout(400)
+    assert [kind for kind, _fields in server.commands] == ["selection"]
+    server.hold.clear()
+    server.release("submit")
+    server.wait_for_commands(2)
+
+    # The claim took revision 7; the click during the submit goes with it, and nothing conflicts.
+    assert server.commands[1][1]["expected_revision"] == "7"
+    assert _assignments(server.commands[1][1]) == {ROWS[2]: "on"}
+    page.wait_for_timeout(300)
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert server.checked == {ROWS[2]}
+
+
+def test_a_tab_fragment_read_before_a_later_input_does_not_replace_the_table(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("fragment")
+    page.evaluate("document.getElementById('fragment-loader').dispatchEvent(new CustomEvent('librenms:load-fragment'))")
+    server.wait_until(lambda: server.held)
+    rendered = page.locator(f'tr[data-row-key="{ROWS[0]}"]').get_attribute("data-rendered")
+
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.wait_for_timeout(200)
+    server.hold.clear()
+    server.release("fragment")
+
+    # The stale fragment does not replace the row; the page reads the tab again, which shows the click.
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("6")
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert page.locator(f'tr[data-row-key="{ROWS[0]}"]').get_attribute("data-rendered") != rendered
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "6"
+
+
+def test_a_refresh_answer_before_a_later_input_reads_the_tab_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("refresh")
+    page.click("#refresh")
+    server.wait_until(lambda: server.held)
+
+    _box(page, ROWS[0]).click()
+    page.wait_for_timeout(300)
+    # The refresh is the command in flight, so the click waits for it.
+    assert server.commands == []
+    server.hold.clear()
+    server.release("refresh")
+
+    # The click went to the replaced draft and conflicts; the page shows the new draft.
+    server.wait_for_commands(1)
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-id", "draft-1+")
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert (server.commands[1][1]["draft_id"], server.commands[1][1]["expected_revision"]) == ("draft-1+", "0")
+
+
+def _prompts_on_unload(page):
+    return page.evaluate(
+        """() => {
+            const event = new Event('beforeunload', {cancelable: true});
+            window.dispatchEvent(event);
+            return event.defaultPrevented;
+        }"""
+    )
+
+
+def test_the_unload_prompt_asks_for_unsent_rows_also_after_a_failed_write(page):
+    server = _DraftServer(page)
+    server.open()
+    server.answers["selection"] = [500]
+
+    # Within the batch time the click is not sent yet.
+    assert page.evaluate(
+        """() => {
+            [...document.querySelectorAll('tr[data-row-key]')][0].querySelector('input[name="select"]').click();
+            const event = new Event('beforeunload', {cancelable: true});
+            window.dispatchEvent(event);
+            return event.defaultPrevented;
+        }"""
+    )
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    assert _prompts_on_unload(page) is True
+
+
+def test_a_tab_click_after_a_waiting_filter_wins(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("selection")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    page.wait_for_timeout(300)
+    assert not any(url.startswith(FILTER_URL) for url in server.reads)
+    assert page.url == f"{PAGE_URL}?tab=cables"
+
+
+def test_a_command_answer_while_a_tab_click_waits_keeps_the_tab_history_entry(page):
+    server = _DraftServer(page)
+    server.open()
+    entries = page.evaluate("history.length")
+    server.hold.add("management")
+    page.check("#set-primary-ip-toggle-cb")
+    server.wait_for_commands(1)
+
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("management")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    page.wait_for_timeout(300)
+    assert page.evaluate("history.length") == entries + 1
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=cables"]
+    page.go_back()
+    page.wait_for_url(f"{PAGE_URL}?tab=ipaddresses")
+
+
+def test_a_submit_answer_without_a_revision_reads_the_tab_before_any_more_input(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    server.changed_during_submit = True
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    _box(page, ROWS[1]).click()
+    server.hold.clear()
+    server.release("submit")
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("7")
+    page.wait_for_timeout(300)
+    assert server.commands == []
+
+
+def test_a_conflict_while_a_tab_click_waits_makes_the_tab_click_the_read_of_the_changed_draft(page):
+    server = _DraftServer(page)
+    server.open()
+    server.change_elsewhere()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("selection")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    expect(page.locator("#revision")).to_have_text("6")
+    page.wait_for_timeout(300)
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=cables"]
+    # The page takes input again, on the draft that it shows now.
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "6"
+
+
+def test_a_tab_click_wins_over_a_filter_that_htmx_queued_behind_a_running_filter(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("filter")
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    server.wait_until(lambda: server.held)
+    page.evaluate(
+        """() => {
+            document.getElementById('filter-q').value = '198.18.0';
+            document.getElementById('ipaddresses_filter-form').requestSubmit();
+        }"""
+    )
+    page.wait_for_timeout(200)
+    # htmx queues the second filter behind the first one on the navigation loader.
+    assert len([url for url in server.reads if url.startswith(FILTER_URL)]) == 1
+    server.hold.clear()
+
+    page.click("#cables-tab")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    page.wait_for_timeout(500)
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert len([url for url in server.reads if url.startswith(FILTER_URL)]) == 1
+    assert server.errors == []
+
+
+def test_a_row_cleared_after_a_command_is_sent_after_that_command(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    server.hold.add("selection")
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+
+    # While the second batch waits for its answer: Set Primary IP, then the first row is cleared.
+    page.check("#set-primary-ip-toggle-cb")
+    _box(page, ROWS[0]).click()
+    server.hold.clear()
+    server.release("selection")
+    server.wait_for_commands(4)
+
+    assert [kind for kind, _fields in server.commands] == ["selection", "selection", "management", "selection"]
+    assert _assignments(server.commands[3][1]) == {ROWS[0]: "none"}
+    assert server.commands[3][1]["expected_revision"] == "8"
+
+
+def test_a_queued_filter_whose_form_left_the_page_does_not_hold_back_the_read_of_the_results(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("filter")
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    server.wait_until(lambda: server.held)
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    page.evaluate("document.getElementById('ipaddresses_filter-form').remove()")
+
+    page.check("#set-primary-ip-toggle-cb")
+
+    # The command asks for the results again; the queued filter will never go, so the page reads them itself.
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("6")
+
+
+def test_a_filter_that_another_script_cancels_does_not_hold_back_the_read_of_the_results(page):
+    server = _DraftServer(page)
+    server.open()
+    page.evaluate(
+        """() => document.addEventListener('htmx:configRequest', (event) => {
+            if (event.detail.elt.matches('.sync-filter-form')) event.preventDefault();
+        })"""
+    )
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    page.wait_for_timeout(200)
+    assert server.reads == []
+
+    page.check("#set-primary-ip-toggle-cb")
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("6")
+
+
+def test_a_click_on_a_table_that_a_navigation_just_inserted_is_saved(page):
+    server = _DraftServer(page)
+    server.shows_table = False
+    server.open()
+    server.shows_table = True
+    # The click comes after htmx inserted the new table and before htmx settled it.
+    page.evaluate(
+        """() => {
+            document.addEventListener('htmx:afterSettle', () => { window.__settled = true; });
+            document.addEventListener('htmx:afterSwap', () => setTimeout(() => {
+                const box = document.querySelector('tr[data-row-key] input[name="select"]');
+                if (!box || window.__clicked !== undefined) return;
+                window.__clicked = !window.__settled;
+                box.click();
+            }, 0));
+        }"""
+    )
+
+    page.click("#cables-tab")
+
+    page.wait_for_function("window.__clicked !== undefined")
+    assert page.evaluate("window.__clicked") is True
+    server.wait_for_commands(1)
+    assert _assignments(server.commands[0][1]) == {ROWS[0]: "on"}
+    assert server.commands[0][1]["draft_id"] == "draft-1"
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_click_on_a_table_whose_draft_the_writer_did_not_take_reads_the_tab_and_says_so(page):
+    server = _DraftServer(page)
+    server.open()
+    # A copy of the table that no READ installed, so the writer did not take it.
+    page.evaluate(
+        """() => {
+            const content = document.getElementById('ipaddress-sync-content');
+            content.innerHTML = content.innerHTML;
+        }"""
+    )
+
+    _box(page, ROWS[0]).click()
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("5")
+    expect(_box(page, ROWS[0])).not_to_be_checked()
+    page.wait_for_timeout(300)
+    assert server.commands == []
+
+
+def test_a_page_that_back_restores_from_the_cache_reads_the_draft_again(bfcache_page):
+    page = bfcache_page
+    server = _DraftServer(page)
+    server.open()
+    other_page = "https://plugin.example.com/dcim/devices/1/"
+    page.route(other_page, lambda route: route.fulfill(status=200, content_type="text/html", body="<p>Device</p>"))
+    page.evaluate("window.__kept = true")
+    page.goto(other_page)
+    # Another window selects a row while this page is in the cache.
+    server.checked.add(ROWS[2])
+    server.change_elsewhere()
+
+    page.go_back(wait_until="commit")
+
+    # The browser restored the document itself, not a new load of it.
+    page.wait_for_function("window.__kept === true")
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text("6")
+    expect(_box(page, ROWS[2])).to_be_checked()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+
+
+def test_a_choice_made_before_a_row_settles_is_kept_for_the_next_choice(page):
+    server = _DraftServer(page)
+    server.open()
+    row = f'tr[data-row-key="{ROWS[1]}"]'
+    server.hold.add("row")
+    page.select_option(f"{row} select", "5")
+    server.wait_until(lambda: server.held)
+    # Choose Red right after htmx inserts the row read of Blue, before htmx settles it; its answer waits.
+    page.evaluate(
+        """key => {
+            document.addEventListener('htmx:afterSettle', () => { window.__settled = true; }, { once: true });
+            document.addEventListener('htmx:afterSwap', () => setTimeout(() => {
+                window.__choseBeforeSettle = !window.__settled;
+                const select = [...document.querySelectorAll('tr[data-row-key]')]
+                    .find(row => row.dataset.rowKey === key).querySelector('select');
+                select.value = '9';
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            }, 0), { once: true });
+        }""",
+        ROWS[1],
+    )
+    server.hold = {"choice"}
+    server.release("row")
+    server.wait_for_commands(2)
+    page.wait_for_function("window.__settled === true")
+    assert page.evaluate("window.__choseBeforeSettle") is True
+
+    # Back to Blue while the Red command waits for its answer.
+    page.select_option(f"{row} select", "5")
+    server.hold.clear()
+    server.release("choice")
+
+    server.wait_for_commands(3)
+    assert [fields["value"] for _kind, fields in server.commands] == ["5", "9", "5"]
+    expect(page.locator(f"{row} select")).to_have_value("5")
+    assert server.vrfs[ROWS[1]] == "5"
+
+
+def test_set_primary_ip_sends_the_shown_evidence_and_a_submit_before_the_next_read_takes_its_revision(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("page")
+
+    page.check("#set-primary-ip-toggle-cb")
+    server.wait_for_commands(1)
+    # The page reads the tab after the command; that read waits, and the user submits meanwhile.
+    server.wait_until(lambda: server.held)
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+
+    ((kind, fields),) = server.commands
+    assert kind == "management"
+    # A shown row gives the token that the row shows; a row that no page shows gives the table's token.
+    assert json.loads(fields["evidence"]) == {
+        MANAGEMENT_ROW: f"token-{MANAGEMENT_ROW}-",
+        OFF_PAGE_MANAGEMENT_ROW: f"token-{OFF_PAGE_MANAGEMENT_ROW}-",
+    }
+    assert server.submits[0]["expected_revision"] == "6"
+    assert server.errors == []
+
+
+def test_a_navigation_answer_from_before_a_bulk_submit_does_not_bring_back_the_claimed_rows(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.wait_for_function("librenmsSyncDraft.flush().then(revision => revision === 6)")
+    # The server renders the tab click with the row selected, and its answer waits.
+    server.hold.add("page")
+    page.click("#cables-tab")
+    server.wait_until(lambda: server.held)
+
+    # The form is still on the page: the bulk submit claims the row and answers with the next revision.
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    page.wait_for_function("librenmsSyncDraft.flush().then(revision => revision === 7)")
+    page.evaluate(
+        """() => {
+            window.__shown = [];
+            document.addEventListener('htmx:afterSwap', () => {
+                window.__shown.push(document.querySelector('#librenms-ipaddress-table')?.dataset.draftRevision);
+            });
+        }"""
+    )
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#revision")).to_have_text("7")
+    # The answer from before the claim is never shown; the tab is read again after the claim.
+    assert set(page.evaluate("window.__shown")) == {"7"}
+    expect(_box(page, ROWS[0])).not_to_be_checked()
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "7"
+    page.wait_for_timeout(300)
+    assert server.checked == {ROWS[1]}
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_table_of_an_older_revision_does_not_take_the_writer_back(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    page.wait_for_function("librenmsSyncDraft.flush().then(revision => revision === 6)")
+    older = server.content().replace('data-draft-revision="6"', 'data-draft-revision="5"')
+    page.route(FRAGMENT_URL, lambda route: route.fulfill(status=200, content_type="text/html", body=older))
+
+    page.evaluate("document.getElementById('fragment-loader').dispatchEvent(new CustomEvent('librenms:load-fragment'))")
+
+    # The page reads the tab again, and the next input names the revision that the writer had.
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-revision", "6")
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "6"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def _row_action(page, key):
+    page.locator(f'tr[data-row-key="{key}"] button[name="sync_one"]').click()
+
+
+def test_a_row_action_answer_after_a_newer_navigation_does_not_take_the_page_back(page):
+    server = _DraftServer(page)
+    server.open()
+    page.evaluate("window.__sameDocument = true")
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.submits)
+
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("submit")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    page.wait_for_timeout(300)
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert page.evaluate("window.__sameDocument") is True
+    expect(page.locator("#django-messages .toast")).to_have_count(1)
+
+
+def test_a_navigation_during_a_row_action_waits_for_it_and_reads_the_tab_after_it(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.submits)
+
+    page.click("#cables-tab")
+    page.wait_for_timeout(300)
+    # The row action is the writer's command in flight, so the navigation waits for it.
+    assert not any(url.startswith(PAGE_URL) for url in server.reads)
+    server.hold.clear()
+    server.release("submit")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    page.wait_for_timeout(300)
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=cables"]
+
+
+def test_a_read_sent_before_a_row_action_is_read_again_after_it(page):
+    server = _DraftServer(page)
+    server.open()
+    # The server renders the tab click before the row action, and its answer waits.
+    server.hold.add("page")
+    page.click("#cables-tab")
+    server.wait_until(lambda: server.held)
+
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.submits)
+    page.wait_for_function("librenmsSyncDraft.flush().then(() => true)")
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+
+
+def test_a_confirmation_in_the_dialog_closes_it_and_reads_the_tab_again(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.evaluate(
+        """() => document.addEventListener('htmx:afterSettle', (event) => {
+            if (event.target.id === 'htmx-modal-content') window.__dialogSettled = true;
+        })"""
+    )
+
+    page.click("#confirm-change")
+
+    # htmx settles the target of the form after the answer closed the dialog.
+    page.wait_for_function("window.__dialogSettled === true")
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    assert server.errors == []
+
+
+def test_a_navigation_answer_from_before_a_confirmation_is_read_again_after_it(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal")).to_be_visible()
+    # A navigation starts while the dialog is open; the server renders it before the confirmation.
+    server.hold.add("page")
+    page.evaluate("document.getElementById('cables-tab').click()")
+    server.wait_until(lambda: server.held)
+
+    page.click("#confirm-change")
+    server.wait_until(lambda: len(server.submits) == 2)
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    assert server.errors == []
+
+
+def test_a_navigation_answer_from_before_a_refresh_is_read_again_after_it(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("page")
+    page.click("#cables-tab")
+    server.wait_until(lambda: server.held)
+
+    page.evaluate("document.getElementById('refresh').click()")
+    page.wait_for_function("librenmsSyncDraft.flush().then(() => true)")
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-id", "draft-1+")
+    _box(page, ROWS[1]).click()
+    server.wait_for_commands(1)
+    assert server.commands[0][1]["draft_id"] == "draft-1+"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_navigation_that_waits_for_a_move_wins_over_the_move_answer(page):
+    server = _DraftServer(page)
+    server.open()
+    page.evaluate("window.__sameDocument = true")
+    server.hold.add("move")
+    page.click("#move")
+    # The move goes only after the user confirms it.
+    page.wait_for_timeout(200)
+    assert server.held == []
+    page.click("#librenms-confirm-modal [data-confirm-accept]")
+    server.wait_until(lambda: server.held)
+
+    server.hold.add("page")
+    page.click("#cables-tab")
+    page.wait_for_timeout(200)
+    server.hold.discard("move")
+    server.release("move")
+    server.wait_until(lambda: any(kind == "page" for kind, _route, _answer in server.held))
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#moved")).to_have_text("moved")
+    page.wait_for_timeout(300)
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert page.evaluate("window.__sameDocument") is True
+    assert server.errors == []
+
+
+def test_a_move_answer_reads_the_current_page_again_and_a_cancelled_move_sends_nothing(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#move")
+    page.click("#librenms-confirm-modal [data-bs-dismiss='modal'].btn-secondary")
+    page.wait_for_timeout(200)
+    assert server.moved is False
+
+    page.click("#move")
+    page.click("#librenms-confirm-modal [data-confirm-accept]")
+
+    # The tab that the move answer names is not a URL: the page reads the page it shows, on any tab.
+    expect(page.locator("#moved")).to_have_text("moved")
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=ipaddresses"]
+    expect(page.locator("#django-messages .toast")).to_have_count(1)
+
+
+def _page_reads(server):
+    return [url for url in server.reads if url.startswith(PAGE_URL)]
+
+
+def test_an_action_and_a_navigation_that_wait_for_one_write_run_in_order(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    server.hold.update({"submit", "page"})
+
+    # Both wait for the write: the row action first, then the tab click.
+    _row_action(page, ROWS[1])
+    page.click("#cables-tab")
+    page.wait_for_timeout(200)
+    assert server.submits == [] and _page_reads(server) == []
+    server.hold.discard("selection")
+    server.release("selection")
+
+    server.wait_until(lambda: server.submits)
+    page.wait_for_timeout(300)
+    # The tab click waits for the answer of the row action.
+    assert _page_reads(server) == []
+    server.hold.discard("submit")
+    server.release("submit")
+    server.wait_until(lambda: _page_reads(server))
+    server.hold.clear()
+    server.release("page")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert server.errors == []
+
+
+def test_two_commands_that_wait_for_one_write_go_one_after_the_other(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    _row_action(page, ROWS[2])
+    server.hold.discard("selection")
+    server.release("selection")
+
+    server.wait_until(lambda: server.submits)
+    # While the first command runs, the second one and a later tab click wait for it.
+    page.click("#cables-tab")
+    page.wait_for_timeout(300)
+    assert [fields["sync_one"] for fields in server.submits] == [ROWS[1]]
+    assert _page_reads(server) == []
+    server.release("submit")
+    server.wait_until(lambda: len(server.submits) == 2)
+    assert [fields["sync_one"] for fields in server.submits] == [ROWS[1], ROWS[2]]
+    page.wait_for_timeout(300)
+    assert _page_reads(server) == []
+    server.hold.clear()
+    server.release("submit")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    for key in ROWS[1:3]:
+        expect(page.locator(f'tr[data-row-key="{key}"] td[data-col="status"]')).to_have_text("Synced")
+    assert server.errors == []
+
+
+def test_a_row_action_that_a_refresh_replaced_while_it_waited_is_refused_and_input_works_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("refresh")
+    page.click("#refresh")
+    server.wait_until(lambda: server.held)
+    # A confirmed row action waits for the refresh in flight.
+    page.locator(f'tr[data-row-key="{ROWS[2]}"] button[name="create_vrf"]').click()
+    page.click("#librenms-confirm-modal [data-confirm-accept]")
+    page.wait_for_timeout(200)
+    assert server.submits == []
+
+    server.hold.clear()
+    server.release("refresh")
+
+    # The refresh replaced the action's form: the page says the action was not sent, and sends nothing.
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    page.wait_for_timeout(300)
+    assert server.submits == []
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-id", "draft-1+")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    assert (server.commands[0][1]["draft_id"], server.commands[0][1]["expected_revision"]) == ("draft-1+", "0")
+
+
+def test_clear_on_the_offpage_notice_clears_those_rows_and_reads_the_tab_again(page):
+    server = _DraftServer(page)
+    server.checked = {OFF_PAGE_MANAGEMENT_ROW}
+    server.open()
+
+    page.click("[data-clear-offpage]")
+
+    server.wait_for_commands(1)
+    assert _assignments(server.commands[0][1]) == {OFF_PAGE_MANAGEMENT_ROW: "none"}
+    expect(page.locator("[data-offpage-selection]")).to_have_count(0)
+    assert _page_reads(server) == [f"{PAGE_URL}?tab=ipaddresses"]
+    assert server.checked == set()
+
+
+def test_a_page_read_keeps_the_messages_that_the_last_request_showed(page):
+    server = _DraftServer(page)
+    server.open()
+    # The messages of the last request; NetBox's page, which a READ answers with, carries an empty container.
+    page.evaluate(
+        "document.getElementById('django-messages').innerHTML = '<div class=\"toast\" id=\"shown\">Synced</div>'"
+    )
+
+    page.click("#cables-tab")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#django-messages #shown")).to_have_count(1)
+    expect(page.locator("#cables-tab")).to_have_count(1)
+
+
+def test_a_refused_choice_is_dropped_and_the_input_after_it_still_goes(page):
+    server = _DraftServer(page)
+    server.open()
+    server.deleted_vrfs = {"9"}
+    row = f'tr[data-row-key="{ROWS[1]}"]'
+    server.hold.add("choice")
+    # Red is chosen after another window deleted it; a click and a valid choice wait behind it.
+    page.select_option(f"{row} select", "9")
+    server.wait_for_commands(1)
+    _box(page, ROWS[0]).click()
+    page.select_option(f"{row} select", "5")
+    server.hold.clear()
+    server.release("choice")
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    server.wait_until(lambda: _page_reads(server))
+    # The refused choice is never sent again; the input after it is saved and the page shows the server state.
+    assert [(kind, fields.get("value")) for kind, fields in server.commands] == [
+        ("choice", "9"),
+        ("selection", None),
+        ("choice", "5"),
+    ]
+    expect(page.locator(f"{row} select")).to_have_value("5")
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert server.checked == {ROWS[0]}
+
+    page.click("#cables-tab")
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    page.click("#refresh")
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-id", "draft-1+")
+    assert [kind for kind, _fields in server.commands].count("choice") == 2
+
+
+def test_a_refused_choice_refuses_the_submit_queued_behind_it_until_the_tab_is_read_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.deleted_vrfs = {"9"}
+    row = f'tr[data-row-key="{ROWS[1]}"]'
+    server.hold.add("choice")
+    # Red is gone; the same row is checked and a bulk submit waits behind the refused choice.
+    page.select_option(f"{row} select", "9")
+    server.wait_for_commands(1)
+    _box(page, ROWS[1]).click()
+    page.click("#sync-selected")
+    page.wait_for_timeout(200)
+    server.hold.clear()
+    server.release("choice")
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    server.wait_until(lambda: _page_reads(server))
+    page.wait_for_timeout(300)
+    # No submit wrote the row in the VRF that the page no longer showed.
+    assert server.submits == []
+    expect(page.locator(f"{row} select")).to_have_value("")
+    expect(_box(page, ROWS[1])).to_be_checked()
+
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    assert server.submits[0]["expected_revision"] == str(server.revision - 1)
+
+
+def test_a_success_without_a_revision_keeps_the_write_and_offers_a_retry(page):
+    """A session that ended answers a draft command with the login page: a success that names no revision."""
+    server = _DraftServer(page)
+    server.open()
+    server.answers["selection"] = [200]
+
+    _box(page, ROWS[0]).click()
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert server.checked == set()
+    page.click('[data-draft-notice="failed"] button')
+    server.wait_for_commands(2)
+    assert server.commands[1][1]["expected_revision"] == "5"
+    assert _assignments(server.commands[1][1]) == {ROWS[0]: "on"}
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_row_read_that_reaches_no_server_reads_the_tab_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.abort_rows = True
+
+    page.select_option(f'tr[data-row-key="{ROWS[1]}"] select', "9")
+
+    server.wait_until(lambda: f"{PAGE_URL}?tab=ipaddresses" in server.reads)
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] select')).to_have_value("9")
+    expect(page.locator("#revision")).to_have_text("6")
+
+
+def test_a_failed_back_navigation_offers_a_retry_that_shows_the_page_of_the_url(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    server.page_status = 500
+
+    page.go_back()
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    expect(page.locator("#cables-pane")).to_be_visible()
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+
+
+def test_a_tab_click_that_a_failed_write_dropped_is_not_read_after_a_later_conflict(page):
+    server = _DraftServer(page)
+    server.open()
+    server.answers["selection"] = [500]
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("selection")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    # The retry conflicts, so the page reads the draft again: the page that it shows, not the dropped tab.
+    server.change_elsewhere()
+    page.click('[data-draft-notice="failed"] button')
+
+    expect(page.locator('[data-draft-notice="conflict"]')).to_be_visible()
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    page.wait_for_timeout(300)
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=ipaddresses"]
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+
+
+def test_a_page_without_the_sync_tabs_loads_whole(page):
+    server = _DraftServer(page)
+    server.open()
+    server.blocked = True
+
+    page.click("#cables-tab")
+
+    expect(page.locator("#server-selection-blocked")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert server.errors == []
+
+
+def test_a_tab_click_after_a_pending_write_shows_the_pane_of_its_tab(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    page.click("#cables-tab")
+    server.hold.clear()
+    server.release("selection")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    expect(page.locator("#librenms-sync-tabs")).to_have_attribute("data-active-tab", "cables")
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_later_navigation_removes_the_retry_of_a_failed_one(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    server.page_status = 500
+    page.go_back()
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    server.page_status = 200
+    page.go_forward()
+
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+
+
+def test_a_tab_click_that_a_filter_replaced_is_not_read_after_the_write_retry(page):
+    server = _DraftServer(page)
+    server.open()
+    server.answers["management"] = [500]
+    server.hold.add("management")
+    page.check("#set-primary-ip-toggle-cb")
+    server.wait_for_commands(1)
+    page.click("#cables-tab")
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    server.hold.clear()
+    server.release("management")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    page.click('[data-draft-notice="failed"] button')
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    page.wait_for_timeout(300)
+    assert [url for url in server.reads if url.startswith(PAGE_URL)] == [f"{PAGE_URL}?tab=ipaddresses"]
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+
+
+def test_a_back_that_a_failed_write_dropped_is_read_after_the_retry(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    page.click("#ipaddresses-tab")
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    server.answers["selection"] = [500]
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    page.go_back()
+    server.hold.clear()
+    server.release("selection")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    page.click('[data-draft-notice="failed"] button')
+
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert server.checked == {ROWS[0]}
+
+
+def test_the_retry_of_a_failed_back_after_a_failed_filter_shows_the_page_of_the_url(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    _wait_for_htmx(page, "cables_filter-form")
+    server.page_status = 500
+    page.go_back()
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    server.filter_status = 500
+    page.evaluate("document.getElementById('cables_filter-form').requestSubmit()")
+    server.wait_until(lambda: any(url.startswith(FILTER_URL) for url in server.reads))
+    page.wait_for_timeout(300)
+
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+
+    # The retry reads the page of the browser URL, which Back set.
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_back_that_two_failed_writes_dropped_is_read_after_the_last_retry(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    page.click("#ipaddresses-tab")
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    server.answers["selection"] = [500, 500]
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.go_back()
+    server.hold.clear()
+    server.release("selection")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    page.click('[data-draft-notice="failed"] button')
+    server.wait_for_commands(2)
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.click('[data-draft-notice="failed"] button')
+
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_failed_filter_after_a_failed_back_offers_a_retry_that_shows_the_page_of_the_url(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    _wait_for_htmx(page, "cables_filter-form")
+    server.page_status = 500
+    page.go_back()
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    server.filter_status = 500
+    server.hold.add("filter")
+    page.evaluate("document.getElementById('cables_filter-form').requestSubmit()")
+    server.wait_until(lambda: server.held)
+    # The retry while the filter waits reads nothing: the filter is the READ of the page.
+    page.click('[data-draft-notice="failed"] button')
+    server.hold.clear()
+    server.release("filter")
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def _cables_then_ip(page, server):
+    """Visit Cables, then IP Addresses, so Back goes to Cables."""
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    page.click("#ipaddresses-tab")
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    _wait_for_htmx(page, "ipaddresses_filter-form")
+
+
+def test_a_back_that_a_filter_replaced_is_read_after_the_write_retry(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    _cables_then_ip(page, server)
+    server.answers["selection"] = [500]
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    page.go_back()
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    server.hold.clear()
+    server.release("selection")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.click('[data-draft-notice="failed"] button')
+
+    # The tabs show the page of the browser URL again.
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_failed_write_after_a_failed_back_reads_the_page_of_the_url_at_its_retry(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    _cables_then_ip(page, server)
+    server.page_status = 500
+    page.go_back()
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    server.answers["selection"] = [500]
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    expect(page.locator('[data-draft-notice="failed"]')).to_contain_text("not saved")
+
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_failed_filter_without_a_page_url_after_input_reads_the_page_again(page):
+    server = _DraftServer(page)
+    server.open()
+    server.filter_status = 500
+    server.hold.add("filter")
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+    server.wait_until(lambda: server.held)
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+
+    server.hold.clear()
+    server.release("filter")
+
+    server.wait_until(lambda: f"{PAGE_URL}?tab=ipaddresses" in server.reads)
+    expect(page.locator("#revision")).to_have_text("6")
+    expect(_box(page, ROWS[0])).to_be_checked()
+    assert server.errors == []
+
+
+def test_a_refresh_after_a_failed_write_that_dropped_back_reads_the_page_of_the_url(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    _cables_then_ip(page, server)
+    server.answers["selection"] = [500]
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.go_back()
+    server.hold.clear()
+    server.release("selection")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+
+    # Refresh tries the failed write again first, as the retry button does.
+    page.click("#refresh")
+
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_filter_answer_without_its_page_url_loads_the_page_whole(page):
+    server = _DraftServer(page)
+    server.open()
+    server.filter_page_url = False
+    page.evaluate("window.unloadMarker = true")
+
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+
+    page.wait_for_function("window.unloadMarker === undefined")
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    assert server.errors == []
+
+
+def test_a_submit_answer_with_a_malformed_revision_reads_the_tab_before_any_more_input(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    server.submit_revision = "6, 6"
+    page.click("#sync-selected")
+    server.wait_until(lambda: server.submits)
+    _box(page, ROWS[1]).click()
+    server.hold.clear()
+    server.release("submit")
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    page.wait_for_timeout(300)
+    assert server.commands == []
+    _box(page, ROWS[2]).click()
+    server.wait_for_commands(1)
+    assert server.commands[0][1]["expected_revision"] == str(server.revision - 1)
+
+
+def test_the_retry_of_a_failed_tab_click_goes_to_its_tab(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    server.page_status = 500
+
+    page.click("#cables-tab")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses"
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    expect(page.locator("#cables-pane")).to_be_visible()
+
+
+def test_a_read_that_a_failed_write_dropped_goes_after_the_retry(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("management")
+    page.check("#set-primary-ip-toggle-cb")
+    server.wait_for_commands(1)
+    server.answers["selection"] = [500]
+    _box(page, ROWS[0]).click()
+    page.wait_for_timeout(200)
+
+    # The command asks for the tab's results; the batch behind it fails and drops that READ.
+    server.hold.clear()
+    server.release("management")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    assert server.reads == []
+    page.click('[data-draft-notice="failed"] button')
+
+    server.wait_until(lambda: server.reads == [f"{PAGE_URL}?tab=ipaddresses"])
+    expect(_box(page, MANAGEMENT_ROW)).to_be_checked()
+    expect(_box(page, ROWS[0])).to_be_checked()
+
+
+# =============================================================================
+# The recovery invariant over short failure sequences
+# =============================================================================
+
+# One user operation per name: the request kind whose answer it takes, and the script that starts it.
+_OPERATIONS = {
+    # Set Primary IP: its command selects the management row, and the READ of the tab after it shows the row.
+    # On a pane without the toggle, a command's lnms-results-stale event starts the READ.
+    "read": (
+        "page",
+        "const toggle = document.getElementById('set-primary-ip-toggle-cb');"
+        "toggle ? toggle.click() : document.dispatchEvent(new CustomEvent('lnms-results-stale'));",
+    ),
+    "write": (
+        "selection",
+        "[...document.querySelectorAll('tr[data-row-key] input[name=select]')].find((box) => !box.checked)?.click();",
+    ),
+    # IP page 2 from the IP pane, IP Addresses from the Cables pane: never the page that Back shows.
+    "link": ("page", "document.querySelector('#librenms-sync-tabs [data-op-link]').click();"),
+    "back": ("page", "history.back();"),
+    "filter": ("filter", "document.querySelector('#librenms-sync-tabs .sync-filter-form').requestSubmit();"),
+}
+_ANY = [(name, ok) for ok in (False, True) for name in _OPERATIONS]
+# Every ordered pair of operations in which at least one fails, the second started after the first ended; and
+# every operation with a failing write started at once behind it, so a READ can wait behind the write.
+# A write after a Back that succeeded has no checkbox (Cables), and two writes at once are one batch.
+_SEQUENCES = [
+    *(
+        ("after", first, second)
+        for first in _ANY
+        for second in _ANY
+        if not (first[1] and second[1]) and not (first == ("back", True) and second[0] == "write")
+    ),
+    *(("at-once", first, ("write", False)) for first in _ANY if first[0] != "write"),
+]
+
+
+def _sequence_id(sequence):
+    mode, *operations = sequence
+    return mode + "-" + "-".join(f"{name}-{'ok' if ok else 'fail'}" for name, ok in operations)
+
+
+def _invariant_problems(page, server):
+    """Return how the page breaks the invariant: the tabs show the URL's page and the draft, and no notice asks."""
+    url_query = parse_qs(urlsplit(page.url).query)
+    shown_query = parse_qs(page.locator("#shown-query").first.text_content())
+    problems = []
+    if shown_query != url_query:
+        problems.append(f"the tabs show {shown_query}, the URL names {url_query}")
+    if page.locator("#librenms-draft-notice").count():
+        problems.append("a notice remains")
+    shown = page.evaluate(
+        """() => Object.fromEntries([...document.querySelectorAll('tr[data-row-key]')].map(
+            (row) => [row.dataset.rowKey, row.querySelector('input[name="select"]').checked]))"""
+    )
+    wrong = sorted(key for key, checked in shown.items() if checked != (key in server.checked))
+    if wrong:
+        problems.append(f"the checkboxes of {wrong} are not the draft")
+    return problems
+
+
+@pytest.mark.parametrize("sequence", _SEQUENCES, ids=_sequence_id)
+def test_after_a_short_failure_sequence_and_its_retries_the_page_shows_the_url_and_the_draft(page, sequence):
+    """
+    Start two operations, one after the other or at once; then answer every request and retry while a notice asks.
+
+    The page must then show the page of its browser URL, the checkboxes of the draft, and no notice. Limits:
+    two operations from one starting page (IP Addresses, with Cables behind Back), one answer per operation
+    (the Set Primary IP command always succeeds; the READ after it takes the answer), 500 as the only
+    failure, and no other window.
+    """
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    _cables_then_ip(page, server)
+    mode, *operations = sequence
+    for name, ok in operations:
+        kind = _OPERATIONS[name][0]
+        server.answers.setdefault(kind, []).append((204 if kind == "selection" else 200) if ok else 500)
+    if mode == "at-once":
+        page.evaluate("\n".join("{" + _OPERATIONS[name][1] + "}" for name, _ok in operations))
+    else:
+        for name, _ok in operations:
+            page.evaluate(_OPERATIONS[name][1])
+            page.wait_for_timeout(300)
+
+    problems = None
+    for _attempt in range(40):
+        page.wait_for_timeout(100)
+        retry = page.locator("#librenms-draft-notice button")
+        if retry.count():
+            retry.first.click()
+            continue
+        problems = _invariant_problems(page, server)
+        # Every answer of the sequence went out, so each failure happened.
+        problems += [f"the {kind} answers {left} were not used" for kind, left in server.answers.items() if left]
+        if not problems:
+            break
+    assert problems == [], problems
+    assert server.errors == []
+
+
+def test_the_retry_after_a_failed_link_and_then_a_failed_back_restores_the_page_of_back(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.open()
+    _cables_then_ip(page, server)
+    server.page_status = 500
+    page.click("#page-2")
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.go_back()
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+    page.wait_for_timeout(300)
+
+    server.page_status = 200
+    page.click('[data-draft-notice="failed"] button')
+
+    # The latest failure decides: Back went to Cables, so Try again shows Cables and keeps Forward.
+    expect(page.locator("#cables-pane")).to_be_visible()
+    assert page.url == f"{PAGE_URL}?tab=cables"
+    page.go_forward()
+    page.wait_for_url(f"{PAGE_URL}?tab=ipaddresses")
+
+
+def test_a_reread_that_waits_for_a_cancelled_filter_is_owed(page):
+    server = _DraftServer(page)
+    server.open()
+    _wait_for_htmx(page, "ipaddresses_filter-form")
+    # Another script cancels the filter when htmx sends it, as the sync page does for a stale delayed search.
+    page.evaluate(
+        """document.addEventListener('htmx:configRequest', (event) => {
+            if (event.detail.elt.id === 'ipaddresses_filter-form') event.preventDefault();
+        })"""
+    )
+    server.hold.add("management")
+    page.check("#set-primary-ip-toggle-cb")
+    server.wait_for_commands(1)
+    page.evaluate("document.getElementById('ipaddresses_filter-form').requestSubmit()")
+
+    # The command asks for a reread, which waits for the filter; then the filter is cancelled.
+    server.hold.clear()
+    server.release("management")
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.click('[data-draft-notice="failed"] button')
+    expect(_box(page, MANAGEMENT_ROW)).to_be_checked()
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_row_read_that_answers_no_row_reads_the_tab(page):
+    server = _DraftServer(page)
+    server.open()
+    server.row_answers.append("<!doctype html><html><body><form id='login'>Log in</form></body></html>")
+
+    page.select_option(f'tr[data-row-key="{ROWS[1]}"] select', "9")
+
+    server.wait_until(lambda: f"{PAGE_URL}?tab=ipaddresses" in server.reads)
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] select')).to_have_value("9")
+    expect(page.locator("#login")).to_have_count(0)
+
+
+@pytest.mark.parametrize("header", ["9" * 400, "9007199254740993"], ids=["infinity", "unsafe-integer"])
+def test_a_command_answer_with_a_revision_beyond_the_safe_integers_is_no_acknowledgement(page, header):
+    server = _DraftServer(page)
+    server.open()
+    server.revision_headers.append(header)
+
+    _box(page, ROWS[0]).click()
+
+    expect(page.locator('[data-draft-notice="failed"]')).to_be_visible()
+    page.click('[data-draft-notice="failed"] button')
+    server.wait_for_commands(2)
+    # The retry names the last revision that the page knows, not an unbounded one.
+    assert server.commands[1][1]["expected_revision"] == "5"
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert server.checked == {ROWS[0]}
+
+
+def test_a_queued_submit_posts_the_options_that_the_user_saw_at_the_click(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.click("#sync-selected")
+
+    # The submit waits for the write in flight; the user turns the option on for a later submit.
+    page.check("#create-missing-interfaces-toggle-cb")
+    server.hold.clear()
+    server.release("selection")
+    server.wait_until(lambda: server.submits)
+
+    assert "create-missing-interfaces-toggle" not in server.submits[0]
+    assert server.submits[0]["expected_revision"] == "6"
+
+
+def test_the_unload_sends_no_rows_while_a_write_is_unanswered(page):
+    server = _DraftServer(page)
+    server.open()
+    # Another window changed the draft, so the write in flight is refused; its answer has not come.
+    server.change_elsewhere()
+    server.hold.add("selection")
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    _box(page, ROWS[1]).click()
+
+    page.evaluate("window.dispatchEvent(new PageTransitionEvent('pagehide'))")
+    page.wait_for_timeout(300)
+
+    # The beacon would have named the revision of the other window.
+    assert len(server.commands) == 1
+    assert server.checked == set()
+
+
+def test_back_to_the_first_page_without_a_tab_shows_its_tab(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.server_key = "default"
+    page.goto(PAGE_URL)
+    page.wait_for_function("history.state && history.state.lnmsSync === true")
+    assert page.url == f"{PAGE_URL}?tab=ipaddresses&server_key=default"
+
+    page.click("#cables-tab")
+    expect(page.locator("#cables-pane")).to_be_visible()
+    # The server now remembers the cables tab for a URL that names none.
+    page.go_back()
+
+    expect(page.locator("#librenms-ipaddress-table")).to_be_visible()
+    expect(page.locator("#cables-pane")).to_have_count(0)
+
+
+def test_a_read_that_answers_with_another_server_loads_the_page_whole(page):
+    server = _DraftServer(page)
+    server.server_key = "first"
+    server.open()
+    page.evaluate("window.__sameDocument = true")
+
+    # Another window made another server the preferred one, and the READ follows the redirect to it.
+    server.server_key = "second"
+    page.evaluate("document.dispatchEvent(new CustomEvent('lnms-results-stale'))")
+
+    page.wait_for_function("window.__sameDocument === undefined")
+    expect(page.locator("#librenms-sync-tabs")).to_have_attribute("data-server-key", "second")
+
+
+@pytest.mark.parametrize("answer", ["network-error", "server-error"])
+def test_a_failed_command_whose_form_left_the_page_does_not_hold_back_the_queue(page, answer):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: server.held)
+
+    # The cache expired: another script replaces the tab content, and the form of the command goes with it.
+    page.evaluate("document.getElementById('ipaddress-sync-form').remove()")
+    _kind, route, _answer = server.held.pop()
+    route.abort() if answer == "network-error" else route.fulfill(status=500, body="")
+    page.click("#cables-tab")
+
+    page.wait_for_url(f"{PAGE_URL}?tab=cables")
+
+
+def test_a_row_read_does_not_cancel_a_search_that_waits_for_its_delay(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("choice")
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] select.vrf-select').select_option("5")
+    server.wait_for_commands(1)
+
+    page.fill("#filter-q", "198.18.0.2")
+    server.hold.clear()
+    server.release("choice")
+    # The row is read again before the search delay ends.
+    server.wait_until(lambda: any(url.startswith(ROW_URL) for url in server.reads))
+
+    server.wait_until(lambda: any(url.startswith(FILTER_URL) for url in server.reads))
+    expect(page.locator("#shown-query")).to_have_text("ipaddresses_q=198.18.0.2")
+
+
+def test_a_move_reads_the_merge_banner_again_with_the_tab(page):
+    server = _DraftServer(page)
+    server.open()
+    page.evaluate("window.__sameDocument = true")
+    expect(page.locator("#librenms-merge-banner")).to_have_text("Transfer primary IPv4")
+
+    page.click("#move")
+    page.click("#librenms-confirm-modal [data-confirm-accept]")
+
+    expect(page.locator("#librenms-merge-banner")).to_have_text("No address")
+    # The other out-of-band parts of the page stay out, so the message of the move still shows.
+    expect(page.locator("#django-messages .toast")).to_have_count(1)
+    assert page.evaluate("window.__sameDocument") is True
+
+
+def test_input_after_a_confirmation_takes_the_revision_that_it_left(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    server.hold.add("page")
+    page.click("#confirm-change")
+    server.wait_until(lambda: len(server.submits) == 2)
+    assert (server.submits[1]["force_selected"], server.submits[1]["draft_id"]) == ("1", "draft-1")
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+
+    # The READ of the changed tab has not answered yet.
+    _box(page, ROWS[2]).click()
+    server.wait_for_commands(1)
+
+    assert server.commands[0][1]["expected_revision"] == "6"
+    assert server.checked == {ROWS[2]}

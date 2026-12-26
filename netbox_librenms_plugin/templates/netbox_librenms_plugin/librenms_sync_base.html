@@ -15,6 +15,7 @@
 {% block javascript %}
 {{ block.super }}
 <script src="{% static 'netbox_librenms_plugin/js/librenms_sync.js' %}"></script>
+<script src="{% static 'netbox_librenms_plugin/js/sync_draft.js' %}"></script>
 <script src="{% static 'netbox_librenms_plugin/js/toasts.js' %}"></script>
 {% endblock %}
 
@@ -89,6 +90,8 @@
 </div>
 {% endif %}
 
+{# Outside the tabs, so the loader of the tabs swaps it out of band: a move can clear an address that it offers. #}
+<div id="librenms-merge-banner">
 {% if migrated_to_marker %}
 <div class="alert alert-warning d-flex align-items-start" role="alert">
     <i class="mdi mdi-alert-octagon me-2 fs-3"></i>
@@ -102,9 +105,7 @@
         {% elif migrated_to_winner_hidden %}
             Standard LibreNMS sync actions are disabled here. The winner is a NetBox device that you cannot view.
         {% else %}
-            {# A winner the user may not view and a deleted winner render the same text. #}
-            The device it was merged into is not available to you. If that device was deleted,
-            remove the marker <code>librenms_id.{{ migrated_to_marker.server_key }}._migrated_to</code>
+            The device it was merged into no longer exists. Remove the marker <code>librenms_id.{{ migrated_to_marker.server_key }}._migrated_to</code>
             to re-enable sync.
         {% endif %}
         <div class="text-muted small mt-1">
@@ -159,6 +160,7 @@
     </div>
 </div>
 {% endif %}
+</div>
 
 <!-- LibreNMS Server Information -->
 {% if all_server_mappings %}
@@ -884,6 +886,10 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
     data-server-key="{{ server_key }}"></div>
 {{ sync_cache_status|json_script:"librenms-sync-cache-initial" }}
 {% endif %}
+{# sync_draft.js sends every READ of the tabs through this loader; hx-history keeps htmx from storing page snapshots. #}
+<span class="d-none" id="librenms-sync-nav" hx-get="" hx-trigger="librenms:navigate" hx-sync="this:replace"
+    hx-target="#librenms-sync-tabs" hx-select="#librenms-sync-tabs" hx-select-oob="#librenms-merge-banner"
+    hx-swap="outerHTML" hx-history="false"></span>
 <div id="librenms-sync-tabs" data-active-tab="{{ active_sync_tab }}" data-server-key="{{ server_key|default:'' }}">
 {{ sync_cache_status|json_script:"librenms-sync-rendered-status" }}
 {% if sync_cache_contract %}{{ sync_cache_contract|json_script:"librenms-sync-cache-contract" }}{% endif %}

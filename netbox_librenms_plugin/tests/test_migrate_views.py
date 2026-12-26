@@ -6,6 +6,7 @@ from django.urls import reverse
 from virtualization.models import VMInterface
 
 from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     cable_together,
     ip_on,
@@ -17,6 +18,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    answers_in_place,
     assert_update_logged,
     grant,
     make_request,
@@ -139,7 +141,7 @@ class TestMoveInterfaceToWinner:
         response = _move_interface(client, interface)
 
         assert response.status_code == 200
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         interface.refresh_from_db()
         assert interface.device == winner
 
@@ -183,7 +185,7 @@ class TestMoveInterfaceToWinner:
 
         response = _move_interface(client, lag)
 
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         lag.refresh_from_db()
         member.refresh_from_db()
         assert lag.device == winner
@@ -207,7 +209,7 @@ class TestMoveInterfaceToWinner:
 
         response = _move_interface(client, parent)
 
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         for interface in (parent, child, bridged):
             interface.refresh_from_db()
             assert interface.device == winner
@@ -245,7 +247,7 @@ class TestMoveInterfaceToWinner:
 
         response = _move_interface(client, interface)
 
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         termination = CableTermination.objects.get(
             termination_type__model="interface",
             termination_id=interface.pk,
@@ -303,9 +305,35 @@ class TestMoveIPAddressToWinner:
 
         response = _move_ip(client, address)
 
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         address.refresh_from_db()
         assert address.assigned_object == winner_interface
+
+    def test_a_move_of_the_primary_ip_leaves_no_transfer_in_the_banner_that_the_page_reads_again(self, client):
+        donor, winner = make_device("ip-move-primary-donor"), make_device("ip-move-primary-winner")
+        _mark(donor, winner)
+        address = make_ip("198.18.201.20/24", assigned_object=make_interface(donor, "Ethernet1"))
+        make_interface(winner, "Ethernet1")
+        set_device_ip_fk(donor, "primary_ip4", address)
+        _login(client, "ip-move-primary-user")
+
+        def banner():
+            page = client.get(
+                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[donor.pk]),
+                {"server_key": SERVER_KEY},
+            ).content.decode()
+            _before, banner_part = page.split('<div id="librenms-merge-banner">')
+            return banner_part.split("<!-- LibreNMS Server Information -->")[0], page
+
+        shown, page = banner()
+        assert reverse("plugins:netbox_librenms_plugin:device_transfer_ip", args=[donor.pk, "primary4"]) in shown
+        # The loader that reads the tabs again takes the banner with them.
+        (loader,) = [tag for tag in open_tags(page, "span") if tag.get("id") == "librenms-sync-nav"]
+        assert loader["hx-select-oob"] == "#librenms-merge-banner"
+
+        assert answers_in_place(_move_ip(client, address))
+
+        assert "transfer-ip" not in banner()[0] and "Transfer primary" not in banner()[0]
 
     def test_unassigned_ip_is_rejected(self, client):
         address = make_ip("198.18.202.10/24")
@@ -811,7 +839,7 @@ class TestMoveEndpointsViewScope:
 
         response = _move_interface(client, interface)
 
-        assert response.headers["HX-Refresh"] == "true"
+        assert answers_in_place(response)
         interface.refresh_from_db()
         assert interface.device == winner
 
