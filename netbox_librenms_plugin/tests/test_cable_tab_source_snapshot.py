@@ -289,11 +289,7 @@ def test_a_relink_after_the_first_row_makes_the_next_row_stale(client, live_libr
 
     from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import cable_together
-    from netbox_librenms_plugin.tests.mapping_fixtures import (
-        seed_mapping,
-        seed_stored_mapping_row,
-        stored_mapping_for_test,
-    )
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_mapping_row
     from netbox_librenms_plugin.tests.test_cable_overwrite import _confirmed_intent
     from netbox_librenms_plugin.views.sync.cables import SyncCablesView
 
@@ -347,7 +343,7 @@ def test_a_relink_after_the_first_row_makes_the_next_row_stale(client, live_libr
     def relink_after_the_first_row(view, *args, **kwargs):
         results.append(real_row(view, *args, **kwargs)["status"])
         if len(results) == 1:
-            seed_stored_mapping_row(device, stored_mapping_for_test(relinked))
+            seed_mapping_row(device, relinked)
         return {"status": results[-1], "interface": ""}
 
     monkeypatch.setattr(SyncCablesView, "process_single_interface", relink_after_the_first_row)
