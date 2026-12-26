@@ -255,7 +255,10 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
             # The claim stays with several owners too, and the verdict of the rebuild refuses an owned ID.
             with suppress(AmbiguousLibreNMSIdError):
                 lock_librenms_id_assignment(claimed, server_key, owner_queryset=model.objects.all(), owner_pk=row.pk)
-        rebuilt, scope, verdict = build_host_change(cls, row, server_key, operation.choices, lock=True)
+        try:
+            rebuilt, scope, verdict = build_host_change(cls, row, server_key, operation.choices, lock=True)
+        except MalformedCustomFieldData:
+            return intent.Unavailable("assumptions.linkable")
         if not scope_permitted(scope, self.request.user):
             return intent.Unavailable("scope.permission")
         locked[row.pk] = (row, scope, verdict)

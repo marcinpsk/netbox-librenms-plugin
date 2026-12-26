@@ -240,6 +240,18 @@ class TestStale:
         }
         assert mapping_summary(_fresh(interfaces["both"])) == {"other": {"own": 5299}}
 
+    @pytest.mark.parametrize("kind", ["device", "vm"])
+    def test_custom_fields_that_became_unreadable_after_the_offer_are_stale(self, writer, server, kind):
+        owner, _interfaces = _linked(kind, f"stale-unreadable-{kind}")
+        token = offered_token(edit_mapping(writer, owner, own_id="4110"))
+        type(owner).objects.filter(pk=owner.pk).update(custom_field_data=[])
+        before = domain_state()
+
+        response = _confirm(writer, owner, token)
+
+        assert domain_state() == before
+        assert "assumptions.linkable" in stale_paths(response, owner.name)
+
     def test_a_server_removed_after_the_offer_is_stale(self, writer, server, settings):
         """The editor changes only a configured server, and its confirmation follows the same rule."""
         owner, _interfaces = _linked("device", "stale-server-removed")

@@ -43,7 +43,7 @@ def _matches(kind, value, server_key, catalog):
         return by_id.get(value, []) if kind == "id" else by_name.get(value.lower(), [])
     if kind == "id":
         id_q = identity_q(Device, server=server_key, identities=(value,), roles=(MappingRole.OWN,))
-        devices = Device.objects.filter(id_q).order_by("pk")
+        devices = prefetch_mappings(Device.objects.filter(id_q).order_by("pk"))
         return [device for device in devices if read_mapping(device).host_id(server_key) is not None][:2]
     return list(Device.objects.filter(name__iexact=value).order_by("pk"))
 
