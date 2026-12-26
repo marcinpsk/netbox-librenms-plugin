@@ -756,7 +756,9 @@ def test_the_cancel_of_an_unlink_on_an_unconfigured_server_returns_to_the_usable
     [href] = re.findall(r'href="([^"]*action=unlink[^"]*)"[^>]*data-unlink-server="retired"', body)
     before = domain_state()
 
-    cancel_url = writer.get(html.unescape(href)).context["cancel_url"]
+    confirmation = writer.get(html.unescape(href)).content.decode()
+    [cancel_url] = re.findall(r'<a href="([^"]*)"[^>]*>Cancel</a>', confirmation)
+    cancel_url = html.unescape(cancel_url)
     response = writer.get(cancel_url)
 
     assert domain_state() == before
