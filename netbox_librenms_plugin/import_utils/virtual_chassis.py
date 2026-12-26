@@ -33,6 +33,7 @@ from ..serial_identity import (
     compare,
     display,
     group,
+    lookup_refusal,
     message_text,
     naming_token,
     plain_context,
@@ -41,7 +42,7 @@ from ..serial_identity import (
     stored_form_refusal,
 )
 from ..transactions import atomic_with_events
-from ..utils import exception_text_for, is_vc_position, librenms_text
+from ..utils import exception_text_for, is_vc_position, librenms_name_text, librenms_text
 
 logger = logging.getLogger(__name__)
 
@@ -251,15 +252,19 @@ def select_vc_parent_index(root_rows: list) -> int | None:
     return None
 
 
-def _is_junos_vc_root(row: dict) -> bool:
-    """Return whether *row* is a chassis root whose description names a Junos Virtual Chassis."""
+def _is_junos_vc_chassis(row: dict) -> bool:
+    """Return whether *row* is a chassis row whose description names a Junos Virtual Chassis."""
     descr = row.get("entPhysicalDescr")
     return (
         row.get("entPhysicalClass") == "chassis"
-        and entity_number(row.get("entPhysicalContainedIn")) == 0
         and isinstance(descr, str)
         and JUNOS_VC_ROOT_DESCR_MARKER.casefold() in descr.casefold()
     )
+
+
+def _is_junos_vc_root(row: dict) -> bool:
+    """Return whether *row* is a chassis root whose description names a Junos Virtual Chassis."""
+    return _is_junos_vc_chassis(row) and entity_number(row.get("entPhysicalContainedIn")) == 0
 
 
 # Tabs and repeated spaces in a description read as one space.
@@ -603,13 +608,29 @@ def extract_vc_members(rows: list, contexts) -> list[dict]:
     Returns:
         list[dict]: The members in position order, or [] when the rows describe no stack.
 
+    Raises:
+        VCNumberingError: The rows repeat an ENTITY index, or the stack root or a member row has none.
+
     """
     return extract_vc_stack(rows, contexts).members
 
 
+def _is_root(row) -> bool:
+    """Return whether *row* is an inventory row at the top level: its parent index is 0."""
+    return isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0
+
+
+def _is_unreadable_stack_root(row) -> bool:
+    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
+    if not isinstance(row, dict) or not (row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)):
+        return False
+    parent = entity_number(row.get("entPhysicalContainedIn"))
+    return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
+
+
 def _stack_roots(rows: list) -> list:
     """Return the root rows at the index that :func:`select_vc_parent_index` selects; more than one is a repeat."""
-    roots = [row for row in rows if isinstance(row, dict) and entity_number(row.get("entPhysicalContainedIn")) == 0]
+    roots = [row for row in rows if _is_root(row)]
     parent_index = select_vc_parent_index(roots)
     if parent_index is None:
         return []
@@ -633,7 +654,7 @@ def _stack_shape_rows(rows: list) -> tuple:
     return root, children, None, []
 
 
-def stack_member_rows_repeat(rows: list) -> bool:
+def _stack_member_rows_repeat(rows: list) -> bool:
     """Return whether *rows* repeat an ENTITY index, or the stack root or a member row has none."""
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
@@ -641,10 +662,18 @@ def stack_member_rows_repeat(rows: list) -> bool:
     # Two roots at the selected index decide the shape by response order, so they are a repeat with any children.
     if len(_stack_roots(rows)) > 1:
         return True
+    # The root selection skips such a row, so it would read the stack as a standalone device.
+    if any(_is_unreadable_stack_root(row) for row in rows):
+        return True
     root, _children, _shape, candidates = _stack_shape_rows(rows)
     if root is None or not candidates:
         return False
     return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
+
+
+def stack_rows_refusal(rows: list) -> str:
+    """Return why *rows* give no stack that a reader may use, else ""; every reader of a stack and the VC Serials writer call it."""
+    return VC_NUMBERING_UNRECOGNIZED if _stack_member_rows_repeat(rows) else ""
 
 
 def junos_fpc_serials_repeat(rows: list, contexts) -> bool:
@@ -664,7 +693,16 @@ def junos_fpc_serials_repeat(rows: list, contexts) -> bool:
 
 
 def extract_vc_stack(rows: list, contexts) -> VcStack:
-    """Return the stack that :func:`extract_vc_members` reads, with the member shape that matched."""
+    """
+    Return the stack that :func:`extract_vc_members` reads, with the member shape that matched.
+
+    Raises:
+        VCNumberingError: The rows repeat an ENTITY index, or the stack root or a member row has none.
+
+    """
+    # Every consumer reads the stack here, so a repeated index refuses it for import, the dialogs and the signature.
+    if refusal := stack_rows_refusal(rows):
+        raise VCNumberingError(refusal)
     root, children, shape, candidates = _stack_shape_rows(rows)
     if shape == VC_MEMBER_SHAPE_CHASSIS:
         members = _member_entries(candidates, model_field="entPhysicalModelName")
@@ -754,9 +792,7 @@ class _Attribution:
 
     def _check_numbering(self, rows):
         """Refuse an inventory whose indexes prove no stack, or whose member row serial names another position."""
-        # One index on two rows hides one of them from every lookup by index.
-        if duplicate_inventory_indices(rows):
-            raise VCNumberingError(VC_NUMBERING_UNRECOGNIZED)
+        # extract_vc_stack refused a repeated index already.
         # A row whose member is unknown would land on the page device, so the whole inventory is refused.
         # A row without an index holds no row below it. ENTITY-MIB indexes start at 1, and 0 is the parent
         # of the root rows, so a row at index 0 or at another index that is no number makes the parents unknown.
@@ -927,9 +963,9 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
             return _failed_virtual_chassis_data("LibreNMS root inventory request failed")
 
         root_items = root_items or []
-        # A repeated root row is no proof of a non-stack: refuse it before the root selection, and cache nothing.
-        if duplicate_inventory_indices(root_items):
-            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
+        # A repeated root row or a stack root without an index is no proof of a non-stack: refuse it, and cache nothing.
+        if refusal := stack_rows_refusal(root_items):
+            return _failed_virtual_chassis_data(refusal)
         parent_index = select_vc_parent_index(root_items)
         if parent_index is None:
             return None
@@ -945,10 +981,11 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.
         serial_rules = serial_rules or SerialRules.load()
         rows = [*root_items, *(child_items or [])]
-        # A repeated member row is no proof of a non-stack: refuse it, and cache nothing.
-        if stack_member_rows_repeat(rows):
-            return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
-        members = extract_vc_members(rows, serial_rules.iter_candidates())
+        try:
+            members = extract_vc_members(rows, serial_rules.iter_candidates())
+        except VCNumberingError as exc:
+            # A repeated member row is no proof of a non-stack: refuse it, and cache nothing.
+            return _failed_virtual_chassis_data(str(exc))
         if not members:
             if junos_fpc_serials_repeat(rows, serial_rules.iter_candidates()):
                 return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
@@ -1308,7 +1345,8 @@ def create_virtual_chassis_with_members(
         with atomic_with_events():
             # The serial identity locks of every member come before any row lock.
             assignment_lock(
-                [display(member.get("serial")) for member in members_info if member is not master_member],
+                # The raw values: a JSON true has no identity, so it takes no lock of the text "True".
+                [member.get("serial") for member in members_info if member is not master_member],
                 model=Device,
                 rules=serial_rules,
             )
@@ -1326,7 +1364,7 @@ def create_virtual_chassis_with_members(
                 raise StackRefused(STACK_MASTER_CHANGED)
             # Load naming pattern once to avoid a DB query per member
             vc_pattern = _load_vc_member_name_pattern()
-            others = stack_members(members_info, master_member)
+            others = readable_stack_members(members_info, master_member)
             # One lookup for the whole stack, after the serial identity locks. A holder's own rules can admit a serial
             # that the master's rules blank. The master holds its own entry's serial, apart from every other member.
             taken = resolve_devices_write(
@@ -1418,11 +1456,16 @@ def create_virtual_chassis_with_members(
         raise
 
 
+def _comment_name(member) -> str:
+    """Return the LibreNMS name of *member* as text that PostgreSQL can store; a name is no serial placeholder."""
+    return librenms_name_text(member.get("name")) or "Unknown"
+
+
 def _create_member_devices(master_device, created, vc) -> int:
     """Create a device for each stack member of *created* at its stack position; return how many were created."""
     member_rack = master_device.rack
     member_location = master_device.location or (member_rack.location if member_rack and member_rack.location else None)
-    for member, position, serial, member_name in created:
+    for member, position, _serial, member_name in created:
         Device.objects.create(
             name=member_name,
             device_type=master_device.device_type,
@@ -1431,10 +1474,10 @@ def _create_member_devices(master_device, created, vc) -> int:
             location=member_location,
             rack=member_rack,
             platform=master_device.platform,
-            serial=stored_form(serial, Device),
+            serial=stored_form(member.get("serial"), Device),
             virtual_chassis=vc,
             vc_position=position,
-            comments=f"VC member (LibreNMS: {member.get('name', 'Unknown')})\nAuto-created from stack inventory",
+            comments=f"VC member (LibreNMS: {_comment_name(member)})\nAuto-created from stack inventory",
         )
     return len(created)
 
@@ -1447,6 +1490,28 @@ def stack_members(members_info, master_member) -> list[tuple]:
         for member in members_info
         if member is not master_member
     ]
+
+
+def unreadable_member_serials(members) -> list:
+    """
+    Return ``(member, position, refusal)`` for each :func:`stack_members` triple whose LibreNMS serial no lookup reads.
+
+    One such serial refuses the whole stack before its lookup, also for a member that an existing Device holds.
+    A serial that is only too long refuses only a member that ``members_to_create`` yields. The chassis create
+    and import validation both apply this rule through :func:`stack_refusal`.
+    """
+    return [
+        (member, position, refusal)
+        for member, position, _serial in members
+        if (refusal := lookup_refusal(member.get("serial")))
+    ]
+
+
+def readable_stack_members(members_info, master_member) -> list[tuple]:
+    """Return the :func:`stack_members` triples whose serial a lookup reads; the member lookup and create read these."""
+    members = stack_members(members_info, master_member)
+    unreadable = {id(member) for member, _position, _refusal in unreadable_member_serials(members)}
+    return [entry for entry in members if id(entry[0]) not in unreadable]
 
 
 def members_to_create(members, taken, name_of):
@@ -1491,7 +1556,7 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
         master_member: The entry of *members_info* that the import creates as the chassis master.
         pattern: The member name pattern.
         context: The serial context of the chassis master.
-        taken: The ``resolve_devices_write`` result of the :func:`stack_members` serials.
+        taken: The ``resolve_devices_write`` result of the :func:`readable_stack_members` serials.
         planned: The ``(member, position, serial, name)`` rows that :func:`members_to_create` yields.
         master_name: The name that the import gives the chassis master.
         exclude_pks: The Devices whose current names a member may take, because the write renames them.
@@ -1510,6 +1575,17 @@ def stack_refusal(members_info, master_member, *, pattern, context, taken, plann
     named_rows = [row for row in planned if id(row[0]) not in unnamed_ids]
     master_name = "" if id(master_member) in unnamed_ids else master_name
     others = stack_members(members_info, master_member)
+    # The lookup reads no such serial, so the stack is refused before the lookup result is read.
+    if unreadable := unreadable_member_serials(others):
+        return " ".join(
+            [
+                *refusals,
+                *(
+                    f"{_stack_member_label(position, member.get('serial'))}: {refusal}"
+                    for member, position, refusal in unreadable
+                ),
+            ]
+        )
     # A member serial that the writer cannot create safely refuses the stack, whatever the member creation skips.
     serial_refusals = [
         f"{_stack_member_label(position, serial)}: {refusal}"

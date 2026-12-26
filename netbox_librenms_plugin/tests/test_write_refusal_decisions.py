@@ -77,7 +77,7 @@ ACTIONS = {
             (DEVICE_FIELDS, "UpdateDeviceTypeView.post"),
             (DEVICE_FIELDS, "UpdateDeviceSerialView.post"),
             (DEVICE_FIELDS, "_write_device_serial"),
-            (DEVICE_FIELDS, "AssignVCSerialView._assign_checked_serials"),
+            (DEVICE_FIELDS, "AssignVCSerialView._checked_stack_row"),
             (DEVICE_FIELDS, "AssignVCSerialView._assign_member_serial"),
             *_WRITERS_WITH_OWN_TEXTS,
         ),
@@ -224,6 +224,8 @@ STALE_REFUSALS = frozenset(
         "MODULE_BAY_GONE",
         "MODULE_BAY_OCCUPIED",
         "BAY_ALREADY_OCCUPIED",
+        # The table withholds the row; only a view grant lost after the render reaches the writer.
+        "INSTALLED_MODULE_WITHHELD",
         "MOVE_STALE",
         "MOVE_SAVED_OUTSIDE_CHANGE_SCOPE",
         "REPLACE_HOLDER_CHANGED",

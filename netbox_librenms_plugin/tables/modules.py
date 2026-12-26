@@ -23,6 +23,7 @@ from netbox_librenms_plugin.module_grants import (
     sign_module_grant,
     signed_device_id,
 )
+from netbox_librenms_plugin.serial_identity import page_text
 from netbox_librenms_plugin.utils import (
     SYNC_TABLE_HEADER_ATTRS,
     coerce_positive_int,
@@ -38,6 +39,8 @@ TREE_PREFIX = "└─\u00a0"
 # Only an install keeps its visible label; carrier installs differ from each other only by that label.
 LABELLED_MODULE_ACTIONS = frozenset({"install", "install-carrier"})
 
+# The Module Bay cell of a row that depends on a bay outside the view scope.
+BAY_WITHHELD_TEXT = "Not shown: outside your view permission"
 UNATTRIBUTED_ROW_REASON = (
     "The plugin cannot tell which stack member reported this part, so it offers no write action. "
     "Select the member to show its actions."
@@ -66,7 +69,8 @@ MODULE_WRITE_ACTIONS = frozenset(
 PAGE_DEVICE_WRITE_ACTIONS = frozenset(
     {"add-bay-mapping", "map-existing-bay", "add-carrier-rule", "fix-model", "fix-device-type"}
 )
-# The controls that no write flag withholds: rules and types keyed by LibreNMS text, and the read-only VC report.
+# The controls that only a row below a bay outside the view scope withholds: rules and types keyed by LibreNMS
+# text, and the read-only VC report.
 UNGATED_ACTIONS = frozenset({"add-type-mapping", "add-module-type", "report-vc-issue"})
 # The one rule of the controls that a row flag withholds.
 ROW_FLAG_WITHHELD_ACTIONS = {
@@ -76,6 +80,8 @@ ROW_FLAG_WITHHELD_ACTIONS = {
     "unlinked_optic": MODULE_WRITE_ACTIONS,
     # The interface writers, the comparison dialog and the VC report read the installed module in the view scope.
     "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace", "report-vc-issue"}),
+    # The row depends on a bay that the user may not view, so it names nothing of that bay and offers no control.
+    "bay_withheld": MODULE_WRITE_ACTIONS | PAGE_DEVICE_WRITE_ACTIONS | UNGATED_ACTIONS,
 }
 
 
@@ -373,13 +379,14 @@ class LibreNMSModuleTable(tables.Table):
 
     def render_serial(self, value, record):
         """Render the LibreNMS serial, mark a stored form that differs, and say why a serial update is not offered."""
-        html = format_html("{}", value or "-")
+        value = page_text(value) or "-"
+        html = format_html("{}", value)
         if record.get("serial_stored_form_differs"):
             # The bay loader does not apply the viewer's Module scope, so the badge names no stored serial.
             html = format_html(
                 '{} <span class="badge text-bg-info" title="NetBox stores another form of this serial, which names '
                 'the same hardware. Update the serial to store the LibreNMS text.">stored form differs</span>',
-                value or "-",
+                value,
             )
         if refusal := record.get("serial_fit_refusal"):
             # The minimum width keeps a narrow column from wrapping the reason one word per line.
@@ -453,6 +460,8 @@ class LibreNMSModuleTable(tables.Table):
             # no bay of their own; show a plain placeholder, not a red warning,
             # to match the muted status badge and absent actions on these rows.
             rendered_value = "-"
+        elif record.get("bay_withheld") and record.get("module_bay_id"):
+            rendered_value = format_html('<span class="text-muted">{}</span>', BAY_WITHHELD_TEXT)
         elif not value or value == "-":
             rendered_value = self._unmatched_bay_html(record)
         elif url := record.get("module_bay_url"):
@@ -1305,6 +1314,7 @@ class LibreNMSModuleTable(tables.Table):
             record.get("status") == "No Type"
             and record.get("type_suggestion")
             and getattr(self, "can_add_module_type_mapping", False)
+            and offered("add-type-mapping")
         ):
             sug = record["type_suggestion"]
             base_url = reverse("plugins:netbox_librenms_plugin:moduletypemapping_add")
@@ -1341,6 +1351,7 @@ class LibreNMSModuleTable(tables.Table):
             record.get("status") == "No Type"
             and record.get("module_type_create")
             and getattr(self, "can_add_module_type", False)
+            and offered("add-module-type")
         ):
             create = record["module_type_create"]
             base_url = reverse("dcim:moduletype_add")
@@ -1526,8 +1537,10 @@ class VCModuleTable(LibreNMSModuleTable):
         ent_index = record.get("ent_physical_index", "")
         # The verify grant signs the page table's rows of this subtree; the grant field carries a verified retarget.
         verify_rows = record.get("verify_rows")
+        # The verify view reads no target from the grant, so the client-readable token never names a hidden member.
+        verify_record = {**record, "selected_device_id": self.device.pk}
         verify_binding = (
-            self.grant(ACTION_VERIFY_MODULE, record, rows=[[index] for index in dict.fromkeys(verify_rows)])
+            self.grant(ACTION_VERIFY_MODULE, verify_record, rows=[[index] for index in dict.fromkeys(verify_rows)])
             if self.grant_index(record) and verify_rows is not None
             else ""
         )

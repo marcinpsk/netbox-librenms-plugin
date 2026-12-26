@@ -523,6 +523,25 @@ def test_the_preview_offers_replace_only_for_a_module_type_the_user_can_view(cli
     assert (REPLACE_NO_TYPE in html) is hidden
 
 
+@pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
+def test_the_preview_names_the_installed_module_type_only_in_the_view_scope(client, c8300, type_visible):
+    """The dialog shows the installed module's type, its link and its removal note only to a viewer of the type."""
+    from dcim.models import ModuleType
+
+    device, entities = c8300
+    installed_model = entities[SERVICE_MODULE]["entPhysicalModelName"]
+    installed = install_module(device, _bay_name(entities, REAL_NIM), installed_model, "OLD")
+    # The replacement type stays visible, so only the installed type decides what the dialog names.
+    type_scope = None if type_visible else {"model": entities[REAL_NIM]["entPhysicalModelName"]}
+    client.force_login(_module_writer(f"preview-type-{type_visible}", type_scope=type_scope))
+
+    html = _preview_html(client, device)
+
+    installed_type = ModuleType.objects.get(pk=installed.module_type_id)
+    assert (installed_model in html) is type_visible
+    assert (installed_type.get_absolute_url() in html) is type_visible
+
+
 @pytest.mark.parametrize("bay_view", [True, False], ids=["every-grant", "no-bay-view"])
 def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_writer(
     client, c8300, monkeypatch, bay_view
@@ -543,10 +562,18 @@ def test_the_table_and_the_dialog_offer_move_only_with_every_permission_of_its_w
     table = render(client, device)
     # The dialog of the occupied bay offers the Move of the holder too.
     install_module(device, _bay_name(entities, REAL_NIM), _nim(entities)[0], "OLD")
-    dialog = client.get(rendered_preview_url(render(client, device), REAL_NIM), HTTP_HX_REQUEST="true")
+    occupied = render(client, device)
 
+    assert bool(_move_forms(table)) is bay_view
+    if not bay_view:
+        # The dialog names the installed bay, so the table offers no dialog either.
+        assert not [
+            link for link in module_tab_forms(occupied).links if "module-mismatch-preview" in link.get("hx-get", "")
+        ]
+        return
+    dialog = client.get(rendered_preview_url(occupied, REAL_NIM), HTTP_HX_REQUEST="true")
     assert dialog.status_code == 200, dialog.content
-    assert (bool(_move_forms(table)), bool(_move_forms(dialog.content.decode()))) == (bay_view, bay_view)
+    assert _move_forms(dialog.content.decode())
 
 
 @pytest.mark.parametrize("owns_destination", [True, False], ids=["ancestor", "sibling"])
@@ -702,6 +729,12 @@ def _previewed_replace_form(client, device):
     preview = client.get(rendered_preview_url(render(client, device), REAL_NIM), HTTP_HX_REQUEST="true")
     assert preview.status_code == 200, preview.content
     return rendered_module_form(preview.content.decode(), "replace-module", REAL_NIM)
+
+
+def _nim_row(html):
+    """Return the table row of the NIM."""
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{REAL_NIM}".*?</tr>', html, flags=re.S)
+    return row
 
 
 def _preview_html(client, device):
@@ -1155,7 +1188,8 @@ def test_the_table_names_links_and_posts_the_matched_bay_and_type_only_with_view
     from dcim.models import ModuleBay, ModuleType
 
     from netbox_librenms_plugin.models import ModuleTypeMapping
-    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_BAY_LABEL, RESTRICTED_TYPE_LABEL
+    from netbox_librenms_plugin.tables.modules import BAY_WITHHELD_TEXT
+    from netbox_librenms_plugin.views.base.modules_view import RESTRICTED_TYPE_LABEL
 
     device, entities = c8300
     # The NetBox model differs from the LibreNMS model, so only the type match puts it on the page.
@@ -1163,7 +1197,8 @@ def test_the_table_names_links_and_posts_the_matched_bay_and_type_only_with_view
     ModuleType.objects.filter(pk=module_type.pk).update(model=HIDDEN_TYPE)
     ModuleTypeMapping.objects.create(librenms_model=_nim(entities)[0], netbox_module_type=module_type)
     if hidden == "bay":
-        obj, model, label, field = _nim_bay(device, entities), ModuleBay, RESTRICTED_BAY_LABEL, "module_bay_id"
+        # A row whose matched bay the user may not view is withheld: it names no bay and offers no control.
+        obj, model, label, field = _nim_bay(device, entities), ModuleBay, BAY_WITHHELD_TEXT, "module_bay_id"
     else:
         obj, model, label, field = module_type, ModuleType, RESTRICTED_TYPE_LABEL, "module_type_id"
     name = obj.name if hidden == "bay" else HIDDEN_TYPE
@@ -1206,6 +1241,12 @@ def test_the_dialog_names_and_links_the_bay_and_the_types_only_with_view_on_them
             type_scope=_all_but(ModuleType, *types) if hidden == "type" else None,
         )
     )
+    if hidden == "bay":
+        # The installed module sits in a bay that the user may not view, so the row offers no comparison dialog.
+        row = _nim_row(render(client, device))
+        assert bay.name not in row
+        assert 'data-action="replace"' not in row
+        return
 
     html = _preview_html(client, device)
 
@@ -1237,14 +1278,22 @@ def test_the_dialog_offers_move_only_into_a_bay_that_the_user_may_view(client, c
         # The Move writer reads the bay through the view scope, so a change grant on it is not enough.
         user = grant(user, "change", ModuleBay)
     client.force_login(user)
+    if bay_view != "covers":
+        # The installed module sits in a bay that the user may not view, so the row offers no dialog and no Move.
+        row = _nim_row(render(client, device))
+        assert 'data-action="replace"' not in row
+        # Each bay field and bay link of the row: a match on the whole row text also finds other numbers.
+        assert str(bay.pk) not in _posted_values(row, "module_bay_id") | _posted_values(row, "target_bay_id")
+        assert bay.get_absolute_url() not in row
+        return
 
     html = _preview_html(client, device)
 
-    expected = [(str(holder.pk), str(bay.pk))] if bay_view == "covers" else []
+    expected = [(str(holder.pk), str(bay.pk))]
     assert [(form["fields"]["conflict_module_id"], form["fields"]["target_bay_id"]) for form in _move_forms(html)] == (
         expected
     )
-    assert (str(bay.pk) in _posted_values(html, "target_bay_id")) is (bay_view == "covers")
+    assert str(bay.pk) in _posted_values(html, "target_bay_id")
 
 
 def _module_ids(html):
@@ -1333,6 +1382,21 @@ def test_the_table_offers_a_fix_a_carrier_and_a_bay_suggestion_only_with_view_on
         assert parse_qs(urlsplit(*fix_model).query)["target_pk"] == [str(module_type.pk)]
 
 
+def _withheld_row_after(client, device, entities, action):
+    """Log in without view on the NIM bay, set up *action* as _messages_after does, and return the NIM row."""
+    from dcim.models import ModuleBay
+
+    bay = _nim_bay(device, entities)
+    if action == "replace":
+        _holder_in_a_named_bay(device, entities, installed=True)
+    elif action == "interface":
+        _adoptable_nim(device, entities)
+    else:
+        install_module(device, bay.name, *_nim(entities, "OLD"))
+    client.force_login(_module_writer(f"message-scope-{action}-bay", bay_scope=_all_but(ModuleBay, bay)))
+    return _nim_row(render(client, device))
+
+
 def _messages_after(client, device, entities, action, hidden):
     """Log in with *hidden* withheld, post *action*, and return the messages with the bays and types they name."""
     from dcim.models import Module, ModuleBay, ModuleType
@@ -1376,6 +1440,12 @@ def test_the_write_messages_name_the_bay_and_the_types_only_with_view_on_them(cl
     if action == "move" and not netbox_relocates_module_subtree():
         pytest.skip("NetBox moves a module from 4.7.")
     device, entities = c8300
+    if hidden == "bay":
+        # A row whose bay the user may not view is withheld, so it offers no write that could name the bay.
+        row = _withheld_row_after(client, device, entities, action)
+        assert f'data-action="update-module-{action}"' not in row
+        assert 'data-action="replace"' not in row
+        return
 
     texts, bay, types = _messages_after(client, device, entities, action, hidden)
 
@@ -1926,25 +1996,213 @@ def test_move_is_not_offered_beside_a_legacy_holder_on_the_destination(
         assert written_state(device) == before
 
 
-@pytest.mark.parametrize("module_view", [True, False], ids=["module-view", "no-module-view"])
-def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, module_view):
-    """Update Serial Only needs no Module view, but the dialog that offers it does."""
-    from dcim.models import Device, Module
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+def test_the_table_names_and_offers_only_a_bay_in_the_view_scope(client, c8300, bay_view):
+    """A user who may view the device, but not the bay of its module, gets no bay link and no comparison dialog."""
+    from dcim.models import Device, ModuleBay
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-    from netbox_librenms_plugin.views.base.modules_view import module_serial_permissions
+    from netbox_librenms_plugin.views.base.modules_view import mismatch_preview_permissions, module_serial_permissions
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    install_module(device, bay.name, entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
+    user = make_user_with_perms(f"bay-scope-{bay_view}", [("view", Device)])
+    for action, model in {*module_serial_permissions(), *mismatch_preview_permissions()}:
+        if model is not ModuleBay:
+            user = grant(user, action, model)
+    # A view grant constrained to one bay, as an object permission gives it.
+    other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+    user = grant(user, "view", ModuleBay, constraints={"pk": (bay if bay_view else other).pk})
+    client.force_login(user)
+
+    html = render(client, device)
+
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{REAL_NIM}".*?</tr>', html, flags=re.S)
+    links = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link.get("hx-get", "")]
+    assert (bay.get_absolute_url() in row) is bay_view
+    assert bool(links) is bay_view
+    for link in links:
+        assert client.get(link["hx-get"], HTTP_HX_REQUEST="true").status_code == 200
+
+
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+def test_replace_installs_only_into_a_bay_in_the_view_scope(ui, c8300, bay_view):
+    """A Replace form that another user's render signed writes nothing for a user who may not view the bay."""
+    from dcim.models import Device, ModuleBay
+    from django.test import Client
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.sync.modules import replace_permissions
+
+    device, entities = c8300
+    action, fields = _replace_form(ui, device, entities)
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    user = make_user_with_perms(f"replace-bay-scope-{bay_view}", [("view", Device)])
+    for permission, model in replace_permissions():
+        user = grant(user, permission, model)
+    other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+    user = grant(user, "view", ModuleBay, constraints={"pk": (bay if bay_view else other).pk})
+    client = Client()
+    client.force_login(user)
+    before = written_state(device)
+
+    response = client.post(action, fields)
+
+    assert response.status_code == (302 if bay_view else 404)
+    assert (written_state(device) == before) is (not bay_view)
+
+
+def _signed_manifest_rows(html):
+    """Return the rows that the rendered Install Selected form signs, as the client can read them."""
+    from django.core import signing
+
+    from netbox_librenms_plugin.module_grants import _SALT
+
+    _action, fields = rendered_module_form(html, "install-selected")
+    return {row[0]: row for row in signing.loads(fields["inventory_binding"], salt=_SALT)["rows"]}
+
+
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "other-bay-view"])
+def test_the_install_selected_manifest_names_no_bay_outside_the_view_scope(client, c8300, bay_view):
+    """The client can read the signed manifest, so a row whose bay the user may not view signs no bay pk."""
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+    user = make_user_with_perms(f"manifest-bay-scope-{bay_view}", [("view", Device), ("view", ModuleType)])
+    for action in ("view", "add", "change", "delete"):
+        user = grant(user, action, Module)
+    for action in ("add", "change", "delete"):
+        user = grant(user, action, Interface)
+    user = grant(user, "view", ModuleBay, constraints={"pk": (bay if bay_view else other).pk})
+    client.force_login(user)
+
+    row = _signed_manifest_rows(render(client, device))[REAL_NIM]
+
+    # The row is [index, target, selectable, bay, provider, parent]; the matched bay needs no provider row.
+    assert row == [REAL_NIM, device.pk, bay_view, bay.pk if bay_view else None, None, None]
+
+
+@pytest.mark.parametrize("writer", ["serial", "interface"])
+@pytest.mark.parametrize("bay_view", [True, False], ids=["bay-view", "bay-view-lost"])
+def test_an_update_message_names_the_bay_only_in_the_view_scope(client, c8300, writer, bay_view):
+    """A user who lost the bay view after the render still updates the module, and the message names no bay."""
+    from dcim.models import ModuleBay
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+    from netbox_librenms_plugin.views.sync.modules import replace_permissions
+
+    device, entities = c8300
+    bay = ModuleBay.objects.get(device=device, name=_bay_name(entities, REAL_NIM))
+    user = _user_with_permissions(f"update-bay-scope-{writer}-{bay_view}", replace_permissions())
+    client.force_login(grant(user, "view", ModuleBay, name=f"update-bay-scope-{writer}-{bay_view}-bay"))
+    action, fields = WRITERS[writer](client, device, entities)
+    if not bay_view:
+        other = ModuleBay.objects.filter(device=device).exclude(pk=bay.pk).first()
+        ObjectPermission.objects.filter(name=f"update-bay-scope-{writer}-{bay_view}-bay").update(
+            constraints={"pk": other.pk}
+        )
+    before = written_state(device)
+
+    response = post(client, action, fields)
+
+    (message,) = messages_of(response)
+    assert written_state(device) != before, message
+    assert message.startswith("Updated serial for " if writer == "serial" else "Updated "), message
+    assert (bay.name in message) is bay_view, message
+
+
+@pytest.mark.parametrize("writer", ["serial", "interface", "replace", "move"])
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "type-view-lost"])
+def test_a_write_message_names_a_module_type_only_in_the_view_scope(client, c8300, writer, type_view):
+    """A user who lost the view of the written types after the render still writes, and the messages name none."""
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
+
+    if writer == "move" and not netbox_relocates_module_subtree():
+        pytest.skip("NetBox moves a module from 4.7.")
+    device, entities = c8300
+    name = f"message-type-scope-{writer}-{type_view}"
+    client.force_login(_module_writer(name))
+    if writer == "move":
+        holder, _installed, child = _remote_holder_with_child(device, entities, "holder")
+        child.delete()
+        form = _previewed_move_form(client, device)
+        # The message names the moved holder and the occupant that the move removes.
+        written = [holder.module_type.model, entities[SERVICE_MODULE]["entPhysicalModelName"]]
+    else:
+        form = WRITERS[writer](client, device, entities)
+        written = [entities[SERVICE_MODULE if writer == "replace" else REAL_NIM]["entPhysicalModelName"]]
+    if not type_view:
+        # Replace installs the NIM type, which the user must still view.
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-moduletype").update(
+            constraints={"model": _nim(entities)[0] if writer == "replace" else "NOT-A-WRITTEN-TYPE"}
+        )
+    before = written_state(device)
+
+    response = post(client, *form)
+
+    text = " ".join(messages_of(response))
+    assert written_state(device) != before, text
+    for model in written:
+        assert (model in text) is type_view, text
+
+
+@pytest.mark.parametrize("type_view", [True, False], ids=["type-view", "type-view-lost"])
+def test_a_replace_message_names_the_removed_serial_holder_type_only_in_the_view_scope(client, c8300, type_view):
+    """Replace removes a second holder of the incoming serial; the message names its type only to a viewer of the type."""
+    from dcim.models import Module, ModuleType
+    from users.models import ObjectPermission
+
+    device, entities = c8300
+    name = f"message-holder-type-scope-{type_view}"
+    client.force_login(_module_writer(name))
+    holder = _tagged_holder(device, entities, owns_destination=False)
+    holder_type = ModuleType.objects.create(manufacturer=holder.module_type.manufacturer, model="HOLDER-ONLY-CARD")
+    Module.objects.filter(pk=holder.pk).update(module_type=holder_type)
+    action, fields = _replace_form(client, device, entities)
+    assert fields["conflict_module_id"] == str(holder.pk)
+    if not type_view:
+        # Replace installs the NIM type, which the user must still view.
+        ObjectPermission.objects.filter(name__startswith=f"{name}-view-moduletype").update(
+            constraints={"model": _nim(entities)[0]}
+        )
+
+    response = post(client, action, fields)
+
+    text = " ".join(messages_of(response))
+    assert not Module.objects.filter(pk=holder.pk).exists(), text
+    assert (holder_type.model in text) is type_view, text
+
+
+@pytest.mark.parametrize(
+    "withheld", [None, "Module", "ModuleBay"], ids=["every-permission", "no-module-view", "no-bay-view"]
+)
+def test_the_table_offers_the_comparison_dialog_only_to_a_user_who_may_open_it(client, c8300, withheld):
+    """Update Serial Only needs no Module or bay view, but the dialog that offers it needs each of them."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.views.base.modules_view import mismatch_preview_permissions, module_serial_permissions
 
     device, entities = c8300
     install_module(device, _bay_name(entities, REAL_NIM), entities[REAL_NIM]["entPhysicalModelName"], "OLD12345")
-    user = make_user_with_perms(f"comparison-view-{module_view}", [("view", Device)])
-    for action, model in {*module_serial_permissions(), *([("view", Module)] if module_view else [])}:
+    user = make_user_with_perms(f"comparison-view-{withheld}", [("view", Device)])
+    dialog = [(action, model) for action, model in mismatch_preview_permissions() if model.__name__ != withheld]
+    for action, model in {*module_serial_permissions(), *dialog}:
         user = grant(user, action, model)
     client.force_login(user)
 
     html = render(client, device)
 
     links = [link for link in module_tab_forms(html).links if "module-mismatch-preview" in link.get("hx-get", "")]
-    assert bool(links) is module_view
+    assert bool(links) is (withheld is None)
     for link in links:
         assert client.get(link["hx-get"], HTTP_HX_REQUEST="true").status_code == 200
 
@@ -4057,6 +4315,29 @@ def test_a_stack_row_that_no_member_reported_offers_no_write(ui, vc_grants, card
     assert _installed(member) == set()
 
 
+@pytest.mark.parametrize("module_visible", [True, False], ids=["module-in-view-scope", "module-outside-view-scope"])
+def test_the_controls_of_an_installed_module_need_it_in_the_view_scope(client, vc_grants, module_visible):
+    """Report VC Issue and Replace carry the installed module's pk, so a viewer outside the Module scope gets neither."""
+    from dcim.models import InterfaceTemplate
+
+    from netbox_librenms_plugin.tests.conftest import make_module_type_with_bays
+
+    page, _member = vc_grants(card={"entPhysicalSerialNum": ""})
+    # A template name without a member position is what the VC naming report is for.
+    InterfaceTemplate.objects.create(module_type=make_module_type_with_bays("GR-OTHER"), name="mgmt", type="1000base-t")
+    module = install_module(page, "Card Slot", "GR-OTHER", "OLD")
+    view_scope = None if module_visible else {"serial": "NOT-THE-INSTALLED-MODULE"}
+    client.force_login(_module_writer(f"vc-report-scope-{module_visible}", view_scope=view_scope))
+
+    content = render(client, page)
+    (row,) = re.findall(rf'<tr[^>]*data-ent-index="{CARD}".*?</tr>', content, flags=re.S)
+
+    assert ('data-action="report-vc-issue"' in row) is module_visible
+    assert ('data-action="replace"' in row) is module_visible
+    assert (f'data-module-id="{module.pk}"' in content) is module_visible
+    assert (f"module_id={module.pk}&" in content) is module_visible
+
+
 @pytest.mark.parametrize(
     ("card", "withheld"),
     [({"entPhysicalContainedIn": STACK_ROOT_INDEX, "entPhysicalSerialNum": "12"}, True), ({}, False)],
@@ -4271,6 +4552,7 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     """Optic 1 belongs to the hidden member by its serial, so its select names no member."""
     from dcim.models import Device, ModuleBay, ModuleType
 
+    from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, read_module_grant
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     page, member = vc_grants(optic_1_on_member=True)
@@ -4288,6 +4570,12 @@ def test_the_member_select_names_only_the_members_the_user_may_view(client, vc_g
     assert member.name not in content
     assert options(OPTIC_1) == [("", " selected"), (str(page.pk), "")]
     assert options(CARD) == [(str(page.pk), " selected")]
+    # The client can read the signed verify token, so the row on the hidden member signs the page device.
+    (select,) = [attrs for attrs in module_tab_forms(content).selects if attrs.get("data-module") == str(OPTIC_1)]
+    verify_grant = read_module_grant(
+        select["data-verify-binding"], action=ACTION_VERIFY_MODULE, page_device_id=page.pk, server_key=SERVER_KEY
+    )
+    assert verify_grant.device_id == page.pk
 
 
 @pytest.mark.parametrize("module_serial", ["other", "row"])
@@ -4339,6 +4627,8 @@ def test_a_row_on_a_hidden_member_shows_no_bay_module_or_action_of_that_member(c
     verify_grant = read_module_grant(select["data-verify-binding"], action=ACTION_VERIFY_MODULE, **scope)
     assert member.pk not in {row[1] for row in manifest.rows}
     assert verify_grant.device_id == page.pk
+    # The client can read the signed Install Selected manifest, so the row names neither the member nor its bay.
+    assert _signed_manifest_rows(content)[OPTIC_1] == [OPTIC_1, page.pk, False, None, None, None]
     # The page member keeps its rows: Card Slot still offers its install.
     assert rendered_module_form(content, "install-module", CARD)
 
@@ -4495,12 +4785,13 @@ WRITE_ACTIONS = frozenset(
 PAGE_DEVICE_ACTIONS = frozenset(
     {"add-bay-mapping", "map-existing-bay", "add-carrier-rule", "fix-model", "fix-device-type"}
 )
-# The controls that no write flag withholds: rules and types keyed by LibreNMS text, and the VC report.
+# The controls that only a row below a hidden bay withholds: rules and types keyed by LibreNMS text, and the VC report.
 UNGATED_ACTIONS = frozenset({"add-type-mapping", "add-module-type", "report-vc-issue"})
 FLAG_WITHHOLDS = {
     "member_unattributed": WRITE_ACTIONS | PAGE_DEVICE_ACTIONS,
     "unlinked_optic": WRITE_ACTIONS,
     "module_outside_view": frozenset({"update-interface", "review-interface-types", "replace", "report-vc-issue"}),
+    "bay_withheld": WRITE_ACTIONS | PAGE_DEVICE_ACTIONS | UNGATED_ACTIONS,
 }
 
 

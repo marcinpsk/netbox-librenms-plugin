@@ -107,7 +107,6 @@ from netbox_librenms_plugin.import_validation_helpers import (
 )
 from netbox_librenms_plugin.ip_addressing import parse_host_address
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.models import RuleConfigurationError
 from netbox_librenms_plugin.platform_versions import (
     NewOSPlatform,
@@ -784,10 +783,8 @@ class DeviceImportHelperMixin:
             self._forget_import_row(device_id)
         found, row = self.librenms_api.get_device_info(device_id, use_cache=False)
         if not found:
-            return None, "Device not found in LibreNMS." if row is None else (
-                "Failed to retrieve device info from LibreNMS."
-            )
-        return (row, None) if row_identity_matches(row, device_id) else (None, ANOTHER_DEVICE_ROW)
+            return None, "Device not found in LibreNMS." if row is None else f"{row.message} Try again."
+        return row, None
 
     def get_live_validated_device(self, device_id, request):
         """
@@ -2374,10 +2371,10 @@ class DeviceConflictActionView(
         # Clear cached validation so re-validation picks up the changes
         forget_device_row(device_id, self.librenms_api.server_key)
 
-        # Re-validate and render updated row
-        libre_device, validation, selections = self.get_validated_device_with_selections(device_id, request)
-        if not libre_device:
-            return _htmx_error_response("Device not found after action")
+        # The live row of this request: a new LibreNMS read can fail after the change committed.
+        libre_device, validation, selections = self.get_validated_device_with_selections(
+            device_id, request, libre_device=libre_device
+        )
 
         response = self.render_device_row(request, libre_device, validation, selections)
         response["HX-Trigger"] = "closeModal"

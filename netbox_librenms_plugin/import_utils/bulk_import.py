@@ -20,6 +20,7 @@ from ..serial_identity import (
     assignment_lock,
     display,
     fingerprint,
+    is_serial_value,
     resolve_devices,
 )
 from ..transactions import atomic_with_events
@@ -461,12 +462,8 @@ def bulk_import_devices_shared(  # noqa: C901
                 # live LibreNMS data: bypass the short device-info read cache so a value the user
                 # just corrected in LibreNMS isn't read back stale within the cache window.
                 fetched_at = fetch_time()
+                # The client refuses a row for another device ID, so a row here describes this one.
                 success, libre_device = api.get_device_info(device_id, use_cache=False)
-                # Same fail-closed identity rule as the collision pre-check (row_identity_matches):
-                # a payload that isn't a dict carrying the requested device_id must be neither
-                # imported nor written into the shared cache — treat it as a failed retrieval.
-                if success and not row_identity_matches(libre_device, device_id):
-                    success, libre_device = False, None
                 # The row of this request names its device with an int ID, as each raw row does.
                 if success and libre_device is not None:
                     libre_device = device_row(libre_device, fetched_at)
@@ -582,7 +579,8 @@ def bulk_import_devices_shared(  # noqa: C901
                     if builds_vc:
                         # The serial write set of the whole stack, locked before any row lock.
                         serials = [libre_device.get("serial"), *(member.get("serial") for member in vc_data["members"])]
-                        assignment_lock([display(serial) for serial in serials], model=Device, rules=serial_rules)
+                        # The raw values: a JSON true has no identity, so it takes no lock of the text "True".
+                        assignment_lock(serials, model=Device, rules=serial_rules)
                     result = import_single_device(
                         device_id,
                         server_key=api.server_key,  # use resolved key, not raw parameter (may be None)
@@ -730,7 +728,10 @@ def search_serial_discoveries(devices, serial_rules):
 
     @functools.cache
     def discover():
-        return resolve_devices((display(row.get("serial")) for row in devices), rules=serial_rules)
+        # A value that is not text or a number gets the single lookup, which finds no holder.
+        return resolve_devices(
+            (display(row.get("serial")) for row in devices if is_serial_value(row.get("serial"))), rules=serial_rules
+        )
 
     return discover
 

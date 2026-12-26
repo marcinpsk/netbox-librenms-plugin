@@ -99,7 +99,7 @@ from .virtual_chassis import (
     members_to_create,
     numbering_refusal_text,
     prepare_virtual_chassis,
-    stack_members,
+    readable_stack_members,
     stack_refusal,
     unnumbered_virtual_chassis,
 )
@@ -546,6 +546,9 @@ def _determine_device_name(
 
 def _write_conflict(existing_device, incoming_serial, serial_rules) -> Resolution | None:
     """Return the refusing Resolution of the Devices that a serial write of *incoming_serial* on *existing_device* would duplicate."""
+    # A chassis member gets a link only, and a link writes no serial.
+    if existing_device.virtual_chassis_id is not None:
+        return None
     other = resolve_device_write(
         incoming_serial, serial_rules.for_device(existing_device), rules=serial_rules, exclude_pks=[existing_device.pk]
     )
@@ -860,7 +863,7 @@ def _stack_import(validation, incoming_serial, serial_rules, device_type) -> tup
     # A stack without an identified master imports as one device and creates no member.
     if master is None:
         return False, ""
-    members = stack_members(vc["members"], master)
+    members = readable_stack_members(vc["members"], master)
     taken = resolve_devices_write([serial for _member, _position, serial in members], context, rules=serial_rules)
     pattern = _load_vc_member_name_pattern()
     base_name = validation["resolved_name"]
@@ -2404,7 +2407,8 @@ def import_single_device(  # noqa: C901
         # Create device in NetBox
         with atomic_with_events():
             # The serial identity locks come first; then the lookup sees a concurrent import's committed device.
-            incoming_serial = display(libre_device.get("serial"))
+            # The LibreNMS value, not its text: the text of a boolean or a list is no serial.
+            incoming_serial = stored_form(libre_device.get("serial"), Device)
             assignment_lock([incoming_serial], model=Device, rules=serial_rules)
             # The insert writes the type row's device count anyway; lock it now, so the context is its manufacturer.
             device_type = DeviceType.objects.select_for_update(no_key=True).get(pk=device_type.pk)
@@ -2469,9 +2473,8 @@ def import_single_device(  # noqa: C901
                 device_data["platform"] = platform_plan.platform
 
             # Persist the trimmed LibreNMS text; serial_identity keys it when it compares.
-            serial = stored_form(incoming_serial, Device)
-            if serial:
-                device_data["serial"] = serial
+            if incoming_serial:
+                device_data["serial"] = incoming_serial
 
             location_name = libre_device.get("location", "")
             parsed_location = parse_location_for_import(location_name)
@@ -2511,6 +2514,7 @@ def import_single_device(  # noqa: C901
             persist_mapping(
                 device, assign_own(device, api.server_key, device_id, verdict=verdict), write=_validate_and_insert
             )
+            warnings = import_platform_warnings(f"device {device_id}", platform_plan, text_viewer)
 
         # Sync additional data based on options
         sync_options = sync_options or {}
@@ -2537,7 +2541,7 @@ def import_single_device(  # noqa: C901
             "message": f"Successfully imported device: {device.name}",
             "error": None,
             "synced": synced,
-            "warnings": import_platform_warnings(f"device {device_id}", platform_plan, text_viewer),
+            "warnings": warnings,
         }
 
     except Exception as e:
@@ -2571,7 +2575,7 @@ def get_librenms_device_by_id(api: LibreNMSAPI, device_id: int, use_cache: bool 
     try:
         # Use the dedicated API endpoint to get device by ID
         success, device = api.get_device_info(device_id, use_cache=use_cache)
-        if success and row_identity_matches(device, device_id):
+        if success:
             return device
 
         logger.warning("LibreNMS did not answer with the row of device %s", device_id)
@@ -2638,8 +2642,7 @@ def fetch_device_with_cache(
         # or the confirm modal / re-rendered row shows metadata that disagrees with what import uses.
         fetched_at = fetch_time()
         live = get_librenms_device_by_id(api, device_id, use_cache=False)
-        # A payload of another device is no read of this one: it stores nothing.
-        if not row_identity_matches(live, device_id):
+        if live is None:
             return None
         libre_device = device_row(live, fetched_at)
         store_device_rows([libre_device], fetched_at, server_key or api.server_key, api.cache_timeout)

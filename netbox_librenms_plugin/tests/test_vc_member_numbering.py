@@ -926,6 +926,55 @@ def test_an_import_refuses_a_stack_whose_member_row_has_no_index(live_librenms):
     _assert_refused_and_nothing_written(result, device_id, devices_before)
 
 
+@pytest.mark.parametrize("root_index", ["missing", 0], ids=["missing", "zero"])
+def test_an_import_refuses_a_stack_root_without_an_index(live_librenms, root_index):
+    """The only root row is the stack with no valid index, so detection proves no standalone device."""
+    from dcim.models import Device
+
+    _rule(manufacturer=_cisco_type().manufacturer)
+    recording = copy.deepcopy(load_recording(CISCO))
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = unwrap_response(recording["responses"][root_key])[1]["inventory"]
+    del root["entPhysicalIndex"]
+    if root_index != "missing":
+        root["entPhysicalIndex"] = root_index
+    recording["responses"][root_key] = {"status": "ok", "inventory": [root]}
+    row = _serve(live_librenms.server, recording, f"indexless-root-{root_index}", CISCO_MODEL)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+@pytest.mark.parametrize("index", ["missing", "kept"])
+@pytest.mark.parametrize("stack", ["stack-root", "junos-root"])
+def test_an_import_refuses_a_stack_root_without_a_parent_index(live_librenms, stack, index):
+    """The root response holds a row that names a stack but no parent, so no root selection proves a standalone device."""
+    from dcim.models import Device
+
+    if stack == "stack-root":
+        _rule(manufacturer=_cisco_type().manufacturer)
+        recording, hardware = copy.deepcopy(load_recording(CISCO)), CISCO_MODEL
+    else:
+        _site, _mfr, generic_type, _role = _shared_infra()
+        recording, hardware = _junos_fpc_recording(), generic_type.model
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = unwrap_response(recording["responses"][root_key])[1]["inventory"]
+    del root["entPhysicalContainedIn"]
+    if index == "missing":
+        del root["entPhysicalIndex"]
+    recording["responses"][root_key] = {"status": "ok", "inventory": [root]}
+    row = _serve(live_librenms.server, recording, f"parentless-{stack}-{index}", hardware)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
 def _junos_fpc_recording(*, repeat_fpc=False, more_fpc_serials=()):
     """Return the Juniper recording as a Junos FPC stack; *repeat_fpc* lists FPC 1 twice, verbatim.
 
@@ -989,6 +1038,47 @@ def test_a_repeated_junos_fpc_row_refuses_the_import_instead_of_a_standalone_dev
     assert [entry["error"] for entry in result["failed"]] == [STACK_DETECTION_FAILED_MESSAGE]
     assert Device.objects.count() == devices_before
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{recording['device_id']}").exists()
+
+
+@pytest.mark.parametrize("root_index", ["missing", 0], ids=["missing", "zero"])
+def test_an_import_refuses_a_junos_virtual_chassis_root_without_an_index(live_librenms, root_index):
+    """The only root row is the Junos Virtual Chassis root with no valid index, so detection proves no standalone device."""
+    from dcim.models import Device
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    root_key = f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"
+    (root,) = recording["responses"][root_key]["inventory"]
+    del root["entPhysicalIndex"]
+    if root_index != "missing":
+        root["entPhysicalIndex"] = root_index
+    row = _serve(live_librenms.server, recording, f"junos-indexless-root-{root_index}", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    _assert_refused_and_nothing_written(result, device_id, devices_before)
+
+
+def test_an_import_keeps_a_plain_chassis_root_without_an_index_a_standalone_device(live_librenms):
+    """A chassis root without the Virtual Chassis marker and without an index stays a standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    _site, _mfr, generic_type, _role = _shared_infra()
+    recording = _junos_fpc_recording()
+    device_id = recording["device_id"]
+    (root,) = recording["responses"][f"GET /api/v0/inventory/{device_id}?entPhysicalContainedIn=0"]["inventory"]
+    del root["entPhysicalIndex"]
+    root["entPhysicalDescr"] = "Juniper EX4400-24X Switch"
+    row = _serve(live_librenms.server, recording, "junos-indexless-plain-root", generic_type.model)
+    devices_before = Device.objects.count()
+
+    result = _bulk_import([row])
+
+    assert (result["failed"], result["virtual_chassis_created"]) == ([], 0)
+    assert Device.objects.count() == devices_before + 1
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
 
 
 @pytest.mark.parametrize("root_index", [0, 1])

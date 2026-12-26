@@ -56,6 +56,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_request as make_view_request,
     make_user_with_perms as make_view_user,
     message_texts as view_message_texts,
+    open_dialog,
     post as post_view,
     retype_shape,
 )
@@ -68,6 +69,7 @@ from netbox_librenms_plugin.views.imports.offers import (
     VALUE_NOT_OFFERED,
     Action,
 )
+from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
 
 
 def _importable_row():
@@ -1764,6 +1766,58 @@ class TestDeviceValidationDetailsView:
         assert response.content.count(existing.serial.encode()) >= 2
         assert b"mdi-check-circle" in response.content
 
+    @pytest.mark.parametrize("status", [404, 503], ids=["absent", "unavailable"])
+    def test_a_cold_cache_tells_an_unavailable_librenms_from_an_absent_device(self, status):
+        """The dialog says "not found" only for a 404; a 503 is reported as unavailable."""
+        self.primary_server.register("/api/v0/devices/1", {"status": "error"}, status=status)
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert response.status_code == 200
+        assert ("not found in LibreNMS" in content) is (status == 404)
+        assert ("Try again" in content) is (status == 503)
+
+    def test_a_cached_row_of_another_device_is_not_shown(self):
+        """The import cache of device 1 holds the row of device 2, so the dialog reads device 1 live."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import device_row, fetch_time, get_import_device_cache_key
+
+        cache.set(
+            get_import_device_cache_key(1, "default"),
+            device_row(
+                {"device_id": 2, "hostname": "details-cached-other-row", "sysName": "details-cached-other-row"},
+                fetch_time(),
+            ),
+        )
+        self.primary_server.device_info_response(
+            device_id=1, hostname="details-live-row", hardware="Test chassis", os="ios", serial="", ip=""
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert "details-live-row" in content
+        assert "details-cached-other-row" not in content
+
+    def test_a_rejected_cache_entry_with_an_unavailable_librenms_reports_unavailable(self):
+        """The import cache of device 1 holds the row of device 2, and LibreNMS answers 503 for device 1."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+
+        cache.set(get_import_device_cache_key(1, "default"), {"device_id": 2, "hostname": "details-stale-other"})
+        self.primary_server.register("/api/v0/devices/1", {"status": "error", "message": "busy"}, status=503)
+
+        _view, response = self._get("default")
+
+        content = response.content.decode()
+        assert response.status_code == 200
+        assert "HTTP 503" in content
+        assert "not found in LibreNMS" not in content
+
     def test_a_serial_that_cannot_be_compared_shows_the_reason_not_a_match(self):
         from dcim.models import Device, VirtualChassis
         from django.utils.html import escape
@@ -1945,6 +1999,64 @@ class TestDeviceValidationDetailsView:
         assert "Name differs" in content
         assert ('name="action" value="update"' in content) is fits
         assert ('id="force-host-action-1"' in content) is fits
+
+    @pytest.mark.parametrize("match", ["primary_ip", "serial"])
+    def test_a_chassis_member_link_keeps_its_force_checkbox_when_the_serial_does_not_fit(self, match):
+        """Link writes no serial, so a serial of 51 characters leaves Link and its force checkbox on a type mismatch."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+        from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+        if match == "serial":
+            NormalizationRule.objects.get_or_create(
+                scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+            )
+            existing = make_device(f"details-member-force-{match}", serial="N" * 47)
+            serial = f"S/N {'N' * 47}"
+        else:
+            existing = make_device(f"details-member-force-{match}", serial="OLD-SERIAL-1")
+            serial = "N" * 51
+        make_virtual_chassis(f"details-member-force-chassis-{match}", existing)
+        ip = ip_on(existing, "198.18.21.39/24", "management")
+        Device.objects.filter(pk=existing.pk).update(primary_ip4=ip)
+        reported_type = DeviceType.objects.create(
+            manufacturer=Manufacturer.objects.create(name=f"Member force {match}", slug=f"member-force-{match}"),
+            model=f"Member force {match}",
+            slug=f"member-force-type-{match}",
+            part_number=f"MEMBER-FORCE-{match}".upper(),
+        )
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=f"reported-member-force-{match}",
+            hardware=reported_type.part_number,
+            os="ios",
+            serial=serial,
+            ip=str(ip.address.ip),
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        (form,) = [
+            form
+            for form in re.findall(r"<form\b.*?</form>", response.content.decode(), re.S)
+            if "force-host-action-1" in form
+        ]
+        controls = [tag for tag in open_tags(form, "input") + open_tags(form, "button") if "name" in tag]
+        data = {tag["name"]: tag["value"] for tag in controls if tag.get("type") in {"hidden", "submit"}}
+        assert data["action"] == "link"
+        # The user can only post the checkbox that the form renders.
+        (checkbox,) = [tag for tag in controls if tag.get("type") == "checkbox"]
+        data[checkbox["name"]] = checkbox.get("value", "on")
+        request = make_view_request("post", data, user=make_superuser(), HTTP_HX_REQUEST="true")
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
+
+        assert response.status_code == 200
+        assert stored_mapping_for_test(Device.objects.get(pk=existing.pk)) is not None
 
     @pytest.mark.parametrize("identity", [True, False])
     def test_update_serial_and_link_checks_the_serial_identity_under_the_type_that_it_saves(self, client, identity):
@@ -2274,6 +2386,29 @@ class TestDeviceValidationDetailsView:
         assert re.findall(r'data-serial-state="([a-z]+)"', content) == [badge]
         assert re.findall(r'data-force-reason="([a-z]+)"', form) == ([] if holders == "sole" else [badge])
 
+    def test_a_json_boolean_serial_confirms_no_legacy_id_conversion(self):
+        """The device stores "True" and LibreNMS sends `serial: true`: the text matches, but the value is no serial."""
+        existing = make_device("details-legacy-boolean", serial="True", librenms_cf=1)
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname=existing.name,
+            hardware=existing.device_type.model,
+            os="ios",
+            serial=True,
+            ip="198.18.0.6",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        start = content.index('value="migrate_librenms_id"')
+        form = content[start : content.index("</form>", start)]
+        assert 'name="force"' in form
+        assert " disabled" in re.search(r"<button[^>]*migrate-btn[^>]*>", form).group(0)
+        assert "confirmed" not in re.findall(r'data-serial-state="([a-z]+)"', content)
+
     def test_a_serial_without_identity_shows_no_match_and_no_sync_action(self):
         existing = make_device("details-no-identity", serial="ABC123", librenms_cf={"default": {"id": 1}})
         self.primary_server.device_info_response(
@@ -2295,6 +2430,188 @@ class TestDeviceValidationDetailsView:
         assert "A-7" in serial_row
         assert "mdi-check-circle" not in serial_row
         assert "sync_serial" not in serial_row
+
+    def test_a_chassis_member_offers_no_direct_serial_sync(self):
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+        _chassis, (member, _sibling) = make_virtual_chassis_members("import-details-serial-chassis")
+        member.serial = "MEMBER-OLD"
+        member.save()
+        seed_mapping(member, "default", own=1)
+        self.primary_server.device_info_response(device_id=1, hostname=member.name, serial="SIBLING-SERIAL")
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        assert b'value="sync_serial"' not in response.content
+
+    @pytest.mark.parametrize(
+        ("match_type", "reported"),
+        [
+            ("hostname", "CHASSIS-SERIAL"),
+            ("hostname", "C" * 51),
+            ("serial", None),
+            ("serial", f"S/N {'N' * 47}"),
+            ("primary_ip", "CHASSIS-SERIAL"),
+            ("primary_ip", "C" * 51),
+        ],
+        ids=["hostname", "hostname-too-long", "serial", "serial-too-long", "primary_ip", "primary_ip-too-long"],
+    )
+    def test_linking_a_chassis_member_preserves_its_name_and_serial(self, match_type, reported):
+        """A link writes no serial, so a LibreNMS serial that does not fit the field hides no link."""
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+        _chassis, (member, _sibling) = make_virtual_chassis_members("import-details-chassis-link")
+        member.name = "SW01"
+        if match_type == "serial" and reported:
+            # The seeded rule keys the 51-character "S/N " serial to the 47-character stored serial.
+            NormalizationRule.objects.get_or_create(
+                scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
+            )
+            member.serial = "N" * 47
+        else:
+            member.serial = "MEMBER-OLD"
+        stored = member.serial
+        hostname = "sw01" if match_type == "hostname" else "test-switch"
+        serial = (reported or member.serial) if match_type == "serial" else reported
+        ip = "198.18.0.8"
+        if match_type == "primary_ip":
+            member.primary_ip4 = make_ip(f"{ip}/24", assigned_object=make_interface(member, "eth0"))
+        member.save()
+        self.primary_server.device_info_response(device_id=1, hostname=hostname, serial=serial, ip=ip)
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        link_forms = self._link_forms(response)
+        assert [form["action"] for form in link_forms] == ["link"]
+
+        request = make_view_request("post", link_forms[0], user=make_superuser(), HTTP_HX_REQUEST="true")
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
+
+        assert response.status_code == 200
+        member.refresh_from_db()
+        assert stored_mapping_for_test(member) == {"default": 1}
+        assert member.serial == stored
+        assert member.name == "SW01"
+
+    @pytest.mark.parametrize("match_type", ["serial", "hostname"])
+    def test_a_write_peer_of_another_maker_hides_no_link_of_a_chassis_member(self, match_type):
+        """The member's maker strips "X-" and "Y-"; a plain Device stores "Y-ABC123", and a link writes no serial."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+        _chassis, (member, _sibling) = make_virtual_chassis_members("import-details-chassis-peer")
+        # By serial the member holds the identity of "X-ABC123"; by hostname its own serial differs.
+        member.serial = "ABC123" if match_type == "serial" else "MEMBER-OLD"
+        member.save()
+        NormalizationRule.objects.create(
+            scope="serial",
+            match_pattern=r"^[XY]-(.+)$",
+            replacement=r"\1",
+            manufacturer=member.device_type.manufacturer,
+        )
+        peer = make_device("import-details-chassis-peer-plain", serial="Y-ABC123")
+        plain_maker = Manufacturer.objects.create(name="Chassis peer plain maker", slug="chassis-peer-plain-maker")
+        Device.objects.filter(pk=peer.pk).update(
+            device_type=DeviceType.objects.create(manufacturer=plain_maker, model="Peer plain", slug="peer-plain")
+        )
+        hostname = member.name if match_type == "hostname" else "chassis-peer-reported"
+        self.primary_server.device_info_response(device_id=1, hostname=hostname, serial="X-ABC123")
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        link_forms = self._link_forms(response)
+        assert [(form["action"], form["existing_device_id"]) for form in link_forms] == [("link", str(member.pk))]
+
+        request = make_view_request("post", link_forms[0], user=make_superuser(), HTTP_HX_REQUEST="true")
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
+
+        assert response.status_code == 200
+        member.refresh_from_db()
+        assert stored_mapping_for_test(member) == {"default": 1}
+        assert member.serial == ("ABC123" if match_type == "serial" else "MEMBER-OLD")
+
+    @pytest.mark.parametrize(
+        ("serial", "shown"), [("ABC\ud800DEF", "ABC\ufffdDEF"), (0, "0")], ids=["surrogate", "zero"]
+    )
+    def test_the_dialog_shows_the_text_of_the_librenms_serial(self, serial, shown):
+        """UTF-8 cannot encode an unpaired surrogate from a JSON escape; a JSON 0 is the serial "0", not a gap."""
+        infrastructure = make_device("details-serial-text-infrastructure")
+        self.primary_server.device_info_response(
+            device_id=1,
+            hostname="details-serial-text",
+            hardware=infrastructure.device_type.model,
+            serial=serial,
+            ip="198.18.0.11",
+        )
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        content = response.content.decode()
+        assert "Cannot Import" in content
+        start = content.index('<td style="padding-left: 0.75rem;">Serial</td>')
+        serial_row = content[start : content.index("</tr>", start)]
+        assert re.search(rf'<td class="text-break">\s*{re.escape(shown)}\s*</td>', serial_row)
+
+    def test_an_unavailable_serial_comparison_quotes_a_serial_with_an_unpaired_surrogate(self):
+        """The member's chassis names a master outside it, so the hostname match and its link cannot compare serials."""
+        from django.utils.html import escape
+
+        from netbox_librenms_plugin.tests.test_coverage_device_operations import _stray_chassis_member
+        from netbox_librenms_plugin.views.imports.actions import DeviceConflictActionView
+
+        member = _stray_chassis_member("details-unavailable-surrogate", "STRAY-MEMBER-SERIAL")
+        self.primary_server.device_info_response(device_id=1, hostname=member.name, serial="ABC\ud800DEF")
+        self.primary_server.vc_inventory_callable(1, [], {})
+
+        _view, response = self._get("default")
+
+        assert response.status_code == 200
+        assert escape("Serial conflict: incoming serial 'ABC\ufffdDEF' cannot be matched.") in response.content.decode()
+
+        request = make_view_request(
+            "post",
+            {"server_key": "default", "action": "link", "existing_device_id": str(member.pk)},
+            user=make_superuser(),
+            HTTP_HX_REQUEST="true",
+        )
+        response = post_view(DeviceConflictActionView(), request, device_id=1)
+
+        assert response.status_code == 200
+        assert escape("Serial 'ABC\ufffdDEF' cannot be matched.") in response.content.decode()
+        assert stored_mapping_for_test(member) is None
+
+    @staticmethod
+    def _link_forms(response):
+        """Return the submitted values of each Link, Update or Update Serial form in the dialog."""
+        from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+        action_url = url_for("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 1})
+        link_forms = []
+        for form in re.findall(r"<form\b.*?</form>", response.content.decode(), re.DOTALL):
+            if open_tags(form, "form")[0].get("hx-post") != action_url:
+                continue
+            controls = open_tags(form, "input") + open_tags(form, "button")
+            data = {
+                tag["name"]: tag["value"]
+                for tag in controls
+                if tag.get("type") in {"hidden", "submit"} and "name" in tag and "disabled" not in tag
+            }
+            if data.get("action") in {"link", "update", "update_serial"}:
+                link_forms.append(data)
+        return link_forms
 
     def test_a_viewer_who_cannot_view_platforms_sees_no_platform_name(self):
         from dcim.models import Platform
@@ -2934,6 +3251,29 @@ class TestDeviceVCDetailsView:
         assert b"2-member" in result.content
         assert b"stack-master-M1" in result.content
         assert b"stack-master-M2" in result.content
+
+    @pytest.mark.parametrize(
+        ("serial", "shown"), [("ABC\ud800DEF", "ABC\ufffdDEF"), (0, "0")], ids=["surrogate", "zero"]
+    )
+    def test_the_dialog_shows_the_text_of_a_member_serial(self, settings, librenms_server, serial, shown):
+        """UTF-8 cannot encode an unpaired surrogate from a JSON escape; a JSON 0 is the serial "0", not a gap."""
+        server_key = "vc-details-serial-text"
+        view = self._view(settings, librenms_server, server_key)
+        librenms_server.device_info_response(
+            device_id=43, hostname="stack-surrogate", serial="MEMBER-1", hardware=_shared_infra()[2].model
+        )
+        rows = [
+            {"entPhysicalClass": "chassis", "entPhysicalIndex": 200 + position, "entPhysicalParentRelPos": position}
+            for position in (1, 2)
+        ]
+        rows[0]["entPhysicalSerialNum"] = "MEMBER-1"
+        rows[1]["entPhysicalSerialNum"] = serial
+        librenms_server.vc_inventory_callable(43, [{"entPhysicalClass": "stack", "entPhysicalIndex": 100}], {100: rows})
+
+        result = get_view(view, make_view_request("get", {"server_key": server_key}), device_id=43)
+
+        assert result.status_code == 200
+        assert f"<strong>Serial:</strong> <code>{shown}</code>" in result.content.decode()
 
     def test_rule_read_failure_renders_detection_failure(self, client, live_librenms):
         from django.urls import reverse
@@ -3849,6 +4189,49 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         assert response.content.strip()
         assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == {self.server_key: 42}
 
+    def test_a_replaced_serial_read_live_confirms_no_migration(self):
+        """LibreNMS reports new hardware under the legacy ID after the search; the cached serial must not waive force."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        view = self._make_view()
+        device = make_device("migrate-replaced-serial", serial="MIGRATE-OLD-HW", librenms_cf=42)
+        self._register_device(42, "migrate-replaced-serial", serial="MIGRATE-OLD-HW")
+        # The import search cached the row with the serial of the old hardware.
+        assert fetch_device_with_cache(42, view.librenms_api)["serial"] == "MIGRATE-OLD-HW"
+        self._register_device(42, "migrate-replaced-serial", serial="MIGRATE-NEW-HW")
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "action": "migrate_librenms_id", "existing_device_id": str(device.pk)},
+            user=make_view_user("migrate-replaced-serial-user", [("change", Device)]),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(view, request, device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == 42
+
+    def test_a_json_boolean_serial_confirms_no_device_that_stores_its_text(self):
+        """LibreNMS sends `serial: true` and the device stores "True": the text matches, but the value is no serial."""
+        from dcim.models import Device
+
+        device = make_device("migrate-boolean-serial", serial="True", librenms_cf=42)
+        self._register_device(42, "migrate-boolean-serial", serial=True)
+        request = make_view_request(
+            "post",
+            {"server_key": self.server_key, "action": "migrate_librenms_id", "existing_device_id": str(device.pk)},
+            user=make_view_user("migrate-boolean-serial-user", [("change", Device)]),
+            HTTP_HX_REQUEST="true",
+        )
+
+        response = post_view(self._make_view(), request, device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert FORCE_REQUIRED in response.content.decode()
+        assert stored_mapping_for_test(Device.objects.get(pk=device.pk)) == 42
+
     def test_migrates_a_vm_when_force_is_supplied(self):
         """Migrate a VM mapping when the request explicitly supplies force."""
         from virtualization.models import VirtualMachine
@@ -4330,6 +4713,31 @@ class TestDeviceConflictActionBranches:
         assert reloaded.device_type_id != reported_type.pk
         assert stored_mapping_for_test(reloaded) is None
 
+    def test_a_failed_read_after_a_committed_link_reports_the_link(self):
+        """LibreNMS fails after the link commits; the row renders from the live read of the request, not from a new read."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        target = make_device("branches-refresh-fail-target")
+        self._register_device(42, target.name)
+        path = "/api/v0/devices/42"
+        status, body = self.librenms_server.routes[path]
+        reads = []
+
+        def fail_after_the_first_read(**_request):
+            reads.append(1)
+            return (status, body) if len(reads) == 1 else (500, {"status": "error"})
+
+        request = self._request("link", target, "branches-refresh-fail-user")
+        open_dialog(request, 42)
+        self.librenms_server.register(path, fail_after_the_first_read)
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_success(response)
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
+        assert len(reads) == 1
+
     def test_rejects_an_invalid_device_id_from_the_live_payload(self):
         from dcim.models import Device
 
@@ -4356,6 +4764,7 @@ class TestDeviceConflictActionBranches:
                 ],
             },
         )
+        # The action reads the device live and refuses an answer that does not carry the requested ID.
         self.librenms_server.vc_inventory_callable(invalid_payload_id, [], {})
         request = self._request(
             "link",
@@ -4683,7 +5092,7 @@ class TestDeviceConflictActionBranches:
 
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_conflict_action", kwargs={"device_id": 42}),
-            with_shown(client, 42, {**server, "action": "update_serial", "existing_device_id": target.pk}),
+            with_shown(client, 42, {**server, "action": "link", "existing_device_id": target.pk}),
             HTTP_HX_REQUEST="true",
         )
 
@@ -4820,7 +5229,7 @@ class TestDeviceConflictActionBranches:
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
 
     @pytest.mark.parametrize("serial", ["", "-"])
-    def test_update_by_primary_ip_without_a_serial_preserves_the_stored_serial(self, serial):
+    def test_link_of_a_chassis_member_by_primary_ip_without_a_serial_keeps_its_name_and_serial(self, serial):
         from dcim.models import Device
 
         from netbox_librenms_plugin.tests.conftest import ip_on
@@ -4834,7 +5243,31 @@ class TestDeviceConflictActionBranches:
             device_id=42, hostname=hostname, hardware=target.device_type.model, serial=serial, ip=str(ip.address.ip)
         )
         self.librenms_server.vc_inventory_callable(42, [], {})
-        request = self._request("update", target, "update-primary-ip-user")
+        name = target.name
+        request = self._request("link", target, "update-primary-ip-user")
+
+        post_view(self._make_view(), request, device_id=42)
+
+        target.refresh_from_db()
+        assert target.name == name
+        assert target.serial == "STORED-SERIAL"
+        assert stored_mapping_for_test(target) == {self.server_key: 42}
+
+    def test_update_by_primary_ip_stores_no_json_boolean_serial(self):
+        """LibreNMS sends `serial: true`; the value names no hardware, so Update & Link keeps the stored serial."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.tests.conftest import ip_on
+
+        target = make_device("update-boolean-serial", serial="STORED-SERIAL")
+        ip = ip_on(target, "198.18.20.16/24", "management")
+        Device.objects.filter(pk=target.pk).update(primary_ip4=ip)
+        hostname = "boolean-serial-reported-name"
+        self.librenms_server.device_info_response(
+            device_id=42, hostname=hostname, hardware=target.device_type.model, serial=True, ip=str(ip.address.ip)
+        )
+        self.librenms_server.vc_inventory_callable(42, [], {})
+        request = self._request("update", target, "update-boolean-serial-user")
 
         post_view(self._make_view(), request, device_id=42)
 
@@ -4945,6 +5378,122 @@ class TestDeviceConflictActionBranches:
 
         self._assert_success(response)
         assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
+
+    def test_a_serial_match_reads_a_replaced_serial_live_and_links_no_device(self):
+        """LibreNMS reports new hardware under the same ID after the dialog opened; the old Device gets no link."""
+        from dcim.models import Device
+
+        view = self._make_view()
+        target = make_device("branches-serial-replaced", serial="SERIAL-REPLACED-1")
+        self._register_device(42, f"{target.name}-source", serial="SERIAL-REPLACED-1")
+        request = self._request("update", target, f"{target.name}-user")
+        open_dialog(request, 42)
+        self._register_device(42, f"{target.name}-source", serial="SERIAL-REPLACED-2")
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_htmx_error(response, SHOWN_CHANGED)
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) is None
+
+    def test_a_live_read_that_fails_is_no_absence(self):
+        """LibreNMS answers HTTP 500: the action refuses, but it does not report the device as absent."""
+        from html import unescape
+
+        from dcim.models import Device
+
+        view = self._make_view()
+        target = make_device("branches-live-unavailable", serial="SERIAL-LIVE-UNAVAILABLE")
+        self.librenms_server.register("/api/v0/devices/42", {"status": "error"}, status=500)
+
+        response = post_view(view, self._request("link", target, f"{target.name}-user"), device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert "not found" not in unescape(response.content.decode()).lower()
+        assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
+
+    @pytest.mark.parametrize("answer", ["html-page", "json-error", "error-empty-list"])
+    def test_a_live_answer_that_is_not_json_is_no_absence(self, answer):
+        """An HTTP 200 HTML page or JSON error body says nothing about the device, so Link refuses with that reason."""
+        from html import unescape
+
+        from dcim.models import Device
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        view = self._make_view()
+        target = make_device("branches-live-not-json", serial="SERIAL-LIVE-NOT-JSON")
+        self._register_device(42, f"{target.name}-source", serial=target.serial)
+        # The import search cached the row.
+        assert fetch_device_with_cache(42, view.librenms_api) is not None
+        if answer == "html-page":
+            self.librenms_server.register_raw("/api/v0/devices/42", "<html>gateway</html>", content_type="text/html")
+        elif answer == "json-error":
+            self.librenms_server.register("/api/v0/devices/42", {"status": "error", "message": "database unavailable"})
+        else:
+            self.librenms_server.register(
+                "/api/v0/devices/42", {"status": "error", "message": "database unavailable", "devices": []}
+            )
+
+        response = post_view(view, self._request("link", target, f"{target.name}-user"), device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert "not found" not in unescape(response.content.decode())
+        # A write request always drops the row, so the next dialog reads LibreNMS.
+        assert cache.get(get_import_device_cache_key(42, self.server_key)) is None
+        assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
+
+    def test_a_live_serial_with_a_second_holder_links_no_device(self):
+        """Only the target's maker strips "TAG-": the live "TAG-ABC" names the target and a Device that stores it."""
+        from dcim.models import Device, DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+        from netbox_librenms_plugin.models import NormalizationRule
+
+        view = self._make_view()
+        target = make_device("branches-serial-two-holders", serial="ABC-TWO-HOLDERS")
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^TAG-(.+)$", replacement=r"\1", manufacturer=target.device_type.manufacturer
+        )
+        other = make_device("branches-serial-two-holders-other", serial="TAG-ABC-TWO-HOLDERS")
+        plain_maker = Manufacturer.objects.create(name="Two holders plain maker", slug="two-holders-plain-maker")
+        Device.objects.filter(pk=other.pk).update(
+            device_type=DeviceType.objects.create(manufacturer=plain_maker, model="Two holders", slug="two-holders")
+        )
+        self._register_device(42, f"{target.name}-source", serial="ABC-TWO-HOLDERS")
+        assert fetch_device_with_cache(42, view.librenms_api)["serial"] == "ABC-TWO-HOLDERS"
+        self._register_device(42, f"{target.name}-source", serial="TAG-ABC-TWO-HOLDERS")
+
+        response = post_view(view, self._request("update", target, f"{target.name}-user"), device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
+
+    def test_a_live_read_that_describes_another_device_id_links_no_device(self):
+        """The LibreNMS answer for ID 42 carries ID 43, so it confirms nothing about 42 and is not cached."""
+        from dcim.models import Device
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+
+        view = self._make_view()
+        target = make_device("branches-serial-other-id", serial="SERIAL-OTHER-ID")
+        self._register_device(42, f"{target.name}-source", serial="SERIAL-OTHER-ID")
+        cached = fetch_device_with_cache(42, view.librenms_api)
+        self.librenms_server.register("/api/v0/devices/42", {"status": "ok", "devices": [{**cached, "device_id": 43}]})
+
+        response = post_view(view, self._request("update", target, f"{target.name}-user"), device_id=42)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert self.server_key not in (stored_mapping_for_test(Device.objects.get(pk=target.pk)) or {})
+        assert cache.get(get_import_device_cache_key(42, self.server_key)) is None
+        # A cached read serves the earlier row of 42 without a request; a cached ID 43 row would be fetched again.
+        requests = len(self.librenms_server.requests)
+        found, row = view.librenms_api.get_device_info(42)
+        assert (found, row["device_id"]) == (True, 42)
+        assert len(self.librenms_server.requests) == requests
 
     @pytest.mark.parametrize("action", ["link", "update_type"])
     def test_a_forced_type_change_refuses_when_another_device_then_holds_the_stored_serial(self, action):
@@ -5079,6 +5628,31 @@ class TestDeviceConflictActionBranches:
         target.refresh_from_db()
         assert target.device_type_id == new_type.pk
 
+    def test_a_type_update_of_a_chassis_master_writes_no_serial(self):
+        """The chassis refuses a serial write from this page, but this update writes only the type."""
+        from dcim.models import DeviceType
+
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        view = self._make_view()
+        target = make_device("branches-retype-master", serial="MASTER-SN-1", librenms_cf={self.server_key: 42})
+        make_virtual_chassis("branches-retype-master-chassis", target, make_device("branches-retype-member"))
+        new_type = DeviceType.objects.create(
+            manufacturer=target.device_type.manufacturer,
+            model="Retype master",
+            slug="retype-master",
+            part_number="RETYPE-MASTER-HW",
+        )
+        self._register_device(42, target.name, serial="MASTER-SN-1", hardware=new_type.part_number)
+
+        response = post_view(
+            view, self._request("update_type", target, f"{target.name}-user", force="on"), device_id=42
+        )
+
+        self._assert_success(response)
+        target.refresh_from_db()
+        assert (target.device_type_id, target.serial) == (new_type.pk, "MASTER-SN-1")
+
     def test_a_name_link_ignores_a_serial_that_has_no_identity_for_the_device(self):
         """The rule of the Device's own manufacturer keeps only "AB"; the type does not change."""
         from dcim.models import Device, DeviceType, Manufacturer
@@ -5103,6 +5677,51 @@ class TestDeviceConflictActionBranches:
 
         self._assert_success(response)
         assert stored_mapping_for_test(Device.objects.get(pk=target.pk)) == {self.server_key: 42}
+
+    @pytest.mark.parametrize(
+        ("match_type", "new_prefix", "refused"),
+        [("serial", "Y", True), ("serial", "X", False), ("hostname", "Y", False)],
+    )
+    def test_a_forced_chassis_link_keeps_its_serial_match(self, match_type, new_prefix, refused):
+        from dcim.models import DeviceType, Manufacturer
+
+        from netbox_librenms_plugin.models import NormalizationRule
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+        _chassis, (master, sibling) = make_virtual_chassis_members("branches-chassis-retype")
+        master.serial = "XABC123"
+        master.save()
+        sibling.serial = "YABC123"
+        sibling.save()
+        old_type_id = master.device_type_id
+        new_maker = Manufacturer.objects.create(name="Chassis retype maker", slug="chassis-retype-maker")
+        new_type = DeviceType.objects.create(
+            manufacturer=new_maker, model="Chassis retype", slug="chassis-retype", part_number="CHASSIS-RETYPE"
+        )
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=master.device_type.manufacturer
+        )
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=rf"^{new_prefix}(.+)$", replacement=r"\1", manufacturer=new_maker
+        )
+        hostname = master.name if match_type == "hostname" else "branches-chassis-retype-source"
+        self._register_device(42, hostname, serial="ABC123", hardware=new_type.part_number)
+        request = self._request("link", master, "branches-chassis-retype-user", force="on")
+
+        response = post_view(self._make_view(), request, device_id=42)
+
+        master.refresh_from_db()
+        sibling.refresh_from_db()
+        if refused:
+            assert response.headers.get("HX-Reswap") == "none"
+            assert master.device_type_id == old_type_id
+            assert stored_mapping_for_test(master) is None
+        else:
+            self._assert_success(response)
+            assert master.device_type_id == new_type.pk
+            assert stored_mapping_for_test(master) == {self.server_key: 42}
+        assert stored_mapping_for_test(sibling) is None
+        assert (master.serial, sibling.serial) == ("XABC123", "YABC123")
 
     @pytest.mark.parametrize("shape", ["chassis-members", "device-modules"])
     def test_a_forced_type_change_refuses_two_serials_that_the_new_rules_key_to_one(self, shape):
@@ -5395,25 +6014,46 @@ class TestDeviceConflictActionBranches:
         assert details.context["offers"][Action.UPDATE_TYPE].withheld
         assert b'name="action" value="update_type"' not in details.content
 
-    @pytest.mark.parametrize(("member_serial", "written"), [("PREFIX-ABC123", True), ("ABC123", False)])
-    def test_a_forced_type_and_serial_update_checks_the_members_under_the_new_master_type(self, member_serial, written):
-        """The old master rule strips "PREFIX-", the new one does not: only a member that still keys to ABC123 refuses."""
+    def test_a_forced_link_reads_a_sibling_under_the_new_master_type(self):
+        """Only the old rule gives the sibling "XABC123" the reported serial; the link saves the new master type."""
         from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
 
-        from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
         from netbox_librenms_plugin.models import NormalizationRule
-        from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+        view = self._make_view()
+        target = make_device("branches-sibling-rules", serial="YABC123")
+        sibling = make_device("branches-sibling-rules-member", serial="XABC123")
+        chassis = make_virtual_chassis("branches-sibling-rules-chassis", target, sibling)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=target)
+        new_maker = Manufacturer.objects.create(name="Sibling rules maker", slug="sibling-rules-maker")
+        reported_type = DeviceType.objects.create(
+            manufacturer=new_maker, model="Sibling rules", slug="sibling-rules", part_number="SIBLING-RULES"
+        )
+        for maker, prefix in ((target.device_type.manufacturer, "X"), (new_maker, "Y")):
+            NormalizationRule.objects.create(
+                scope="serial", match_pattern=rf"^{prefix}(.+)$", replacement=r"\1", manufacturer=maker
+            )
+        self._register_device(42, target.name, serial="ABC123", hardware=reported_type.part_number)
+        request = self._request("link", target, "branches-sibling-rules-user", force="on")
+
+        response = post_view(view, request, device_id=42)
+
+        self._assert_success(response)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert (reloaded.serial, reloaded.device_type_id) == ("YABC123", reported_type.pk)
+        assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
+
+    @pytest.mark.parametrize(("member_serial", "linked"), [("PREFIX-OTHER123", True), ("PREFIX-ABC123", False)])
+    def test_a_forced_link_checks_member_serials_under_the_new_master_type(self, member_serial, linked):
+        from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
+
+        from netbox_librenms_plugin.models import NormalizationRule
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
         view = self._make_view()
         tag = f"branches-projected-{member_serial}".lower()
-        target = make_device(tag, serial="BEFORE123")
-        NormalizationRule.objects.create(
-            scope="serial",
-            match_pattern=r"^PREFIX-(.+)$",
-            replacement=r"\1",
-            manufacturer=target.device_type.manufacturer,
-        )
+        target = make_device(tag, serial="ABC123")
         member = make_device(f"{tag}-member", serial=member_serial)
         chassis = make_virtual_chassis(f"{tag}-chassis", target, member)
         VirtualChassis.objects.filter(pk=chassis.pk).update(master=target)
@@ -5423,20 +6063,24 @@ class TestDeviceConflictActionBranches:
             slug=f"{tag}-type",
             part_number=f"{tag}-hw".upper(),
         )
-        self._register_device(42, target.name, serial="ABC123", hardware=reported_type.part_number)
-        request = self._request("update_serial", target, f"{tag}-user", force="on")
+        NormalizationRule.objects.create(
+            scope="serial", match_pattern=r"^PREFIX-(.+)$", replacement=r"\1", manufacturer=reported_type.manufacturer
+        )
+        self._register_device(42, target.name, serial="CHASSIS-SERIAL", hardware=reported_type.part_number)
+        request = self._request("link", target, f"{tag}-user", force="on")
 
         response = post_view(view, request, device_id=42)
 
         reloaded = Device.objects.get(pk=target.pk)
-        if written:
+        assert reloaded.serial == "ABC123"
+        if linked:
             self._assert_success(response)
-            assert (reloaded.device_type_id, reloaded.serial) == (reported_type.pk, "ABC123")
+            assert reloaded.device_type_id == reported_type.pk
+            assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
         else:
-            # device_assignment refuses the member's serial before the retype check reads it.
-            conflict = Resolution(ResolutionKind.UNIQUE, matches=(member,))
-            self._assert_htmx_error(response, serial_conflict_text(conflict, "ABC123", request.user))
-            assert (reloaded.device_type_id, reloaded.serial) == (target.device_type_id, "BEFORE123")
+            assert response.headers.get("HX-Reswap") == "none"
+            assert reloaded.device_type_id == target.device_type_id
+            assert stored_mapping_for_test(reloaded) is None
 
     def test_update_serial_refuses_a_serial_that_another_device_got_before_the_lock(self):
         from dcim.models import Device
@@ -5557,6 +6201,43 @@ class TestDeviceConflictActionBranches:
         self._assert_success(response)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-NEW"
 
+    def test_sync_serial_refuses_a_device_level_serial_for_a_chassis_member(self):
+        from netbox_librenms_plugin.serial_identity import direct_serial_sync_refusal
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+        _chassis, (target, sibling) = make_virtual_chassis_members("import-sync-serial-chassis")
+        target.serial = "MEMBER-OLD"
+        target.save()
+        seed_mapping(target, self.server_key, own=42)
+        self._register_device(42, target.name, serial="SIBLING-SERIAL")
+        request = self._request("sync_serial", target, "import-sync-serial-chassis-user")
+
+        response = post_view(self._make_view(), request, device_id=42)
+
+        target.refresh_from_db()
+        sibling.refresh_from_db()
+        assert (target.serial, sibling.serial) == ("MEMBER-OLD", "")
+        self._assert_htmx_error(response, direct_serial_sync_refusal(target))
+
+    @pytest.mark.parametrize("action", ["update_serial", "update"])
+    def test_a_link_update_refuses_a_device_level_serial_for_a_chassis_member(self, action):
+        from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+        _chassis, (target, sibling) = make_virtual_chassis_members("import-chassis-link-update")
+        target.serial = "MEMBER-OLD"
+        target.save()
+        self._register_device(42, target.name, serial="CHASSIS-SERIAL")
+        request = self._request(action, target, "import-chassis-link-update-user")
+
+        response = post_view(self._make_view(), request, device_id=42)
+
+        target.refresh_from_db()
+        sibling.refresh_from_db()
+        assert (target.serial, sibling.serial) == ("MEMBER-OLD", "")
+        assert stored_mapping_for_test(target) is None
+        assert response.status_code == 200
+        assert response.headers.get("HX-Reswap") == "none"
+
     def test_sync_serial_refuses_a_serial_that_is_too_long(self):
         from dcim.models import Device
 
@@ -5598,6 +6279,35 @@ class TestDeviceConflictActionBranches:
 
         self._assert_htmx_error(response, NOT_OFFERED)
         assert Device.objects.get(pk=target.pk).serial == "BRANCHES-SYNC-SERIAL-KEEP"
+
+    @pytest.mark.parametrize("action", ["sync_serial", "update_serial"])
+    def test_a_serial_write_stores_no_json_boolean_serial(self, action):
+        """A JSON boolean has no serial identity, so these actions refuse it before a write."""
+        from dcim.models import Device
+
+        target = make_device(f"branches-boolean-serial-{action}".replace("_", "-"))
+        self._register_device(42, target.name, serial=True)
+
+        response = post_view(self._make_view(), self._request(action, target, f"boolean-serial-{action}"), device_id=42)
+
+        self._assert_htmx_error(response, NOT_OFFERED)
+        reloaded = Device.objects.get(pk=target.pk)
+        assert reloaded.serial == ""
+        assert stored_mapping_for_test(reloaded) is None
+
+    def test_a_json_boolean_serial_finds_no_target_for_a_field_sync(self):
+        """A device stores the text "True"; LibreNMS sends `serial: true` and no other key matches that device."""
+        from dcim.models import Device
+
+        holder = make_device("branches-boolean-holder", serial="True")
+        self._register_device(42, "branches-boolean-librenms-name", serial=True)
+
+        response = post_view(
+            self._make_view(), self._request("sync_name", holder, "boolean-serial-sync-name"), device_id=42
+        )
+
+        self._assert_htmx_error(response, "Missing validated conflict target")
+        assert Device.objects.get(pk=holder.pk).name == "branches-boolean-holder"
 
     def test_sync_serial_reports_when_the_row_is_deleted_before_the_lock(self):
         from dcim.models import Device
@@ -5768,7 +6478,8 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, f"Failed to assign platform '{platform.name}' to the device: ")
         assert Device.objects.get(pk=target.pk).platform_id is None
 
-    def test_reports_when_librenms_deletes_the_device_before_post_action_revalidation(self):
+    def test_a_device_that_librenms_deletes_after_the_action_keeps_the_saved_change(self):
+        """The change committed, so the row renders from the live read of the request and the action succeeds."""
         from dcim.models import Device
 
         view = self._make_view()
@@ -5783,8 +6494,7 @@ class TestDeviceConflictActionBranches:
             "branches-post-action-missing-user",
         )
 
-        # This guard checks the second LibreNMS payload, not whether the NetBox target survived.
-        # Remove the external row immediately before the second real validation, after sync_name saved.
+        # LibreNMS removes the device after sync_name saved and before the row renders again.
         response = self._post_before_revalidation(
             view,
             request,
@@ -5796,7 +6506,7 @@ class TestDeviceConflictActionBranches:
             ),
         )
 
-        self._assert_htmx_error(response, "Device not found after action")
+        self._assert_success(response)
         reloaded = Device.objects.get(pk=target.pk)
         assert reloaded.name == "branches-post-action-missing-source"
         assert stored_mapping_for_test(reloaded) == {self.server_key: 42}
@@ -6414,7 +7124,8 @@ class TestCreatePlatformAssignmentIndependence:
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         return device
 
-    def _post(self, device, platform_name, manufacturer_id, **extra):
+    def _post(self, device, platform_name, manufacturer_id, *, after_dialog=None, **extra):
+        """Open the dialog, call *after_dialog*, and post the dialog."""
         from netbox_librenms_plugin.views.imports.actions import CreatePlatformFromImportView
 
         request = make_view_request(
@@ -6430,8 +7141,86 @@ class TestCreatePlatformAssignmentIndependence:
             user=make_superuser(),
             HTTP_HX_REQUEST="true",
         )
+        open_dialog(request, 42)
+        if after_dialog is not None:
+            after_dialog()
         with change_logging(request):
             return post_view(CreatePlatformFromImportView(), request, device_id=42)
+
+    def _modal_form(self):
+        """Return the fields that the Create Platform form of the import modal posts now."""
+        from netbox_librenms_plugin.tests.view_test_helpers import module_tab_forms
+        from netbox_librenms_plugin.views.imports.actions import CreatePlatformFromImportView
+
+        user, data = make_superuser(), {"server_key": self.server_key}
+        data |= shown_values(user, 42, data)
+        request = make_view_request("get", data, user=user, HTTP_HX_REQUEST="true")
+        html = get_view(CreatePlatformFromImportView(), request, device_id=42).content.decode()
+        (form,) = [form for form in module_tab_forms(html).forms if "platform_name" in form["fields"]]
+        return form["fields"]
+
+    def _post_form(self, fields, platform_name, manufacturer_id):
+        from netbox_librenms_plugin.views.imports.actions import CreatePlatformFromImportView
+
+        data = {**fields, "platform_name": platform_name, "manufacturer": str(manufacturer_id)}
+        request = make_view_request("post", data, user=make_superuser(), HTTP_HX_REQUEST="true")
+        with change_logging(request):
+            return post_view(CreatePlatformFromImportView(), request, device_id=42)
+
+    def test_the_modal_form_assigns_the_platform_to_the_device_that_it_shows(self):
+        from dcim.models import Platform
+
+        target = self._mapped_device("platform-form-target")
+
+        self._post_form(self._modal_form(), "Form Target OS", target.device_type.manufacturer_id)
+
+        target.refresh_from_db()
+        assert target.platform == Platform.objects.get(name="Form Target OS")
+
+    @staticmethod
+    def _assert_shown_changed(response):
+        from html import unescape
+
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert SHOWN_CHANGED in unescape(response.content.decode())
+
+    def test_a_form_that_shows_no_target_assigns_no_platform_to_a_later_match(self):
+        """The modal showed no object, so a Device that the live read matches later refuses the form."""
+        from dcim.models import Manufacturer, Platform
+
+        self.librenms_server.device_info_response(device_id=42, hostname="platform-late-match", os="test-os", ip="")
+        self.librenms_server.vc_inventory_callable(42, [], {})
+        fields = self._modal_form()
+        late = make_device("platform-late-match")
+        manufacturer = Manufacturer.objects.get(pk=late.device_type.manufacturer_id)
+
+        self._assert_shown_changed(self._post_form(fields, "Late Match OS", manufacturer.pk))
+
+        late.refresh_from_db()
+        assert not Platform.objects.filter(name="Late Match OS").exists()
+        assert late.platform is None
+
+    def test_a_virtual_machine_with_the_pk_of_the_shown_device_gets_no_platform(self):
+        """The modal showed a Device; the live read now matches a VirtualMachine that has the same pk."""
+        from dcim.models import Platform
+        from virtualization.models import Cluster, ClusterType, VirtualMachine
+
+        target = self._mapped_device("platform-pk-device")
+        fields = self._modal_form()
+        seed_stored_mapping_row(target, None)
+        cluster_type, _ = ClusterType.objects.get_or_create(name="Platform pk type", slug="platform-pk-type")
+        cluster = Cluster.objects.create(name="Platform pk cluster", type=cluster_type)
+        vm = VirtualMachine.objects.create(pk=target.pk, name="platform-pk-vm", cluster=cluster, status="active")
+        seed_mapping(vm, self.server_key, own=42)
+
+        self._assert_shown_changed(self._post_form(fields, "Shared Pk OS", target.device_type.manufacturer_id))
+
+        vm.refresh_from_db()
+        target.refresh_from_db()
+        assert not Platform.objects.filter(name="Shared Pk OS").exists()
+        assert (vm.platform, target.platform) == (None, None)
 
     def test_an_invalid_legacy_target_rolls_back_the_platform_and_reports_the_refusal(self):
         """A refused assignment rolls the new platform back with it and returns an error instead of a success swap."""
@@ -6461,6 +7250,81 @@ class TestCreatePlatformAssignmentIndependence:
 
         assert b"Selected manufacturer not found" in response.content
         assert not Platform.objects.filter(name="Missing Manufacturer OS").exists()
+
+    @pytest.mark.parametrize("live_serial", ["PLATFORM-NEW-SERIAL", None, "missing"], ids=["other", "null", "missing"])
+    def test_replaced_hardware_behind_the_librenms_id_gets_no_platform_on_the_old_serial_holder(self, live_serial):
+        """The dialog matched the target by its serial; the live read that decides the target reports another or none."""
+        target = make_device("platform-serial-target", serial="PLATFORM-OLD-SERIAL")
+
+        def register(serial):
+            self.librenms_server.device_info_response(
+                device_id=42, hostname="platform-serial-source", os="test-os", serial=serial, ip="198.18.0.42"
+            )
+
+        def replace_hardware():
+            register(None if live_serial == "missing" else live_serial)
+            if live_serial == "missing":
+                _status, body = self.librenms_server.routes["/api/v0/devices/42"]
+                del body["devices"][0]["serial"]
+
+        register(target.serial)
+        self.librenms_server.vc_inventory_callable(42, [], {})
+
+        response = self._post(
+            target, "Replacement OS", target.device_type.manufacturer_id, after_dialog=replace_hardware
+        )
+
+        assert SHOWN_CHANGED in response.content.decode()
+        target.refresh_from_db()
+        assert target.platform is None
+
+    @pytest.mark.parametrize("status", [404, 500], ids=["absent", "unavailable"])
+    def test_a_failed_live_read_assigns_nothing_and_says_why(self, status):
+        """A confirmed absence is reported as such; a LibreNMS failure is no absence. Both drop the cached row."""
+        from html import unescape
+
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        target = self._mapped_device(f"platform-live-{status}")
+        # The import search cached the row.
+        assert fetch_device_with_cache(42, LibreNMSAPI(server_key=self.server_key)) is not None
+        self.librenms_server.register("/api/v0/devices/42", {"status": "error"}, status=status)
+
+        response = self._post(target, f"Live {status} OS", target.device_type.manufacturer_id)
+
+        target.refresh_from_db()
+        assert target.platform is None
+        assert response.headers.get("HX-Reswap") == "none"
+        text = unescape(response.content.decode())
+        assert ("Device not found in LibreNMS." in text, "HTTP 500" in text) == (status == 404, status == 500)
+        assert cache.get(get_import_device_cache_key(42, self.server_key)) is None
+
+    def test_a_live_row_that_names_another_device_gets_no_platform_on_the_shown_target(self):
+        """The dialog matched one Device by the hostname; the live row for the same LibreNMS ID now names another."""
+        shown_target = make_device("platform-host-shown")
+        live_target = make_device("platform-host-live")
+
+        def register(hostname):
+            self.librenms_server.device_info_response(device_id=42, hostname=hostname, os="test-os", ip="198.18.0.42")
+
+        register(shown_target.name)
+        self.librenms_server.vc_inventory_callable(42, [], {})
+
+        response = self._post(
+            shown_target,
+            "Renamed Host OS",
+            shown_target.device_type.manufacturer_id,
+            after_dialog=lambda: register(live_target.name),
+        )
+
+        assert SHOWN_CHANGED in response.content.decode()
+        shown_target.refresh_from_db()
+        live_target.refresh_from_db()
+        assert (shown_target.platform, live_target.platform) == (None, None)
 
     def test_device_platform_manufacturer_match_assigns_and_renders_updates(self):
         from dcim.models import Platform
@@ -8064,21 +8928,25 @@ class _MergeViewHarness:
             self.librenms_server = server
             yield
 
-    def _post_merge(self, winner, donor, *, device_id=99, after_validation=None, user=None):
+    def _post_merge(self, winner, donor, *, device_id=99, after_validation=None, user=None, serial=None, reviewed=None):
         from dcim.models import Device
         from netbox_librenms_plugin.views.imports.actions import MergeNetBoxDevicesView
 
         if not donor.serial:
             donor.serial = f"MERGE-{donor.pk}"
             donor.save(update_fields=["serial"])
-        self.librenms_server.device_info_response(
-            device_id=device_id,
-            hostname=winner.name,
-            hardware=winner.device_type.model,
-            os="ios",
-            serial=donor.serial,
-            ip=ROW_ADDRESS,
-        )
+
+        def serve_row(row_serial):
+            self.librenms_server.device_info_response(
+                device_id=device_id,
+                hostname=winner.name,
+                hardware=winner.device_type.model,
+                os="ios",
+                serial=row_serial,
+                ip=ROW_ADDRESS,
+            )
+
+        serve_row(donor.serial if serial is None else serial)
         self.librenms_server.vc_inventory_callable(device_id, [], {})
         _serve_linked_rows(self.librenms_server, self.server_key, winner, donor)
         request = make_view_request(
@@ -8090,6 +8958,12 @@ class _MergeViewHarness:
             user=user or make_view_user(f"merge-user-{winner.pk}-{donor.pk}", [("change", Device)]),
             HTTP_HX_REQUEST="true",
         )
+        if reviewed is not None:
+            # The dialog showed *reviewed* as the donor; then LibreNMS reports the serial of *donor*.
+            _serve_linked_rows(self.librenms_server, self.server_key, reviewed)
+            serve_row(reviewed.serial)
+            open_dialog(request, device_id)
+            serve_row(donor.serial)
         view = MergeNetBoxDevicesView()
         if after_validation is not None:
             validate = view.get_validated_device_with_selections
@@ -8101,6 +8975,58 @@ class _MergeViewHarness:
 
             view.get_validated_device_with_selections = validate_then_change
         return post_view(view, request, device_id=device_id)
+
+
+class TestMergeReadsTheSerialLive(_MergeViewHarness):
+    """The merge selects its donor by serial, so it reads the serial from LibreNMS, not from the row cache."""
+
+    def test_a_replaced_serial_read_live_merges_nothing(self):
+        from netbox_librenms_plugin.import_utils.device_operations import fetch_device_with_cache
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        winner = make_device("merge-replaced-winner", librenms_cf={self.server_key: {"id": 20}})
+        donor = make_device("merge-replaced-donor", serial="MERGE-OLD-HW", librenms_cf={self.server_key: {"id": 10}})
+        self.librenms_server.device_info_response(
+            device_id=99, hostname=winner.name, hardware=winner.device_type.model, os="ios", serial=donor.serial, ip=""
+        )
+        self.librenms_server.vc_inventory_callable(99, [], {})
+        # The import search cached the row with the serial of the old hardware.
+        assert fetch_device_with_cache(99, LibreNMSAPI(server_key=self.server_key))["serial"] == "MERGE-OLD-HW"
+
+        response = self._post_merge(winner, donor, serial="MERGE-NEW-HW")
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert stored_mapping_for_test(type(winner).objects.get(pk=winner.pk)) == {self.server_key: {"id": 20}}
+        assert stored_mapping_for_test(type(donor).objects.get(pk=donor.pk)) == {self.server_key: {"id": 10}}
+
+
+class TestMergeKeepsTheReviewedPair(_MergeViewHarness):
+    """The merge writes only the pair that the dialog showed, also when the live serial names another donor."""
+
+    def test_a_live_serial_of_another_holder_merges_nothing(self):
+        winner = make_device("merge-pair-winner", librenms_cf={self.server_key: {"id": 20}})
+        reviewed = make_device(
+            "merge-pair-reviewed", serial="MERGE-PAIR-SHOWN", librenms_cf={self.server_key: {"id": 10}}
+        )
+        other = make_device("merge-pair-other", serial="MERGE-PAIR-LIVE", librenms_cf={self.server_key: {"id": 30}})
+
+        from netbox_librenms_plugin.views.imports.shown import SHOWN_CHANGED
+
+        response = self._post_merge(winner, other, reviewed=reviewed)
+
+        assert response.headers.get("HX-Reswap") == "none"
+        assert SHOWN_CHANGED in unescape(response.content.decode())
+        for device, mapping in ((winner, {"id": 20}), (reviewed, {"id": 10}), (other, {"id": 30})):
+            assert stored_mapping_for_test(type(device).objects.get(pk=device.pk)) == {self.server_key: mapping}
+
+    def test_the_reviewed_pair_merges(self):
+        winner = make_device("merge-pair-kept-winner", librenms_cf={self.server_key: {"id": 20}})
+        donor = make_device("merge-pair-kept-donor", librenms_cf={self.server_key: {"id": 10}})
+
+        response = self._post_merge(winner, donor)
+
+        assert response.status_code == 200
+        assert stored_mapping_for_test(type(donor).objects.get(pk=donor.pk)) != {self.server_key: {"id": 10}}
 
 
 class TestMergeNetBoxDevicesViewOOBTransfer(_MergeViewHarness):
@@ -10099,6 +11025,44 @@ class TestConflictActionsObjectScope:
 
         assert b"Existing device not found" not in response.content
         assert stored_mapping_for_test(Device.objects.get(pk=in_scope.pk))["default"] == 4242
+
+    def test_an_ip_matched_oob_attach_never_writes_to_a_master_outside_the_chassis(self):
+        """No member is linked, and the chassis names an outside master with a primary IP: it owns nothing."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.tests.conftest import make_interface, make_ip, make_virtual_chassis
+        from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
+
+        target = make_device("oob-outside-member")
+        other_member = make_device("oob-outside-other-member")
+        chassis = make_virtual_chassis("oob-outside-vc", target, other_member)
+        outside = make_device("oob-outside-master")
+        outside_ip = make_ip("198.18.51.9/24", assigned_object=make_interface(outside, "eth0"))
+        Device.objects.filter(pk=outside.pk).update(primary_ip4=outside_ip)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=outside)
+        address = make_ip("198.18.51.4/24", assigned_object=make_interface(target, "mgmt0"))
+        Device.objects.filter(pk=target.pk).update(oob_ip=address)
+        self.librenms_server.device_info_response(
+            device_id=4343,
+            hostname=f"{target.name}-idrac",
+            hardware="Integrated Remote Access Controller",
+            os="idrac",
+            serial="OOB-OUTSIDE-UNMATCHED",
+            ip="198.18.51.4",
+        )
+        self.librenms_server.vc_inventory_callable(4343, [], {})
+        request = make_view_request(
+            "post",
+            {"existing_device_id": str(target.pk), "server_key": "default"},
+            user=make_superuser(),
+            HTTP_HX_REQUEST="true",
+        )
+
+        post_view(AddAsOOBView(), request, device_id=4343)
+
+        # The member at the lowest position is the sync device, so it gets the OOB link.
+        assert stored_mapping_for_test(Device.objects.get(pk=target.pk))["default"]["oob"]["id"] == 4343
+        assert stored_mapping_for_test(Device.objects.get(pk=outside.pk)) is None
 
     def test_add_as_oob_cannot_attach_to_an_out_of_scope_device(self):
         """AddAsOOB must object-scope its target too: a constrained grant cannot attach an OOB link elsewhere."""

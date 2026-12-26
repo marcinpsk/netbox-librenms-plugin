@@ -339,6 +339,45 @@ class TestBulkImportIntegration:
         assert imported.serial == "TEST-SERIAL-81"
         assert stored_mapping_for_test(imported)["default"] == 81
 
+    @pytest.mark.parametrize(
+        "serial", [True, ["SECOND-CARD"], "ABC\x00DEF", "ABC\ud800DEF"], ids=["boolean", "list", "nul", "surrogate"]
+    )
+    def test_the_create_stores_no_serial_that_is_not_text_or_a_number(self, live_librenms, serial):
+        """The manual mappings let the create run on its own; it checks the LibreNMS value, not the text of it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+        prerequisites = self._prerequisites()
+        row = _libre_device(
+            86,
+            "bulk-malformed-serial",
+            hardware=prerequisites["hardware"],
+            location=prerequisites["location"],
+            serial=serial,
+        )
+        _register_device(live_librenms, row)
+
+        result = bulk_import_devices(
+            [86],
+            server_key="default",
+            manual_mappings_per_device={
+                86: {
+                    "site_id": prerequisites["site_id"],
+                    "device_type_id": prerequisites["device_type_id"],
+                    "device_role_id": prerequisites["device_role_id"],
+                }
+            },
+            libre_devices_cache={86: row},
+            user=make_superuser("bulk-malformed-serial-user"),
+        )
+
+        assert result["success"] == []
+        (failure,) = result["failed"]
+        assert stored_form_refusal(serial, Device) in failure["error"]
+        assert not Device.objects.filter(name="bulk-malformed-serial").exists()
+
     def test_a_later_import_row_sees_the_serial_created_earlier_in_its_batch(self, live_librenms):
         from dcim.models import Device
 
@@ -1260,6 +1299,214 @@ def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_b
 
 
 @pytest.mark.django_db
+def test_a_bulk_stack_import_takes_no_identity_lock_of_a_malformed_member_serial(live_librenms):
+    """A member that reports JSON `true` has no identity, so the import waits for no writer of the text "True"."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack, _text_lock_statements
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 4188
+    row = _libre_device(
+        device_id,
+        "bulk-stack-malformed-member",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], True))
+    text_locks = _text_lock_statements("True")
+
+    with CaptureQueriesContext(connection) as captured:
+        result = bulk_import_devices(
+            [device_id],
+            server_key="default",
+            manual_mappings_per_device={
+                device_id: {"site_id": prerequisites["site_id"], "device_role_id": prerequisites["device_role_id"]}
+            },
+            libre_devices_cache={device_id: row},
+            user=make_superuser("bulk-stack-malformed-member-user"),
+        )
+
+    assert [failure["device_id"] for failure in result["failed"]] == [device_id]
+    assert text_locks.isdisjoint(query["sql"] for query in captured.captured_queries)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("field", ["entPhysicalModelName", "entPhysicalName"], ids=["model", "name"])
+@pytest.mark.parametrize(
+    ("reported", "shown"),
+    [("C9300\ud800-48P", "C9300\ufffd-48P"), ("Builtin", "Builtin")],
+    ids=["unpaired-surrogate", "serial-placeholder-text"],
+)
+def test_the_vc_details_dialog_renders_the_member_model_and_name_text(client, live_librenms, field, reported, shown):
+    """UTF-8 cannot encode an unpaired surrogate, and a model or name is no serial, so a placeholder text stays.
+
+    No DeviceType matches, so the member has no suggested name and the dialog shows its LibreNMS name.
+    """
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    device_id = 4187
+    live_librenms.server.device_info_response(device_id=device_id, hostname=f"sw-{device_id}", serial="SN-SURR-A")
+    members = [
+        _chassis(100, "SN-SURR-A", position=1),
+        {**_chassis(101, "SN-SURR-B", position=2), field: reported},
+    ]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+    client.force_login(make_superuser("vc-details-text-user"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_vc_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    assert shown in response.content.decode()
+
+
+@pytest.mark.parametrize(
+    ("name", "quoted"),
+    [("Switch\ud800 2", "Switch\ufffd 2"), ("Switch\x00 2", "Switch\ufffd 2"), ("Builtin", "Builtin")],
+    ids=["unpaired-surrogate", "nul", "serial-placeholder-text"],
+)
+@pytest.mark.django_db
+def test_a_bulk_stack_import_quotes_the_member_name_in_a_storable_comment(live_librenms, name, quoted):
+    """The member comment quotes the LibreNMS name; PostgreSQL text holds no NUL and no unpaired surrogate."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 4189
+    row = _libre_device(
+        device_id,
+        "bulk-stack-surrogate-name",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    live_librenms.server.device_info_response(
+        device_id=device_id, hostname=row["hostname"], hardware=row["hardware"], serial=row["serial"]
+    )
+    members = [
+        _chassis(100, row["serial"], position=1),
+        {**_chassis(101, "SN-SURR-NAME-B", position=2), "entPhysicalName": name},
+    ]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+
+    result = bulk_import_devices(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={
+            device_id: {"site_id": prerequisites["site_id"], "device_role_id": prerequisites["device_role_id"]}
+        },
+        libre_devices_cache={device_id: row},
+        user=make_superuser("bulk-stack-surrogate-name-user"),
+    )
+
+    assert result["failed"] == []
+    assert f"VC member (LibreNMS: {quoted})" in Device.objects.get(serial="SN-SURR-NAME-B").comments
+
+
+@pytest.mark.parametrize("case", ["numbered", "unnumbered", "masterless"])
+def test_the_bulk_confirmation_renders_a_member_serial_with_an_unpaired_surrogate(client, live_librenms, case):
+    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the dialog shows a replacement character."""
+    from dcim.models import Device
+    from django.urls import reverse
+    from django.utils.html import escape
+
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.serial_identity import message_text, stored_form_refusal
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 396 + ["numbered", "unnumbered", "masterless"].index(case) * 2
+    member_serial = "ABC\ud800DEF"
+    row = _libre_device(
+        device_id,
+        f"confirm-stack-surrogate-{case}",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware" if case == "unnumbered" else prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    # No member has the device serial, so the import identifies no master and creates no member.
+    first_serial = f"STACK-OTHER-{device_id}" if case == "masterless" else row["serial"]
+    _seed_stack(live_librenms.server, device_id, serials=(first_serial, member_serial))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser(f"confirm-stack-surrogate-user-{case}"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    content = response.content.decode()
+    if case == "masterless":
+        # The row stays in the form, and its member list shows the member serial.
+        (entry,) = response.context["devices"]
+        assert entry["validation"]["virtual_chassis"]["is_stack"] is True
+        assert "SN ABC\ufffdDEF" in content
+        return
+    label = "Stack member 2" if case == "numbered" else f"Stack member with serial '{message_text(member_serial)}'"
+    issue = f"{label}: {stored_form_refusal(member_serial, Device)}"
+    assert escape(f"Device ID {device_id} cannot be imported: ") in content
+    if case == "numbered":
+        # The writer refuses the member serial, so the row leaves the form and the errors quote the refusal.
+        assert escape(issue) in content
+        return
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    _response, validation = _validation_details(client, device_id)
+    assert issue in validation["issues"]
+
+
+@pytest.mark.django_db
+def test_the_bulk_confirmation_shows_a_numeric_zero_member_serial(client, live_librenms):
+    """LibreNMS sends a one-digit member serial as the JSON number 0; the import stores "0", so the dialog shows it."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 394
+    row = _libre_device(
+        device_id,
+        "confirm-stack-zero",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"],
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], 0))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-zero-user"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    assert '<span class="text-muted">SN 0</span>' in response.content.decode()
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("held", [True, False])
 def test_the_bulk_confirmation_checks_only_the_stack_members_that_the_import_creates(client, live_librenms, held):
     """A member serial that keys to an existing Device is skipped at import, so its length blocks nothing."""
@@ -1470,3 +1717,60 @@ def test_a_selected_role_keeps_a_stack_member_issue_whose_serial_names_a_role(cl
     issue = f"Stack member 2: Cannot check VC member serial 'ROLE-123': {UNAVAILABLE_MASTER_LINK}"
     assert validation["issues"] == [issue]
     assert validation["can_import"] is False
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("numbered", [True, False], ids=["numbered", "unnumbered"])
+def test_the_bulk_confirmation_quotes_an_unnamed_member_serial_with_an_unpaired_surrogate(
+    client, live_librenms, numbered
+):
+    """A member serial with an unpaired surrogate refuses the stack; the label quotes it with an escape."""
+    from django.urls import reverse
+    from django.utils.html import escape
+
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.models import LibreNMSSettings
+    from netbox_librenms_plugin.serial_identity import lookup_refusal, message_text
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = "-{serial}"
+    settings_row.save()
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 394 if numbered else 395
+    row = _libre_device(
+        device_id,
+        f"confirm-stack-unnamed-{numbered}",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware=prerequisites["hardware"] if numbered else "Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], "A\ud800"))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser(f"confirm-stack-unnamed-user-{numbered}"))
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:bulk_import_confirm"),
+        {
+            "server_key": "default",
+            "select": [str(device_id)],
+            f"role_{device_id}": str(prerequisites["device_role_id"]),
+        },
+        HTTP_HX_REQUEST="true",
+    )
+
+    assert response.status_code == 200
+    # No lookup reads a serial that the database cannot hold, so the stack refusal names that reason.
+    reason = lookup_refusal("A\ud800")
+    quoted = message_text("A\ud800")
+    label = "Stack member 2" if numbered else f"Stack member with serial '{quoted}'"
+    content = response.content.decode()
+    assert escape(f"Device ID {device_id} cannot be imported: ") in content
+    if numbered:
+        # The writer refuses the unnamed member, so the row leaves the form and the errors quote the refusal.
+        assert escape(f"{label}: {reason}") in content
+        return
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    _response, validation = _validation_details(client, device_id)
+    # The stack refusal is one issue that holds the text of each refused member.
+    assert any(f"{label}: {reason}" in issue for issue in validation["issues"])

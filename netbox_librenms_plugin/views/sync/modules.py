@@ -147,6 +147,7 @@ from netbox_librenms_plugin.views.base.modules_view import (
     permission_refusal,
     authorized_modules,
     displayable_modules,
+    viewable_modules,
     replace_removable_holders,
 )
 from netbox_librenms_plugin.views.mixins import (
@@ -574,6 +575,8 @@ MODULE_BAY_GONE = "Module bay no longer exists."
 MODULE_BAY_OCCUPIED = "Module bay '{bay}' already has a module installed."
 # A branch or selected install binds the row's own module when the bay already holds it.
 BAY_ALREADY_OCCUPIED = "bay already occupied"
+# Names no module: the user may not view the module that the bay holds.
+INSTALLED_MODULE_WITHHELD = "the installed module is outside your view permission"
 REPLACE_HOLDER_CHANGED = "The conflicting module changed. Refresh Modules and try again."
 
 
@@ -990,10 +993,7 @@ def _select_bind_candidate(device, item, module_pk, server_key, interfaces, port
     if existing_owner is not None and existing_owner.device_id != device.pk:
         return None, {
             "status": "conflict",
-            "reason": (
-                f"port_id {port_id} already assigned to {existing_owner.device.name}/{existing_owner.name}; "
-                "not reassigning"
-            ),
+            "reason": f"port_id {port_id} already assigned to an interface of another device; not reassigning",
         }
 
     candidate = existing_owner
@@ -1380,6 +1380,16 @@ def _resolve_install_module_type(device, item, module_types, allowed_module_type
     return matched if matched is not None and matched.pk in allowed_module_type_ids else None
 
 
+def _occupied_bay_result(occupant, name, nameable, row_refusal, *, own):
+    """Return the skip of an occupied bay: only the row's own module that the user may name binds its port."""
+    # The table withholds such a row, so a module hidden since the render binds nothing.
+    if not nameable.filter(pk=occupant.pk).exists():
+        return {"status": "skipped", "name": name, "reason": INSTALLED_MODULE_WITHHELD}
+    if reason := row_refusal(creates=False, occupant_other=not own):
+        return {"status": "skipped", "name": name, "reason": reason}
+    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+
+
 class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
     """Install a module and all its installable descendants from LibreNMS inventory."""
 
@@ -1428,6 +1438,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
+        nameable = viewable_modules(self)
         page_device = self.restrict_object_or_404(Device, pk=page_device.pk)
         try:
             granted = _authorize_module_grant(
@@ -1530,6 +1541,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
@@ -1623,6 +1635,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         changeable_components,
         changeable_interfaces,
         deletable_interfaces,
+        nameable,
         exact_mappings=None,
         regex_mappings=None,
         norm_rules_bay=None,
@@ -1649,6 +1662,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             changeable_components (dict): The component querysets available for adoption.
             changeable_interfaces (QuerySet): The interfaces the caller can change.
             deletable_interfaces (QuerySet): The interfaces the caller can delete.
+            nameable (QuerySet): The modules the caller may name; an occupant outside it binds nothing.
             exact_mappings (list | None): The optional exact module bay mappings.
             regex_mappings (list | None): The optional regular expression module bay mappings.
             norm_rules_bay (dict | None): The optional module bay normalization rules.
@@ -1731,11 +1745,8 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                     .get(pk=matched_bay.pk)
                 )
                 if occupant := getattr(locked_bay, "installed_module", None):
-                    # Only the row's own module binds its port.
-                    occupant_other = not is_row_module(occupant, matched_type.pk, incoming, serial_context)
-                    if reason := row_refusal(creates=False, occupant_other=occupant_other):
-                        return {"status": "skipped", "name": name, "reason": reason}
-                    return {"status": "skipped", "name": name, "reason": BAY_ALREADY_OCCUPIED, "module_pk": occupant.pk}
+                    own = is_row_module(occupant, matched_type.pk, incoming, serial_context)
+                    return _occupied_bay_result(occupant, name, nameable, row_refusal, own=own)
                 holder_other = bool(placement.bay_id) and _holder_is_other(
                     device, locked_bay, placement.parent_index, naming_map, serial_context
                 )
@@ -1922,6 +1933,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
+        nameable = viewable_modules(self)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
@@ -2019,6 +2031,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                         changeable_components=changeable_components,
                         changeable_interfaces=changeable_interfaces,
                         deletable_interfaces=deletable_interfaces,
+                        nameable=nameable,
                         holder_of=holder_of,
                         user=request.user,
                     )
@@ -2535,6 +2548,10 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
             {
                 "device_pk": page_device.pk,
                 "module": module,
+                # The Module scope does not include its ModuleType, so the type is named only to its viewer.
+                "module_type_name": ModuleDisplay(self, type_ids=[module.module_type_id]).name(
+                    "type", module.module_type_id
+                ),
                 "mismatches": mismatches,
                 "server_key": server_key,
                 "selected_device_id": target_device.pk,
@@ -2844,11 +2861,13 @@ class ModuleMismatchPreviewView(
         if module_id is None or ent_index_int is None:
             return HttpResponse("Missing or invalid module_id/ent_index.", status=400)
 
+        # The modal names the installed module's bay, so the bay must be in view scope too.
         installed_module = self.restrict_object_or_404(
             Module,
             select_related=("module_type", "module_bay", "device"),
             pk=module_id,
             device=target_device,
+            pk__in=displayable_modules(self).values("pk"),
         )
 
         # The preview signs the replace and serial actions, so it needs the table's own grant for this row.
@@ -2908,7 +2927,7 @@ class ModuleMismatchPreviewView(
             incoming, serial_context, rules=serial_rules, exclude_pk=installed_module.pk
         )
         if elsewhere.kind is ResolutionKind.UNIQUE:
-            # The dialog names only a holder that the user may view.
+            # The dialog names the Device and the bay of a holder only when the user may view all three.
             serial_conflict = (
                 displayable_modules(self)
                 .filter(pk=elsewhere.object.pk)
@@ -3143,7 +3162,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
     """
 
     def post(self, request, pk):  # noqa: C901
-        from dcim.models import Device, Interface, Module
+        from dcim.models import Device, Interface, Module, ModuleBay
 
         self.required_object_permissions = {"POST": replace_permissions()}
         if error := self.require_all_permissions("POST"):
@@ -3170,6 +3189,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             messages.error(request, MODULE_ID_INVALID)
             return _modules_action_response(request, page_device, server_key)
 
+        # Replace installs into the bay of the module, so a bay outside the view scope refuses it.
         installed_module = self.restrict_object_or_404(
             Module,
             "change",
@@ -3177,6 +3197,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             pk=module_id,
             device=target_device,
             pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+            module_bay__in=self.restricted_queryset(ModuleBay),
         )
         # The grant signs the row whose module holds the bay, so a post without it is a stale form.
         holder_index = _coerce_positive_int(request.POST.get("holder_index"))
@@ -3253,6 +3274,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                         pk=module_id,
                         device=target_device,
                         pk__in=self.restricted_queryset(Module, "delete").values("pk"),
+                        module_bay__in=self.restricted_queryset(ModuleBay),
                     )
                     .select_related("module_type", "module_bay")
                     .first()
@@ -3331,11 +3353,14 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 # Remove the serial-conflicting module from its current location.
                 if conflict_module:
                     c_model = shown.name("type", conflict_module.module_type_id)
-                    c_bay = shown.name("bay", conflict_module.module_bay_id)
                     conflict_device = conflict_module.device
-                    c_device = conflict_device.name
+                    # The delete scope does not include view scope, so name the place only when the viewer may see it.
+                    if shown.shows("module", conflict_module.pk):
+                        c_place = f"{conflict_device.name}/{shown.name('bay', conflict_module.module_bay_id)}"
+                        conflict_removed_msg = f"Removed {c_model} from {c_place}."
+                    else:
+                        conflict_removed_msg = f"Removed {c_model} from its other location."
                     conflict_module.delete()
-                    conflict_removed_msg = f"Removed {c_model} from {c_device}/{c_bay}."
 
                 # Delete the currently installed module in the target bay
                 installed_module.delete()

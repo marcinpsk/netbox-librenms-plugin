@@ -50,6 +50,7 @@ _TRIM_LITERAL = "'" + TRIM_CHARACTERS.replace("'", "''") + "'"
 _IDENTITY_RUN = re.compile(r"[A-Za-z0-9]{3}")
 # PostgreSQL text holds neither a NUL byte nor a lone surrogate, in a column or in a query parameter.
 _UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+_SURROGATE = re.compile("[\ud800-\udfff]")
 _LOCK_PREFIX = "netbox-librenms-plugin:serial-identity"
 # Stop reading candidate rows when every incoming value has this many confirmed matches.
 _AMBIGUOUS_AT = 2
@@ -161,6 +162,9 @@ def _text(value) -> str:
     """Return a LibreNMS or NetBox value as trimmed text; LibreNMS sends an all-digit serial as a JSON number."""
     # A JSON bool, list or object is no serial, so its text has no identity.
     return str(value).strip() if value is not None and is_serial_value(value) else ""
+
+
+MALFORMED_SERIAL = "LibreNMS reports a serial that is not text or a number."
 
 
 def _stored_text(value) -> str:
@@ -359,15 +363,31 @@ def keeps_stored_serial(stored, incoming, model) -> bool:
         return False
 
 
+def direct_serial_sync_refusal(device) -> str:
+    """Return why a device-level serial cannot be synced directly, or an empty string."""
+    if device.virtual_chassis_id is not None:
+        return "The LibreNMS device serial cannot identify this virtual chassis member."
+    return ""
+
+
 # NetBox stores a serial in a PostgreSQL text column, which refuses a NUL byte.
 SERIAL_UNSTORABLE_REFUSAL = "The LibreNMS serial holds a NUL byte or a lone surrogate, which NetBox cannot store."
 
 
+def lookup_refusal(value) -> str:
+    """Return why no serial lookup can read the LibreNMS *value*, or "": it is not text or a number, or not storable."""
+    if not is_serial_value(value):
+        return MALFORMED_SERIAL
+    if _UNSTORABLE.search(display(value)):
+        return SERIAL_UNSTORABLE_REFUSAL
+    return ""
+
+
 def stored_form_refusal(value, model) -> str:
     """Return why a serial writer refuses to store the LibreNMS *value* in ``model.serial``, or "" when it can."""
+    if refusal := lookup_refusal(value):
+        return refusal
     text = display(value)
-    if _UNSTORABLE.search(text):
-        return SERIAL_UNSTORABLE_REFUSAL
     max_length = model._meta.get_field("serial").max_length
     if max_length is not None and len(text) > max_length:
         return f"The LibreNMS serial has {len(text)} characters; the field holds at most {max_length}."
@@ -397,12 +417,17 @@ def message_text(value) -> str:
     return display(value).replace("\x00", "\\x00").encode("utf-8", "backslashreplace").decode("utf-8")
 
 
+def page_text(value) -> str:
+    """Return ``display(value)`` with each unpaired surrogate replaced by U+FFFD: a UTF-8 page cannot encode one."""
+    return _SURROGATE.sub("\ufffd", display(value))
+
+
 def stored_form(value, model) -> str:
     """
     Return the text that a plugin writer stores in ``model.serial`` for the LibreNMS *value*.
 
     Raises:
-        ValidationError: The text is longer than the field; the writer refuses rather than cut it.
+        ValidationError: ``stored_form_refusal`` gives a reason.
 
     """
     if refusal := stored_form_refusal(value, model):
@@ -667,7 +692,26 @@ def _resolve(
     return results
 
 
-def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, exclude_pks=(), lock=False) -> dict:
+def _row_context(rules: SerialRules, master, context: SerialContext | None = None):
+    """
+    Return the context reader of a Device lookup.
+
+    It reads the members of the chassis master *master* under *context*; None takes the type that the object holds.
+    """
+    if master is None or master.virtual_chassis_id is None:
+        return rules.for_device
+
+    def row_context(row):
+        if row.virtual_chassis_id == master.virtual_chassis_id and row.virtual_chassis.master_id == master.pk:
+            return rules.for_device(master) if context is None else context
+        return rules.for_device(row)
+
+    return row_context
+
+
+def resolve_devices(
+    serials: Iterable, *, rules: SerialRules | None = None, exclude_pks=(), lock=False, master=None
+) -> dict:
     """
     Return ``{serial_text: Resolution}``: the Devices that hold each incoming serial, in one query.
 
@@ -676,6 +720,7 @@ def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, excl
         rules: The batch's serial rules; None reads them.
         exclude_pks: Devices to leave out before the count, for example the device that a write changes.
         lock: Lock confirmed matches ``FOR UPDATE`` and check their identity again; the caller holds a transaction.
+        master: A chassis master whose object can hold a new type; its members are read under that type.
 
     """
     from dcim.models import Device
@@ -684,7 +729,7 @@ def resolve_devices(serials: Iterable, *, rules: SerialRules | None = None, excl
     queryset = Device.objects.select_related("device_type", "virtual_chassis__master__device_type")
     if exclude_pks:
         queryset = queryset.exclude(pk__in=list(exclude_pks))
-    return _resolve(queryset, serials, rules=rules, row_context=rules.for_device, lock=lock)
+    return _resolve(queryset, serials, rules=rules, row_context=_row_context(rules, master), lock=lock)
 
 
 def resolve_device(serial, *, rules: SerialRules | None = None, exclude_pks=(), lock=False) -> Resolution:
@@ -713,14 +758,7 @@ def resolve_devices_write(
     queryset = Device.objects.select_related("device_type", "virtual_chassis__master__device_type")
     if exclude_pks:
         queryset = queryset.exclude(pk__in=list(exclude_pks))
-    row_context = rules.for_device
-    if master is not None and master.virtual_chassis_id is not None:
-
-        def row_context(row):
-            if row.virtual_chassis_id == master.virtual_chassis_id and row.virtual_chassis.master_id == master.pk:
-                return context
-            return rules.for_device(row)
-
+    row_context = _row_context(rules, master, context)
     return _resolve(queryset, serials, rules=rules, row_context=row_context, lock=False, writer=context)
 
 
@@ -735,6 +773,9 @@ def resolve_device_write(
 
 def is_sole_holder(device, incoming, *, rules: SerialRules, exclude_pks=()) -> bool:
     """Return whether *device* is the one Device, apart from *exclude_pks*, that holds the hardware *incoming* names."""
+    # The text of a boolean or a list can equal a stored serial, but such a value names no hardware.
+    if not is_serial_value(incoming):
+        return False
     holder = resolve_device(incoming, rules=rules, exclude_pks=exclude_pks).object
     return holder is not None and holder.pk == device.pk
 
@@ -951,7 +992,7 @@ def device_assignment(device, incoming, *, rules: SerialRules, write_set_pks=(),
 
 def other_device_holder(device, incoming, *, rules: SerialRules) -> Resolution | None:
     """Return the refusing Resolution of the Devices apart from *device* that hold *incoming*, as an import lookup counts them."""
-    other = resolve_device(incoming, rules=rules, exclude_pks=[device.pk])
+    other = resolve_devices([incoming], rules=rules, exclude_pks=[device.pk], master=device)[_text(incoming)]
     return other if other.kind in REFUSING else None
 
 
