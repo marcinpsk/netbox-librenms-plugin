@@ -1,3 +1,4 @@
+import functools
 import hashlib
 import json
 import logging
@@ -3796,11 +3797,16 @@ def build_migrated_context(obj, server_key: str = "default", *, user=None) -> di
     # Defer the row fetch until a template reads the winner (cable/module/VLAN never do), saving a
     # query per HTMX refresh.
     winner = SimpleLazyObject(visible_winner)
+
+    @functools.cache  # A tab reads it again for each row.
+    def winner_hidden():
+        return not winner and Device.objects.filter(pk=marker.device_id).exists()
+
     return {
         "migrated_to_marker": marker,
         "migrated_to_winner": winner,
         # A hidden winner is not a deleted one: the page must not call the marker stale.
-        "migrated_to_winner_hidden": lambda: not winner and Device.objects.filter(pk=marker.device_id).exists(),
+        "migrated_to_winner_hidden": winner_hidden,
     }
 
 

@@ -1689,6 +1689,20 @@ def test_each_ip_move_row_tells_a_hidden_merge_winner_apart_from_a_deleted_one(c
     assert alerts == [winner_state]
 
 
+@pytest.mark.django_db
+def test_the_ip_tab_checks_once_whether_its_merge_winner_exists(client, server):
+    """The alert and each Move cell tell a hidden winner from a deleted one with one query for the page."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        html, winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", "hidden")
+
+    assert html.count('data-migration-winner="hidden"') == 3
+    exists = f'FROM "dcim_device" WHERE "dcim_device"."id" = {winner_pk} LIMIT 1'
+    assert len([query for query in queries if exists in query["sql"]]) == 1
+
+
 @transactional_db_with_all_apps()
 def test_a_member_link_that_commits_while_the_link_waits_makes_it_stale(server):
     """The Link locks every chassis member, so a member's link that is open meanwhile commits first."""
