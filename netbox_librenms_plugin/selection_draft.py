@@ -18,6 +18,7 @@ import secrets
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import partial
 from hashlib import sha256
 from types import MappingProxyType
 
@@ -116,8 +117,10 @@ def _new_record(scope, generation, fingerprint, *, cleared):
         "scope": scope,
         "generation": generation,
         "fingerprint": fingerprint,
-        # Whether it replaced rows of the user, who was not told yet.
+        # Whether it replaced rows of the user and no command of the user changed it since.
         "cleared": cleared,
+        # Whether a command of the user changed it; the rows that seed() stored are not the user's.
+        "touched": False,
         "revision": 0,
         "entries": {},
         "fences": {},
@@ -163,9 +166,9 @@ class SelectionDraft:
 
         A stored draft of another scope or generation is replaced by an empty one only while *generation*
         is the published one. A presentation of an older generation gets a detached empty draft, which is
-        never stored: every command on it conflicts, so it cannot replace the newer draft. A draft that replaced
-        one of the same scope that had entries (a data refresh) keeps that fact for :meth:`take_cleared`; a
-        scope change starts empty with no notice.
+        never stored: every command on it conflicts, so it cannot replace the newer draft. A draft that replaces
+        rows of the user in the same scope (a data refresh) is :attr:`cleared`; a scope change starts empty
+        with no notice.
 
         Args:
             user (User): The signed-in user who owns the draft.
@@ -195,7 +198,9 @@ class SelectionDraft:
                 return cls(key, record)
             if published() != generation:
                 return cls(key, _new_record(scope, generation, fingerprint, cleared=False))
-            cleared = bool(record and record["scope"] == scope and (record["entries"] or record["cleared"]))
+            cleared = bool(record and record["scope"] == scope) and (
+                bool(record["entries"]) if record["touched"] else record["cleared"]
+            )
             record = _new_record(scope, generation, fingerprint, cleared=cleared)
             cache.set(key, record, DRAFT_TTL_SECONDS)
         return cls(key, record)
@@ -216,16 +221,10 @@ class SelectionDraft:
         cache.touch(key, DRAFT_TTL_SECONDS)
         return cls(key, record)
 
-    def take_cleared(self):
-        """Return whether this draft replaced rows of the user, once: the caller tells the user."""
-        if not self._record["cleared"]:
-            return False
-        with _locked(self._key):
-            record = cache.get(self._key)
-            if record is None or record["draft_id"] != self.draft_id or not record["cleared"]:
-                return False
-            cache.set(self._key, {**record, "cleared": False}, DRAFT_TTL_SECONDS)
-        return True
+    @property
+    def cleared(self):
+        """Return whether this draft replaced rows of the user, until the user's first command on it."""
+        return self._record["cleared"]
 
     @property
     def draft_id(self):
@@ -258,16 +257,17 @@ class SelectionDraft:
             DraftConflict: If the stored draft has another id or revision.
 
         """
+        return self._mutate(draft_id, expected_revision, partial(_assign, assignments))
 
-        def change(entries):
-            for row_key, assignment in assignments.items():
-                entry = entries.get(row_key, {"choices": {}})
-                entry["intent"] = Intent(assignment.intent).value
-                entry["evidence"] = assignment.evidence
-                _put(entries, row_key, entry)
-            return assignments.keys()
+    def seed(self, assignments):
+        """
+        Set the first rows of a draft that nobody changed yet, for the page and not for the user.
 
-        return self._mutate(draft_id, expected_revision, change)
+        Raises:
+            DraftConflict: If the stored draft is another one, or changed.
+
+        """
+        self._mutate(self.draft_id, 0, partial(_assign, assignments), by_user=False)
 
     def choose(self, draft_id, expected_revision, row_key, field, value):
         """
@@ -407,7 +407,7 @@ class SelectionDraft:
                 cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
 
-    def _mutate(self, draft_id, expected_revision, change):
+    def _mutate(self, draft_id, expected_revision, change, *, by_user=True):
         """Apply *change* to the stored entries when the draft is still the client's; it returns the changed keys."""
         with _locked(self._key):
             record = cache.get(self._key)
@@ -417,9 +417,21 @@ class SelectionDraft:
             for row_key in list(change(record["entries"])):
                 record["fences"][row_key] = revision
             record["revision"] = revision
+            if by_user:
+                record.update(touched=True, cleared=False)
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
         return revision
+
+
+def _assign(assignments, entries):
+    """Set the intent of each row in the stored *entries*, and return the row keys."""
+    for row_key, assignment in assignments.items():
+        entry = entries.get(row_key, {"choices": {}})
+        entry["intent"] = Intent(assignment.intent).value
+        entry["evidence"] = assignment.evidence
+        _put(entries, row_key, entry)
+    return assignments.keys()
 
 
 def hidden_selection(entries, shown):

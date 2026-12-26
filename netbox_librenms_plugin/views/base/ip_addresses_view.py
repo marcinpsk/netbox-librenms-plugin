@@ -88,7 +88,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
             "filters": filters,
             # The row count before the filter, shown only while a filter narrows the table.
             "filtered_from": filtered_from,
-            **draft_context(table, IP_DRAFT.take_cleared(request, draft)),
+            **draft_context(table, draft),
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": server_key,

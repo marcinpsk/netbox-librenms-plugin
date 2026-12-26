@@ -463,6 +463,14 @@ class TestSetPrimaryIp:
 
         assert not _checked(ip_tab(client, tab), MANAGEMENT_ROW)
 
+    def test_a_refresh_of_a_draft_that_only_the_page_seeded_gives_no_notice(self, client, tab):
+        self._enable(client)
+        assert _checked(ip_tab(client, tab), MANAGEMENT_ROW)
+
+        _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+
+        assert "data-selection-cleared" not in ip_tab(client, tab).html
+
     def test_the_switch_selects_and_clears_the_management_row(self, client, tab):
         state = ip_tab(client, tab)
         assert not _checked(state, MANAGEMENT_ROW)
@@ -530,24 +538,28 @@ def test_a_data_refresh_clears_the_selection_and_says_so(client, live_librenms, 
     )
 
     assert "data-selection-cleared" in refreshed.content.decode()
+    # The page reads the tab again after its own refresh, and an answer can be lost: a read keeps the notice.
     after = ip_tab(client, tab)
     assert not _checked(after, CREATE_ROW)
-    assert "data-selection-cleared" not in after.html
+    assert "data-selection-cleared" in after.html
+
+    assert _select(client, after, [CREATE_ROW]).status_code == 204
+    assert "data-selection-cleared" not in ip_tab(client, tab).html
 
 
-def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_ip_tab(client, tab):
+def test_a_page_of_another_tab_keeps_the_cleared_notice_of_the_ip_tab(client, tab):
     select_ip_rows(client, tab, [CREATE_ROW])
     _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
     page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[tab.pk])
 
-    other, first, second = [
+    other, shown = [
         client.get(page, {"tab": name, "server_key": SERVER_KEY}).content.decode()
-        for name in ("interfaces", "ipaddresses", "ipaddresses")
+        for name in ("interfaces", "ipaddresses")
     ]
 
-    # Each page renders the pane of the IP tab, but only the second one shows it to the user.
-    assert all('id="librenms-ipaddress-table"' in html for html in (other, first, second))
-    assert ["data-selection-cleared" in html for html in (other, first, second)] == [False, True, False]
+    # The other page renders the pane of the IP tab too.
+    assert 'id="librenms-ipaddress-table"' in other
+    assert "data-selection-cleared" in shown
 
 
 def test_a_selected_row_that_offers_nothing_now_is_marked_and_leaves_the_selection_with_a_submit(client, tab):

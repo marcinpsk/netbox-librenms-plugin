@@ -68,7 +68,7 @@ def test_a_new_draft_is_empty_and_every_open_returns_the_same_draft():
 
     draft = _open(user, device)
 
-    assert (draft.revision, draft.entries(), draft.take_cleared()) == (0, {}, False)
+    assert (draft.revision, draft.entries(), draft.cleared) == (0, {}, False)
     again = _open(user, device)
     assert (again.draft_id, again.revision) == (draft.draft_id, 0)
 
@@ -135,7 +135,7 @@ def test_a_choice_is_kept_without_an_intent_and_removing_the_last_choice_removes
 
 
 @pytest.mark.django_db
-def test_another_generation_or_fingerprint_starts_an_empty_draft_and_reports_it_once():
+def test_another_generation_or_fingerprint_starts_an_empty_draft_and_reports_it():
     user, device = _user("draft-generation"), make_device("draft-generation")
     draft = _open(user, device, fingerprint="f1")
     draft.assign(draft.draft_id, 0, {"ip-1": Assignment(Intent.ON, EVIDENCE)})
@@ -143,34 +143,60 @@ def test_another_generation_or_fingerprint_starts_an_empty_draft_and_reports_it_
     refreshed = _open(user, device, generation="g2", fingerprint="f1")
 
     assert refreshed.draft_id != draft.draft_id
-    assert (refreshed.revision, refreshed.entries(), refreshed.take_cleared()) == (0, {}, True)
-    assert _open(user, device, generation="g2", fingerprint="f1").take_cleared() is False
+    assert (refreshed.revision, refreshed.entries(), refreshed.cleared) == (0, {}, True)
     # The old draft id cannot change the new draft.
     with pytest.raises(DraftConflict):
         draft.assign(draft.draft_id, 1, {"ip-2": Assignment(Intent.ON, EVIDENCE)})
 
     refreshed.assign(refreshed.draft_id, 0, {"ip-3": Assignment(Intent.OFF)})
     replaced = _open(user, device, generation="g2", fingerprint="f2")
-    assert (replaced.entries(), replaced.take_cleared()) == ({}, True)
-    # A draft with no rows is replaced without a notice.
-    assert _open(user, device, generation="g3", fingerprint="f2").take_cleared() is False
+    assert (replaced.entries(), replaced.cleared) == ({}, True)
 
 
 @pytest.mark.django_db
-def test_a_replaced_selection_is_reported_later_also_after_another_refresh_or_a_change():
+def test_the_notice_stays_until_the_first_command_of_the_user():
     user, device = _user("draft-cleared"), make_device("draft-cleared")
     draft = _open(user, device)
     draft.assign(draft.draft_id, 0, {"ip-1": Assignment(Intent.ON, EVIDENCE)})
+    seeded = {"ip-9": Assignment(Intent.ON, EVIDENCE)}
 
-    # No page showed the tab after the first refresh.
-    _open(user, device, generation="g2")
+    # No read, no refresh before a command and no seed of the page takes the notice.
+    _open(user, device, generation="g2").seed(seeded)
+    assert _open(user, device, generation="g2").cleared is True
     refreshed = _open(user, device, generation="g3")
-    refreshed.assign(refreshed.draft_id, 0, {"ip-2": Assignment(Intent.ON, EVIDENCE)})
+    refreshed.seed(seeded)
+    assert _open(user, device, generation="g3").cleared is True
+    with pytest.raises(DraftConflict):
+        refreshed.seed(seeded)
 
-    shown = _open(user, device, generation="g3")
-    assert [shown.take_cleared(), shown.take_cleared()] == [True, False]
-    after = _open(user, device, generation="g3")
-    assert (after.take_cleared(), after.revision, list(after.entries())) == (False, 1, ["ip-2"])
+    refreshed.assign(refreshed.draft_id, 1, {"ip-2": Assignment(Intent.ON, EVIDENCE)})
+    assert _open(user, device, generation="g3").cleared is False
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("command", ["assign", "choose", "clear", "claim"])
+def test_each_command_of_the_user_takes_the_notice_away(command):
+    user, device = _user("draft-command"), make_device("draft-command")
+    draft = _open(user, device)
+    draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
+    draft = _open(user, device, generation="g2")
+    arguments = {"assign": [{}], "choose": ["ip-1", "vrf", "7"], "clear": [set()], "claim": []}
+
+    getattr(draft, command)(draft.draft_id, 0, *arguments[command])
+
+    assert _open(user, device, generation="g2").cleared is False
+
+
+@pytest.mark.django_db
+def test_a_replaced_draft_without_rows_of_the_user_gives_no_notice():
+    user, device = _user("draft-no-rows"), make_device("draft-no-rows")
+    _open(user, device).seed({"ip-9": Assignment(Intent.ON, EVIDENCE)})
+    emptied = _open(user, device, generation="g2")
+    assert emptied.cleared is False
+    emptied.assign(emptied.draft_id, 0, {"ip-1": Assignment(Intent.ON, EVIDENCE)})
+    emptied.assign(emptied.draft_id, 1, {"ip-1": Assignment(Intent.NONE)})
+
+    assert _open(user, device, generation="g3").cleared is False
 
 
 @pytest.mark.django_db
@@ -204,7 +230,7 @@ def test_another_scope_starts_a_new_draft_and_a_return_does_not_bring_back_the_o
     back = _open(user, device)
 
     assert len({draft.draft_id, rescoped.draft_id, back.draft_id}) == 3
-    assert (back.entries(), back.take_cleared()) == ({}, False)
+    assert (back.entries(), back.cleared) == ({}, False)
     assert _find(user, device, scope=other_scope) is None
     # The commands and the restore of the earlier draft change nothing.
     with pytest.raises(DraftConflict):

@@ -78,7 +78,6 @@ from netbox_librenms_plugin.sync_cache import (
     withhold_unavailable_snapshots,
 )
 from netbox_librenms_plugin.sync_query import SyncQuery
-from netbox_librenms_plugin.sync_rows import ACTIVE_TAB_ATTRIBUTE
 from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.utils import (
     build_migrated_context,
@@ -616,8 +615,6 @@ class BaseLibreNMSSyncView(
         # overwrite the choice, and an unchanged choice must not cost a write per page view.
         if posted_sync_tab in applicable_tab_names and active_sync_tab != remembered_sync_tab:
             save_user_pref(request, SYNC_TAB_PREFERENCE, active_sync_tab)
-        # The page renders every pane, but the user sees only this tab.
-        setattr(request, ACTIVE_TAB_ATTRIBUTE, active_sync_tab)
         page_query = SyncQuery.from_request(request)
         sync_tab_urls = {
             sync_tab.value: page_query.tab_url(request.path, sync_tab.value) for sync_tab in applicable_tabs

@@ -48,8 +48,6 @@ from netbox_librenms_plugin.utils import get_interface_name_field, normalize_ip_
 # The draft choice that holds a row's VRF: "" is Global, else the VRF pk.
 VRF_CHOICE = "vrf"
 ROWS_TEMPLATE = "netbox_librenms_plugin/inc/sync_table_rows.html"
-# The request attribute that names the active tab of a full page, which renders the pane of every tab.
-ACTIVE_TAB_ATTRIBUTE = "librenms_active_sync_tab"
 # The path that a submit names for a row that offers no operation now.
 ROW_UNAVAILABLE = "row.unavailable"
 # The header of every draft command answer: the draft revision after the command.
@@ -141,12 +139,6 @@ class DraftTab:
     def find(self, request, obj, server_key, snapshot):
         """Return the request user's stored draft of the snapshot that a command read, or None."""
         return SelectionDraft.find(*self._identity(request, obj, server_key, snapshot))
-
-    def take_cleared(self, request, draft):
-        """Return whether the page must say that *draft* replaced the user's rows: once, and only where the tab shows."""
-        if getattr(request, ACTIVE_TAB_ATTRIBUTE, self.tab.value) != self.tab.value:
-            return False
-        return draft.take_cleared()
 
     def authentic_operation(self, request, obj, server_key, token):
         """
@@ -317,18 +309,18 @@ class DraftTab:
         table.attrs["data-draft-hidden"] = str(draft.hidden({bound.record[self.key_field] for bound in page}))
 
 
-def draft_context(table, cleared):
+def draft_context(table, draft):
     """
     Return the template context of the draft that a bound *table* shows.
 
     Args:
         table (Table): The table that ``DraftTab.bind`` bound.
-        cleared (bool): The result of ``DraftTab.take_cleared``.
+        draft (SelectionDraft): The draft that the table shows.
 
     """
     return {
-        # The page then says that the selection is gone.
-        "selection_cleared": cleared,
+        # The page then says that the selection is gone, until the user's first command.
+        "selection_cleared": draft.cleared,
         # The number of selected rows that the page does not show, which the submit takes too.
         "hidden_selected": int(table.attrs["data-draft-hidden"]),
         # The draft of the table without the table, for a page that shows no row (an invalid filter).
@@ -471,7 +463,7 @@ def seed_management_rows(request, assessment, draft):
     # This request renders the tab, so it shows the tokens of these rows (in the table, for an off-page row).
     shown = {row["row_id"]: row["evidence_token"] or None for row in assessment.rows}
     try:
-        draft.assign(draft.draft_id, 0, management_assignments(assessment.rows, True, shown))
+        draft.seed(management_assignments(assessment.rows, True, shown))
     except DraftConflict:
         return False
     return True

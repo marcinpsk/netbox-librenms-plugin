@@ -488,19 +488,18 @@ class TestTheSubmit:
         assert "VLAN 310" in refusal and "schedule.cycle" in refusal
         assert _tab(client, device).checked == ["300", "310"]
 
-    def test_a_page_of_another_tab_leaves_the_cleared_notice_for_the_vlans_tab(self, client, device):
+    def test_the_cleared_notice_stays_until_the_first_selection(self, client, device):
         select_rows(client, device, "vlans", ["310"])
         seed_vlans(device, SOURCE)
         page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk])
 
-        other, first, second = [
-            client.get(page, {"tab": name, "server_key": SERVER_KEY}).content.decode()
-            for name in ("ipaddresses", "vlans", "vlans")
-        ]
+        # The page of another tab renders the pane of the VLANs tab too.
+        other = client.get(page, {"tab": "ipaddresses", "server_key": SERVER_KEY}).content.decode()
+        assert 'id="librenms-vlan-table"' in other
+        assert ["data-selection-cleared" in _tab(client, device).html for _read in range(2)] == [True, True]
 
-        # Each page renders the pane of the VLANs tab, but only the second one shows it to the user.
-        assert all('id="librenms-vlan-table"' in html for html in (other, first, second))
-        assert ["data-selection-cleared" in html for html in (other, first, second)] == [False, True, False]
+        select_rows(client, device, "vlans", ["310"])
+        assert "data-selection-cleared" not in _tab(client, device).html
 
 
 class TestTheRowAction:
