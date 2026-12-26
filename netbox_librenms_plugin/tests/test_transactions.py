@@ -1,6 +1,6 @@
 """The transaction runner and the lock-conflict classifier, driven by real PostgreSQL lock conflicts."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from uuid import uuid4
 
 import pytest
@@ -37,6 +37,7 @@ from netbox_librenms_plugin.transactions import (
     run_transaction,
     saved_in_scope,
     update_existing_row,
+    savepoint_with_events,
 )
 from netbox_librenms_plugin.server_mappings import (
     LibreNMSPortBindingBusy,
@@ -747,7 +748,8 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     """A merge side that changed after the build records its conflict, so a broad handler cannot commit the attempt."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.server_mappings import merge_links, persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.server_mappings import persist_mapping, persist_merge, read_mapping
+    from netbox_librenms_plugin.tests.mapping_fixtures import merge_change
     from netbox_librenms_plugin.tests.conftest import make_device
 
     suffix = uuid4().hex[:8]
@@ -758,7 +760,7 @@ def test_a_stale_merge_side_that_work_swallowed_is_still_retried():
     def work():
         calls.append(len(calls) + 1)
         rows = [Device.objects.get(pk=winner.pk), Device.objects.get(pk=donor.pk)]
-        merge = merge_links(*rows, "default")
+        merge = merge_change(*rows, "default")
         if len(calls) == 1:
             seed_stored_mapping_row(donor, {"default": {"id": 9407}})
 
@@ -940,3 +942,32 @@ def test_a_committed_event_for_an_object_the_request_already_queued_is_kept_as_w
 
     assert len(events) == 2
     assert events[0] is not events[1]
+
+
+# ---------------------------------------------------------------------------
+# savepoint_with_events
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("end", ["kept", "exception", "caught-database-error"])
+def test_a_savepoint_that_rolls_back_drops_the_events_of_its_block(end):
+    from dcim.models import Site
+
+    with _netbox_request_context():
+        before = _site("before-the-block")
+        try:
+            with savepoint_with_events():
+                inside = _site("in-the-block")
+                if end == "exception":
+                    raise LookupError
+                if end == "caught-database-error":
+                    # Model.save() marks the savepoint for rollback, and the block ends without an exception.
+                    with suppress(IntegrityError):
+                        Site(name=inside.name, slug="same-name").save()
+        except LookupError:
+            pass
+        queued = set(_queued_events())
+
+    assert queued == {f"dcim.site:{before.pk}"} | ({f"dcim.site:{inside.pk}"} if end == "kept" else set())
+    assert Site.objects.filter(name="in-the-block").exists() is (end == "kept")

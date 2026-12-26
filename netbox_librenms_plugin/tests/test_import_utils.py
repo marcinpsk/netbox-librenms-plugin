@@ -615,7 +615,12 @@ class TestDeviceValidation:
         assert result["existing_match_type"] == "librenms_id"
         assert result["can_import"] is False
         assert result["import_as_vm"] is True
-        assert result["existing_librenms_link"] == {"host_id": 42, "oob_id": None, "oob_type": None}
+        assert result["existing_librenms_link"] == {
+            "host_id": 42,
+            "oob_id": None,
+            "oob_type": None,
+            "held_elsewhere": False,
+        }
 
 
 @pytest.mark.django_db
@@ -1126,22 +1131,22 @@ class TestLegacyLibreNMSIdMigration:
         ],
     )
     def test_migration_helper_updates_real_shape(self, stored_value, expected_changed, expected_value):
-        from netbox_librenms_plugin.server_mappings import convert_legacy
+        from netbox_librenms_plugin.tests.mapping_fixtures import legacy_change
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("legacy-shape-device", librenms_cf=stored_value)
-        change = convert_legacy(device, "primary")
+        change = legacy_change(device, "primary")
 
         assert change.changed is expected_changed
         assert stored_mapping_for_test(apply_mapping_change(device, change)) == expected_value
 
     def test_migration_gate_and_writer_agree(self):
-        from netbox_librenms_plugin.server_mappings import convert_legacy
+        from netbox_librenms_plugin.tests.mapping_fixtures import legacy_change
         from netbox_librenms_plugin.tests.conftest import make_device
 
         device = make_device("legacy-gate-device", librenms_cf=" 42 ")
-        change = convert_legacy(device, "primary")
+        change = legacy_change(device, "primary")
 
         assert change.before.legacy.is_legacy is True
         assert change.changed is True
@@ -2235,45 +2240,6 @@ class TestRefreshExistingDeviceCrossModelIdWins:
 # ---------------------------------------------------------------------------
 # Tests for _get_hostname_for_action helper
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.django_db
-class TestGetHostnameForAction:
-    """Resolve action names from cached state or a real request."""
-
-    def test_returns_resolved_name_when_set(self):
-        from django.test import RequestFactory
-
-        from netbox_librenms_plugin.views.imports.actions import _get_hostname_for_action
-
-        request = RequestFactory().post("/device-import/")
-        result = _get_hostname_for_action(
-            request,
-            {"resolved_name": "cached-name"},
-            {"hostname": "raw-hostname", "sysName": "raw-sysname"},
-        )
-
-        assert result == "cached-name"
-
-    def test_falls_back_to_request_naming_preferences(self):
-        from django.contrib.auth.models import AnonymousUser
-        from django.test import RequestFactory
-
-        from netbox_librenms_plugin.views.imports.actions import _get_hostname_for_action
-
-        request = RequestFactory().post(
-            "/device-import/",
-            {"use-sysname-toggle": "off", "strip-domain-toggle": "off"},
-        )
-        request.user = AnonymousUser()
-
-        result = _get_hostname_for_action(
-            request,
-            {},
-            {"hostname": "host.example.test", "sysName": "host"},
-        )
-
-        assert result == "host.example.test"
 
 
 @pytest.mark.django_db

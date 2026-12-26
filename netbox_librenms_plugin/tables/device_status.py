@@ -1,5 +1,6 @@
 import json
-from urllib.parse import quote_plus
+from dataclasses import replace
+from urllib.parse import quote_plus, urlencode
 
 import django_tables2 as tables
 from dcim.models import Device
@@ -17,7 +18,9 @@ from netbox_librenms_plugin.import_plan import (
     DECLARED_LABELS,
     PRESELECTED_DECLARED,
     ImportObjectType,
+    ImportRowIntent,
     VMPlacementMethod,
+    import_row_fields,
     import_row_hx_include,
 )
 from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
@@ -26,7 +29,11 @@ from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.server_selection import get_librenms_sync_device
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
-_IMPORT_NAMING_INCLUDE = "#use-sysname-toggle, #strip-domain-toggle"
+
+def _has_declared_control(record: dict) -> bool:
+    """Return whether the import row has the choice between a host and a controller."""
+    match_type = record.get("_validation", {}).get("existing_match_type")
+    return lacks_address(record) and match_type not in ("librenms_id", "librenms_oob")
 
 
 class DeviceStatusTable(DeviceTable):
@@ -362,9 +369,10 @@ class DeviceImportTable(tables.Table):
         validation = record.get("_validation", {})
         existing = validation.get("existing_device")
         if existing:
-            return mark_safe(
+            return format_html(
                 '<span class="badge bg-yellow-lt">Review existing match</span>'
-                '<div class="small text-secondary">Import setup is not applicable</div>'
+                '<div class="small text-secondary">Import setup is not applicable</div>{}',
+                self.render_declared(None, record),
             )
 
         intent = validation.get("_import_intent")
@@ -468,11 +476,11 @@ class DeviceImportTable(tables.Table):
         )
 
     def render_declared(self, value, record):
-        """Render the choice between a host and a controller for a row without an address and without a match."""
-        if not lacks_address(record):
+        """Render the choice between a host and a controller for a row without an address and without a stored link."""
+        validation = record.get("_validation", {})
+        if not _has_declared_control(record):
             return ""
         device_id = record.get("device_id")
-        validation = record.get("_validation", {})
         selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
         options = format_html_join(
             "",
@@ -810,6 +818,7 @@ class DeviceImportTable(tables.Table):
         is_vm = intent.is_vm if intent is not None else validation.get("import_as_vm", False)
 
         vc_attributes = self._build_vc_attributes(validation, record)
+        details_attrs = self._details_button_attrs(record)
 
         buttons = []
 
@@ -829,7 +838,6 @@ class DeviceImportTable(tables.Table):
             )
 
             # Add details/conflict button for conflict resolution actions
-            details_url = self._build_validation_details_url(device_id, validation)
             match_type = validation.get("existing_match_type", "")
             serial_action = validation.get("serial_action")
             has_mismatch = validation.get("device_type_mismatch", False)
@@ -938,17 +946,11 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm {btn_class}" '
                 f"{aria_attr}"
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="{btn_title}">'
+                f'title="{btn_title}"{details_attrs}>'
                 f'<i class="mdi {btn_icon}"></i><span class="device-import-action-label">{btn_label}</span></button>'
             )
         elif is_ready:
             # Ready to import - show Import and Details buttons
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn device-ready" '
@@ -961,31 +963,19 @@ class DeviceImportTable(tables.Table):
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-primary" '
                 f'aria-label="View details" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View details">'
+                f'title="View details"{details_attrs}>'
                 f'<i class="mdi mdi-information-outline"></i><span class="device-import-action-label visually-hidden"> Details</span></button>'
             )
         elif can_import:
             # Has warnings - show Review button with Details
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-warning" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="Review and import">'
+                f'title="Review and import"{details_attrs}>'
                 f'<i class="mdi mdi-alert"></i><span class="device-import-action-label"> Review</span></button>'
             )
         else:
             # Cannot import (usually missing role) - show Import button (disabled until role selected) and Details
-            details_url = self._build_validation_details_url(device_id, validation)
-
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-success device-import-btn" '
@@ -997,11 +987,7 @@ class DeviceImportTable(tables.Table):
             buttons.append(
                 f'<button type="button" '
                 f'class="btn btn-sm btn-outline-danger" '
-                f'hx-get="{details_url}" '
-                f'hx-include="{_IMPORT_NAMING_INCLUDE}" '
-                f'hx-target="#htmx-modal-content" '
-                f'hx-swap="innerHTML" '
-                f'title="View validation details">'
+                f'title="View validation details"{details_attrs}>'
                 f'<i class="mdi mdi-alert-circle"></i><span class="device-import-action-label"> Details</span></button>'
             )
 
@@ -1033,7 +1019,7 @@ class DeviceImportTable(tables.Table):
         if vc_data.get("detection_failed") or vc_data.get("detection_error"):
             return format_html(
                 '<button type="button" class="badge bg-yellow-lt border-0" '
-                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+                'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
                 'title="View virtual chassis error details">'
                 '<i class="mdi mdi-alert"></i> Stack Error</button>',
                 vc_url,
@@ -1043,20 +1029,38 @@ class DeviceImportTable(tables.Table):
         member_count = vc_data.get("member_count", 0)
         return format_html(
             '<button type="button" class="badge bg-cyan-lt border-0" '
-            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" '
+            'hx-get="{}" hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace" '
             'title="View virtual chassis details">'
             '<i class="mdi mdi-server-network"></i> Stack, {}</button>',
             vc_url,
             member_count,
         )
 
-    def _build_validation_details_url(self, device_id: int, validation: dict) -> str:
+    def _details_button_attrs(self, record) -> str:
+        """Return the HTMX attributes of a button that opens the dialog with the present choices of its row."""
+        device_id = record.get("device_id")
+        validation = record.get("_validation", {})
+        # The parser refuses a field that it gets twice, so the URL has only the fields without a control in the row.
+        fields = {}
+        if validation.get("existing_device"):
+            intent = self._details_intent(device_id, validation)
+            fields = import_row_fields(replace(intent, declared=None) if _has_declared_control(record) else intent)
+        return flatatt(
+            {
+                "hx-get": self._details_url(device_id, validation, fields),
+                "hx-include": import_row_hx_include(device_id),
+                "hx-target": "#htmx-modal-content",
+                "hx-swap": "innerHTML",
+                "hx-sync": "#htmx-modal-content:replace",
+            }
+        )
+
+    def validation_details_url(self, device_id: int, validation: dict) -> str:
         """
         Build a validation-details URL that preserves the complete import intent.
 
-        The modal can open without access to the row's live controls, such as for an
-        existing match whose setup controls are hidden. Carry the same field names as
-        the import form so the details request cannot lose its model or placement.
+        A control of the open dialog asks for the dialog again without access to the import row. The URL
+        has the same field names as the import form, so the request cannot lose its model or placement.
 
         Args:
             device_id: LibreNMS device ID.
@@ -1066,12 +1070,16 @@ class DeviceImportTable(tables.Table):
             str: Complete URL with query parameters.
 
         """
+        return self._details_url(device_id, validation, import_row_fields(self._details_intent(device_id, validation)))
+
+    def _details_url(self, device_id: int, validation: dict, fields: dict[str, str]) -> str:
+        """Return the URL of the validation dialog with *fields* of the import row."""
         details_url = reverse(
             "plugins:netbox_librenms_plugin:device_validation_details",
             kwargs={"device_id": device_id},
         )
 
-        params = []
+        params = {}
 
         # Scope the modal to the server the import page was rendered for, so the modal-open GET
         # (which reaches DeviceValidationDetailsView via its own URL, with no parent handler to
@@ -1079,63 +1087,53 @@ class DeviceImportTable(tables.Table):
         # LibreNMSSettings.selected_server (which may have drifted).
         server_key = getattr(self, "server_key", None)
         if server_key:
-            params.append(f"server_key={quote_plus(str(server_key))}")
+            params["server_key"] = server_key
 
-        intent = validation.get("_import_intent")
-        existing = validation.get("existing_device")
-        is_vm = (
-            intent.is_vm
-            if intent is not None
-            else validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
-        )
-        object_type = ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE
-        params.append(f"object_type_{device_id}={object_type.value}")
-
-        if intent is not None and intent.declared is not None:
-            params.append(f"declared_{device_id}={intent.declared.value}")
-
-        role = validation.get("device_role", {}).get("role")
-        role_id = intent.role_id if intent is not None else getattr(role, "pk", None)
-        if role_id is not None:
-            params.append(f"role_{device_id}={role_id}")
-
-        if is_vm:
-            placement = validation.get("vm_placement", {})
-            placement_method = intent.vm_placement_method if intent is not None else placement.get("method")
-            if placement_method is None:
-                if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
-                    placement_method = VMPlacementMethod.HOST
-                elif getattr(existing, "cluster_id", None) or validation.get("cluster", {}).get("cluster") is not None:
-                    placement_method = VMPlacementMethod.CLUSTER
-                else:
-                    placement_method = VMPlacementMethod.SITE
-            placement_method = VMPlacementMethod(placement_method)
-            params.append(f"vm_placement_{device_id}={placement_method.value}")
-
-            if placement_method is VMPlacementMethod.CLUSTER:
-                cluster = validation.get("cluster", {}).get("cluster")
-                cluster_id = intent.cluster_id if intent is not None else getattr(cluster, "pk", None)
-                if cluster_id is not None:
-                    params.append(f"cluster_{device_id}={cluster_id}")
-            elif placement_method is VMPlacementMethod.HOST:
-                host_device = placement.get("host_device") or getattr(existing, "device", None)
-                host_device_id = intent.host_device_id if intent is not None else getattr(host_device, "pk", None)
-                if host_device_id is not None:
-                    params.append(f"host_device_{device_id}={host_device_id}")
-        else:
-            rack = validation.get("rack", {}).get("rack")
-            rack_id = intent.rack_id if intent is not None else getattr(rack, "pk", None)
-            if rack_id is not None:
-                params.append(f"rack_{device_id}={rack_id}")
+        params |= fields
 
         # Add VC detection flag if it was enabled during initial load
         if validation.get("_vc_detection_enabled"):
-            params.append("enable_vc_detection=true")
+            params["enable_vc_detection"] = "true"
 
-        if params:
-            details_url += "?" + "&".join(params)
+        return f"{details_url}?{urlencode(params)}"
 
-        return details_url
+    @staticmethod
+    def _details_intent(device_id: int, validation: dict) -> ImportRowIntent:
+        """Return the row intent of *validation*, or the one that its match and its placement give."""
+        intent = validation.get("_import_intent")
+        existing = validation.get("existing_device")
+        placement = validation.get("vm_placement", {})
+        host_device = placement.get("host_device") or getattr(existing, "device", None)
+        cluster = validation.get("cluster", {}).get("cluster")
+        if intent is None:
+            is_vm = validation.get("import_as_vm", False) or isinstance(existing, VirtualMachine)
+            intent = ImportRowIntent(
+                source_device_id=device_id,
+                object_type=ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE,
+                role_id=getattr(validation.get("device_role", {}).get("role"), "pk", None),
+                rack_id=getattr(validation.get("rack", {}).get("rack"), "pk", None),
+                vm_placement_method=VMPlacementMethod(placement["method"]) if placement.get("method") else None,
+                cluster_id=getattr(cluster, "pk", None),
+                host_device_id=getattr(host_device, "pk", None),
+            )
+        if not intent.is_vm:
+            return replace(intent, vm_placement_method=None, cluster_id=None, host_device_id=None)
+
+        method = intent.vm_placement_method
+        if method is None:
+            if getattr(existing, "device_id", None) or placement.get("host_device") is not None:
+                method = VMPlacementMethod.HOST
+            elif getattr(existing, "cluster_id", None) or cluster is not None:
+                method = VMPlacementMethod.CLUSTER
+            else:
+                method = VMPlacementMethod.SITE
+        return replace(
+            intent,
+            vm_placement_method=method,
+            rack_id=None,
+            cluster_id=intent.cluster_id if method is VMPlacementMethod.CLUSTER else None,
+            host_device_id=intent.host_device_id if method is VMPlacementMethod.HOST else None,
+        )
 
     @staticmethod
     def _build_vc_attributes(validation: dict, record: dict) -> str:
