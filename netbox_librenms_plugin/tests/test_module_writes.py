@@ -761,7 +761,7 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
     from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.tests.conftest import make_module_bay, make_superuser
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-    from netbox_librenms_plugin.sync_cache import cached_module_inventory
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
     from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
     from netbox_librenms_plugin.utils import netbox_relocates_module_subtree
     from netbox_librenms_plugin.views.mixins import CacheMixin
@@ -772,15 +772,17 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
     serial = "123456.0" if cached == "number-serial" else "MOVEHELPER123"
     module = install_module(device, "Slot 1", f"MOVE-HELPER-{cached}".upper(), serial=serial)
     target_bay = make_module_bay(device, "Target Bay")
-    oob = 77 if cached in ("oob-controller", "oob-row", "empty-cache-oob-controller") else None
-    if oob is not None:
-        seed_mapping(device, "default", own=1, oob=oob)
+    if cached == "empty-cache-oob-controller":
+        seed_mapping(device, "default", own=1, oob=77)
+    # An OOB row is read-only, so the helper adds a main-inventory row.
+    oob_inventory = {
+        "oob-controller": [],
+        "oob-row": [{"entPhysicalIndex": 5, "entPhysicalSerialNum": module.serial}],
+    }.get(cached)
     inventory = {
         # A row without an index cannot be the offered row, so the helper adds an indexed one.
         "row-without-index": [{"entPhysicalSerialNum": module.serial}],
-        # An OOB row is read-only, so the helper adds a main-inventory row.
-        "oob-row": [{"entPhysicalIndex": 5, "entPhysicalSerialNum": module.serial, "_source": OOB_INVENTORY_SOURCE}],
-        # The Move writer looks up the int index, so a text index cannot be the offered row.
+        # The assessment reads a text index as its number, so the row is the offered row.
         "text-index": [{"entPhysicalIndex": "5", "entPhysicalClass": "module", "entPhysicalSerialNum": module.serial}],
         # The number 123456 equals 123456.0, but its text is not the serial that the token signs.
         # A grant signs no index above the largest bigint, so the helper reuses the next eligible row.
@@ -795,22 +797,24 @@ def test_the_move_offer_helper_extends_a_cached_snapshot_that_the_move_accepts(c
     }.get(cached, [])
     key = CacheMixin().get_cache_key(device, "inventory", server_key="default")
     if cached != "empty-cache-oob-controller":
-        cache.set(key, trusted_module_inventory_payload(device, inventory, oob_librenms_id=oob), timeout=300)
-    before = cached_module_inventory(cache.get(key)) or []
+        cache.set(key, trusted_module_inventory_payload(device, inventory, oob_inventory=oob_inventory), timeout=300)
+    before = module_inventory(device) or []
     incoming = 123456.0 if cached == "number-serial" else None
     client.force_login(make_superuser(f"move-helper-{cached}-user"))
 
     fields = move_offer_fields(None, module, target_bay.pk, incoming=incoming)
-    after = cached_module_inventory(cache.get(key))
-    if cached in ("number-serial", "out-of-range-index"):
-        assert fields["ent_index"] == "6"
+    after = module_inventory(device)
+    if cached in ("number-serial", "out-of-range-index", "text-index"):
+        assert fields["ent_index"] == ("5" if cached == "text-index" else "6")
         assert after == before
     else:
-        # A new row takes the next index after every index that the snapshot reports.
-        index = 6 if cached in ("oob-row", "text-index") else 1
+        # A new row takes the next index after every index that the assessed snapshot reports.
+        index = 1006 if cached == "oob-row" else 1
         assert fields["ent_index"] == str(index)
-        assert after[:-1] == before
-        assert (after[-1]["entPhysicalIndex"], after[-1]["entPhysicalSerialNum"]) == (index, module.serial)
+        main = [item for item in after if item["_source"] != OOB_INVENTORY_SOURCE]
+        assert main[:-1] == [item for item in before if item["_source"] != OOB_INVENTORY_SOURCE]
+        assert (main[-1]["entPhysicalIndex"], main[-1]["entPhysicalSerialNum"]) == (index, module.serial)
+        assert len(after) == len(before) + 1
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:move_module", kwargs={"pk": device.pk}),
         {"conflict_module_id": str(module.pk), "target_bay_id": str(target_bay.pk), **fields},
@@ -1094,7 +1098,6 @@ def _nul_serial_page(settings, tag):
 
 def _signed_page_grant(device, action, **fields):
     """Sign a grant of *action* for the page's current snapshot and policy, as the table signs one."""
-    from django.core.cache import cache
 
     from netbox_librenms_plugin.inventory_policy import load_inventory_policy
     from netbox_librenms_plugin.module_grants import (
@@ -1102,16 +1105,19 @@ def _signed_page_grant(device, action, **fields):
         module_inventory_snapshot_digest,
         sign_module_grant,
     )
-    from netbox_librenms_plugin.sync_cache import cached_module_inventory
-    from netbox_librenms_plugin.views.mixins import CacheMixin
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
-    inventory = cached_module_inventory(cache.get(CacheMixin().get_cache_key(device, "inventory", "default")))
+    inventory = module_inventory(device)
     return sign_module_grant(
         page_device_id=device.pk,
         device_id=device.pk,
         server_key="default",
         action=action,
-        inventory_digest=module_inventory_snapshot_digest(inventory),
+        inventory_digest=module_inventory_snapshot_digest(
+            inventory, source=source_cache.read(device, Resource.MODULES, "default")
+        ),
         policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
         render_mode=RENDER_ATTRIBUTED,
         **fields,

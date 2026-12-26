@@ -2,6 +2,11 @@
 
 import re
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
+
+from netbox_librenms_plugin.tests.source_snapshot_helpers import transceiver_row
+
 import pytest
 
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -88,13 +93,13 @@ def _branch_names(rows_by_index, parent_index):
     return {rows_by_index[index]["name"] for index, *_columns in rows_by_index[parent_index]["branch_rows"]}
 
 
-def _post_branch(device, rows, parent_index, librenms_id, live_librenms):
+def _post_branch(device, rows, parent_index, librenms_id, live_librenms, **source_facts):
     """POST the rendered Install Branch form of *parent_index* over a seeded snapshot of *rows*."""
     from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
     view = InstallBranchView()
     view._librenms_api = live_librenms.api
-    seed_inventory(view, device, rows, librenms_id=librenms_id)
+    seed_inventory(device, rows, librenms_id=librenms_id, **source_facts)
     data = _branch_post(device, parent_index)
     assert data is not None, f"the table renders no branch for row {parent_index}"
     request = make_request("post", data, user=make_superuser(), path="/modules/")
@@ -103,13 +108,13 @@ def _post_branch(device, rows, parent_index, librenms_id, live_librenms):
     return request
 
 
-def _post_selected(device, rows, indices, librenms_id, live_librenms):
+def _post_selected(device, rows, indices, librenms_id, live_librenms, **source_facts):
     """POST the rendered Install Selected form for *indices* over a seeded snapshot of *rows*."""
     from netbox_librenms_plugin.views.sync.modules import InstallSelectedView
 
     view = InstallSelectedView()
     view._librenms_api = live_librenms.api
-    seed_inventory(view, device, rows, librenms_id=librenms_id)
+    seed_inventory(device, rows, librenms_id=librenms_id, **source_facts)
     _action, fields = rendered_module_form(render_module_tab(device), "install-selected")
     request = make_request(
         "post", {**fields, "select": [str(index) for index in indices]}, user=make_superuser(), path="/modules/"
@@ -185,7 +190,7 @@ class TestInstallModuleView:
         rows = [_item(11, module_type.model, "Slot 1", entPhysicalSerialNum=placeholder)]
         view = InstallModuleView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, rows, librenms_id=68)
+        seed_inventory(device, rows, librenms_id=68)
         _action, fields = rendered_module_form(render_module_tab(device), "install-module", 11)
         request = make_request("post", fields, user=make_superuser(), path="/modules/")
 
@@ -274,12 +279,18 @@ class TestInstallBranchView:
                 10,
                 module_type.model,
                 "Slot 1",
-                _librenms_port_id=6501,
-                _librenms_ifname=interface.name,
             )
         ]
 
-        request = _post_branch(device, _with_installable_child(rows, 10, "branch-install"), 10, 65, live_librenms)
+        request = _post_branch(
+            device,
+            _with_installable_child(rows, 10, "branch-install"),
+            10,
+            65,
+            live_librenms,
+            ports=[{"port_id": 6501, "ifName": interface.name}],
+            transceivers=[transceiver_row(10, port_id=6501, model=module_type.model)],
+        )
 
         interface.refresh_from_db()
         assert Module.objects.filter(device=device, module_type=module_type).exists()
@@ -303,7 +314,7 @@ class TestInstallBranchView:
         rows = _with_installable_child([_item(10, module_type.model, "Slot 1")], 10, "branch-mapping-edit")
         view = InstallBranchView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, rows, librenms_id=93)
+        seed_inventory(device, rows, librenms_id=93)
         request = make_request("post", _branch_post(device, 10), user=make_superuser(), path="/modules/")
         load_bay_mappings = utils.load_bay_mappings
 
@@ -324,9 +335,17 @@ class TestInstallBranchView:
         device = make_device_with_module_bays("branch-bind-miss", ["Slot 1"])
         seed_mapping(device, "default", own=66)
         module_type = make_module_type("BRANCH-MISS-CARD")
-        rows = [_item(10, module_type.model, "Slot 1", _librenms_port_id=6601, _librenms_ifname="No Such Interface")]
+        rows = [_item(10, module_type.model, "Slot 1")]
 
-        request = _post_branch(device, _with_installable_child(rows, 10, "branch-bind-miss"), 10, 66, live_librenms)
+        request = _post_branch(
+            device,
+            _with_installable_child(rows, 10, "branch-bind-miss"),
+            10,
+            66,
+            live_librenms,
+            ports=[{"port_id": 6601, "ifName": "No Such Interface"}],
+            transceivers=[transceiver_row(10, port_id=6601, model=module_type.model)],
+        )
 
         assert Module.objects.filter(device=device, module_type=module_type).exists()
         assert any("no matching interface found for port_id 6601" in text for text in message_texts(request))
@@ -357,7 +376,6 @@ class TestInstallBranchView:
 
     def test_the_branch_of_a_fixed_nxos_line_card_holds_no_port_cage(self, live_librenms):
         """The serial-less cages only hold the optics, so the branch list holds the card and the optics only."""
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
         from netbox_librenms_plugin.data_shapes.recordings_store import load_recording
 
@@ -378,14 +396,13 @@ class TestInstallBranchView:
         # The card's bay places the card, and the optics' bays come with the card.
         device = make_device_with_module_bays("branch-nxos-line-card", [line_card["entPhysicalName"]])
         seed_mapping(device, "default", own=recording["device_id"])
-        seed_inventory(InstallBranchView(), device, rows, librenms_id=recording["device_id"])
+        seed_inventory(device, rows, librenms_id=recording["device_id"])
 
         rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
 
         assert _branch_names(rendered, line_card["entPhysicalIndex"]) == {line_card["entPhysicalName"]} | optic_names
 
     def test_the_branch_holds_no_placeholder_model_the_table_hides(self, live_librenms):
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
         device = make_device_with_module_bays("branch-placeholder-models", ["Card"])
         seed_mapping(device, "default", own=70)
@@ -395,7 +412,7 @@ class TestInstallBranchView:
             _item(21, "N/A", "Unknown unit", parent=10),
             _item(30, "BRANCH-PLACEHOLDER-SFP", "Optic", parent=20),
         ]
-        seed_inventory(InstallBranchView(), device, rows, librenms_id=70)
+        seed_inventory(device, rows, librenms_id=70)
 
         rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
 
@@ -403,10 +420,9 @@ class TestInstallBranchView:
 
     @SKIPPED_HOLDER_SHAPES
     def test_a_row_below_a_skipped_holder_has_no_branch(self, live_librenms, holder_class, holder_model):
-        from netbox_librenms_plugin.views.sync.modules import InstallBranchView
 
         device, rows = _optic_below_a_skipped_holder("branch-skipped-holder", holder_class, holder_model, 74)
-        seed_inventory(InstallBranchView(), device, rows, librenms_id=74)
+        seed_inventory(device, rows, librenms_id=74)
 
         assert 20 not in {row["ent_physical_index"] for row in _table_rows(device)}
         assert _branch_post(device, 20) is None
@@ -429,7 +445,7 @@ class TestInstallSelectedView:
         )
         view = InstallSelectedView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, [_item(10, "ANY-CARD", "Slot 1")], librenms_id=67)
+        seed_inventory(device, [_item(10, "ANY-CARD", "Slot 1")], librenms_id=67)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -451,6 +467,19 @@ class TestInstallSelectedView:
 
         assert not Module.objects.filter(device=device).exists()
         assert message_texts(request, "error") == [SELECTED_ROWS_REFUSED_MESSAGE.format(rows="Holder Slot")]
+
+    def test_a_numeric_model_installs_its_module_type(self, live_librenms):
+        """LibreNMS sends an all-digit entPhysicalModelName as a JSON number; the install reads it as text."""
+        from dcim.models import Module
+
+        device = make_device_with_module_bays("selected-numeric-model", ["Slot 1"])
+        seed_mapping(device, "default", own=77)
+        module_type = make_module_type("7700")
+
+        request = _post_selected(device, [_item(10, 7700, "Slot 1")], [10], 77, live_librenms)
+
+        assert message_texts(request, "error") == []
+        assert Module.objects.filter(device=device, module_type=module_type).exists()
 
     @SKIPPED_HOLDER_SHAPES
     def test_a_selected_row_below_a_skipped_holder_installs_nothing(self, live_librenms, holder_class, holder_model):
@@ -486,23 +515,18 @@ def test_batch_install_checks_serial_length_only_for_creation(live_librenms, act
     if occupant:
         Interface.objects.filter(pk=interface.pk).update(module=occupant)
     serial = "TAG ABC123 " + "X" * Module._meta.get_field("serial").max_length
-    rows = [
-        _item(
-            10,
-            module_type.model,
-            "Slot 1",
-            entPhysicalSerialNum=serial,
-            _librenms_port_id=7401,
-            _librenms_ifname=interface.name,
-        )
-    ]
+    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=serial)]
+    source_facts = {
+        "ports": [{"port_id": 7401, "ifName": interface.name}],
+        "transceivers": [transceiver_row(10, port_id=7401, model=module_type.model)],
+    }
 
     if action == "branch":
         child_type = make_module_type("BATCH-SERIAL-LENGTH-CHILD")
         rows.append(_item(11, child_type.model, "Child Bay", parent=10))
-        _post_branch(device, rows, 10, 74, live_librenms)
+        _post_branch(device, rows, 10, 74, live_librenms, **source_facts)
     else:
-        request = _post_selected(device, rows, [10], 74, live_librenms)
+        request = _post_selected(device, rows, [10], 74, live_librenms, **source_facts)
 
     interface.refresh_from_db()
     if occupant:
@@ -542,10 +566,21 @@ def _occupied_bay(tag, librenms_id, occupant_type, occupant_serial, row_serial, 
     # The occupant's lone interface has no name and no coordinates in common with the port.
     interface = make_interface(device, "mgmt")
     Interface.objects.filter(pk=interface.pk).update(module=occupant)
-    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial, _librenms_port_id=7801)]
+    rows = [_item(10, module_type.model, "Slot 1", entPhysicalSerialNum=row_serial)]
     if child:
         rows.append(_item(11, make_module_type(f"{tag.upper()}-CHILD").model, "Child Bay", parent=10))
     return device, occupant, interface, rows
+
+
+def _seed_occupied_bay(device, rows, librenms_id):
+    """Seed *rows* of ``_occupied_bay``; the transceiver of row 10 reports port 7801."""
+    seed_inventory(
+        device,
+        rows,
+        librenms_id=librenms_id,
+        ports=[{"port_id": 7801, "ifName": "uplink"}],
+        transceivers=[transceiver_row(10, port_id=7801, model=rows[0]["entPhysicalModelName"])],
+    )
 
 
 def _checkbox_enabled(html, index):
@@ -566,7 +601,7 @@ def test_a_batch_install_binds_the_port_only_to_the_rows_own_module_in_an_occupi
         tag, 78, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=action == "branch"
     )
     view_class = InstallBranchView if action == "branch" else InstallSelectedView
-    seed_inventory(view_class(), device, rows, librenms_id=78)
+    _seed_occupied_bay(device, rows, 78)
     html = render_module_tab(device)
     if action == "branch":
         _url, fields = rendered_module_form(html, "install-branch", 10)
@@ -591,7 +626,7 @@ def test_install_selected_offers_an_occupied_row_only_for_its_own_module(
     """A selected occupied row only binds its port, so another module in its bay leaves nothing to select."""
     tag = f"occupied-select-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, _occupant, _interface, rows = _occupied_bay(tag, 82, occupant_type, occupant_serial, row_serial)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=82)
+    _seed_occupied_bay(device, rows, 82)
 
     assert _checkbox_enabled(render_module_tab(device), 10) is own
 
@@ -606,7 +641,7 @@ def test_update_interface_binds_the_port_only_to_the_rows_own_module(
 
     tag = f"occupied-update-if-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, occupant, interface, rows = _occupied_bay(tag, 83, occupant_type, occupant_serial, row_serial)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=83)
+    _seed_occupied_bay(device, rows, 83)
 
     forms = [
         form
@@ -637,7 +672,7 @@ def test_the_table_places_no_child_in_a_bay_of_another_module(
     """A child row installs into a bay of its parent row's module only; another occupant's bay offers nothing."""
     tag = f"occupied-child-{occupant_type}-{bool(occupant_serial)}-{own}"
     device, _occupant, _interface, rows = _occupied_bay(tag, 84, occupant_type, occupant_serial, row_serial, child=True)
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=84)
+    _seed_occupied_bay(device, rows, 84)
 
     html = render_module_tab(device)
     rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
@@ -664,7 +699,7 @@ def test_a_writer_installs_no_child_into_a_parent_module_that_changed_after_the_
     tag = f"occupied-child-changed-{action}"
     device, occupant, interface, rows = _occupied_bay(tag, 85, "same", "ROW-SERIAL-1", "ROW-SERIAL-1", child=True)
     view_class = {"branch": InstallBranchView, "selected": InstallSelectedView, "single": InstallModuleView}[action]
-    seed_inventory(view_class(), device, rows, librenms_id=85)
+    _seed_occupied_bay(device, rows, 85)
     html = render_module_tab(device)
     if action == "branch":
         _url, fields = rendered_module_form(html, "install-branch", 10)
@@ -729,7 +764,7 @@ def _child_bay_write(tag, librenms_id, action):
         _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
         _item(11, child_model, "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=librenms_id)
+    seed_inventory(device, rows, librenms_id=librenms_id)
     query = rendered_preview_query(device, 11) if occupied else None
     if action in ("dialog-move", "replace"):
         _url, fields = rendered_module_form(_open_dialog(device, query), path, 11)
@@ -821,7 +856,7 @@ def test_a_child_with_an_unresolved_type_in_a_bay_of_another_carrier_is_not_sele
         _item(10, carrier.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1"),
         _item(11, "CARRIER-OTHER-UNTYPED-CHILD", "Child Bay", parent=10, entPhysicalSerialNum="CHILD-SERIAL-1"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=88)
+    seed_inventory(device, rows, librenms_id=88)
 
     html = render_module_tab(device)
     rendered = {row["ent_physical_index"]: row for row in _table_rows(device)}
@@ -852,7 +887,7 @@ def test_update_interface_adopts_a_template_interface_only_for_the_rows_own_modu
     InterfaceTemplate.objects.create(module_type=occupant.module_type, name="xcvr", type="10gbase-x-sfpp")
     interface = make_interface(device, "xcvr")
     rows = [_item(10, occupant.module_type.model, "Slot 1", entPhysicalSerialNum="ROW-SERIAL-1")]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=89)
+    seed_inventory(device, rows, librenms_id=89)
 
     forms = [
         form
@@ -899,7 +934,7 @@ def test_a_row_that_repeats_its_installed_parents_serial_gets_the_writers_instal
         _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
         _item(11, fan_type.model, "Fan 1", parent=10, entPhysicalSerialNum=child_serial),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=79)
+    seed_inventory(device, rows, librenms_id=79)
 
     forms = module_tab_forms(render_module_tab(device)).forms
     table = _modules_table(device)
@@ -932,7 +967,7 @@ def test_an_installed_row_that_repeats_its_parents_serial_gets_the_writers_seria
         _item(10, tray.module_type.model, "Fan Tray", entPhysicalSerialNum="ABC123"),
         _item(11, fan.module_type.model, "Fan 1", parent=10, entPhysicalSerialNum="ABC123"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=86)
+    seed_inventory(device, rows, librenms_id=86)
 
     forms = module_tab_forms(render_module_tab(device)).forms
     table = _modules_table(device)
@@ -977,8 +1012,6 @@ def test_install_selected_binds_no_port_to_an_installed_module_the_user_may_not_
             "HIDDEN-OCCUPANT-CARD",
             "Slot 1",
             entPhysicalSerialNum="SN-HIDDEN",
-            _librenms_port_id=7501,
-            _librenms_ifname=interface.name,
         )
     ]
     user = make_user_with_perms(f"hidden-occupant-{hidden}", install_permissions())
@@ -986,7 +1019,13 @@ def test_install_selected_binds_no_port_to_an_installed_module_the_user_may_not_
     user = grant(user, "view", Module, name=name, constraints=None if hidden == "after-render" else {"pk": 0})
     view = InstallSelectedView()
     view._librenms_api = live_librenms.api
-    seed_inventory(view, device, rows, librenms_id=75)
+    seed_inventory(
+        device,
+        rows,
+        librenms_id=75,
+        ports=[{"port_id": 7501, "ifName": interface.name}],
+        transceivers=[transceiver_row(10, port_id=7501, model="HIDDEN-OCCUPANT-CARD")],
+    )
     _action, fields = rendered_module_form(render_module_tab(device, user=user), "install-selected")
     if hidden == "after-render":
         ObjectPermission.objects.filter(name=name).update(constraints={"pk": 0})
@@ -1021,7 +1060,7 @@ def test_an_empty_bay_offers_no_install_beside_a_legacy_row_that_stores_the_rule
         _item(10, module_type.model, "Slot 1", entPhysicalSerialNum="S/N S/N ABC123"),
         _item(11, child_type.model, "Child Bay", parent=10),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=77)
+    seed_inventory(device, rows, librenms_id=77)
 
     html = render_module_tab(device)
 
@@ -1055,7 +1094,7 @@ def test_an_empty_bay_offers_no_install_for_a_serial_that_does_not_fit(live_libr
         _item(10, module_type.model, "Slot 1", entPhysicalSerialNum=serial),
         _item(11, child_type.model, "Child Bay", parent=10),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=76)
+    seed_inventory(device, rows, librenms_id=76)
 
     html = render_module_tab(device)
 
@@ -1066,12 +1105,6 @@ def test_an_empty_bay_offers_no_install_for_a_serial_that_does_not_fit(live_libr
     assert ("disabled" not in checkbox) is fits
     reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
     assert (escape(reason) in html) is (not fits)
-
-
-def _view_for_seed():
-    from netbox_librenms_plugin.views.sync.modules import InstallModuleView
-
-    return InstallModuleView()
 
 
 class TestUpdateModuleSerialView:
@@ -1105,12 +1138,9 @@ class TestUpdateModuleSerialView:
             module_inventory_snapshot_digest,
             sign_module_grant,
         )
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
         from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_NO_IDENTITY, NO_INCOMING_SERIAL_MESSAGE
-        from netbox_librenms_plugin.views.sync.modules import (
-            UpdateModuleSerialView,
-            _get_cached_module_snapshot,
-        )
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
 
         device = make_device_with_module_bays(f"serial-placeholder-{len(placeholder)}", ["Slot 1"])
         seed_mapping(device, "default", own=68)
@@ -1118,14 +1148,16 @@ class TestUpdateModuleSerialView:
         view = UpdateModuleSerialView()
         view._librenms_api = live_librenms.api
         rows = [_item(11, module.module_type.model, "Slot 1", entPhysicalSerialNum=placeholder)]
-        seed_inventory(view, device, rows, librenms_id=68)
-        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
+        seed_inventory(device, rows, librenms_id=68)
+        inventory = module_inventory(device)
         grant = sign_module_grant(
             page_device_id=device.pk,
             device_id=device.pk,
             server_key="default",
             action=ACTION_UPDATE_SERIAL,
-            inventory_digest=module_inventory_snapshot_digest(inventory),
+            inventory_digest=module_inventory_snapshot_digest(
+                inventory, source=source_cache.read(device, Resource.MODULES, "default")
+            ),
             policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
             render_mode=RENDER_ATTRIBUTED,
             ent_index=11,
@@ -1154,10 +1186,10 @@ class TestUpdateModuleSerialView:
             module_inventory_snapshot_digest,
             sign_module_grant,
         )
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
         from netbox_librenms_plugin.tests.conftest import make_module_type
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
         from netbox_librenms_plugin.views.base.modules_view import MODULE_SERIAL_TYPE_DIFFERS
-        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView, _get_cached_module_snapshot
+        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
 
         device = make_device_with_module_bays(f"serial-type-{model}", ["Slot 1"])
         seed_mapping(device, "default", own=69)
@@ -1165,15 +1197,17 @@ class TestUpdateModuleSerialView:
         make_module_type("OTHER-TYPE-CARD", manufacturer=device.device_type.manufacturer)
         view = UpdateModuleSerialView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, [_item(12, model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL-1")], librenms_id=69)
-        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
+        seed_inventory(device, [_item(12, model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL-1")], librenms_id=69)
+        inventory = module_inventory(device)
         # The dialog signs the update of every row it opens for; it renders the form only where the types match.
         grant = sign_module_grant(
             page_device_id=device.pk,
             device_id=device.pk,
             server_key="default",
             action=ACTION_UPDATE_SERIAL,
-            inventory_digest=module_inventory_snapshot_digest(inventory),
+            inventory_digest=module_inventory_snapshot_digest(
+                inventory, source=source_cache.read(device, Resource.MODULES, "default")
+            ),
             policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
             render_mode=RENDER_ATTRIBUTED,
             ent_index=12,
@@ -1187,56 +1221,6 @@ class TestUpdateModuleSerialView:
         assert message_texts(request, "error") == [MODULE_SERIAL_TYPE_DIFFERS]
         module.refresh_from_db()
         assert module.serial == "OLD-SERIAL-1"
-
-    def test_a_snapshot_merged_under_another_serial_context_refuses_the_update(self, live_librenms):
-        """The grant signs the policy and the rows; the snapshot stamp must also be the policy's context."""
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.inventory_policy import load_inventory_policy
-        from netbox_librenms_plugin.module_grants import (
-            ACTION_UPDATE_SERIAL,
-            RENDER_ATTRIBUTED,
-            GrantRefusal,
-            installed_module_target,
-            module_inventory_snapshot_digest,
-            sign_module_grant,
-        )
-        from netbox_librenms_plugin.serial_identity import SerialContext
-        from netbox_librenms_plugin.sync_cache import module_inventory_cache_payload
-        from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
-
-        device = make_device_with_module_bays("serial-other-stamp", ["Slot 1"])
-        seed_mapping(device, "default", own=68)
-        module = install_module(device, "Slot 1", "SERIAL-OTHER-STAMP-CARD", serial="OLD-SERIAL")
-        view = UpdateModuleSerialView()
-        view._librenms_api = live_librenms.api
-        rows = [_item(11, module.module_type.model, "Slot 1", entPhysicalSerialNum="NEW-SERIAL")]
-        key = view.get_cache_key(device, "inventory", server_key="default")
-        other = SerialContext(None, (), unavailable="another context")
-        cache.set(key, module_inventory_cache_payload(rows, 68, None, serial_context=other), timeout=300)
-        grant = sign_module_grant(
-            page_device_id=device.pk,
-            device_id=device.pk,
-            server_key="default",
-            action=ACTION_UPDATE_SERIAL,
-            inventory_digest=module_inventory_snapshot_digest(rows),
-            policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
-            render_mode=RENDER_ATTRIBUTED,
-            ent_index=11,
-            action_target=installed_module_target(module.pk, module.module_bay_id),
-        )
-        data = {"module_id": module.pk, "ent_index": 11, "server_key": "default", "inventory_binding": grant}
-        request = make_request("post", data, user=make_superuser(), path="/modules/")
-
-        try:
-            response = view_post(view, request, pk=device.pk)
-        finally:
-            cache.delete(key)
-
-        assert response.status_code == 302
-        assert message_texts(request, "error") == [GrantRefusal.SNAPSHOT.message]
-        module.refresh_from_db()
-        assert module.serial == "OLD-SERIAL"
 
     def test_an_invalid_module_id_is_reported(self, live_librenms):
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleSerialView
@@ -1268,7 +1252,7 @@ class TestUpdateModuleSerialView:
         view = UpdateModuleSerialView()
         view._librenms_api = live_librenms.api
         rows = [_item(11, module.module_type.model, "Slot 1", entPhysicalSerialNum="S/N S/N LEGACY-SN1")]
-        seed_inventory(view, device, rows, librenms_id=69)
+        seed_inventory(device, rows, librenms_id=69)
         _action, data = rendered_module_form(render_module_tab(device), "update-module-serial", 11)
         # The table offers no update beside the legacy row, so its serial lands after the render.
         Module.objects.filter(pk=other.pk).update(serial=other_serial)
@@ -1373,7 +1357,7 @@ def test_an_occupied_bay_offers_no_serial_update_beside_a_legacy_row(live_libren
     module = install_module(device, "Slot 1", f"UPDATE-LEGACY-CARD-{offered}", serial="OLD-SN1")
     install_module(device, "Slot 2", f"UPDATE-LEGACY-HOLDER-{offered}", serial=held)
     rows = [_item(10, module.module_type.model, "Slot 1", entPhysicalSerialNum="S/N S/N ABC123")]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=78)
+    seed_inventory(device, rows, librenms_id=78)
 
     html = render_module_tab(device)
 
@@ -1401,7 +1385,7 @@ def test_a_lone_legacy_module_keeps_its_own_serial_update(live_librenms):
     view = UpdateModuleSerialView()
     view._librenms_api = live_librenms.api
     rows = [_item(10, module.module_type.model, "Slot 1", entPhysicalSerialNum="S/N S/N ABC123")]
-    seed_inventory(view, device, rows, librenms_id=79)
+    seed_inventory(device, rows, librenms_id=79)
 
     _action, data = rendered_module_form(render_module_tab(device), "update-module-serial", 10)
     request = make_request("post", data, user=make_superuser(), path="/modules/")
@@ -1421,7 +1405,7 @@ def test_an_occupied_bay_offers_no_serial_update_beside_a_confirmed_holder(live_
     module = install_module(device, "Slot 1", f"UPDATE-HOLDER-CARD-{offered}", serial="OLD123")
     install_module(device, "Slot 2", f"UPDATE-HOLDER-OTHER-{offered}", serial=held)
     rows = [_item(10, module.module_type.model, "Slot 1", entPhysicalSerialNum="NEW123")]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=80)
+    seed_inventory(device, rows, librenms_id=80)
 
     html = render_module_tab(device)
 
@@ -1446,7 +1430,7 @@ def test_a_bayless_parent_with_a_long_serial_keeps_the_branch_of_its_children(li
         _item(10, parent_type.model, "Chassis Carrier", entPhysicalSerialNum="N" * (50 if fits else 51)),
         _item(11, child_type.model, "Slot 1", parent=10, entPhysicalSerialNum="CHILD-SN1"),
     ]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=81)
+    seed_inventory(device, rows, librenms_id=81)
 
     html = render_module_tab(device)
 
@@ -1476,7 +1460,7 @@ def test_the_serial_update_reads_its_device_again_when_the_lookup_stops_early(li
     module = install_module(device, "Slot 1", f"UPDATE-EARLY-CARD-{held_here}", serial="OLD123")
     install_module(device, "Slot 2", f"UPDATE-EARLY-HOLDER-{held_here}", serial="NEW123" if held_here else "OTHER123")
     rows = [_item(10, module.module_type.model, "Slot 1", entPhysicalSerialNum="NEW123")]
-    seed_inventory(_view_for_seed(), device, rows, librenms_id=82)
+    seed_inventory(device, rows, librenms_id=82)
 
     html = render_module_tab(device)
 

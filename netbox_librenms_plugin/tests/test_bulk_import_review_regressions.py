@@ -22,7 +22,6 @@ from netbox_librenms_plugin.tests.lock_conflict_helpers import (
     lock_timeout,
     second_connection,
 )
-from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     make_request,
@@ -31,37 +30,21 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     post,
     queued_request,
 )
+from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 
 
 @pytest.fixture(autouse=True)
-def _configured_default_server(monkeypatch):
-    """Give these import regressions one explicit usable server."""
-    from netbox_librenms_plugin.server_selection import LibreNMSAPI
-
-    monkeypatch.setattr(
-        LibreNMSAPI,
-        "get_available_servers",
-        classmethod(lambda _cls: {"default": "Default"}),
-    )
+def _configured_default_server(live_librenms):
+    """Configure the real loopback client for each import regression."""
 
 
-class _LibreNMSBoundary:
-    """Real-shape stand-in for the external LibreNMS HTTP boundary."""
-
-    server_key = "default"
-    cache_timeout = 300
-
-    def __init__(self, rows):
-        self.rows = rows
-        self.calls = []
-
-    def get_device_info(self, device_id, **kwargs):
-        self.calls.append((device_id, kwargs))
-        row = self.rows.get(device_id)
-        return (row is not None, row)
-
-    def get_inventory_filtered(self, _device_id, **_kwargs):
-        return True, []
+def _serve_rows(live_librenms, rows):
+    """Serve real LibreNMS device and inventory responses for these import rows."""
+    for device_id, row in rows.items():
+        live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+        live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": []})
+        live_librenms.server.register(f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": []})
+    return live_librenms.api
 
 
 def _cache_rows(rows):
@@ -124,7 +107,7 @@ def _scoped_import_user(visible_device, username):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("view_name", ["confirm", "direct"])
-def test_collision_response_redacts_target_outside_view_scope(view_name):
+def test_collision_response_redacts_target_outside_view_scope(view_name, live_librenms):
     """Collision responses must block without exposing a hidden target's name, PK, or URL."""
     from netbox_librenms_plugin.views.imports.actions import BulkImportConfirmView, BulkImportDevicesView
 
@@ -133,7 +116,7 @@ def test_collision_response_redacts_target_outside_view_scope(view_name):
     user = _scoped_import_user(visible, f"collision-scope-{view_name}")
     rows = _serial_collision_rows(96001, 96002, hidden.serial, view_name)
     _cache_rows(rows)
-    api = _LibreNMSBoundary(rows)
+    api = _serve_rows(live_librenms, rows)
     request = make_request(
         data={"select": ["96001", "96002"], "server_key": "default"},
         user=user,
@@ -195,13 +178,12 @@ def test_collision_scope_handles_virtual_machines_with_real_permissions():
 
 
 @pytest.mark.django_db
-def test_background_collision_gate_uses_job_user_scope(monkeypatch):
+def test_background_collision_gate_uses_job_user_scope(monkeypatch, live_librenms):
     """Verify the real job runner blocks device and VM imports without exposing targets outside the user's view scope."""
     from core.models import Job
     from dcim.models import Device
     from virtualization.models import VirtualMachine
 
-    from netbox_librenms_plugin import librenms_api as librenms_api_module
     from netbox_librenms_plugin.jobs import ImportDevicesJob
 
     target = make_device("visible-job-collision-target")
@@ -222,8 +204,7 @@ def test_background_collision_gate_uses_job_user_scope(monkeypatch):
         "location": "Review location",
         "os": "review-os",
     }
-    api = _LibreNMSBoundary(rows)
-    monkeypatch.setattr(librenms_api_module, "LibreNMSAPI", lambda server_key=None: api)
+    _serve_rows(live_librenms, rows)
     job_row = Job.objects.create(
         name="Bulk collision scope regression",
         user=user,
@@ -271,19 +252,17 @@ def test_background_collision_gate_uses_job_user_scope(monkeypatch):
 
 
 @pytest.mark.django_db
-def test_unresolved_warning_does_not_claim_an_existing_row_imported(monkeypatch):
+def test_unresolved_warning_does_not_claim_an_existing_row_imported(monkeypatch, live_librenms):
     """The precheck warning must not report success before the real importer finishes."""
     from dcim.models import Device
 
-    from netbox_librenms_plugin.import_utils import bulk_import as bulk_import_module
     from netbox_librenms_plugin.views.imports.actions import BulkImportDevicesView
 
     existing = make_device("existing-row-is-skipped")
     rows = _collision_rows(96101, 96102, existing.name)
     rows.pop(96102)
     _cache_rows(rows)
-    api = _LibreNMSBoundary(rows)
-    monkeypatch.setattr(bulk_import_module, "LibreNMSAPI", lambda server_key=None: api)
+    api = _serve_rows(live_librenms, rows)
     request = make_request(
         data={"select": ["96101", "96102"], "server_key": "default"},
         user=make_superuser("bulk-result-superuser"),
@@ -708,6 +687,430 @@ def test_a_stack_with_a_nul_in_a_member_serial_is_blocked_at_validation(live_lib
     assert refusal in result["failed"][0]["error"]
     assert not Device.objects.filter(name=row["hostname"]).exists()
     assert not VirtualChassis.objects.filter(domain="librenms-default-96321").exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("fan_index", [None, 2], ids=["unique-indices", "fan-repeats-member-index"])
+def test_an_all_fallback_that_repeats_an_index_refuses_the_stack_import(live_librenms, fan_index):
+    """LibreNMS answers each filtered query with [], so detection reads /all, where a fan under 3 also reports 2."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    device_id = 96351 if fan_index is None else 96352
+    serials = [f"SN-ALL-FALLBACK-{device_id}-A", f"SN-ALL-FALLBACK-{device_id}-B"]
+    members = [
+        {**_chassis(index, serial, position=position), "entPhysicalContainedIn": 1}
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"all-fallback-{device_id}", members=members)
+    inventory = [_stack_root(1), *members]
+    if fan_index is not None:
+        inventory.append({"entPhysicalIndex": fan_index, "entPhysicalClass": "fan", "entPhysicalContainedIn": 3})
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": []}, method="GET")
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": inventory}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"all-fallback-{device_id}-user"),
+    )
+
+    chassis = VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}")
+    if fan_index is None:
+        assert [entry["device_id"] for entry in result["success"]] == [device_id]
+        assert set(chassis.get().members.values_list("serial", flat=True)) == set(serials)
+        return
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not chassis.exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    # The stack error dialog names the repeated index, not a failed request.
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+def test_an_all_fallback_whose_stack_root_has_no_parent_refuses_the_import(live_librenms):
+    """The root query answers [], and the /all stack root has no parent: the row is no standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    device_id = 96354
+    serials = [f"SN-NO-PARENT-{device_id}-A", f"SN-NO-PARENT-{device_id}-B"]
+    members = [
+        {**_chassis(index, serial, position=position), "entPhysicalContainedIn": 1}
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"all-no-parent-{device_id}", members=members)
+    root = {field: value for field, value in _stack_root(1).items() if field != "entPhysicalContainedIn"}
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": []}, method="GET")
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": [root, *members]}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"all-no-parent-{device_id}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("case", "device_id"), [("member-without-a-parent", 96355), ("member-without-a-class", 96362)])
+def test_a_child_query_with_an_unreadable_member_refuses_the_import(live_librenms, case, device_id):
+    """The child query answers both members, but one has no parent or no class: the row is no standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    serials = [f"SN-{case}-{device_id}-A", f"SN-{case}-{device_id}-B"]
+    members = [
+        _chassis(index, serial, position=position)
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"{case}-{device_id}", members=members)
+    unreadable = {
+        "member-without-a-parent": members[1],
+        "member-without-a-class": {**members[1], "entPhysicalContainedIn": 1, "entPhysicalClass": None},
+    }[case]
+    answers = {"0": [_stack_root(1)], "1": [{**members[0], "entPhysicalContainedIn": 1}, unreadable]}
+
+    def inventory(method, path, query, headers, body):
+        items = answers.get(query.get("entPhysicalContainedIn", [None])[0], [])
+        if (physical_class := query.get("entPhysicalClass", [None])[0]) is not None:
+            items = [item for item in items if item.get("entPhysicalClass") == physical_class]
+        return 200, {"status": "ok", "inventory": items}
+
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", inventory, method="GET")
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"{case}-{device_id}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("recording_name", "index", "cleared"),
+    [
+        ("juniper-ex4400-vc-2member", 121, None),
+        ("juniper-ex4400-vc-2member", 121, ""),
+        ("juniper-ex4400-vc-2member", 1, None),
+        ("juniper-vc-2member", 200, None),
+        ("cisco-stackwise-3member", 300, "  "),
+    ],
+    ids=[
+        "junos-fpc-null-class",
+        "junos-fpc-empty-class",
+        "junos-root-null-class",
+        "chassis-member-null-class",
+        "stack-member-blank-class",
+    ],
+)
+def test_a_stack_row_without_a_class_refuses_the_import(live_librenms, recording_name, index, cleared):
+    """A bundled stack capture whose root or member row has no class: the row is no standalone device and no partial stack."""
+    import copy
+
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.data_shapes.envelope import unwrap_response
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.recordings import load_recording
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _prerequisites
+
+    tag = f"class-{recording_name}-{index}-{len(cleared or '')}{'n' if cleared is None else 's'}"
+    prerequisites = _prerequisites(tag)
+    recording = copy.deepcopy(load_recording(recording_name))
+    device_id = recording["device_id"]
+    for key, response in recording["responses"].items():
+        if key.startswith(f"GET /api/v0/inventory/{device_id}"):
+            for row in unwrap_response(response)[1]["inventory"]:
+                if row["entPhysicalIndex"] == index:
+                    row["entPhysicalClass"] = cleared
+    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{device_id}"])[1]["devices"][0]
+    libre_device.update(hardware=prerequisites["hardware"], location=prerequisites["location"])
+    live_librenms.server.load_recording(recording)
+    devices_before = Device.objects.count()
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: libre_device},
+        user=make_superuser(f"{tag}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert Device.objects.count() == devices_before
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+def test_a_stack_member_without_a_parent_refuses_vc_serials_and_the_import(live_librenms, client):
+    """The third StackWise member has no parent: /all still has two chassis under the root, but no reader may use them."""
+    import copy
+
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.data_shapes.envelope import unwrap_response
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.recordings import load_recording
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _prerequisites
+    from netbox_librenms_plugin.tests.view_test_helpers import message_texts, module_tab_forms
+
+    prerequisites = _prerequisites("member-no-parent")
+    recording = copy.deepcopy(load_recording("cisco-stackwise-3member"))
+    device_id = recording["device_id"]
+    serials = {}
+    for key, response in recording["responses"].items():
+        if key.startswith(f"GET /api/v0/inventory/{device_id}"):
+            for row in unwrap_response(response)[1]["inventory"]:
+                serials[row["entPhysicalIndex"]] = row["entPhysicalSerialNum"]
+                if row["entPhysicalIndex"] == 300:
+                    del row["entPhysicalContainedIn"]
+    libre_device = unwrap_response(recording["responses"][f"GET /api/v0/devices/{device_id}"])[1]["devices"][0]
+    libre_device.update(hardware=prerequisites["hardware"], location=prerequisites["location"])
+    live_librenms.server.load_recording(recording)
+    devices_before = Device.objects.count()
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: libre_device},
+        user=make_superuser("member-no-parent-import-user"),
+    )
+
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert Device.objects.count() == devices_before
+
+    # The VC Serials dialog and its writer read /all, where the rows of members 100 and 200 are intact.
+    _vc, members = make_virtual_chassis_members("member-no-parent", count=3)
+    page = members[0]
+    seed_mapping(page, "default", own=device_id)
+    client.force_login(make_superuser("member-no-parent-user"))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": page.pk}))
+
+    assert response.status_code == 200
+    assert response.context["vc_inventory_serials"] == []
+    assert response.context["vc_inventory_refusal"] == VC_NUMBERING_UNRECOGNIZED
+    forms = module_tab_forms(response.content.decode()).forms
+    assert [form for form in forms if "assign-vc-serial" in form["action"]] == []
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": page.pk}),
+        {
+            "server_key": "default",
+            "member_id_1": str(members[0].pk),
+            "librenms_serial_1": serials[100],
+            "member_id_2": str(members[1].pk),
+            "librenms_serial_2": serials[200],
+        },
+    )
+
+    assert response.status_code == 302
+    assert message_texts(response.wsgi_request, "error") == [VC_NUMBERING_UNRECOGNIZED]
+    stored = set(Device.objects.filter(pk__in=[member.pk for member in members]).values_list("serial", flat=True))
+    assert stored.isdisjoint({serials[100], serials[200]})
+
+
+def test_every_class_read_of_stack_detection_goes_through_physical_class():
+    """A direct read of entPhysicalClass can count a blank class as a class, so only physical_class() reads it."""
+    import ast
+    import inspect
+
+    from netbox_librenms_plugin import inventory_identity
+    from netbox_librenms_plugin.import_utils import virtual_chassis
+
+    reads = []
+    for module in (inventory_identity, virtual_chassis):
+        tree = ast.parse(inspect.getsource(module))
+        helper = {
+            id(node)
+            for function in ast.walk(tree)
+            if isinstance(function, ast.FunctionDef) and function.name == "physical_class"
+            for node in ast.walk(function)
+        }
+        reads += [
+            f"{module.__name__}:{node.lineno}"
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Constant) and node.value == "entPhysicalClass" and id(node) not in helper
+        ]
+
+    assert reads == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("case", "device_id"),
+    [
+        ("child-of-another-parent", 96356),
+        ("all-with-a-dangling-parent", 96357),
+        ("all-with-a-self-parented-root", 96358),
+        ("all-with-a-parent-cycle", 96359),
+        ("all-without-the-queried-root", 96360),
+    ],
+)
+def test_a_containment_answer_that_contradicts_its_parent_refuses_the_import(live_librenms, case, device_id):
+    """A row or query parent that /all contradicts, or an /all parent cycle: the row is no standalone device."""
+    from dcim.models import Device, VirtualChassis
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED, get_virtual_chassis_data
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _chassis, _stack_root
+
+    serials = [f"SN-{case}-{device_id}-A", f"SN-{case}-{device_id}-B"]
+    members = [
+        {**_chassis(index, serial, position=position), "entPhysicalContainedIn": 1}
+        for index, serial, position in ((2, serials[0], 1), (3, serials[1], 2))
+    ]
+    prerequisites, row = _importable_row(live_librenms, device_id, f"{case}-{device_id}", members=members)
+    # The root query answers [] in each /all case, so detection reads /all; the last case reads it for stack 1.
+    answers = {}
+    full_inventory = {
+        "all-with-a-dangling-parent": [{**_stack_root(1), "entPhysicalContainedIn": 99}, *members],
+        "all-with-a-self-parented-root": [{**_stack_root(1), "entPhysicalContainedIn": 1}, *members],
+        "all-with-a-parent-cycle": [{**_stack_root(1), "entPhysicalContainedIn": 3}, *members],
+        "all-without-the-queried-root": [
+            _stack_root(10),
+            *({**member, "entPhysicalContainedIn": 10} for member in members),
+        ],
+    }
+    if case == "child-of-another-parent":
+        answers = {"0": [_stack_root(1)], "1": [members[0], {**members[1], "entPhysicalContainedIn": 99}]}
+    else:
+        if case == "all-without-the-queried-root":
+            answers = {"0": [_stack_root(1)]}
+        live_librenms.server.register(
+            f"/api/v0/inventory/{device_id}/all", {"status": "ok", "inventory": full_inventory[case]}, method="GET"
+        )
+
+    def inventory(method, path, query, headers, body):
+        items = answers.get(query.get("entPhysicalContainedIn", [None])[0], [])
+        if (physical_class := query.get("entPhysicalClass", [None])[0]) is not None:
+            items = [item for item in items if item.get("entPhysicalClass") == physical_class]
+        return 200, {"status": "ok", "inventory": items}
+
+    live_librenms.server.register(f"/api/v0/inventory/{device_id}", inventory, method="GET")
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={device_id: prerequisites},
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"{case}-{device_id}-user"),
+    )
+
+    assert result["success"] == []
+    assert [(entry["device_id"], entry["error"]) for entry in result["failed"]] == [
+        (device_id, STACK_DETECTION_FAILED_MESSAGE)
+    ]
+    assert not VirtualChassis.objects.filter(domain=f"librenms-default-{device_id}").exists()
+    assert not Device.objects.filter(serial__in=serials).exists()
+    detection = get_virtual_chassis_data(live_librenms.api, device_id, force_refresh=True)
+    assert (detection["detection_failed"], detection["detection_error"]) == (True, VC_NUMBERING_UNRECOGNIZED)
+
+
+@pytest.mark.django_db
+def test_a_chassis_query_answer_with_a_module_row_assigns_no_device_type(live_librenms):
+    """LibreNMS ignores the class filter: the module's model is no chassis evidence for the DeviceType."""
+    from dcim.models import Device, DeviceType
+
+    from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices_shared
+    from netbox_librenms_plugin.tests.test_bulk_import_job_control import _libre_device, _prerequisites
+
+    device_id = 96361
+    tag = f"chassis-query-module-{device_id}"
+    prerequisites = _prerequisites(tag)
+    module_type = DeviceType.objects.create(
+        manufacturer=DeviceType.objects.get(pk=prerequisites["device_type_id"]).manufacturer,
+        model=f"MODULE-{device_id}",
+        slug=f"module-{device_id}",
+    )
+    row = _libre_device(device_id, tag, hardware=f"Unmatched hardware {device_id}", location=prerequisites["location"])
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    module = {
+        "entPhysicalIndex": 2,
+        "entPhysicalClass": "module",
+        "entPhysicalSerialNum": f"SN-MODULE-{device_id}",
+        "entPhysicalModelName": module_type.model,
+        "entPhysicalName": f"Module {device_id}",
+        "entPhysicalDescr": "Line card",
+        "entPhysicalContainedIn": 0,
+    }
+    live_librenms.server.register(
+        f"/api/v0/inventory/{device_id}", {"status": "ok", "inventory": [module]}, method="GET"
+    )
+
+    result = bulk_import_devices_shared(
+        [device_id],
+        server_key="default",
+        manual_mappings_per_device={
+            device_id: {key: value for key, value in prerequisites.items() if key != "device_type_id"}
+        },
+        libre_devices_cache={device_id: row},
+        user=make_superuser(f"{tag}-user"),
+    )
+
+    assert result["success"] == []
+    assert [entry["device_id"] for entry in result["failed"]] == [device_id]
+    assert not Device.objects.filter(device_type=module_type).exists()
 
 
 @pytest.mark.django_db
@@ -1372,7 +1775,7 @@ def test_stack_detection_gives_a_netbox_failure_when_its_cache_key_cannot_read_t
 
 
 @pytest.mark.django_db
-def test_collision_precheck_skips_import_prerequisite_queries():
+def test_collision_precheck_skips_import_prerequisite_queries(live_librenms):
     """Collision matching must not query site, type, role, or platform import prerequisites."""
     from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
 
@@ -1392,7 +1795,7 @@ def test_collision_precheck_skips_import_prerequisite_queries():
         },
     }
     rows[96201]["location"] = target_a.site.name
-    api = _LibreNMSBoundary(rows)
+    api = _serve_rows(live_librenms, rows)
 
     with CaptureQueriesContext(connection) as captured:
         collisions, unresolved = detect_collisions_for_device_ids(
@@ -1633,7 +2036,6 @@ def test_the_bulk_form_refuses_a_row_without_a_role_as_the_writer_does(client, l
 @pytest.mark.django_db
 def test_the_writer_refuses_a_failed_stack_detection_with_the_text_of_the_bulk_form(client, live_librenms):
     from netbox_librenms_plugin.import_utils.device_operations import STACK_DETECTION_FAILED_MESSAGE
-
     from netbox_librenms_plugin.tests.test_bulk_import_job_control import _libre_device, _prerequisites
 
     device_id = 96411

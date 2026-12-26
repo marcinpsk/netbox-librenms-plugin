@@ -5,6 +5,10 @@ Each test renders the real Modules tab over HTTP from a recording, takes the gra
 carries, changes one input, and posts the form. A writer must refuse a changed input before any write.
 """
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
+from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_modules_snapshot
+
 import json
 import re
 from copy import deepcopy
@@ -54,16 +58,21 @@ def ui(client):
 @pytest.fixture
 def c8300(settings, recording_server):
     """Map a C8300 to a recording server whose built-in units the seeded model rule hides."""
+    recording = _recording()
+    return _served_c8300(settings, recording_server, recording, "c8300-grants"), _entities(recording)
+
+
+def _served_c8300(settings, recording_server, recording, name):
+    """Serve *recording* and return the C8300 device *name* mapped to it."""
     from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
 
-    recording = _recording()
     server, _api = recording_server(recording, server_key=SERVER_KEY)
     configure_librenms_servers(
         settings, {SERVER_KEY: {"librenms_url": server.url, "api_token": "grants-token", "verify_ssl": False}}
     )
-    device = c8300_device("c8300-grants", recording, SERVER_KEY)
+    device = c8300_device(name, recording, SERVER_KEY)
     contrib_rule(MODEL_RULE)
-    return device, _entities(recording)
+    return device
 
 
 def render(client, device):
@@ -103,13 +112,21 @@ def cache_key(device):
 
 def edit_cached_row(device, index, **fields):
     """Change one row of the cached snapshot, as the next refresh would after LibreNMS reported it."""
-    from django.core.cache import cache
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
 
-    payload = cache.get(cache_key(device))
-    for item in payload["inventory"]:
+    snapshot = source_cache.read(device, Resource.MODULES, SERVER_KEY)
+    inventory = snapshot.value(Resource.MODULES, "inventory")
+    for item in inventory:
         if item["entPhysicalIndex"] == index:
             item.update(fields)
-    cache.set(cache_key(device), payload)
+    seed_modules_snapshot(
+        device,
+        inventory,
+        ports=snapshot.value(Resource.MODULES, "ports"),
+        transceivers=snapshot.value(Resource.MODULES, "transceivers"),
+        server_key=SERVER_KEY,
+    )
 
 
 # --- The six writers -------------------------------------------------------------------------------
@@ -2739,8 +2756,7 @@ def test_a_rule_that_does_not_work_renders_no_table_and_no_grant(ui, c8300, brea
     assert "inventory_binding" not in content
 
 
-def test_a_broken_optic_serial_rule_keeps_the_old_snapshot_and_names_the_rule(ui, c8300):
-    """No serial context groups the new rows, so the refresh keeps the earlier snapshot and its ready state."""
+def test_a_broken_optic_serial_rule_keeps_the_source_and_blocks_the_table(ui, c8300):
     from django.core.cache import cache
 
     from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
@@ -2760,9 +2776,12 @@ def test_a_broken_optic_serial_rule_keeps_the_old_snapshot_and_names_the_rule(ui
     assert rule.get_absolute_url() in content and f"<code>{field}</code>" in content
     assert "inventory_binding" not in content
     assert "Inventory data refreshed successfully." not in content
-    assert cache.get(cache_key(device)) == earlier
-    # A new success mark would give the old rows a new revision, so the whole state record stays as it was.
-    assert cache.get(state_key) == earlier_state
+    # The refresh stores new source facts, so the state takes a new ready mark for them.
+    stored = cache.get(cache_key(device))
+    assert stored is not None and stored != earlier
+    state = cache.get(state_key)
+    assert state["state"] == SyncTabState.READY.value
+    assert state["revision"] != earlier_state["revision"]
 
 
 @pytest.mark.parametrize("breakage", list(BREAKAGES))
@@ -2808,8 +2827,8 @@ def test_a_duplicate_index_in_the_snapshot_issues_no_grant(ui, ambiguous_c8300):
     assert 'id="install-selected-btn" disabled' in content
 
 
-def test_a_refresh_reads_the_rules_once_to_render_and_once_to_publish(ui, vc_grants):
-    """The collector and the fingerprint share one policy load; the publication check reads the policy once more."""
+def test_the_table_reads_the_rules_and_serial_rules_once_per_render(ui, vc_grants):
+    """The collector and the fingerprint share one policy load: one query per rule table."""
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
 
@@ -2822,9 +2841,9 @@ def test_a_refresh_reads_the_rules_once_to_render_and_once_to_publish(ui, vc_gra
     serial_reads = [
         sql for sql in statements if 'FROM "netbox_librenms_plugin_normalizationrule"' in sql and "'serial'" in sql
     ]
-    # One read for the render and one for the publication check, which must see a rule edit made during the refresh.
-    assert len(rule_reads) == 2, rule_reads
-    assert len(serial_reads) == 2, serial_reads
+    # The refresh stores source facts only, so no publication check reads the rules again.
+    assert len(rule_reads) == 1, rule_reads
+    assert len(serial_reads) == 1, serial_reads
 
 
 # --- A Virtual Chassis: verify, selection overrides and the J1 shape -------------------------------
@@ -3093,7 +3112,6 @@ def test_verify_refuses_a_grant_of_another_snapshot(ui, vc_grants):
 
 def test_a_verify_grant_checks_its_state_like_every_other_grant(ui, vc_grants):
     """A verify row carries an index and no target, so the state check must not read a target from it."""
-    from django.core.cache import cache
 
     from netbox_librenms_plugin.inventory_policy import load_inventory_policy
     from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, read_module_grant
@@ -3106,7 +3124,16 @@ def test_a_verify_grant_checks_its_state_like_every_other_grant(ui, vc_grants):
     )
     assert grant.rows
 
-    assert grant.check_state(cache.get(cache_key(page))["inventory"], load_inventory_policy(page.pk)) is grant
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+
+    assert (
+        grant.check_state(
+            module_inventory(page, SERVER_KEY),
+            load_inventory_policy(page.pk),
+            source=source_cache.read(page, Resource.MODULES, SERVER_KEY),
+        )
+        is grant
+    )
 
 
 def test_a_selected_install_onto_another_member_needs_the_verified_override(ui, vc_grants):
@@ -3816,9 +3843,7 @@ def test_a_transceiver_named_after_an_mda_that_two_members_report_is_nested_nowh
 
 
 @pytest.mark.parametrize(
-    ("port_id", "if_index", "linked"),
-    [(9, 509, True), (9.5, 509, False), (True, 509, False), (9, 0, False)],
-    ids=["port-id", "fractional-port-id", "bool-port-id", "ifindex-0"],
+    ("port_id", "if_index", "linked"), [(9, 509, True), (9, 0, False)], ids=["port-id", "ifindex-0"]
 )
 def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
     ui, vc_grants, port_id, if_index, linked
@@ -3837,14 +3862,37 @@ def test_a_transceiver_links_to_a_port_row_only_by_a_valid_port_id_and_ifindex(
     page, _member = vc_grants(
         rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), port],
         transceivers=[{"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id}],
-        # int(True) is 1, so the bool case serves port 1.
-        ports=[{"port_id": 1 if port_id is True else 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
+        ports=[{"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": if_index}],
     )
     content = render(ui, page)
 
     # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
     rows = re.findall(r'<tr[^>]*data-ent-index="40".*?</tr>', content, flags=re.S)
     assert any("SN-OPTIC-9" in row for row in rows) is linked
+
+
+@pytest.mark.parametrize("port_id", [9.5, True], ids=["fractional-port-id", "bool-port-id"])
+def test_a_transceiver_port_id_that_is_no_librenms_id_refuses_the_refresh(ui, vc_grants, port_id):
+    """int() made 9.5 port 9 and true port 1; the refresh refuses the transceiver rows and links no optic."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
+    page, _member = vc_grants(
+        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 509, "Port 9")],
+        transceivers=[
+            {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-9", "port_id": port_id},
+            {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
+        ],
+        ports=[
+            {"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501},
+            {"port_id": 9, "ifName": "Eth9", "ifDescr": "Eth9", "ifIndex": 509},
+        ],
+    )
+    content = render(ui, page)
+
+    assert source_cache.read(page, Resource.MODULES, SERVER_KEY) is None
+    assert "SN-OPTIC-9" not in content
+    assert "SN-OPTIC-ONE" not in content
 
 
 def _empty_port(index, parent, if_index, name):
@@ -3858,13 +3906,6 @@ def _empty_port(index, parent, if_index, name):
         "entPhysicalModelName": "",
         "ifIndex": if_index,
     }
-
-
-def _rows_with_serial(content, index, serial):
-    # An empty port row is a holder, so it shows as a row only when the optic's serial reached it.
-    return [
-        row for row in re.findall(rf'<tr[^>]*data-ent-index="{index}".*?</tr>', content, flags=re.S) if serial in row
-    ]
 
 
 @pytest.mark.parametrize(
@@ -3890,9 +3931,10 @@ def test_a_marker_field_in_the_inventory_response_changes_no_member(ui, vc_grant
 
 def _inventory_markers():
     """Return every field that the plugin writes on an inventory row and reads back."""
+    from netbox_librenms_plugin.assessment.modules import TRANSCEIVER_API_MATCH
     from netbox_librenms_plugin.import_utils.virtual_chassis import _ROW_KEY_FIELD
     from netbox_librenms_plugin.inventory_tree import DANGLING_PARENT_KEY, REPORTED_PARENT_KEY, TRANSCEIVER_API_ROW_KEY
-    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION, _TRANSCEIVER_API_MATCH
+    from netbox_librenms_plugin.views.base.modules_view import _PREFER_DESCRIPTION
 
     return [
         _ROW_KEY_FIELD,
@@ -3900,7 +3942,7 @@ def _inventory_markers():
         REPORTED_PARENT_KEY,
         TRANSCEIVER_API_ROW_KEY,
         _PREFER_DESCRIPTION,
-        _TRANSCEIVER_API_MATCH,
+        TRANSCEIVER_API_MATCH,
         "_librenms_port_id",
         "_librenms_ifname",
         "_librenms_ifdescr",
@@ -3909,7 +3951,7 @@ def _inventory_markers():
 
 
 def test_the_inventory_api_strips_every_marker_that_the_plugin_reads_back():
-    from netbox_librenms_plugin.librenms_api import librenms_inventory_rows
+    from netbox_librenms_plugin.acquisition.responses import librenms_inventory_rows
 
     reported = {"entPhysicalIndex": 5, "entPhysicalName": "Card", "ifIndex": 7}
 
@@ -3921,11 +3963,15 @@ _INVENTORY_ROW_NAMES = {
     "inventory_tree": {"row", "item"},
     "import_utils.virtual_chassis": {"row", "item"},
     "views.base.modules_view": {"item", "it", "existing", "synthetic"},
+    "assessment.modules": {"item", "it", "existing", "synthetic"},
 }
 
 
 def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_librenms_field():
-    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy."""
+    """Limits: only `name[key] = ...` and `name.setdefault(key, ...)` on the names above; no dict literal or copy.
+
+    A key is a constant, a module constant, or the variable of a `for` loop over a tuple or list of constants.
+    """
     import ast
     import importlib
     import inspect
@@ -3933,7 +3979,18 @@ def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_libre
     stray = []
     for module_name, names in _INVENTORY_ROW_NAMES.items():
         module = importlib.import_module(f"netbox_librenms_plugin.{module_name}")
-        for node in ast.walk(ast.parse(inspect.getsource(module))):
+        tree = ast.parse(inspect.getsource(module))
+        # A loop variable reads the constants of every loop that binds its name.
+        loop_fields = {}
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.For)
+                and isinstance(node.target, ast.Name)
+                and isinstance(node.iter, (ast.Tuple, ast.List))
+                and all(isinstance(element, ast.Constant) for element in node.iter.elts)
+            ):
+                loop_fields.setdefault(node.target.id, []).extend(element.value for element in node.iter.elts)
+        for node in ast.walk(tree):
             if isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
                 target, key = node.value, node.slice
             elif (
@@ -3947,20 +4004,27 @@ def test_every_field_that_code_writes_on_an_inventory_row_is_a_marker_or_a_libre
                 continue
             if not (isinstance(target, ast.Name) and target.id in names):
                 continue
-            field = key.value if isinstance(key, ast.Constant) else getattr(module, getattr(key, "id", ""), None)
-            if not (isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")):
+            if isinstance(key, ast.Constant):
+                fields = [key.value]
+            else:
+                key_name = getattr(key, "id", "")
+                fields = loop_fields.get(key_name, [getattr(module, key_name, None)])
+            if not all(
+                isinstance(field, str) and (field.startswith(("_", "entPhysical")) or field == "ifIndex")
+                for field in fields
+            ):
                 stray.append(f"{module_name}:{node.lineno} {ast.unparse(node)[:60]}")
 
     assert stray == []
 
 
 def test_two_parent_rows_at_one_large_index_refuse_the_tab(ui, vc_grants):
-    """Two cards under two members report index 2**63; the duplicate check reads indexes by the same rule as the map."""
+    """Two cards under two members report the largest index; the duplicate check reads indexes as the map does."""
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     def card(parent):
         return {
-            "entPhysicalIndex": 2**63,
+            "entPhysicalIndex": 2**31 - 1,
             "entPhysicalContainedIn": parent,
             "entPhysicalClass": "module",
             "entPhysicalName": "Card Slot",
@@ -4013,7 +4077,7 @@ def _standalone(settings, recording_server, bays, rows, transceivers=(), ports=(
 @pytest.mark.parametrize("reverse", [False, True], ids=["mda-1-1-first", "mda-1-2-first"])
 def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings, recording_server, reverse):
     """MDA 1/1 and MDA 1/2 both report index 40, so the new row of optic 1/1/c1 gets no parent in either order."""
-    from django.core.cache import cache
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
     def mda(name):
         return {
@@ -4037,25 +4101,9 @@ def test_a_parent_index_that_two_rows_report_holds_no_new_optic_row(ui, settings
     )
     content = render(ui, device)
 
-    (optic,) = [row for row in cache.get(cache_key(device))["inventory"] if row.get("entPhysicalIndex") == 77]
+    (optic,) = [row for row in module_inventory(device, SERVER_KEY) if row.get("entPhysicalIndex") == 77]
     assert optic["entPhysicalContainedIn"] == 0
     assert re.search(r'<tr data-ent-index="77"[^>]*data-depth="0"', content)
-
-
-@pytest.mark.parametrize("order", ["bool-first", "int-first"])
-def test_a_bool_port_id_drops_no_valid_port_id_of_another_optic(ui, vc_grants, order):
-    """A set of raw ids keeps True and drops the 1 it equals; port 1 must still name its port."""
-    optics = [
-        {"entity_physical_index": 77, "model": "GR-OPTIC", "serial": "SN-OPTIC-BOOL", "port_id": True},
-        {"entity_physical_index": 78, "model": "GR-OPTIC", "serial": "SN-OPTIC-ONE", "port_id": 1},
-    ]
-    page, _member = vc_grants(
-        rows=[*_stack_rows((1, 2), serials=("VCA-0001", "VCB-0001")), _empty_port(40, 3, 501, "Port 1")],
-        transceivers=optics if order == "bool-first" else optics[::-1],
-        ports=[{"port_id": 1, "ifName": "Eth1", "ifDescr": "Eth1", "ifIndex": 501}],
-    )
-
-    assert _rows_with_serial(render(ui, page), 40, "SN-OPTIC-ONE")
 
 
 def _verify_body(content, page, member, index, ent_physical_index):
@@ -4086,17 +4134,23 @@ def test_verify_refuses_an_index_that_is_no_entity_index(ui, vc_grants, ent_phys
 
 
 def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_index(ui, vc_grants):
-    """The snapshot exists, but a refresh cached two rows at one index; Verify names that refusal, not a cache miss."""
-    from django.core.cache import cache
-
+    """The snapshot exists, but a refresh stored two rows at one index; Verify names that refusal, not a cache miss."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
 
     page, member = vc_grants()
     content = render(ui, page)
-    payload = cache.get(cache_key(page))
-    card = next(row for row in payload["inventory"] if row["entPhysicalIndex"] == CARD)
-    payload["inventory"].append({**card, "entPhysicalName": "Repeated card"})
-    cache.set(cache_key(page), payload, 300)
+    snapshot = source_cache.read(page, Resource.MODULES, SERVER_KEY)
+    inventory = snapshot.value(Resource.MODULES, "inventory")
+    card = next(row for row in inventory if row["entPhysicalIndex"] == CARD)
+    seed_modules_snapshot(
+        page,
+        [*inventory, {**card, "entPhysicalName": "Repeated card"}],
+        ports=snapshot.value(Resource.MODULES, "ports"),
+        transceivers=snapshot.value(Resource.MODULES, "transceivers"),
+        server_key=SERVER_KEY,
+    )
     url, body = _verify_body(content, page, member, CARD, CARD)
 
     response = ui.post(url, data=body, content_type="application/json")
@@ -4107,6 +4161,9 @@ def test_verify_returns_the_numbering_refusal_of_a_snapshot_with_a_repeated_inde
 @pytest.mark.parametrize("reported_index", [40.5, 40], ids=["fractional", "exact"])
 def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, reported_index):
     """The optic reports index 40.5; int() made it port 40 of member B, which then took the optic's serial."""
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
     port = {
         "entPhysicalIndex": 40,
         "entPhysicalContainedIn": 3,
@@ -4123,6 +4180,8 @@ def test_a_fractional_transceiver_index_names_no_inventory_row(ui, vc_grants, re
     content = render(ui, page)
 
     assert ("SN-OPTIC-40" in content) is (reported_index == 40)
+    # The fraction is no LibreNMS index, so the refresh refuses the transceiver rows.
+    assert (source_cache.read(page, Resource.MODULES, SERVER_KEY) is None) is (reported_index != 40)
 
 
 def test_two_rows_at_entity_index_0_refuse_the_stack_table(ui, vc_grants):
@@ -4938,3 +4997,281 @@ def test_a_flagged_row_renders_none_of_the_write_controls_its_flag_withholds(fla
     assert offered == WRITE_ACTIONS | PAGE_DEVICE_ACTIONS | UNGATED_ACTIONS
     assert not flagged & FLAG_WITHHOLDS[flag]
     assert flagged == offered - FLAG_WITHHOLDS[flag]
+
+
+def test_same_inventory_from_a_new_source_refuses_an_old_grant(ui, c8300, settings, librenms_server):
+    from core.models import ObjectChange
+    from netbox_librenms_plugin.tests.conftest import configure_librenms_servers
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+
+    device, entities = c8300
+    action, fields = _install_form(ui, device, entities)
+    snapshot = source_cache.read(device, Resource.MODULES, SERVER_KEY)
+    original_inventory = module_inventory(device, SERVER_KEY)
+    new_id = snapshot.resources[Resource.MODULES].host.librenms_id + 1
+    seed_mapping(device, SERVER_KEY, own=new_id)
+    configure_librenms_servers(
+        settings, {SERVER_KEY: {"librenms_url": librenms_server.url, "api_token": "grants-token", "verify_ssl": False}}
+    )
+    librenms_server.register(
+        f"/api/v0/inventory/{new_id}/all", {"status": "ok", "inventory": snapshot.value(Resource.MODULES, "inventory")}
+    )
+    for suffix in ("ports", "transceivers"):
+        rows = snapshot.value(Resource.MODULES, suffix)
+        librenms_server.register(f"/api/v0/devices/{new_id}/{suffix}", {"status": "ok", suffix: rows})
+    assert rendered_module_form(render(ui, device), "install-module", REAL_NIM)
+    assert module_inventory(device, SERVER_KEY) == original_inventory
+    assert len(librenms_server.requests) == 3
+    before = (written_state(device), ObjectChange.objects.count())
+
+    response = post(ui, action, fields)
+
+    assert (written_state(device), ObjectChange.objects.count()) == before
+    assert any("LibreNMS inventory changed" in text for text in messages_of(response))
+
+
+@pytest.mark.parametrize("revoked_after_render", [False, True])
+def test_hidden_source_owner_refuses_cached_render_verify_and_write(client, ui, vc_grants, revoked_after_render):
+    from core.models import ObjectChange
+    from dcim.models import Device, Interface, Module, ModuleBay, ModuleType
+    from users.models import ObjectPermission
+
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, make_request
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    owner, subject = vc_grants()
+    user = make_user_with_perms(
+        "source-owner-visibility",
+        [
+            ("view", ModuleBay),
+            ("view", ModuleType),
+            ("add", Module),
+            ("add", Interface),
+            ("change", Interface),
+            ("delete", Interface),
+        ],
+    )
+    from netbox_librenms_plugin.tests.view_test_helpers import grant
+
+    user = grant(
+        user,
+        "view",
+        Device,
+        constraints=None if revoked_after_render else {"pk": subject.pk},
+        name="source-owner-visibility-device",
+    )
+    # An authorized actor obtains the shared source and its forms before this actor loses access.
+    content = render(ui, subject)
+    checked = verify(ui, content, subject, subject, CARD)
+    assert checked.status_code == 200
+    action, fields = rendered_module_form(checked.json()["formatted_row"]["actions"], "install-module", CARD)
+    if revoked_after_render:
+        client.force_login(user)
+        content = render(client, subject)
+        checked = verify(client, content, subject, subject, CARD)
+        assert checked.status_code == 200
+        action, fields = rendered_module_form(checked.json()["formatted_row"]["actions"], "install-module", CARD)
+        ObjectPermission.objects.filter(name="source-owner-visibility-device").update(constraints={"pk": subject.pk})
+        from django.contrib.auth import get_user_model
+
+        user = get_user_model().objects.get(pk=user.pk)
+    client.force_login(user)
+    request = make_request("get", {"server_key": SERVER_KEY}, user=user)
+    view = DeviceModuleTableView()
+    view.setup(request, pk=subject.pk)
+    assert view.get_context_data(request, subject, server_key=SERVER_KEY)["table"] is None
+    checked = verify(client, content, subject, subject, CARRIER)
+    assert checked.status_code == 404
+    assert checked.json()["status"] == "error"
+    assert "inventory_binding" not in checked.content.decode()
+    assert Device.objects.restrict(user, "view").filter(pk=subject.pk).exists()
+    before = (written_state(subject), ObjectChange.objects.count())
+    response = post(client, action, fields)
+    assert (written_state(subject), ObjectChange.objects.count()) == before
+    assert "No cached inventory data. Please refresh modules first." in messages_of(response)
+
+
+def test_cache_only_source_can_authorize_a_permitted_module_write(ui, c8300):
+    from django.core.cache import cache
+    from extras.models import CustomField
+
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+    from netbox_librenms_plugin.server_mappings import read_mapping, release_server
+    from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
+
+    device, entities = c8300
+    source_id = read_mapping(device).own_id(SERVER_KEY)
+    assert source_id is not None
+    apply_mapping_change(device, release_server(device, SERVER_KEY, clear_preference=True))
+    device.save()
+    CustomField.objects.filter(name="librenms_id").delete()
+    device.refresh_from_db()
+    assert not CustomField.objects.filter(name="librenms_id").exists()
+    assert read_mapping(device).own_id(SERVER_KEY) is None
+    cache.set(librenms_id_cache_key(device, SERVER_KEY), source_id, timeout=60)
+    action, fields = _install_form(ui, device, entities)
+    post(ui, action, fields)
+    from dcim.models import Module
+
+    assert Module.objects.filter(device=device).count() == 1
+    device.refresh_from_db()
+    assert read_mapping(device).own_id(SERVER_KEY) is None
+
+
+@pytest.mark.parametrize(
+    "resource_name,route,context_name",
+    [
+        ("modules", "device_module_sync", "module_sync"),
+        ("interfaces", "device_interface_sync", "interface_sync"),
+        ("cables", "device_cable_sync", "cable_sync"),
+    ],
+)
+def test_a_refresh_response_refuses_a_visible_replacement_owners_older_snapshot(
+    ui, vc_grants, settings, librenms_server, monkeypatch, resource_name, route, context_name
+):
+    from dcim.models import Device, VirtualChassis
+    from django.core.cache import cache
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
+    from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device_with_module_bays
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_row
+    from netbox_librenms_plugin.tests.test_capture_source_acquisition import serve
+
+    planned, subject = vc_grants()
+    replacement = make_device_with_module_bays("receipt-visible-replacement", ["Card Slot"], serial="VC-REPLACEMENT")
+    replacement.device_type = planned.device_type
+    replacement.save()
+    replacement_id = VC_LIBRENMS_ID + 1
+    seed_mapping(replacement, SERVER_KEY, own=replacement_id)
+    configure_librenms_servers(
+        settings, {SERVER_KEY: {"librenms_url": librenms_server.url, "api_token": "grants-token", "verify_ssl": False}}
+    )
+    for source_id, serial in ((VC_LIBRENMS_ID, planned.serial), (replacement_id, replacement.serial)):
+        serve(librenms_server, source_id)
+        inventory = _vc_rows(serial, subject.serial)
+        if source_id == replacement_id:
+            for row in inventory:
+                if row["entPhysicalIndex"] == CARD:
+                    row["entPhysicalSerialNum"] = "OLDER-REPLACEMENT-SERIAL"
+            librenms_server.register(
+                f"/api/v0/devices/{source_id}/ports",
+                {"status": "ok", "ports": [port_row(7, "OLDER-REPLACEMENT-PORT", device_id=source_id)]},
+            )
+            librenms_server.register(
+                f"/api/v0/devices/{source_id}/links",
+                {
+                    "status": "ok",
+                    "links": [link_row(7, "OLDER-REPLACEMENT-LINK", remote_hostname="peer.example.invalid")],
+                },
+            )
+        librenms_server.register(f"/api/v0/inventory/{source_id}/all", {"status": "ok", "inventory": inventory})
+    resource = Resource(resource_name)
+    tab = SyncTab(resource_name)
+    cached = ui.post(
+        reverse(f"plugins:netbox_librenms_plugin:{route}", args=[replacement.pk]),
+        {"server_key": SERVER_KEY},
+        HTTP_HX_REQUEST="true",
+    )
+    assert cached.status_code == 200
+    assert cached.context[context_name]["table"] is not None
+    replacement_key = source_cache.snapshot_key(replacement, resource, SERVER_KEY)
+    replacement_payload = cache.get(replacement_key)
+    replacement_state_key = SyncCacheConsistency(replacement).state_key(tab, SERVER_KEY)
+    replacement_state = cache.get(replacement_state_key)
+    planned_state_key = SyncCacheConsistency(planned).state_key(tab, SERVER_KEY)
+    librenms_server.requests.clear()
+    real_outcome = SyncCacheConsistency.mark_refresh_outcome
+
+    def publish_then_change_owner(coordinator, *args, **kwargs):
+        stored = real_outcome(coordinator, *args, **kwargs)
+        assert stored
+        Device.objects.filter(pk=planned.pk).update(virtual_chassis=None, vc_position=None)
+        Device.objects.filter(pk=replacement.pk).update(virtual_chassis=subject.virtual_chassis, vc_position=1)
+        VirtualChassis.objects.filter(pk=subject.virtual_chassis_id).update(master=replacement)
+        return stored
+
+    monkeypatch.setattr(SyncCacheConsistency, "mark_refresh_outcome", publish_then_change_owner)
+    response = ui.post(
+        reverse(f"plugins:netbox_librenms_plugin:{route}", args=[subject.pk]),
+        {"server_key": SERVER_KEY},
+        HTTP_HX_REQUEST="true",
+    )
+    assert response.status_code == 200
+    assert response.context[context_name]["table"] is None
+    assert source_cache.IDENTITY_CHANGED in response.content.decode()
+    assert "OLDER-REPLACEMENT" not in response.content.decode()
+    assert cache.get(replacement_key) == replacement_payload
+    assert cache.get(replacement_state_key) == replacement_state
+    assert SyncCacheConsistency(replacement).status(SERVER_KEY)[tab.value]["snapshot_available"]
+    assert cache.get(planned_state_key)["state"] == SyncTabState.REFRESH_FAILED.value
+    assert librenms_server.requests
+    assert all(str(replacement_id) not in request["path"] for request in librenms_server.requests)
+
+
+def test_same_source_and_inventory_keep_availability_and_a_rendered_grant_across_refreshes(ui, c8300, monkeypatch):
+    from dataclasses import replace
+    from uuid import uuid4
+
+    from dcim.models import Module
+    from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab
+
+    device, entities = c8300
+    action, fields = _install_form(ui, device, entities)
+    real_outcome = SyncCacheConsistency.mark_refresh_outcome
+    receipts = []
+
+    def publish_an_identical_source_receipt(coordinator, *args, **kwargs):
+        published = real_outcome(coordinator, *args, **kwargs)
+        snapshot = source_cache.read(device, Resource.MODULES, SERVER_KEY)
+        replacement = replace(snapshot, snapshot_id=uuid4().hex)
+        assert replacement.snapshot_id != snapshot.snapshot_id
+        assert source_cache.store(device, Resource.MODULES, replacement)
+        receipts.append((snapshot, replacement))
+        return published
+
+    monkeypatch.setattr(SyncCacheConsistency, "mark_refresh_outcome", publish_an_identical_source_receipt)
+    content = render(ui, device)
+    assert rendered_module_form(content, "install-module", REAL_NIM)
+    assert len(receipts) == 1
+    acquired, cached = receipts[0]
+    assert acquired.binding(Resource.MODULES) == cached.binding(Resource.MODULES)
+    assert SyncCacheConsistency(device).status(SERVER_KEY)[SyncTab.MODULES.value]["snapshot_available"]
+
+    post(ui, action, fields)
+
+    assert Module.objects.filter(device=device).count() == 1
+
+
+@pytest.mark.parametrize("cleared", [None, "entity", "transceiver", "entity-model"])
+def test_an_optic_that_its_entity_row_matches_keeps_its_serial_and_port_on_that_row(
+    ui, settings, recording_server, cleared
+):
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+
+    recording = _recording()
+    entities = _entities(recording)
+    optic, port = entities[1131], entities[1132]
+    response = recording["responses"][f"GET /api/v0/devices/{recording['device_id']}/transceivers"]
+    (transceiver,) = [row for row in response["transceivers"] if row["entity_physical_index"] == 1131]
+    assert (optic["entPhysicalSerialNum"], optic.get("ifIndex"), port["ifIndex"]) == ("SN-878715", None, 5)
+    assert transceiver["serial"] == "SN-878715"
+    # Either source may omit the serial, and the entity row may omit its model.
+    if cleared in {"entity", "entity-model"}:
+        optic["entPhysicalSerialNum"] = ""
+    if cleared == "entity-model":
+        optic["entPhysicalModelName"] = ""
+    if cleared == "transceiver":
+        transceiver["serial"] = ""
+    device = _served_c8300(settings, recording_server, recording, f"c8300-optic-{cleared}")
+
+    rows = re.findall(r'(<tr[^>]*data-ent-index="(\d+)".*?</tr>)', render(ui, device), flags=re.S)
+
+    # The empty child port 1132 has the port's ifIndex, but the module row 1131 is the optic itself.
+    assert [index for row, index in rows if "SN-878715" in row] == ["1131"]
+    assessed = {row["entPhysicalIndex"]: row for row in module_inventory(device, SERVER_KEY)}
+    assert assessed[1131]["_librenms_port_id"] == 396431270
+    assert "_librenms_port_id" not in assessed[1132]
+    assert (assessed[1132]["entPhysicalModelName"], assessed[1132]["entPhysicalSerialNum"]) == ("", "")

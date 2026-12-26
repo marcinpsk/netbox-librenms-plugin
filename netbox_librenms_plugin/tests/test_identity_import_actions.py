@@ -245,14 +245,14 @@ class TestEachAction:
         owner = make_vm(HIDDEN)
         _log_in_without_vm_access(client)
         shown = with_shown(client, ROW_ID, {"server_key": SERVER})
-        read = LibreNMSAPI.get_device_inventory
+        read = LibreNMSAPI.get_inventory_filtered
 
         def bind_during_the_read(api, *args, **kwargs):
             result = read(api, *args, **kwargs)
             seed_mapping(owner, SERVER, own=ROW_ID)
             return result
 
-        monkeypatch.setattr(LibreNMSAPI, "get_device_inventory", bind_during_the_read)
+        monkeypatch.setattr(LibreNMSAPI, "get_inventory_filtered", bind_during_the_read)
 
         text = refused(client, case, Reason.IDENTITY_OWNED, **shown)
 
