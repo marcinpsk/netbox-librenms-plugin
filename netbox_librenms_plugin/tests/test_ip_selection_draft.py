@@ -471,6 +471,17 @@ class TestSetPrimaryIp:
 
         assert "data-selection-cleared" not in ip_tab(client, tab).html
 
+    def test_a_choice_on_another_row_does_not_make_the_seeded_row_a_row_of_the_user(self, client, tab):
+        self._enable(client)
+        vrf = VRF.objects.create(name="ip-draft-seeded-vrf")
+        response = _choose(client, ip_tab(client, tab), CREATE_ROW, str(vrf.pk))
+        assert response.status_code == 204
+        assert _checked(ip_tab(client, tab), MANAGEMENT_ROW)
+
+        _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+
+        assert "data-selection-cleared" not in ip_tab(client, tab).html
+
     def test_the_switch_selects_and_clears_the_management_row(self, client, tab):
         state = ip_tab(client, tab)
         assert not _checked(state, MANAGEMENT_ROW)

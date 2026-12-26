@@ -4,7 +4,8 @@ Render the real _vlan_sync_content.html template in both modes.
 In migrated mode the POST form is replaced by a plain <div> (a migrated donor must not POST a
 VLAN sync). But the page scripts still read document.querySelector('[name=csrfmiddlewaretoken]').value
 and post server_key, so standalone CSRF + server_key hidden inputs must be emitted in migrated mode
-too, or those requests hit a null token (TypeError/403) / the wrong server. Only the form-submit ``action`` input is form-only.
+too, or those requests hit a null token (TypeError/403) / the wrong server. Only the form-submit
+``action`` input is form-only.
 """
 
 import re

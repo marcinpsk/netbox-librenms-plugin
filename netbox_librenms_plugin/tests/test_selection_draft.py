@@ -201,6 +201,17 @@ def test_a_replaced_draft_without_rows_of_the_user_gives_no_notice():
 
 
 @pytest.mark.django_db
+def test_a_seeded_row_that_the_user_selects_again_is_a_row_of_the_user():
+    user, device = _user("draft-seed-user"), make_device("draft-seed-user")
+    seeded = {"ip-9": Assignment(Intent.ON, EVIDENCE)}
+    draft = _open(user, device)
+    draft.seed(seeded)
+    draft.assign(draft.draft_id, 1, seeded)
+
+    assert _open(user, device, generation="g2").cleared is True
+
+
+@pytest.mark.django_db
 def test_each_user_subject_tab_variant_and_server_has_its_own_draft():
     user, device = _user("draft-keys"), make_device("draft-keys")
     draft = _open(user, device)

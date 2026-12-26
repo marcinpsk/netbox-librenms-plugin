@@ -119,8 +119,10 @@ def _new_record(scope, generation, fingerprint, *, cleared):
         "fingerprint": fingerprint,
         # Whether it replaced rows of the user and no command of the user changed it since.
         "cleared": cleared,
-        # Whether a command of the user changed it; the rows that seed() stored are not the user's.
+        # Whether a command of the user changed it.
         "touched": False,
+        # The revision of seed(); a row that did not change since is not the user's.
+        "seeded": 0,
         "revision": 0,
         "entries": {},
         "fences": {},
@@ -132,6 +134,14 @@ def _is_bound(record, scope, generation, fingerprint):
         scope,
         generation,
         fingerprint,
+    )
+
+
+def _has_user_selection(record):
+    """Return whether the user selected or excluded a row, or changed a row that seed() selected."""
+    return any(
+        entry["intent"] != Intent.NONE and record["fences"][row_key] > record["seeded"]
+        for row_key, entry in record["entries"].items()
     )
 
 
@@ -199,9 +209,7 @@ class SelectionDraft:
             if published() != generation:
                 return cls(key, _new_record(scope, generation, fingerprint, cleared=False))
             cleared = bool(record and record["scope"] == scope) and (
-                any(entry["intent"] != Intent.NONE for entry in record["entries"].values())
-                if record["touched"]
-                else record["cleared"]
+                _has_user_selection(record) if record["touched"] else record["cleared"]
             )
             record = _new_record(scope, generation, fingerprint, cleared=cleared)
             cache.set(key, record, DRAFT_TTL_SECONDS)
@@ -421,6 +429,8 @@ class SelectionDraft:
             record["revision"] = revision
             if by_user:
                 record.update(touched=True, cleared=False)
+            else:
+                record["seeded"] = revision
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
         return revision
