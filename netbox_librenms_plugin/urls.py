@@ -209,7 +209,10 @@ from .views import (
     UpdateModuleSerialView,
     UpdateVMPlatformView,
     VCNormalizationReportView,
-    VerifyVlanSyncGroupView,
+    VLANChoiceView,
+    VLANClearView,
+    VLANRowView,
+    VLANSelectionView,
     VMInterfaceTableView,
     VMIPAddressTableView,
     VMLibreNMSSyncView,
@@ -369,12 +372,6 @@ urlpatterns = [
         SingleVlanGroupVerifyView.as_view(),
         name="verify_vlan_group",
     ),
-    # Verify VLAN existence in a group (VLAN sync tab coloring)
-    path(
-        "verify-vlan-sync-group/",
-        VerifyVlanSyncGroupView.as_view(),
-        name="verify_vlan_sync_group",
-    ),
     # Save VLAN group overrides to cache ("apply to all" persistence)
     path(
         "save-vlan-group-overrides/",
@@ -510,6 +507,27 @@ urlpatterns = [
         "<str:object_type>/<int:object_id>/sync-vlans/",
         SyncVLANsView.as_view(),
         name="sync_selected_vlans",
+    ),
+    # The user's VLAN selection draft: row states (also the unload beacon), a row's group, Clear, and one row
+    path(
+        "<str:object_type>/<int:pk>/vlan-selection/",
+        VLANSelectionView.as_view(),
+        name="vlan_selection",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/vlan-selection/choice/",
+        VLANChoiceView.as_view(),
+        name="vlan_selection_choice",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/vlan-selection/clear/",
+        VLANClearView.as_view(),
+        name="vlan_selection_clear",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/vlan-row/<str:row_key>/",
+        VLANRowView.as_view(),
+        name="vlan_row",
     ),
     # Add Device to LibreNMS URLs
     path(

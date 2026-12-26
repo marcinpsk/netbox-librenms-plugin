@@ -2768,10 +2768,6 @@ def get_vlan_sync_css_class(exists_in_netbox: bool, name_matches: bool = True) -
     """
     Determine CSS class for a VLAN row on the VLAN sync tab.
 
-    Used by both the server-side table renderer (LibreNMSVLANTable)
-    and the client-facing verify endpoint (VerifyVlanSyncGroupView)
-    to keep color logic consistent.
-
     Args:
         exists_in_netbox: Whether the VLAN exists in NetBox (in the selected group or globally).
         name_matches: Whether the VLAN name in NetBox matches the LibreNMS name.
@@ -2814,12 +2810,7 @@ def _vlan_sync_action(vid, exists_in_netbox, name_matches, actions_enabled):
 
 
 def render_vlan_sync_action(vid, exists_in_netbox, name_matches, *, actions_enabled=True):
-    """
-    Return the VLAN row's status cell: the button that syncs this one row, or its state.
-
-    Shared by the table renderer and the verify endpoint so the row action always matches
-    the current VLAN synchronization state.
-    """
+    """Return the VLAN row's status cell: the button that syncs this one row, or its state."""
     return _vlan_sync_action(vid, exists_in_netbox, name_matches, actions_enabled)[1]
 
 

@@ -120,7 +120,7 @@ class IPAddressTable(tables.Table):
     vrf = tables.TemplateColumn(
         template_code="""
         <div class="d-flex align-items-center gap-1">
-            <select id="vrf_select_{{ record.row_id }}" class="form-select vrf-select" data-row-id="{{ record.row_id }}"{% if record.view_block %} disabled{% endif %}>
+            <select id="vrf_select_{{ record.row_id }}" class="form-select vrf-select" data-draft-choice="vrf" data-row-id="{{ record.row_id }}"{% if record.view_block %} disabled{% endif %}>
                 <option value="">Global</option>
                 {% for vrf in record.vrfs %}
                     <option value="{{ vrf.pk }}" {% if record.shown_vrf_id == vrf.pk %}selected{% endif %}>

@@ -284,7 +284,7 @@ class _DraftServer:
             hx-get="{ROW_URL}?key={key}" hx-trigger="librenms:row-read" hx-target="this" hx-swap="outerHTML"
             hx-sync="this:replace" hx-params="none">
             <td data-col="selection"><input type="checkbox" name="select" value="{key}"{checked}></td>
-            <td data-col="vrf"><select class="form-select vrf-select">{options}</select>
+            <td data-col="vrf"><select class="form-select vrf-select" data-draft-choice="vrf">{options}</select>
               <button type="submit" name="create_vrf" value="{key}" formaction="{VRF_URL}"
                       data-confirm="Create the VRF of this row?">Create VRF</button></td>
             <td data-col="status">{status}</td></tr>"""
@@ -351,6 +351,7 @@ class _DraftServer:
         if self.panes and tab == "cables":
             return f"""{_navigation_loader()}
                 <div id="librenms-sync-tabs" data-active-tab="cables">
+                  <a id="cables-tab" class="nav-link active" data-sync-nav href="?tab=cables">Cables</a>
                   <a id="ipaddresses-tab" data-sync-nav data-op-link href="?tab=ipaddresses">IP Addresses</a>
                   <form id="cables_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}" hx-trigger="submit"
                         hx-target="#cables-pane" hx-swap="innerHTML" hx-sync="#librenms-sync-nav:queue last">
@@ -474,6 +475,35 @@ def test_select_all_and_a_shift_range_set_rows_in_one_batch_each(page):
     for key in ROWS[:3]:
         expect(_box(page, key)).to_be_checked()
     expect(_box(page, ROWS[3])).not_to_be_checked()
+
+
+def test_a_shift_range_starts_at_the_last_clicked_row_also_after_the_table_was_read_again(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+
+    _box(page, ROWS[2]).click(modifiers=["Shift"])
+    server.wait_for_commands(2)
+
+    assert _assignments(server.commands[1][1]) == {key: "on" for key in ROWS[:3]}
+
+
+def test_a_shift_click_on_another_draft_sets_only_its_row(page):
+    server = _DraftServer(page)
+    server.open()
+    _box(page, ROWS[0]).click()
+    server.wait_for_commands(1)
+    # The data refresh starts a new draft.
+    page.click("#refresh")
+    expect(page.locator("#librenms-ipaddress-table")).to_have_attribute("data-draft-id", "draft-1+")
+
+    _box(page, ROWS[2]).click(modifiers=["Shift"])
+    server.wait_for_commands(2)
+
+    assert _assignments(server.commands[1][1]) == {ROWS[2]: "on"}
 
 
 def test_flush_resolves_with_the_last_acknowledged_revision(page):
@@ -1230,6 +1260,102 @@ def test_a_confirmation_in_the_dialog_closes_it_and_reads_the_tab_again(page):
     expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
     assert page.url == f"{PAGE_URL}?tab=ipaddresses"
     assert server.errors == []
+
+
+def _focus(page):
+    """Return the row key and the name of the focused control, or its ID outside the rows."""
+    return page.evaluate(
+        """() => {
+            const control = document.activeElement;
+            const row = control.closest('tr[data-row-key]');
+            return row ? [row.dataset.rowKey, control.name] : control.id;
+        }"""
+    )
+
+
+def test_back_closes_the_dialog_before_it_shows_the_page_and_the_focus_returns_to_the_row(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    server.hold.add("page")
+
+    page.go_back()
+    server.wait_until(lambda: server.held)
+
+    # The page of the entry has not come yet, and the dialog of the left page is gone.
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    server.release("page")
+    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    page.wait_for_function("document.activeElement !== document.body")
+    assert _focus(page) == [ROWS[1], "sync_one"]
+    assert server.errors == []
+
+
+def test_back_does_not_wait_for_the_modal_that_netbox_renders_with_the_same_id(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    page.evaluate(
+        "document.body.insertAdjacentHTML('beforeend', '<div id=\"htmx-modal\" class=\"modal show\" hidden></div>')"
+    )
+
+    page.go_back()
+
+    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    assert server.errors == []
+
+
+def test_the_sync_button_works_again_after_the_dialog_of_its_row_is_cancelled(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    page.evaluate("initializeSyncFormSpinners()")
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.evaluate("closeHtmxModal()")
+
+    expect(page.locator("#sync-selected")).to_be_enabled()
+    expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+
+
+def test_the_focus_goes_to_the_tab_when_its_page_does_not_show_the_row_of_the_dialog(page):
+    server = _DraftServer(page)
+    server.panes = True
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    # A tab click under the dialog is not possible for a user, so the history gets the other tab from a script.
+    page.evaluate(
+        "history.pushState({lnmsSync: true}, '', '?tab=cables'); window.dispatchEvent(new PopStateEvent('popstate'))"
+    )
+
+    expect(page.locator("#cables-pane")).to_be_visible()
+    page.wait_for_function("document.activeElement !== document.body")
+
+    assert _focus(page) == "cables-tab"
+
+
+def test_a_tab_read_under_a_dialog_leaves_it_open_and_the_focus_returns_to_the_row_of_the_new_table(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    rendered = page.locator(f'tr[data-row-key="{ROWS[1]}"]').get_attribute("data-rendered")
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.evaluate("document.body.dispatchEvent(new CustomEvent('lnms-results-stale', {bubbles: true}))")
+    expect(page.locator(f'tr[data-row-key="{ROWS[1]}"]')).not_to_have_attribute("data-rendered", rendered)
+
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    page.evaluate("closeHtmxModal()")
+    assert _focus(page) == [ROWS[1], "sync_one"]
 
 
 def test_a_navigation_answer_from_before_a_confirmation_is_read_again_after_it(page):

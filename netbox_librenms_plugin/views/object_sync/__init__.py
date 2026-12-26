@@ -12,7 +12,6 @@ from .devices import (
     SingleInterfaceVerifyView,
     SingleModuleVerifyView,
     SingleVlanGroupVerifyView,
-    VerifyVlanSyncGroupView,
 )
 from .identity_banner import IdentityBannerView
 from .vms import (

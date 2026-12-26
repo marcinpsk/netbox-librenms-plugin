@@ -18,6 +18,7 @@ from dcim.models import Interface
 from django.core.exceptions import BadRequest
 from django.template.loader import render_to_string
 from django.urls import reverse
+from django_tables2.utils import AttributeDict
 
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin import source_cache
@@ -104,6 +105,8 @@ class DraftTab:
     is_row_key: Callable[[object], bool]
     # Returns the row key of a row operation.
     operation_key: Callable[[object], str]
+    # The field of an assessed row that holds its row key, or None for a row without an identity.
+    key_field: str
     # The route name of each draft command, by the table attribute that carries its URL.
     command_routes: dict[str, str]
     # The route name of the row read.
@@ -157,7 +160,7 @@ class DraftTab:
         ]
         return verified[0] if len(verified) == 1 else None
 
-    def verify_tokens(self, request, obj, server_key, tokens, current):
+    def verify_tokens(self, request, obj, server_key, tokens, rows):
         """
         Verify *tokens* against the operations that the rows offer now.
 
@@ -170,13 +173,14 @@ class DraftTab:
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
             tokens (Iterable[str]): The tokens of the selected rows.
-            current (dict[str, object]): The operation that each row offers now (None for none), by row key.
+            rows (Iterable[dict]): The assessed rows; each ``operation`` is what the row offers now, or None.
 
         Returns:
             RowVerification: The approved operations by row key, and the refusals.
 
         """
         context = intent.context_for(request.user, obj, server_key)
+        current = {row[self.key_field]: row.get("operation") for row in rows if row[self.key_field] is not None}
         tokens = [token for token in tokens if token]
         if context is None or not tokens:
             return RowVerification({})
@@ -262,17 +266,30 @@ class DraftTab:
         except (KeyError, ValueError):
             raise BadRequest("A submit states the rows that its page shows.") from None
 
-    def bind(self, table, request, obj, server_key, draft, shown):
+    def show_selection(self, request, obj, server_key, rows, entries):
+        """Add to each assessed row its checkbox state, its selection problem and its row read URL."""
+        query = SyncQuery.from_request(request)
+        for row in rows:
+            key = row[self.key_field]
+            entry = entries.get(key)
+            on = entry is not None and entry.intent == Intent.ON and selectable(row)
+            row["selection_problem"] = (
+                self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
+            )
+            row["selected"] = on and row["selection_problem"] is None
+            row["row_read_url"] = self.row_url(query, obj, server_key, key) if key else ""
+
+    def bind(self, table, request, obj, server_key, draft, filters):
         """
         Give *table* the *draft* it shows and the URLs of the draft commands, for the page's draft writer.
 
         Args:
-            table (Table): The table of the tab.
+            table (Table): The configured table of the tab.
             request (HttpRequest): The request; its query goes into the command URLs.
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
             draft (SelectionDraft): The draft the table shows.
-            shown (Container[str]): The keys of the rows that the page shows.
+            filters (SyncFilters): The filters of the table; with an invalid filter the page shows no row.
 
         """
         query = SyncQuery.from_request(request)
@@ -282,7 +299,27 @@ class DraftTab:
             table.attrs[attribute] = query.url(path, {"server_key": server_key})
         table.attrs["data-draft-id"] = draft.draft_id
         table.attrs["data-draft-revision"] = str(draft.revision)
-        table.attrs["data-draft-hidden"] = str(draft.hidden(shown))
+        page = table.page.object_list if filters.is_valid else ()
+        table.attrs["data-draft-hidden"] = str(draft.hidden({bound.record[self.key_field] for bound in page}))
+
+
+def draft_context(table, cleared):
+    """
+    Return the template context of the draft that a bound *table* shows.
+
+    Args:
+        table (Table): The table that ``DraftTab.bind`` bound.
+        cleared (bool): Whether the data refresh replaced a draft that had rows.
+
+    """
+    return {
+        # The page then says that the selection is gone.
+        "selection_cleared": cleared,
+        # The number of selected rows that the page does not show, which the submit takes too.
+        "hidden_selected": int(table.attrs["data-draft-hidden"]),
+        # The draft of the table without the table, for a page that shows no row (an invalid filter).
+        "draft_attrs": AttributeDict({name: value for name, value in table.attrs.items() if name.startswith("data-")}),
+    }
 
 
 def signed_operation(token, policy):
@@ -310,6 +347,7 @@ IP_DRAFT = DraftTab(
     policy=intent.RoutePolicy(frozenset({(intent.Resource.IP_ADDRESS, IPRowSync.ACTION, intent.Role.PRIMARY)})),
     is_row_key=_is_ip_row_key,
     operation_key=lambda operation: operation.identity.row,
+    key_field="row_id",
     command_routes={
         "data-selection-url": "ip_selection",
         "data-choice-url": "ip_selection_choice",
@@ -362,13 +400,6 @@ def read_ip_assessment(request, obj, snapshot, server_key, vrf_choices=None):
     return replace(result, rows=rows)
 
 
-def shown_keys(table, filters, key_field):
-    """Return the row keys that the page of a configured *table* shows; an invalid filter shows no row."""
-    if not filters.is_valid:
-        return frozenset()
-    return frozenset(bound.record[key_field] for bound in table.page.object_list)
-
-
 def draft_vrf_choices(entries):
     """Return the chosen VRF pk of each row of the draft *entries*; None is Global."""
     return {
@@ -388,12 +419,6 @@ def ip_rows(request, obj, server_key, snapshot, entries):
     assessment = read_ip_assessment(request, obj, snapshot, server_key, draft_vrf_choices(entries))
     offer_ip_rows(assessment.rows, intent.context_for(request.user, obj, server_key))
     return assessment
-
-
-def verified_operations(request, obj, server_key, tokens, rows):
-    """Verify IP row *tokens* against the operations that the current IP *rows* offer (see ``DraftTab.verify_tokens``)."""
-    current = {row["row_id"]: row.get("operation") for row in rows if row["row_id"] is not None}
-    return IP_DRAFT.verify_tokens(request, obj, server_key, tokens, current)
 
 
 def selectable(row):
@@ -443,13 +468,7 @@ def _show_selection(request, obj, server_key, rows, entries):
     for row in rows:
         if row.get("vrf_create_url"):
             row["vrf_create_action"] = query.url(row["vrf_create_url"], {"server_key": server_key})
-        entry = entries.get(row["row_id"])
-        on = entry is not None and entry.intent == Intent.ON and selectable(row)
-        row["selection_problem"] = (
-            IP_DRAFT.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
-        )
-        row["selected"] = on and row["selection_problem"] is None
-        row["row_read_url"] = IP_DRAFT.row_url(query, obj, server_key, row["row_id"]) if row["row_id"] else ""
+    IP_DRAFT.show_selection(request, obj, server_key, rows, entries)
 
 
 def ip_table(request, obj, server_key, assessment, draft):
@@ -474,7 +493,7 @@ def ip_table(request, obj, server_key, assessment, draft):
         {row["row_id"]: row["evidence_token"] for row in assessment.rows if row.get("is_mgmt_ip") and selectable(row)}
     )
     table.configure(request)
-    IP_DRAFT.bind(table, request, obj, server_key, draft, shown_keys(table, filters, "row_id"))
+    IP_DRAFT.bind(table, request, obj, server_key, draft, filters)
     return table, filters, filtered_from
 
 

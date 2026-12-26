@@ -178,3 +178,24 @@ def test_a_verify_or_override_post_without_a_usable_server_answers_unavailable(c
     # No usable server has no snapshot namespace to read or write.
     assert response.status_code == 503
     assert response.json() == {"status": "error", "message": "No usable LibreNMS server is configured."}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("route_name", "method", "extra"), [("vlan_row", "get", {"row_key": "10"}), ("vlan_selection_choice", "post", {})]
+)
+def test_a_draft_endpoint_without_a_usable_server_answers_404(client, route_name, method, extra):
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_superuser
+
+    device = _make_device(f"degrade-{route_name}")
+    client.force_login(make_superuser(f"degrade-{route_name}-user"))
+    url = reverse(
+        f"plugins:netbox_librenms_plugin:{route_name}", kwargs={"object_type": "device", "pk": device.pk, **extra}
+    )
+
+    with _patch_unbuildable_config():
+        response = getattr(client, method)(f"{url}?server_key=default")
+
+    assert response.status_code == 404

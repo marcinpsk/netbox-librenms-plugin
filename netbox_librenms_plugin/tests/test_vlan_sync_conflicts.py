@@ -7,6 +7,7 @@ from urllib.parse import urlencode
 import pytest
 from django.urls import reverse
 
+from netbox_librenms_plugin.assessment.vlans import scope_choice
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -14,6 +15,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, seed_vlans, sync, tab_tokens
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.view_test_helpers import answers_in_place
 
 
 def _disclosed_tokens(response, form_id):
@@ -95,8 +97,7 @@ def test_confirmed_grouped_vlan_rename_applies_the_disclosed_name(client, settin
     assert _disclosed_tokens(disclosure, "vlan-conflicts-selected-form") == [token]
     response = sync(client, device, [token], confirm=True)
 
-    assert response.status_code == 200
-    assert response.headers["HX-Redirect"]
+    assert answers_in_place(response)
     existing.refresh_from_db()
     assert existing.name == "Confirmed name"
     change = ObjectChange.objects.get(
@@ -120,8 +121,7 @@ def test_stale_vlan_confirmation_fails_closed(client, settings):
 
     response = sync(client, device, _disclosed_tokens(disclosure, "vlan-conflicts-selected-form"), confirm=True)
 
-    assert response.status_code == 200
-    assert response.headers["HX-Redirect"]
+    assert answers_in_place(response)
     assert any(text.startswith("VLAN 102: ") and "assumptions.target.name" in text for text in message_texts(response))
     existing.refresh_from_db()
     assert existing.name == "Concurrent name"
@@ -143,8 +143,7 @@ def test_tampered_vlan_confirmation_syncs_nothing(client, settings):
         vlan_group_103=str(group.pk),
     )
 
-    assert response.status_code == 200
-    assert response.headers["HX-Redirect"]
+    assert answers_in_place(response)
     assert message_texts(response) == [
         "VLAN confirmation is invalid or has expired. Refresh the VLAN data and try again.",
         "No VLANs synced: 1 skipped (confirmation no longer current).",
@@ -243,8 +242,7 @@ def test_bulk_vlan_sync_commits_safe_rows_before_confirmation(
 
     confirm_response = sync(client, device, _disclosed_tokens(response, "vlan-conflicts-all-form"), confirm=True)
 
-    assert confirm_response.status_code == 200
-    assert confirm_response.headers["HX-Redirect"]
+    assert answers_in_place(confirm_response)
     existing.refresh_from_db()
     assert existing.name == "Proposed name"
 
@@ -254,7 +252,7 @@ def _review(client, device, selected, groups, **fields):
     from netbox_librenms_plugin.tests.vlan_intent_helpers import sync_url
 
     data = {"server_key": "default", "action": "create_vlans", "review_choices": "1", "select": selected, **fields}
-    data.update({f"vlan_group_{vid}": "" if group is None else str(group.pk) for vid, group in groups.items()})
+    data.update({f"vlan_group_{vid}": scope_choice(group.pk if group else None) for vid, group in groups.items()})
     return client.post(sync_url(device), data)
 
 

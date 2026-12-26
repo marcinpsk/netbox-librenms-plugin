@@ -38,6 +38,7 @@
     const NAVIGATION_LINKS = '#librenms-sync-tabs [data-sync-nav], #librenms-sync-tabs thead th > a[href^="?"]';
     const DRAFT_TABLE = 'table[data-draft-id]';
     const COMMAND = '[data-draft-command]';
+    const DIALOG = '#htmx-modal';
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
     const HIDDEN_HEADER = 'X-Draft-Hidden';
@@ -106,7 +107,13 @@
         refused: false,
         // The last choice this page sent per row, until a row READ shows the row again.
         choices: new Map(),
+        // The row that the user clicked last: its draft ID and row key, or null.
+        anchor: null,
     };
+    // The key of the row whose control opened the last dialog, or null.
+    let dialogOpener = null;
+    // True from the close of that dialog until the next page READ, whose swap can remove the focused control.
+    let returnsFocus = false;
 
     function idle() {
         return !writer.queue.length && !writer.running;
@@ -339,8 +346,40 @@
         document.body.removeEventListener('htmx:load', takeHistory);
         if (!document.getElementById(LOADER_ID)) return;
         // Replace htmx's handler and keep no reference to it, so no history snapshot is ever installed.
-        window.onpopstate = () => navigate(window.location.href, 'none');
+        window.onpopstate = () => closeDialog(() => navigate(window.location.href, 'none'));
         writeHistory(namedPageUrl(), 'replace');
+    }
+
+    /**
+     * Close the open dialog, which belongs to the page that Back or Forward leaves, and then continue.
+     *
+     * @param {function(): void} next - Runs when no dialog shows: Bootstrap closes one with a transition.
+     * @returns {void}
+     */
+    function closeDialog(next) {
+        // NetBox renders its own modal with the same ID after this one, so the dialog is the first.
+        const dialog = document.querySelector(DIALOG);
+        if (!dialog?.classList.contains('show')) {
+            next();
+            return;
+        }
+        // Bootstrap ignores a close while the dialog still opens.
+        dialog.addEventListener('shown.bs.modal', closeHtmxModal, { once: true });
+        dialog.addEventListener('hidden.bs.modal', () => {
+            dialog.removeEventListener('shown.bs.modal', closeHtmxModal);
+            next();
+        }, { once: true });
+        closeHtmxModal();
+    }
+
+    // Give the focus that a closed dialog or a swap dropped to the row that opened the dialog, else to the active tab.
+    function returnFocus() {
+        if (document.activeElement && document.activeElement !== document.body) return;
+        const row = dialogOpener && rowByKey(dialogOpener);
+        const control = row?.querySelector('button[name="sync_one"]:not(:disabled)')
+            || row?.querySelector(`${ROW_CHECKBOX}:not(:disabled)`)
+            || document.querySelector('#librenms-sync-tabs .nav-link.active');
+        control?.focus();
     }
 
     // ============================================
@@ -746,7 +785,7 @@
             takeInput(boxes);
         } else if (table && control.matches(ROW_CHECKBOX)) {
             if (accepts(table)) takeInput([control]);
-        } else if (table && control.matches('select.vrf-select')) {
+        } else if (table && control.matches('select[data-draft-choice]')) {
             const row = control.closest('tr[data-row-key]');
             const key = row?.dataset.rowKey;
             if (!key) return;
@@ -764,14 +803,17 @@
     });
 
     // A shift-click sets every row from the last clicked row to this one to the state of the last clicked row.
+    // The last clicked row is a row key of the draft, so it stays also when a READ replaces the table.
     document.addEventListener('click', function (event) {
         const box = event.target;
         if (!(box instanceof HTMLInputElement) || !box.matches(ROW_CHECKBOX)) return;
         const table = box.closest(DRAFT_TABLE);
         if (!table) return;
-        const anchor = table._draftAnchor;
-        table._draftAnchor = box;
-        if (!event.shiftKey || !anchor || !anchor.isConnected || anchor === box) return;
+        const last = writer.anchor;
+        writer.anchor = { draftId: table.dataset.draftId, key: box.closest('tr[data-row-key]')?.dataset.rowKey };
+        if (!event.shiftKey || last?.draftId !== table.dataset.draftId) return;
+        const anchor = rowByKey(last.key)?.querySelector(ROW_CHECKBOX);
+        if (!anchor || anchor === box) return;
         const boxes = selectableBoxes(table);
         const [start, end] = [boxes.indexOf(anchor), boxes.indexOf(box)].sort((a, b) => a - b);
         if (start === -1) return;
@@ -850,6 +892,7 @@
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
             // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
+            row: submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
             run: (op) => {
@@ -1080,6 +1123,12 @@
     // htmx writes its history before the swap too, so the swapped content reads the new URL.
     document.addEventListener('htmx:beforeSwap', function (event) {
         const read = reads.get(event.detail.xhr);
+        const sender = event.detail.requestConfig.elt;
+        if (event.detail.target.closest(DIALOG) && !sender.closest(DIALOG)) {
+            dialogOpener = isCommandAnswer(event.detail)
+                ? writer.running.row
+                : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+        }
         if (read?.region) {
             // Decided here, not in beforeOnLoad: the fragment loader reads the request outcome, and only a swap is held.
             // A navigation or a search that started after the READ was sent replaces it; a draft region also
@@ -1134,8 +1183,19 @@
 
     document.addEventListener('htmx:afterSettle', function (event) {
         const read = reads.get(event.detail.xhr);
-        if (!read?.accepted || !read.rowKey) return;
+        if (!read?.accepted) return;
+        if (!read.rowKey) {
+            if (returnsFocus) returnFocus();
+            returnsFocus = false;
+            return;
+        }
         rowByKey(read.rowKey)?.dispatchEvent(new CustomEvent('librenms:row-swapped', { bubbles: true }));
+    });
+
+    document.addEventListener('hidden.bs.modal', function (event) {
+        if (event.target !== document.querySelector(DIALOG) || !document.getElementById(LOADER_ID)) return;
+        returnsFocus = true;
+        returnFocus();
     });
 
     // Back or Forward can restore this document from the browser's cache, with the draft as it showed it then.

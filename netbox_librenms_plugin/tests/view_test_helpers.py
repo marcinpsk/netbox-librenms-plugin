@@ -559,7 +559,7 @@ def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="
 
 
 # =============================================================================
-# The IP tab's selection draft, through its real endpoints
+# The selection drafts of the sync tabs, through their real endpoints
 # =============================================================================
 
 
@@ -668,32 +668,33 @@ def switch_set_primary_ip(client, tab, selected, *, evidence=None):
     )
 
 
-def select_ip_rows(client, owner, row_ids, *, server_key="default", vrfs=None, **query):
+def select_rows(client, owner, tab_name, row_ids, *, server_key="default", choices=None, **query):
     """
-    Select *row_ids* in the user's IP draft as the tab does: each VRF of *vrfs* first, then one batch of checks.
+    Select *row_ids* in the user's draft of a tab as its page does: each choice first, then one batch of checks.
 
-    Each check carries the evidence token that the tab renders for the row with its chosen VRF.
+    Each check carries the evidence token that the tab renders for the row with its choice.
 
     Args:
         client (Client): A signed-in client.
         owner (Device | VirtualMachine): The subject of the sync page.
+        tab_name (str): The tab, for example ``ipaddresses`` or ``vlans``.
         row_ids (Iterable[str]): The row keys to select.
         server_key (str): The LibreNMS server of the tab.
-        vrfs (dict[str, str] | None): The VRF to choose per row key: "" is Global, else a VRF pk.
+        choices (dict[str, str] | None): The value to choose per row key.
         **query: More page query parameters, for example ``interface_name_field``.
 
     Returns:
         dict[str, str]: What a bulk submit of the page posts of its draft (see :func:`draft_state`).
 
     """
-    tab = ip_tab(client, owner, server_key=server_key, **query)
+    tab = draft_tab(client, owner, tab_name, server_key=server_key, **query)
     state = draft_state(tab)
-    for row_id, value in (vrfs or {}).items():
+    for row_id, value in (choices or {}).items():
         response = client.post(tab.table["data-choice-url"], {**state, "row": row_id, "value": value})
         assert response.status_code == 204, (response.status_code, response.content)
         state = acknowledged(tab, response)
-    if vrfs:
-        tab = ip_tab(client, owner, server_key=server_key, **query)
+    if choices:
+        tab = draft_tab(client, owner, tab_name, server_key=server_key, **query)
         state = draft_state(tab)
     row_ids = list(row_ids)
     if row_ids:
@@ -704,6 +705,20 @@ def select_ip_rows(client, owner, row_ids, *, server_key="default", vrfs=None, *
         assert response.status_code == 204, (response.status_code, response.content)
         state = acknowledged(tab, response, row_ids)
     return state
+
+
+def row_action_fields(tab, row_id):
+    """Return the fields that the row action of *row_id* posts: the draft of its page and the row's evidence."""
+    return {
+        "draft_id": tab.table["data-draft-id"],
+        "expected_revision": tab.table["data-draft-revision"],
+        "evidence": tab.rows.get(row_id, {}).get("data-evidence", ""),
+    }
+
+
+def select_ip_rows(client, owner, row_ids, *, server_key="default", vrfs=None, **query):
+    """Select rows of the IP tab (see :func:`select_rows`); *vrfs* chooses a VRF pk, or "" for Global, per row key."""
+    return select_rows(client, owner, "ipaddresses", row_ids, server_key=server_key, choices=vrfs, **query)
 
 
 def submit_ip_selection(client, owner, row_ids, *, server_key="default", vrfs=None, query=None, headers=None, **fields):
@@ -750,13 +765,7 @@ def sync_ip_row(client, owner, row_id, *, server_key="default", vrf=None, header
 
     if vrf is not None:
         select_ip_rows(client, owner, [], server_key=server_key, vrfs={row_id: vrf})
-    # The button posts what its page shows: the draft, its revision and the row's evidence.
-    tab = ip_tab(client, owner, server_key=server_key)
-    shown = {
-        "draft_id": tab.table["data-draft-id"],
-        "expected_revision": tab.table["data-draft-revision"],
-        "evidence": tab.rows.get(row_id, {}).get("data-evidence", ""),
-    }
+    shown = row_action_fields(ip_tab(client, owner, server_key=server_key), row_id)
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
         kwargs={"object_type": owner._meta.model_name, "pk": owner.pk},

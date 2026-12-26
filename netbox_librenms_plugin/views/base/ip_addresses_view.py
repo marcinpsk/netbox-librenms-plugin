@@ -7,7 +7,6 @@ from django.core.exceptions import BadRequest
 from django.http import Http404
 from django.utils import timezone
 from django.views import View
-from django_tables2.utils import AttributeDict
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
@@ -20,6 +19,7 @@ from netbox_librenms_plugin.sync_rows import (
     RESULTS_STALE_EVENT,
     ROW_STALE_EVENT,
     VRF_CHOICE,
+    draft_context,
     ip_row_html,
     ip_rows,
     ip_table,
@@ -89,14 +89,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
             "filters": filters,
             # The row count before the filter, shown only while a filter narrows the table.
             "filtered_from": filtered_from,
-            # The data refresh replaced a draft that had rows, so the page says the selection is gone.
-            "selection_cleared": cleared,
-            # The number of selected rows that the page does not show, which the submit takes too.
-            "hidden_selected": int(table.attrs["data-draft-hidden"]),
-            # The draft of the table without the table, for a page that shows no row (an invalid filter).
-            "draft_attrs": AttributeDict(
-                {name: value for name, value in table.attrs.items() if name.startswith("data-")}
-            ),
+            **draft_context(table, cleared),
             "object": obj,
             "cache_expiry": cache_expiry,
             "server_key": server_key,

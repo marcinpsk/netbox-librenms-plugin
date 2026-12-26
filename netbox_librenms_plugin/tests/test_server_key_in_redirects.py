@@ -67,7 +67,7 @@ def test_ip_redirect_url_propagates_server_key():
 
 @pytest.mark.django_db
 def test_vlan_redirect_url_propagates_server_key():
-    """SyncVLANsView._redirect carries server_key on the VLAN tab redirect."""
+    """The answer to a plain POST of the VLANs tab carries server_key on its redirect."""
     from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
 
     device = make_device("redir-vlan")
@@ -76,7 +76,7 @@ def test_vlan_redirect_url_propagates_server_key():
     view.request = RequestFactory().post("/")
     view.request.htmx = HtmxDetails(view.request)
 
-    resp = view._redirect("device", device.pk)
+    resp = view._tab_answer(device)
 
     assert "tab=vlans" in resp.url
     assert "server_key=prod" in resp.url

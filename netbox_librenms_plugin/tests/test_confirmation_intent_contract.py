@@ -31,7 +31,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     ip_tab,
     make_user_with_perms,
 )
-from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
+from netbox_librenms_plugin.tests.vlan_intent_helpers import chosen_token, message_texts, seed_vlans, sync, tab_tokens
 
 SERVERS = {
     "default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"},
@@ -140,7 +140,7 @@ class _VLANScenario:
 
 
 class _VLANCreateScenario(_VLANScenario):
-    """No VLAN holds VID 100; the operator chose the group, so the token comes from the reassessment."""
+    """No VLAN holds VID 100; the operator chose the group, so the token comes from the row with that choice."""
 
     action = "create"
     relevant = {
@@ -157,9 +157,7 @@ class _VLANCreateScenario(_VLANScenario):
         pass
 
     def mint(self):
-        response = reassess(self.client, self.device, self.vid, self.group)
-        assert response.status_code == 200, response.content
-        return response.json()["confirmation_intent"]
+        return chosen_token(self.client, self.device, self.vid, self.group)
 
     def applied(self):
         return VLAN.objects.filter(vid=self.vid, group_id=self.group_pk, name=self.source_name).exists()
@@ -870,7 +868,7 @@ def test_a_token_carries_only_what_the_viewer_may_see(client, settings):
 
     tokens = [
         tab_tokens(client, device)[100],
-        reassess(client, device, 100, hidden_group).json()["confirmation_intent"],
+        chosen_token(client, device, 100, hidden_group),
     ]
 
     for token in tokens:
@@ -904,8 +902,8 @@ def test_a_repeated_token_cannot_clear_the_way_for_another_token_of_its_vid(clie
     second = VLANGroup.objects.create(name="contract-repeat-b", slug="contract-repeat-b")
     seed_vlans(device, [{"vlan_vlan": 100, "vlan_name": "users"}, {"vlan_vlan": 200, "vlan_name": "printers"}])
     client.force_login(make_user_with_perms("contract-repeat", VLAN_PERMISSIONS))
-    in_first = reassess(client, device, 100, first).json()["confirmation_intent"]
-    in_second = reassess(client, device, 100, second).json()["confirmation_intent"]
+    in_first = chosen_token(client, device, 100, first)
+    in_second = chosen_token(client, device, 100, second)
 
     response = sync(client, device, [in_first, in_first, in_second, tab_tokens(client, device)[200]])
 
@@ -927,7 +925,7 @@ class _DependentRename:
         self.user = make_user_with_perms(f"dependent-{tag}", permissions)
         client.force_login(self.user)
         self.rename = tab_tokens(client, self.device)[100]
-        self.create = reassess(client, self.device, 200, self.group).json()["confirmation_intent"]
+        self.create = chosen_token(client, self.device, 200, self.group)
 
     def seed(self, name_of_200):
         seed_vlans(

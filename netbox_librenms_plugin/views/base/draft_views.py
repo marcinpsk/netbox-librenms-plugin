@@ -11,8 +11,10 @@ window changed it, or a data refresh replaced it); then nothing changed.
 import json
 
 from dcim.models import Device
+from django.contrib import messages
 from django.core.exceptions import BadRequest
 from django.http import Http404, HttpResponse
+from django.shortcuts import redirect, render
 from django.views import View
 from virtualization.models import VirtualMachine
 
@@ -20,8 +22,11 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
-from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, REVISION_HEADER
+from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, RESULTS_STALE_EVENT, REVISION_HEADER
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
+
+# The page of the submit did not show each row that the submit would write.
+UNDISCLOSED_SELECTION = "The tab did not show every selected row, so nothing was synced. Review the tab and sync again."
 
 
 def owner_model(object_type):
@@ -199,6 +204,103 @@ class DraftClearView(DraftCommandView):
         except DraftConflict:
             return self.conflict()
         return self.acknowledge(draft, shown)
+
+
+class DraftSubmitMixin:
+    """
+    The submits of a tab on the draft: a claim of the selection, a row action, and a confirmation dialog.
+
+    A bulk submit takes the whole selection (a claim) and puts back what it did not write. A row action and a
+    confirmation take only the rows that they wrote out of the selection.
+    """
+
+    # The DraftTab of the tab.
+    draft_tab = None
+
+    @staticmethod
+    def posted_revision(request):
+        """Return the draft revision that the page names, or None when it names none."""
+        try:
+            return int(request.POST.get("expected_revision"))
+        except (TypeError, ValueError):
+            return None
+
+    def claim(self, request, draft):
+        """
+        Claim the selection of *draft* for a bulk submit.
+
+        Returns:
+            tuple[Claim, Disclosure]: The claimed rows, and what the page of the submit showed.
+
+        Raises:
+            DraftConflict: The page names another draft or revision, or none.
+            BadRequest: The page names a draft but does not state what it shows.
+
+        """
+        if draft is None or "draft_id" not in request.POST:
+            raise DraftConflict("A newer snapshot replaced the draft, or the page names none.")
+        disclosure = self.draft_tab.disclosure(request.POST)
+        return draft.claim(str(request.POST.get("draft_id")), self.posted_revision(request)), disclosure
+
+    @staticmethod
+    def undisclosed(draft, claim):
+        """Put back the whole claim, and return the refusal of a submit whose page did not show each row."""
+        draft.restore(claim, claim.entries)
+        return HttpResponse(UNDISCLOSED_SELECTION, status=409)
+
+    def settle(self, request, draft, claim, written):
+        """
+        Take the *written* rows out of the selection; every other row of a claim goes back. A row keeps its choices.
+
+        Args:
+            request (HttpRequest): The submit.
+            draft (SelectionDraft | None): The draft of the snapshot, or None when none is stored.
+            claim (Claim | None): The claim of a bulk submit.
+            written (Set[str]): The keys of the rows that the submit wrote.
+
+        """
+        if claim is not None:
+            consumed = written & claim.entries.keys()
+            draft.restore(claim, claim.entries.keys() - consumed, consumed=consumed)
+        elif draft is not None:
+            draft.release(self.posted_revision(request), written)
+
+    @staticmethod
+    def name_revision(response, draft):
+        """
+        Name in *response* the revision that the submit left in *draft*, for the input made during the submit.
+
+        Without the name the draft of the page is stale: another window changed it meanwhile.
+        """
+        if draft is not None and not draft.changed_since_claim:
+            response[REVISION_HEADER] = str(draft.revision)
+        return response
+
+    def in_place_answer(self, request, draft=None, *, closes_dialog=False):
+        """
+        Answer an htmx action of the tab: the messages, and the event that makes the page read the tab again.
+
+        The answer names no URL: the page reads its current destination through its navigation scheduler,
+        so a late answer never takes the browser back over a newer navigation.
+        """
+        response = render(request, "inc/messages.html")
+        # Only the out-of-band messages swap; the target of the posting form stays as it is.
+        response["HX-Reswap"] = "none"
+        trigger = {RESULTS_STALE_EVENT: None}
+        if closes_dialog:
+            trigger["closeModal"] = None
+        response["HX-Trigger"] = json.dumps(trigger)
+        return self.name_revision(response, draft)
+
+    @staticmethod
+    def nothing_checked_answer(request, tab_url):
+        """Answer a dialog that confirms no change: the message, while the dialog stays open, or a redirect."""
+        messages.error(request, "No change is checked. Check each change that you want to confirm.")
+        if not request.htmx:
+            return redirect(tab_url)
+        response = render(request, "inc/messages.html")
+        response["HX-Reswap"] = "none"
+        return response
 
 
 class DraftRowView(DraftView):

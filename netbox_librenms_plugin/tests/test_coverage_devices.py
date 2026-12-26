@@ -230,60 +230,6 @@ class TestSingleInterfaceVerifyEndpoint:
 
 @pytest.mark.django_db
 class TestVLANVerifyEndpoints:
-    def test_vlan_sync_verify_reports_global_name_match(self, client, settings):
-        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
-        from netbox_librenms_plugin.tests.vlan_intent_helpers import seed_vlans
-
-        configure_default_librenms_server(settings)
-        VLAN.objects.create(vid=3201, name="Application", status="active")
-        device = seed_mapping(make_device("verify-vlan-global"), "default", own=42)
-        seed_vlans(device, [{"vlan_vlan": 3201, "vlan_name": "Application"}])
-        _login(client, "verify-vlan-global-user")
-
-        response = _json_post(
-            client,
-            "verify_vlan_sync_group",
-            {"device_id": device.pk, "server_key": "default", "vid": 3201, "vlan_group_id": ""},
-        )
-
-        assert response.status_code == 200
-        answer = response.json()
-        assert answer.pop("confirmation_intent").startswith("vlan:")
-        assert answer == {
-            "status": "success",
-            "vid": 3201,
-            "vlan_group_id": None,
-            "exists_in_netbox": True,
-            "name_matches": True,
-            "css_class": "text-success",
-            "netbox_vlan_name": "Application",
-            "name": "Application",
-            "name_html": '<span class="text-success">Application</span>',
-            "status_html": '<span class="text-success"><i class="mdi mdi-check-circle"></i> Synced</span>',
-        }
-
-    def test_vlan_sync_verify_scopes_lookup_to_selected_group(self, client, settings):
-        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
-        from netbox_librenms_plugin.tests.vlan_intent_helpers import seed_vlans
-
-        configure_default_librenms_server(settings)
-        first = VLANGroup.objects.create(name="First Group", slug="first-group")
-        second = VLANGroup.objects.create(name="Second Group", slug="second-group")
-        VLAN.objects.create(vid=3202, name="Application", group=first, status="active")
-        device = seed_mapping(make_device("verify-vlan-group"), "default", own=42)
-        seed_vlans(device, [{"vlan_vlan": 3202, "vlan_name": "Application"}])
-        _login(client, "verify-vlan-group-user")
-
-        response = _json_post(
-            client,
-            "verify_vlan_sync_group",
-            {"device_id": device.pk, "server_key": "default", "vid": 3202, "vlan_group_id": second.pk},
-        )
-
-        assert response.status_code == 200
-        assert response.json()["exists_in_netbox"] is False
-        assert response.json()["netbox_vlan_name"] is None
-
     def test_interface_vlan_verify_compares_real_untagged_assignment(self, client):
         device = make_device("verify-interface-vlan")
         interface = make_interface(device, "Ethernet1")
@@ -311,21 +257,6 @@ class TestVLANVerifyEndpoints:
         assert data["status"] == "success"
         assert data["is_missing"] is False
         assert data["css_class"] == "text-success"
-
-    @pytest.mark.parametrize(
-        ("route_name", "body", "message"),
-        [
-            ("verify_vlan_sync_group", {"name": "Missing"}, "No VID provided"),
-            ("verify_vlan_sync_group", {"vid": "not-a-vid"}, "Invalid VID"),
-        ],
-    )
-    def test_invalid_vlan_verify_payloads_return_structured_400(self, client, route_name, body, message):
-        _login(client, f"{route_name}-{message}-user")
-
-        response = _json_post(client, route_name, body)
-
-        assert response.status_code == 400
-        assert response.json() == {"status": "error", "message": message}
 
     def test_invalid_interface_vlan_group_id_returns_structured_400(self, client):
         device = make_device("verify-interface-vlan-invalid-group")

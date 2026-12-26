@@ -6,7 +6,7 @@ from django.urls import reverse
 
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.vlan_intent_helpers import reassess, row_tokens, sync
+from netbox_librenms_plugin.tests.vlan_intent_helpers import chosen_token, row_tokens, sync
 
 LIBRENMS_ID = 4242
 JUNOS_SUFFIX_RULE = {"match_pattern": r"^(.+)\+{vid}$", "replacement": r"\1"}
@@ -150,7 +150,7 @@ def test_an_adjusted_name_that_the_group_already_holds_is_reported_by_name(clien
     vlan_librenms([{"vlan_vlan": 301, "vlan_name": "web+301"}])
     client.force_login(make_superuser("vlan-rule-collision-user"))
     _refresh(client, device)
-    token = reassess(client, device, 301, group).json()["confirmation_intent"]
+    token = chosen_token(client, device, 301, group)
 
     response = _sync(client, device, [token])
 

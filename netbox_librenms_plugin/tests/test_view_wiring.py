@@ -553,30 +553,35 @@ class TestRequiredObjectPermissionsWiring:
             SingleInterfaceVerifyView,
             SingleModuleVerifyView,
             SingleVlanGroupVerifyView,
-            VerifyVlanSyncGroupView,
         )
 
         for view_class in (
             SingleInterfaceVerifyView,
             SingleModuleVerifyView,
             SingleVlanGroupVerifyView,
-            VerifyVlanSyncGroupView,
         ):
             self._assert_has_mixins(view_class)
             assert "POST" in view_class.required_object_permissions, (
                 f"{view_class.__name__} must declare a POST object-permission requirement"
             )
 
-    def test_the_ip_draft_views_have_the_permission_mixins(self):
-        """The IP row read and the draft commands set the subject's view gate per request, so both permission mixins must enforce it."""
+    def test_the_draft_views_have_the_permission_mixins(self):
+        """The row reads and the draft commands set the subject's view gate per request, so both permission mixins must enforce it."""
         from netbox_librenms_plugin.views.base.ip_addresses_view import (
             IPChoiceView,
             IPManagementView,
             IPRowView,
             IPSelectionView,
         )
+        from netbox_librenms_plugin.views.base.vlan_table_view import (
+            VLANChoiceView,
+            VLANClearView,
+            VLANRowView,
+            VLANSelectionView,
+        )
 
-        for view_class in (IPSelectionView, IPChoiceView, IPManagementView, IPRowView):
+        ip_views = (IPSelectionView, IPChoiceView, IPManagementView, IPRowView)
+        for view_class in (*ip_views, VLANSelectionView, VLANChoiceView, VLANClearView, VLANRowView):
             self._assert_has_mixins(view_class)
 
     def test_capture_data_shape_has_required_object_permissions(self):

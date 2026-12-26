@@ -15,7 +15,7 @@ from netbox_librenms_plugin.assessment.vlans import (
 )
 from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
+from netbox_librenms_plugin.tests.vlan_intent_helpers import chosen_token, message_texts, seed_vlans, sync, tab_tokens
 
 VID = 710
 
@@ -146,7 +146,7 @@ class TestWhatARowOffers:
         client.force_login(make_superuser("vlan-offer-user"))
 
     def _token(self, group):
-        return reassess(self.client, self.device, VID, group).json()["confirmation_intent"]
+        return chosen_token(self.client, self.device, VID, group)
 
     def test_a_row_whose_group_is_ambiguous_offers_no_operation_until_the_user_chooses(self):
         first, second = _group("Offer one", self.device.site), _group("Offer two", self.device.site)
@@ -169,11 +169,6 @@ class TestWhatARowOffers:
 
         assert VLAN.objects.get(group=None, vid=VID).name == "Users"
         assert VLAN.objects.get(group=group, vid=VID).name == "Old"
-
-    def test_a_group_of_another_site_offers_no_operation(self):
-        elsewhere = Site.objects.create(name="Offer elsewhere", slug="offer-elsewhere")
-
-        assert self._token(_group("Offer far", elsewhere)) is None
 
     def test_a_group_that_left_the_scope_after_the_approval_is_refused(self):
         group = _group("Offer moved", self.device.site)

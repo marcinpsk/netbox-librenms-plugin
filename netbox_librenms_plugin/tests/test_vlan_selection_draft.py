@@ -1,0 +1,493 @@
+"""
+The VLANs tab on the user's selection draft: the scope choice, the row read, and the submits that read the draft.
+
+Each test seeds a VLAN snapshot and drives the real endpoints with a signed-in client; the NetBox VLANs, the
+VLAN groups and the object permissions are real.
+"""
+
+import json
+import re
+from html import unescape
+
+import pytest
+from dcim.models import Device, Site
+from django.urls import reverse
+from ipam.models import VLAN, VLANGroup
+
+from netbox_librenms_plugin.assessment.vlans import GLOBAL, scope_choice
+from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.tests._html_helpers import open_tags
+from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_superuser
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    answers_in_place,
+    draft_state,
+    draft_tab,
+    grant,
+    make_user_with_perms,
+    row_action_fields,
+    select_rows,
+)
+from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, seed_vlans, sync, sync_url
+from netbox_librenms_plugin.views.base.vlan_table_view import VLAN_DRAFT
+
+pytestmark = pytest.mark.django_db
+
+SERVER_KEY = "default"
+SOURCE = [{"vlan_vlan": 300, "vlan_name": "Users"}, {"vlan_vlan": 310, "vlan_name": "Voice"}]
+
+
+def _tab(client, device, **query):
+    return draft_tab(client, device, "vlans", **query)
+
+
+def _post(client, device, fields):
+    """Post a submit of the tab as htmx does."""
+    data = {"server_key": SERVER_KEY, "action": "create_vlans", **fields}
+    return client.post(sync_url(device), data, HTTP_HX_REQUEST="true")
+
+
+def _choose(client, tab, row, value, **state):
+    """Post one scope choice as the page of *tab* does."""
+    return client.post(tab.table["data-choice-url"], {**draft_state(tab, **state), "row": row, "value": value})
+
+
+def _read(client, tab, row_key):
+    """Read one row as the row read of the page of *tab* does."""
+    return client.get(unescape(tab.rows[row_key]["hx-get"]))
+
+
+def _row_html(html, row_key):
+    for match in re.finditer(r"<tr\b[^>]*>.*?</tr>", html, re.S):
+        if f'data-row-key="{row_key}"' in match.group(0):
+            return match.group(0)
+    raise AssertionError(f"no row {row_key}")
+
+
+def _shown_scope(row_html):
+    """Return the value of the option that the group select of the row shows."""
+    (chosen,) = [attrs["value"] for attrs in open_tags(row_html, "option") if "selected" in attrs]
+    return chosen
+
+
+def _operation(tab, row_key):
+    """Return the operation that the evidence of a shown row signs."""
+    return signed_operation(tab.rows[row_key]["data-evidence"], VLAN_DRAFT.policy)
+
+
+def _normalized_row(html):
+    """Return the row markup with each token replaced by the operation that it signs; a token is new per render."""
+
+    def payload(match):
+        return f'data-evidence="{signed_operation(unescape(match.group(1)), VLAN_DRAFT.policy)!r}"'
+
+    return re.sub(r"\s+", " ", re.sub(r'data-evidence="([^"]+)"', payload, html)).strip()
+
+
+@pytest.fixture
+def device(client, settings):
+    """
+    Return a device whose VLAN 300 exists as "Users" in group A and nowhere else, and whose VLAN 310 is new.
+
+    Group B is a second device group. The client is signed in as a superuser.
+    """
+    configure_default_librenms_server(settings)
+    client.force_login(make_superuser("vlan-draft-user"))
+    owner = seed_mapping(make_device("vlan-draft"), SERVER_KEY, own=4700)
+    group_a = VLANGroup.objects.create(name="vlan-draft-a", slug="vlan-draft-a", scope=owner.site)
+    group_b = VLANGroup.objects.create(name="vlan-draft-b", slug="vlan-draft-b", scope=owner.site)
+    VLAN.objects.create(vid=300, name="Users", group=group_a)
+    seed_vlans(owner, SOURCE)
+    owner.groups = (group_a, group_b)
+    return owner
+
+
+class TestTheTab:
+    """The tab renders every row from the user's draft, with the evidence of its scope and its proposed name."""
+
+    def test_each_row_signs_its_scope_and_name(self, client, device):
+        group_a, _group_b = device.groups
+        shown = _tab(client, device)
+
+        assert _operation(shown, "300").choices.group == group_a.pk
+        assert _operation(shown, "310").choices.group is None
+        assert _operation(shown, "310").effects.name == "Voice"
+
+    def test_a_selected_row_renders_checked_on_the_next_render(self, client, device):
+        select_rows(client, device, "vlans", ["310"])
+
+        assert _tab(client, device).checked == ["310"]
+
+    def test_a_row_read_is_the_row_of_the_tab_render(self, client, device):
+        _group_a, group_b = device.groups
+        select_rows(client, device, "vlans", ["300"], choices={"310": scope_choice(group_b.pk)})
+        shown = _tab(client, device)
+
+        for row_key in shown.rows:
+            response = _read(client, shown, row_key)
+
+            assert response.status_code == 200
+            assert _normalized_row(response.content.decode()) == _normalized_row(_row_html(shown.html, row_key))
+
+    def test_a_row_of_several_groups_offers_no_selection_until_the_user_chooses_a_scope(self, client, device):
+        _group_a, group_b = device.groups
+        VLAN.objects.create(vid=300, name="Users", group=group_b)
+        shown = _tab(client, device)
+        assert "data-evidence" not in shown.rows["300"]
+        assert _shown_scope(_row_html(shown.html, "300")) == ""
+        (box,) = [
+            attrs for attrs in open_tags(_row_html(shown.html, "300"), "input") if attrs.get("type") == "checkbox"
+        ][:1]
+        assert "disabled" in box
+
+        assert _choose(client, shown, "300", scope_choice(group_b.pk)).status_code == 204
+
+        assert _operation(_tab(client, device), "300").choices.group == group_b.pk
+
+    def test_only_a_device_has_the_draft_views(self, client, device):
+        for name, kwargs in (("vlan_selection", {}), ("vlan_selection_clear", {}), ("vlan_selection_choice", {})):
+            url = reverse(
+                f"plugins:netbox_librenms_plugin:{name}",
+                kwargs={"object_type": "virtualmachine", "pk": device.pk, **kwargs},
+            )
+            assert client.post(f"{url}?server_key={SERVER_KEY}", draft_state(_tab(client, device))).status_code == 404
+
+
+class TestTheHiddenSelection:
+    """The page states the number of selected rows that it does not show, because the submit writes them too."""
+
+    def test_the_selected_rows_that_the_page_does_not_show_are_counted(self, client, device):
+        select_rows(client, device, "vlans", ["300", "310"])
+
+        assert _tab(client, device, vlans_q="Voice").table["data-draft-hidden"] == "1"
+        assert _tab(client, device).table["data-draft-hidden"] == "0"
+
+    def test_an_invalid_filter_shows_no_row_and_keeps_the_draft_on_the_page(self, client, device):
+        select_rows(client, device, "vlans", ["300", "310"])
+
+        # The search is longer than a filter takes, so the tab shows no row.
+        shown = _tab(client, device, vlans_q="x" * 300)
+
+        assert "data-filter-invalid" in shown.html
+        assert shown.rows == {}
+        assert shown.table["data-draft-hidden"] == "2"
+        # The page keeps the draft that Clear and the submit name.
+        assert client.post(shown.table["data-clear-url"], draft_state(shown)).status_code == 204
+        assert _tab(client, device).checked == []
+
+    def test_clear_takes_only_the_rows_that_the_page_does_not_show_and_keeps_their_scopes(self, client, device):
+        _group_a, group_b = device.groups
+        select_rows(client, device, "vlans", ["300", "310"], choices={"300": scope_choice(group_b.pk)})
+        shown = _tab(client, device, vlans_q="Voice")
+
+        response = client.post(shown.table["data-clear-url"], draft_state(shown))
+
+        assert response["X-Draft-Hidden"] == "0"
+        after = _tab(client, device)
+        assert after.checked == ["310"]
+        assert _shown_scope(_row_html(after.html, "300")) == scope_choice(group_b.pk)
+
+    def test_a_submit_of_a_page_that_did_not_state_a_hidden_row_writes_nothing(self, client, device):
+        select_rows(client, device, "vlans", ["300", "310"])
+        shown = _tab(client, device, vlans_q="Voice")
+
+        response = _post(client, device, draft_state(shown, hidden=0))
+
+        assert response.status_code == 409
+        assert not VLAN.objects.filter(vid=310).exists()
+        assert _tab(client, device).checked == ["300", "310"]
+
+
+class TestTheScopeChoice:
+    """A scope choice is a draft command; the row read shows the row compared in that scope."""
+
+    def test_a_choice_names_the_row_and_its_read_compares_the_vlan_in_that_group(self, client, device):
+        _group_a, group_b = device.groups
+        shown = _tab(client, device)
+        assert 'name="sync_one"' not in _row_html(shown.html, "300")
+
+        response = _choose(client, shown, "300", scope_choice(group_b.pk))
+
+        assert response.status_code == 204
+        assert json.loads(response["HX-Trigger"]) == {"lnms-row-stale": {"key": "300"}}
+        row = _read(client, shown, "300").content.decode()
+        assert _shown_scope(row) == scope_choice(group_b.pk)
+        # Group B has no VLAN 300, so the row now offers to create one.
+        assert 'name="sync_one" value="300"' in row
+
+    def test_a_row_read_answers_a_row_that_its_choice_moves_out_of_the_filter(self, client, device):
+        _group_a, group_b = device.groups
+        shown = _tab(client, device, vlans_sync_state="matching")
+        assert list(shown.rows) == ["300"]
+
+        _choose(client, shown, "300", scope_choice(group_b.pk))
+        response = _read(client, shown, "300")
+
+        assert response.status_code == 200
+        assert _shown_scope(response.content.decode()) == scope_choice(group_b.pk)
+
+    def test_a_choice_on_a_selected_row_asks_to_select_it_again(self, client, device):
+        _group_a, group_b = device.groups
+        select_rows(client, device, "vlans", ["310"])
+
+        _choose(client, _tab(client, device), "310", scope_choice(group_b.pk))
+
+        after = _tab(client, device)
+        assert after.checked == []
+        assert after.rows["310"]["data-evidence-changed"] == "true"
+
+    def test_choosing_the_scope_the_row_shows_stores_no_choice(self, client, device):
+        group_a, group_b = device.groups
+        assert _choose(client, _tab(client, device), "300", scope_choice(group_a.pk)).status_code == 204
+
+        # The row still follows the automatic rule, so a VLAN that moves takes the row with it.
+        VLAN.objects.filter(vid=300).update(group=group_b)
+
+        assert _operation(_tab(client, device), "300").choices.group == group_b.pk
+
+    def test_a_chosen_scope_stays_when_the_automatic_scope_moves(self, client, device):
+        group_a, group_b = device.groups
+        VLAN.objects.create(vid=300, name="Users")
+        assert _choose(client, _tab(client, device), "300", GLOBAL).status_code == 204
+
+        VLAN.objects.filter(vid=300, group=group_a).update(group=group_b)
+
+        assert _operation(_tab(client, device), "300").choices.group is None
+
+    def test_a_group_outside_the_scope_of_the_device_answers_404_and_stores_nothing(self, client, device):
+        elsewhere = Site.objects.create(name="vlan-draft-elsewhere", slug="vlan-draft-elsewhere")
+        foreign = VLANGroup.objects.create(name="vlan-draft-foreign", slug="vlan-draft-foreign", scope=elsewhere)
+        shown = _tab(client, device)
+
+        response = _choose(client, shown, "310", scope_choice(foreign.pk))
+
+        assert response.status_code == 404
+        # Also not when the group comes into the scope of the device later.
+        foreign.scope = device.site
+        foreign.save()
+        after = _tab(client, device)
+        assert after.table["data-draft-revision"] == shown.table["data-draft-revision"]
+        assert _operation(after, "310").choices.group is None
+
+    @pytest.mark.parametrize("value", [None, "", "7", "group:", "group:0", "group:x", "Global"])
+    def test_a_value_that_is_no_scope_choice_is_refused(self, client, device, value):
+        shown = _tab(client, device)
+
+        response = client.post(
+            shown.table["data-choice-url"],
+            {**draft_state(shown), "row": "310", **({} if value is None else {"value": value})},
+        )
+
+        assert response.status_code == 400
+
+    @pytest.mark.parametrize(
+        ("row", "status"),
+        [
+            (None, 400),
+            ("", 400),
+            (" ", 400),
+            ("abc", 400),
+            ("0", 400),
+            ("5000", 400),
+            ("501.0", 400),
+            ("0300", 400),
+            (" 300 ", 400),
+            ("999", 404),
+        ],
+    )
+    def test_a_choice_for_no_current_row_is_refused(self, client, device, row, status):
+        shown = _tab(client, device)
+        fields = {} if row is None else {"row": row}
+
+        response = client.post(shown.table["data-choice-url"], {**draft_state(shown), "value": GLOBAL, **fields})
+
+        assert response.status_code == status
+        assert _tab(client, device).table["data-draft-revision"] == shown.table["data-draft-revision"]
+
+
+class TestTheSubmit:
+    """A bulk submit claims the draft, writes the approved rows and puts back every row that it did not write."""
+
+    def test_the_submit_creates_the_vlan_in_the_chosen_group_and_unchecks_the_row(self, client, device):
+        _group_a, group_b = device.groups
+        state = select_rows(client, device, "vlans", ["310"], choices={"310": scope_choice(group_b.pk)})
+
+        response = _post(client, device, state)
+
+        assert answers_in_place(response)
+        assert list(VLAN.objects.filter(vid=310).values_list("group_id", "name")) == [(group_b.pk, "Voice")]
+        after = _tab(client, device)
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+        assert after.checked == []
+        assert "data-evidence-changed" not in after.rows["310"]
+
+    def test_a_row_that_changed_after_its_selection_is_named_and_put_back(self, client, device):
+        _group_a, group_b = device.groups
+        state = select_rows(client, device, "vlans", ["310"], choices={"310": scope_choice(group_b.pk)})
+        # Another user creates the VLAN in the group that the row writes to.
+        VLAN.objects.create(vid=310, name="Phones", group=group_b)
+
+        response = _post(client, device, state)
+
+        assert list(VLAN.objects.filter(vid=310).values_list("name", flat=True)) == ["Phones"]
+        assert any("310" in text for text in message_texts(response))
+        assert _tab(client, device).rows["310"]["data-evidence-changed"] == "true"
+
+    def test_a_submit_of_an_older_revision_writes_nothing(self, client, device):
+        state = select_rows(client, device, "vlans", ["310"])
+        select_rows(client, device, "vlans", ["300"])
+
+        response = _post(client, device, state)
+
+        assert answers_in_place(response)
+        assert "X-Draft-Revision" not in response
+        assert not VLAN.objects.filter(vid=310).exists()
+        assert _tab(client, device).checked == ["300", "310"]
+
+    def test_a_rename_disclosure_keeps_the_row_selected_and_names_the_revision(self, client, device):
+        VLAN.objects.filter(vid=300).update(name="Staff")
+
+        response = _post(client, device, select_rows(client, device, "vlans", ["300", "310"]))
+
+        assert [conflict["vid"] for conflict in response.context["conflicts"]] == [300]
+        assert json.loads(response["HX-Trigger"]) == {"lnms-results-stale": None}
+        assert VLAN.objects.filter(vid=310, name="Voice").exists()
+        assert not VLAN.objects.filter(vid=300, name="Users").exists()
+        after = _tab(client, device)
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+        assert after.checked == ["300"]
+
+    def test_a_row_whose_group_the_user_can_no_longer_view_is_put_back(self, client, device):
+        from users.models import ObjectPermission
+
+        _group_a, group_b = device.groups
+        user = make_user_with_perms("vlan-draft-group-grant", [("view", Device), ("add", VLAN), ("change", VLAN)])
+        grant(user, "view", VLAN)
+        grant(user, "view", VLANGroup, name="vlan-draft-group-view")
+        client.force_login(user)
+        state = select_rows(client, device, "vlans", ["310"], choices={"310": scope_choice(group_b.pk)})
+        ObjectPermission.objects.filter(name="vlan-draft-group-view").delete()
+
+        response = _post(client, device, state)
+
+        assert not VLAN.objects.filter(vid=310).exists()
+        assert any("310" in text for text in message_texts(response))
+        # The row keeps the choice, but the user must select a scope that shows before the row offers anything.
+        after = _tab(client, device)
+        assert "data-evidence" not in after.rows["310"]
+        assert _shown_scope(_row_html(after.html, "310")) == ""
+
+
+class TestTheRowAction:
+    """``sync_one`` writes only the row as its page shows it."""
+
+    def test_sync_one_writes_and_releases_its_row_and_keeps_the_other_selection(self, client, device):
+        select_rows(client, device, "vlans", ["300", "310"])
+        shown = _tab(client, device)
+        VLAN.objects.filter(vid=300).update(description="read before the write")
+
+        response = _post(client, device, {"sync_one": "310", **row_action_fields(shown, "310")})
+
+        assert VLAN.objects.filter(vid=310, name="Voice").exists()
+        after = _tab(client, device)
+        assert after.checked == ["300"]
+        assert "data-evidence-changed" not in after.rows["310"]
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+
+    def test_a_row_action_of_another_revision_writes_nothing(self, client, device):
+        fields = row_action_fields(_tab(client, device), "310")
+        select_rows(client, device, "vlans", ["300"])
+
+        response = _post(client, device, {"sync_one": "310", **fields})
+
+        assert answers_in_place(response)
+        assert message_texts(response)
+        assert not VLAN.objects.filter(vid=310).exists()
+
+    def test_a_row_action_with_the_evidence_of_another_row_writes_nothing(self, client, device):
+        response = _post(client, device, {"sync_one": "300", **row_action_fields(_tab(client, device), "310")})
+
+        assert message_texts(response)
+        assert not VLAN.objects.filter(vid=310).exists()
+
+
+class TestTheDraftAfterAWrite:
+    """The draft keeps the scope choices across a write, and a failure leaves exactly the rows that it did not write."""
+
+    def test_a_written_row_keeps_its_scope(self, client, device):
+        state = select_rows(client, device, "vlans", ["300"], choices={"300": GLOBAL})
+
+        _post(client, device, state)
+
+        assert VLAN.objects.filter(vid=300, group__isnull=True, name="Users").exists()
+        after = _tab(client, device)
+        assert after.checked == []
+        assert "data-evidence-changed" not in after.rows["300"]
+        # The row still shows the global VLAN that the sync wrote, not the VLAN of group A.
+        assert _shown_scope(_row_html(after.html, "300")) == GLOBAL
+
+    def test_a_confirmed_rename_unchecks_the_row_keeps_its_scope_and_names_the_revision(self, client, device):
+        VLAN.objects.create(vid=300, name="Staff")
+        disclosure = _post(client, device, select_rows(client, device, "vlans", ["300"], choices={"300": GLOBAL}))
+        tokens = [conflict["token"] for conflict in disclosure.context["conflicts"]]
+
+        response = sync(client, device, tokens, confirm=True, **draft_state(_tab(client, device)))
+
+        assert answers_in_place(response)
+        assert "closeModal" in json.loads(response["HX-Trigger"])
+        assert VLAN.objects.filter(vid=300, group__isnull=True, name="Users").exists()
+        after = _tab(client, device)
+        assert response["X-Draft-Revision"] == after.table["data-draft-revision"]
+        assert after.checked == []
+        assert "data-evidence-changed" not in after.rows["300"]
+        assert _shown_scope(_row_html(after.html, "300")) == GLOBAL
+
+    def test_a_confirmation_that_checks_no_change_keeps_the_dialog_open(self, client, device):
+        VLAN.objects.filter(vid=300).update(name="Staff")
+        _post(client, device, select_rows(client, device, "vlans", ["300"]))
+
+        response = sync(client, device, [], confirm=True)
+
+        assert response["HX-Reswap"] == "none"
+        assert "HX-Trigger" not in response
+        assert message_texts(response)
+
+    def test_a_failure_before_the_commit_puts_the_selection_back(self, client, device, monkeypatch):
+        state = select_rows(client, device, "vlans", ["310"])
+
+        def broken(*_args, **_kwargs):
+            raise RuntimeError("the database is gone")
+
+        monkeypatch.setattr(VLAN, "save", broken)
+        with pytest.raises(RuntimeError):
+            _post(client, device, state)
+
+        assert _tab(client, device).checked == ["310"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_failure_after_the_commit_keeps_the_written_row_out_of_the_selection(client, device):
+    """A commit callback that fails leaves the VLAN written, so its approval is spent."""
+    from django.db import transaction
+    from django.db.models.signals import post_save
+
+    state = select_rows(client, device, "vlans", ["300", "310"], choices={"310": scope_choice(device.groups[1].pk)})
+
+    def fail_after_commit(sender, **kwargs):
+        def fail():
+            raise RuntimeError("the callback failed")
+
+        transaction.on_commit(fail)
+
+    post_save.connect(fail_after_commit, sender=VLAN, weak=False, dispatch_uid="vlan-draft-post-commit")
+    try:
+        with pytest.raises(RuntimeError):
+            _post(client, device, state)
+    finally:
+        post_save.disconnect(sender=VLAN, dispatch_uid="vlan-draft-post-commit")
+
+    assert VLAN.objects.filter(vid=310, name="Voice").exists()
+    after = _tab(client, device)
+    assert after.checked == []
+    assert "data-evidence-changed" not in after.rows["310"]
+    assert _shown_scope(_row_html(after.html, "310")) == scope_choice(device.groups[1].pk)

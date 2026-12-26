@@ -532,7 +532,7 @@ class TestVlansGroupedUpdateAndSkip:
         view, req, dev, vlan, cache_key = self._setup("update", cached_name="NewName", existing_name="OldName")
 
         try:
-            response = view._handle_create_vlans(req, dev, "device", dev.pk)
+            response = view._handle_create_vlans(req, dev, "device")
 
             assert response.status_code == 200
             assert b"Confirm VLAN changes" in response.content
@@ -549,7 +549,7 @@ class TestVlansGroupedUpdateAndSkip:
         last_updated = VLAN.objects.get(pk=vlan.pk).last_updated
 
         try:
-            view._handle_create_vlans(req, dev, "device", dev.pk)
+            view._handle_create_vlans(req, dev, "device")
 
             assert VLAN.objects.get(pk=vlan.pk).last_updated == last_updated
             assert any("unchanged" in t for t in message_texts(req, "success"))
