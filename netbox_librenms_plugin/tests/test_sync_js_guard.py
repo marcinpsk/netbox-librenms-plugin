@@ -41,13 +41,10 @@ SYNC_SCRIPT_ALLOWED = {
         "deleteSelectedInterfaces",
         "document:click .lag-sync-btn, .parent-sync-btn, .bridge-sync-btn",
         "handleCableChange",
-        "handleInterfaceChange",
         "handleModuleChange",
         "initializeVCReportButtons",
-        "initializeVlanModalSave",
         "saveInterfaceNameFieldPreference",
         "sendSyncOptionPreference",
-        "verifyVlanInGroup",
     },
     "storage": {
         "pruneOtherSelectionScopes",
@@ -57,16 +54,12 @@ SYNC_SCRIPT_ALLOWED = {
         "writeStoredSelection",
     },
     "html": {
-        "_renderVlanSummary",
-        "_showVlanState",
         "deleteSelectedInterfaces",
         "document:click .lag-sync-btn, .parent-sync-btn, .bridge-sync-btn",
         "handleCableChange",
-        "handleInterfaceChange",
         "handleModuleChange",
         "initializeSyncFormSpinners",
         "initializeVCReportButtons",
-        "openVlanDetailModal",
         "syncConfirmModal",
         "wireCopyButton",
     },
@@ -125,7 +118,11 @@ def test_storage_html_writes_and_fetch_stay_in_their_allowlists(script, indent, 
 
 
 # The statements of the old script that may name a converted table: none of them selects or writes a row.
-CONVERTED_TABLE_OWNERS = {"librenms-ipaddress-table": {"initializeVRFSelects"}, "librenms-vlan-table": set()}
+CONVERTED_TABLE_OWNERS = {
+    "librenms-interface-table": {"SYNC_TABLE_FIT_HIDE_ORDER"},
+    "librenms-ipaddress-table": {"initializeVRFSelects"},
+    "librenms-vlan-table": set(),
+}
 
 
 @pytest.mark.parametrize(("table_id", "owners"), CONVERTED_TABLE_OWNERS.items(), ids=list(CONVERTED_TABLE_OWNERS))

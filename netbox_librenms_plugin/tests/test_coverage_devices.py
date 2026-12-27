@@ -1,14 +1,7 @@
 """Integration tests for device synchronization tables and JSON endpoints."""
 
-import json
-
 import pytest
-from django.core.cache import cache
-from django.urls import reverse
-from ipam.models import VLAN, VLANGroup
 
-from netbox_librenms_plugin import source_cache
-from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.tables.cables import LibreNMSCableTable, VCCableTable
 from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable, VCInterfaceTable
 from netbox_librenms_plugin.tables.modules import LibreNMSModuleTable, VCModuleTable
@@ -18,30 +11,15 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_virtual_chassis_members,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_user_with_perms
 from netbox_librenms_plugin.views.object_sync.devices import (
     DeviceCableTableView,
     DeviceInterfaceTableView,
     DeviceModuleTableView,
-    SaveVlanGroupOverridesView,
 )
 
 
 SERVER_KEY = "default"
-
-
-def _json_post(client, route_name, body):
-    return client.post(
-        reverse(f"plugins:netbox_librenms_plugin:{route_name}"),
-        data=json.dumps(body),
-        content_type="application/json",
-    )
-
-
-def _login(client, username):
-    client.force_login(make_superuser(username))
 
 
 def _bind_api(view, request, live_librenms):
@@ -63,10 +41,6 @@ def _port(port_id=4001, name="Ethernet1"):
         "ifAdminStatus": "up",
         "ifOperStatus": "up",
     }
-
-
-def _set_id(obj, value):
-    seed_mapping(obj, SERVER_KEY, own=value)
 
 
 @pytest.mark.django_db
@@ -145,234 +119,6 @@ class TestDeviceTables:
         assert table.can_update_module_serial is False
         assert table.can_replace_module is False
         assert table.can_move_module is False
-
-
-@pytest.mark.django_db
-class TestSingleInterfaceVerifyEndpoint:
-    def test_missing_device_id_returns_structured_400(self, client, live_librenms):
-        _login(client, "verify-interface-missing-device-user")
-
-        response = _json_post(
-            client,
-            "verify_interface",
-            {"port_id": 4001, "server_key": SERVER_KEY},
-        )
-
-        assert response.status_code == 400
-        assert response.json() == {"status": "error", "message": "No device ID provided"}
-
-    def test_a_malformed_snapshot_payload_returns_a_controlled_404(self, client, live_librenms):
-        device = seed_mapping(make_device("verify-interface-malformed"), SERVER_KEY, own=141)
-        key = source_cache.snapshot_key(device, Resource.INTERFACES, SERVER_KEY)
-        cache.set(key, {"ports": "not-a-list"}, timeout=300)
-        _login(client, "verify-interface-malformed-user")
-
-        response = _json_post(
-            client,
-            "verify_interface",
-            {"device_id": device.pk, "port_id": 4001, "server_key": SERVER_KEY},
-        )
-
-        assert response.status_code == 404
-        assert response.json() == {"status": "error", "message": "Interface data not found"}
-        # A read never deletes: a refresh can store a new snapshot under the same key.
-        assert cache.get(key) == {"ports": "not-a-list"}
-
-    def test_cached_port_returns_a_formatted_real_row(self, client, live_librenms):
-        device = seed_mapping(make_device("verify-interface-success"), SERVER_KEY, own=142)
-        interface = make_interface(device, "Ethernet1", iface_type="1000base-t")
-        _set_id(interface, 4001)
-        seed_interfaces_snapshot(device, [_port()], server_key=SERVER_KEY)
-        _login(client, "verify-interface-success-user")
-
-        response = _json_post(
-            client,
-            "verify_interface",
-            {
-                "device_id": device.pk,
-                "port_id": 4001,
-                "server_key": SERVER_KEY,
-                "interface_name_field": "ifName",
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-        assert "Ethernet1" in data["formatted_row"]["name"]
-
-    def test_duplicate_cached_port_id_is_rejected_as_ambiguous(self, client, live_librenms):
-        device = seed_mapping(make_device("verify-interface-duplicate"), SERVER_KEY, own=143)
-        seed_interfaces_snapshot(device, [_port(name="Ethernet1"), _port(name="Ethernet2")], server_key=SERVER_KEY)
-        _login(client, "verify-interface-duplicate-user")
-
-        response = _json_post(
-            client,
-            "verify_interface",
-            {"device_id": device.pk, "port_id": 4001, "server_key": SERVER_KEY},
-        )
-
-        assert response.status_code == 404
-        assert response.json()["message"] == "Interface data is ambiguous. Refresh and retry."
-
-    def test_user_without_device_view_permission_is_rejected_before_lookup(self, client, live_librenms):
-        client.force_login(make_user_with_perms("verify-interface-denied-user", []))
-
-        response = _json_post(
-            client,
-            "verify_interface",
-            {"device_id": 999_999_999, "port_id": 4001, "server_key": SERVER_KEY},
-        )
-
-        assert response.status_code == 403
-        assert "view_device" in response.json()["error"]
-
-
-@pytest.mark.django_db
-class TestVLANVerifyEndpoints:
-    def test_interface_vlan_verify_compares_real_untagged_assignment(self, client):
-        device = make_device("verify-interface-vlan")
-        interface = make_interface(device, "Ethernet1")
-        group = VLANGroup.objects.create(name="Interface Group", slug="interface-group")
-        vlan = VLAN.objects.create(vid=3203, name="Users", group=group, status="active")
-        interface.mode = "access"
-        interface.untagged_vlan = vlan
-        interface.save(update_fields=["mode", "untagged_vlan"])
-        _login(client, "verify-interface-vlan-user")
-
-        response = _json_post(
-            client,
-            "verify_vlan_group",
-            {
-                "object_type": "device",
-                "device_id": device.pk,
-                "interface_name": interface.name,
-                "vid": 3203,
-                "scope": f"group:{group.pk}",
-                "vlan_type": "U",
-            },
-        )
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "success"
-        assert data["state"] == "resolved"
-        assert data["css_class"] == "text-success"
-
-
-@pytest.mark.django_db
-class TestSaveVLANGroupOverridesEndpoint:
-    def test_real_cache_ttl_is_reused_for_saved_overrides(self, client, live_librenms):
-        device = seed_mapping(make_device("save-vlan-overrides"), SERVER_KEY, own=151)
-        view = SaveVlanGroupOverridesView()
-        ports_key = source_cache.snapshot_key(device, Resource.INTERFACES, SERVER_KEY)
-        overrides_key = view.get_vlan_overrides_key(device, SERVER_KEY)
-        seed_interfaces_snapshot(device, [_port()], server_key=SERVER_KEY)
-        _login(client, "save-vlan-overrides-user")
-
-        response = _json_post(
-            client,
-            "save_vlan_group_overrides",
-            {
-                "object_type": "device",
-                "device_id": device.pk,
-                "server_key": SERVER_KEY,
-                "choices": {"3205": "group:17"},
-            },
-        )
-
-        assert response.status_code == 200
-        assert response.json() == {"status": "success"}
-        assert cache.get(overrides_key) == {3205: "group:17"}
-        ports_ttl = cache.ttl(ports_key)
-        overrides_ttl = cache.ttl(overrides_key)
-        assert ports_ttl > 0
-        assert overrides_ttl > 0
-        assert abs(overrides_ttl - ports_ttl) <= 2
-
-    def test_missing_ports_snapshot_returns_400_without_saving(self, client, live_librenms):
-        device = seed_mapping(make_device("save-vlan-overrides-miss"), SERVER_KEY, own=152)
-        view = SaveVlanGroupOverridesView()
-        overrides_key = view.get_vlan_overrides_key(device, SERVER_KEY)
-        _login(client, "save-vlan-overrides-miss-user")
-
-        response = _json_post(
-            client,
-            "save_vlan_group_overrides",
-            {
-                "object_type": "device",
-                "device_id": device.pk,
-                "server_key": SERVER_KEY,
-                "choices": {"3206": "group:18"},
-            },
-        )
-
-        assert response.status_code == 400
-        assert response.json()["message"] == "No cached port data; refresh interfaces first"
-        assert cache.get(overrides_key) is None
-
-    def test_a_snapshot_whose_binding_no_longer_holds_takes_no_overrides(self, client, live_librenms):
-        device = seed_mapping(make_device("save-vlan-overrides-rebound"), SERVER_KEY, own=153)
-        view = SaveVlanGroupOverridesView()
-        overrides_key = view.get_vlan_overrides_key(device, SERVER_KEY)
-        seed_interfaces_snapshot(device, [_port()], server_key=SERVER_KEY)
-        # The write signals run on commit, which this test never reaches, so only the binding refuses the snapshot.
-        seed_mapping(device, SERVER_KEY, own=153, oob=154, oob_type="idrac")
-        assert cache.ttl(source_cache.snapshot_key(device, Resource.INTERFACES, SERVER_KEY)) > 0
-        _login(client, "save-vlan-overrides-rebound-user")
-
-        response = _json_post(
-            client,
-            "save_vlan_group_overrides",
-            {
-                "object_type": "device",
-                "device_id": device.pk,
-                "server_key": SERVER_KEY,
-                "choices": {"3207": "group:19"},
-            },
-        )
-
-        assert response.status_code == 400
-        assert cache.get(overrides_key) is None
-
-    def test_a_user_without_plugin_view_is_denied_before_the_view_runs(self, client, live_librenms):
-        """
-        LibreNMSPermissionMixin denies in dispatch(), so the view body never runs.
-
-        make_user_with_perms(plugin_write=False) grants neither plugin view nor plugin
-        change, and the mixin requires plugin view. The view's own
-        require_write_permission_json() gate is therefore NOT what answers here: that gate
-        is covered by test_vlan_verify_endpoints.TestSaveVlanGroupOverridesBranches, whose
-        user holds plugin view but not plugin change.
-        """
-        from django.core.cache import cache
-
-        from netbox_librenms_plugin.views.object_sync.devices import SaveVlanGroupOverridesView
-
-        device = seed_mapping(make_device("save-vlan-overrides-denied"), SERVER_KEY, own=153)
-        overrides_key = SaveVlanGroupOverridesView().get_vlan_overrides_key(device, SERVER_KEY)
-        cache.delete(overrides_key)
-        client.force_login(
-            make_user_with_perms(
-                "save-vlan-overrides-denied-user",
-                [("view", type(device))],
-                plugin_write=False,
-            )
-        )
-
-        response = _json_post(
-            client,
-            "save_vlan_group_overrides",
-            {
-                "object_type": "device",
-                "device_id": device.pk,
-                "server_key": SERVER_KEY,
-                "choices": {"3207": "group:19"},
-            },
-        )
-
-        assert response.status_code == 403
-        assert cache.get(overrides_key) is None
 
 
 @pytest.mark.django_db

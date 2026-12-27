@@ -354,25 +354,20 @@ def test_filter_controls_submit_the_get_form(page, field, value):
     assert query["tab"] == ["interfaces"]
 
 
-def test_sync_actions_submit_selected_rows_and_toolbar_options(page):
+def test_the_sync_button_submits_the_form_of_the_tab_with_its_options(page):
     load_tab(page, "interface", "interface_sync")
     page.locator("#test-rows td").evaluate("e => e.innerHTML = '<input type=checkbox name=select value=17 checked>'")
-    posted = []
-    page.route(
-        "**/endpoint/sync_selected_interfaces/**",
-        lambda route: (
-            posted.append(route.request),
-            route.fulfill(body=render_tab("interface", "interface_sync", partial=True)),
-        )[-1],
-    )
+    page.evaluate("document.body.insertAdjacentHTML('beforeend', '<div id=\"htmx-modal-content\"></div>')")
+    page.route("**/endpoint/sync_selected_interfaces/**", lambda route: route.fulfill(body=""))
     _add_page_scripts(page)
     page.evaluate("initializeScripts()")
-    button = page.locator('button[form="interface-sync-form"]')
     assert page.locator("#autoSelectLagMembers").evaluate("e => e.form.id") == "interface-sync-form"
-    button.click()
-    page.wait_for_function("document.querySelector('button[form=interface-sync-form]') !== null")
-    assert parse_qs(posted[0].post_data)["select"] == ["17"]
-    assert parse_qs(posted[0].post_data)["server_key"] == ["secondary"]
+
+    with page.expect_request("**/endpoint/sync_selected_interfaces/**") as posted:
+        page.locator('button[form="interface-sync-form"]').click()
+
+    fields = parse_qs(posted.value.post_data)
+    assert (fields["select"], fields["server_key"]) == (["17"], ["secondary"])
 
 
 @pytest.mark.parametrize("active_count", [0, 1])

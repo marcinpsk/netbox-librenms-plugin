@@ -35,14 +35,19 @@ def _port(port_id=42, *, vlans=(), **overrides):
 
 
 def _interface_table(device=None, *, data=None, server_key="default"):
-    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
+    from django.http import QueryDict
 
-    return LibreNMSInterfaceTable(
+    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
+    from netbox_librenms_plugin.sync_query import SyncQuery
+
+    table = LibreNMSInterfaceTable(
         data=data or [],
         device=device,
         interface_name_field="ifName",
         server_key=server_key,
     )
+    table.sync_query = SyncQuery(QueryDict())
+    return table
 
 
 @pytest.mark.django_db

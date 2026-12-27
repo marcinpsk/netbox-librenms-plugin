@@ -1,11 +1,10 @@
 """
-Tests for SingleCableVerifyView and SingleInterfaceVerifyView VC resolution.
-
-Verifies that both views read the cached rows of the chassis master, and refuse a chassis
-that has no mapping owner.
+The cable and module verify views, and the row reads of the interfaces and the IP tab: what each shows to whom.
 """
 
+import itertools
 import json
+import re
 from copy import deepcopy
 
 from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_row, seed_cables_snapshot
@@ -25,7 +24,6 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import (
 )
 
 from netbox_librenms_plugin.views.base.cables_view import SingleCableVerifyView
-from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
 
 
 pytestmark = pytest.mark.django_db
@@ -145,25 +143,27 @@ def _seed_parent_and_child(subject, child, parent, *, server_key="default", chil
     assert interface_rows(subject, server_key=server_key)["port_stack_relationships"]["sub_interfaces"] == {10: 20}
 
 
-def _interface_verify_view(server_key="default"):
-    """Return an interface verify view with a real client for *server_key*."""
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+def _read_row(user, owner, port_id=10, server_key="default"):
+    """Return the answer of the row read of the interfaces tab, as the page requests it after a choice."""
+    from django.test import Client
 
-    view = SingleInterfaceVerifyView()
-    view._librenms_api = LibreNMSAPI(server_key=server_key)
-    return view
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import dialog_url
 
-
-def _verify_request(body, user):
-    """Return a real JSON verify POST from *user*."""
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
-
-    return make_request("post", json.dumps(body), user=user, path="/verify/", content_type="application/json")
+    client = Client()
+    client.force_login(user)
+    return client.get(dialog_url(owner, "interface_row", row_key=str(port_id), server_key=server_key))
 
 
-def _verify(body, user, server_key="default"):
-    """POST *body* to a fresh interface verify view and return the response."""
-    return _interface_verify_view(server_key).post(_verify_request(body, user))
+def _row(user, owner, port_id=10, server_key="default"):
+    """Return the markup of one row of the interfaces tab, as its row read answers it."""
+    response = _read_row(user, owner, port_id, server_key)
+    assert response.status_code == 200, response.content
+    return response.content.decode()
+
+
+def _name_cell(row):
+    """Return the cell of the Interface Name column of a row."""
+    return re.search(r'<td[^>]*data-col="name"[^>]*>.*?</td>', row, re.S).group(0)
 
 
 def _table_context(user, device, server_key="default"):
@@ -184,30 +184,12 @@ def _table_row(context, port_id):
     return next(row for row in context["table"].data if row["port_id"] == port_id)
 
 
-# ---------------------------------------------------------------------------
-# SingleInterfaceVerifyView
-# ---------------------------------------------------------------------------
-class TestSingleInterfaceVerifyView:
-    """SingleInterfaceVerifyView.post() VC resolution and None guard (real device, real gate/restrict)."""
-
-    def _make_view(self):
-        view = SingleInterfaceVerifyView()
-        view.setup(_make_request({}))
-        return view
-
-    def test_no_device_id_returns_400(self):
-        """Missing device_id: returns 400 error."""
-        view = self._make_view()
-        request = _make_request({"interface_name": "eth0"})
-        response = view.post(request)
-
-        assert response.status_code == 400
-        data = json.loads(response.content)
-        assert data["status"] == "error"
+class TestTheInterfaceRowRead:
+    """What the row read of the interfaces tab shows to users with different scopes (real gates, real restrict)."""
 
     @pytest.mark.django_db
     @pytest.mark.parametrize("source", ["host", "oob"])
-    def test_verify_response_hides_vlan_metadata_from_a_user_without_ipam_view_rights(self, source):
+    def test_the_row_hides_vlan_metadata_from_a_user_without_ipam_view_rights(self, source):
         """The gate only checks view_device, so the IPAM reads must be scoped to the caller."""
         from dcim.models import Device, Site
         from django.contrib.contenttypes.models import ContentType
@@ -233,34 +215,16 @@ class TestSingleInterfaceVerifyView:
             seed_mapping(device, "default", own=63001)
             seed_interfaces_snapshot(device, [port])
 
-        def vlans_cell_for(user):
-            response = _verify(
-                {
-                    "device_id": device.pk,
-                    "interface_name": "Ethernet1",
-                    "interface_name_field": "ifName",
-                    "port_id": 41,
-                },
-                user,
-            )
-            assert response.status_code == 200, response.content
-            return json.loads(response.content)["formatted_row"]["vlans"]
+        visible = _row(_verify_superuser("ipam-scope-admin"), device, 41)
+        restricted = _row(make_user_with_perms("verify-ipam-scope-user", [("view", Device)]), device, 41)
 
-        visible = vlans_cell_for(_verify_superuser("ipam-scope-admin"))
-        restricted = vlans_cell_for(
-            make_user_with_perms("verify-ipam-scope-user", [("view", Device)], plugin_write=False)
-        )
-
-        # The group name and its pk reach the tooltip and the hidden group input only for a
-        # caller who may view the group.
+        # The group name reaches the tooltip only for a caller who may view the group.
         assert group.name in visible
-        assert f'value="group:{group.pk}"' in visible
         assert group.name not in restricted
-        assert f'value="group:{group.pk}"' not in restricted
         assert "Not in NetBox" in restricted
 
     @pytest.mark.django_db
-    def test_verify_does_not_name_match_interface_bound_to_another_port(self):
+    def test_the_row_does_not_match_an_interface_of_its_name_that_is_bound_to_another_port(self):
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
         device = make_device("verify-conflicting-port-id")
@@ -270,22 +234,21 @@ class TestSingleInterfaceVerifyView:
         seed_mapping(device, "default", own=63001)
         seed_interfaces_snapshot(device, [_snapshot_port(20, "Ethernet1")])
 
-        response = _verify(
-            {"device_id": device.pk, "interface_name": "Ethernet1", "interface_name_field": "ifName", "port_id": 20},
-            _verify_superuser("conflicting-port-id"),
-        )
-
-        assert response.status_code == 200
-        row = json.loads(response.content)["formatted_row"]
-        assert "text-danger" in row["name"]
+        assert "text-danger" in _name_cell(_row(_verify_superuser("conflicting-port-id"), device, 20))
 
     @pytest.mark.django_db
-    def test_verify_member_switch_returns_the_selected_members_vlan_group(self):
+    def test_the_row_shows_the_vlan_group_of_the_chosen_member(self, client):
         from django.contrib.contenttypes.models import ContentType
         from dcim.models import Rack
         from ipam.models import VLAN, VLANGroup
 
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+        from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+            answered,
+            choose_member,
+            dialog_url,
+            interface_tab,
+        )
 
         _virtual_chassis, (member1, member2) = make_virtual_chassis_members("verify-vlan-owner")
         rack1 = Rack.objects.create(name="Verify VLAN Rack 1", site=member1.site, status="active")
@@ -312,18 +275,16 @@ class TestSingleInterfaceVerifyView:
         seed_mapping(member1, "default", own=63001)
         seed_interfaces_snapshot(member1, [_snapshot_port(10, "Ethernet2", **port_vlans("access", 100))])
 
-        response = _verify(
-            {"device_id": member2.pk, "interface_name": "Ethernet2", "interface_name_field": "ifName", "port_id": 10},
-            _verify_superuser("vlan-owner"),
-        )
+        client.force_login(_verify_superuser("vlan-owner"))
+        answered(choose_member(client, interface_tab(client, member1), 10, member2.pk))
+        response = client.get(dialog_url(member1, "interface_row", row_key="10"))
 
         assert response.status_code == 200
-        vlan_cell = json.loads(response.content)["formatted_row"]["vlans"]
-        assert f'name="vlan_group_10_100" value="group:{group2.pk}"' in vlan_cell
-        assert f'name="vlan_group_10_100" value="group:{group1.pk}"' not in vlan_cell
+        assert group2.name in response.content.decode()
+        assert group1.name not in response.content.decode()
 
     @pytest.mark.django_db
-    def test_verify_normalizes_relationship_port_ids(self):
+    def test_the_row_shows_the_parent_of_a_pair_that_names_a_port_id_as_text(self):
         """A port_stack pair that names a port id as a string still gives the parent edge."""
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
@@ -336,119 +297,13 @@ class TestSingleInterfaceVerifyView:
         parent.save()
         _seed_parent_and_child(device, child, parent, pair=("10", 20))
 
-        response = _verify(
-            {"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10},
-            _verify_superuser("string-relationship-key"),
-        )
+        row = _row(_verify_superuser("string-relationship-key"), device)
 
-        assert response.status_code == 200
-        formatted_row = json.loads(response.content)["formatted_row"]
-        assert parent.name in formatted_row["parent"]
-        assert formatted_row["librenms_parent_port_id"] == 20
-        assert formatted_row["librenms_parent_name"] == parent.name
-        assert formatted_row["librenms_lag_port_id"] is None
-        assert formatted_row["librenms_lag_name"] is None
-        assert formatted_row["librenms_bridge_port_id"] is None
-        assert formatted_row["librenms_bridge_name"] is None
+        assert f"Parent {parent.name}" in row
+        assert "LAG " not in row and "Bridge " not in row
 
     @pytest.mark.django_db
-    def test_verify_missed_port_id_does_not_repaint_same_named_row(self):
-        """A supplied port_id is authoritative: if it misses, do NOT fall back to a same-named row."""
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        device = make_device("verify-authoritative-pid")
-        user = _verify_superuser("authoritative-pid")
-        seed_mapping(device, "default", own=63001)
-        seed_interfaces_snapshot(device, [_snapshot_port(99, "Et1")])
-        view = _interface_verify_view()
-        matching_request = _verify_request(
-            {"device_id": device.pk, "interface_name": "Et1", "interface_name_field": "ifName", "port_id": 99}, user
-        )
-        missed_request = _verify_request(
-            {"device_id": device.pk, "interface_name": "Et1", "interface_name_field": "ifName", "port_id": 777}, user
-        )
-
-        assert view.post(matching_request).status_code == 200
-        response = view.post(missed_request)
-
-        # The authoritative-but-missed id yields "not found", never a wrong-row repaint.
-        assert response.status_code == 404
-        data = json.loads(response.content)
-        assert data["status"] == "error"
-
-    @pytest.mark.django_db
-    def test_verify_name_hint_derived_from_matched_row(self):
-        """The interface name fallback is taken from the port_id-matched snapshot row, not the posted display name."""
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
-
-        device = make_device("verify-namehint")
-        make_interface(device, "Et1")
-        seed_mapping(device, "default", own=63001)
-        seed_interfaces_snapshot(device, [_snapshot_port(10, "Et1")])
-
-        response = _verify(
-            {
-                "device_id": device.pk,
-                "interface_name": "stale-display-name",
-                "interface_name_field": "ifName",
-                "port_id": 10,
-            },
-            _verify_superuser("namehint"),
-        )
-
-        assert response.status_code == 200
-        row = json.loads(response.content)["formatted_row"]
-        assert "text-success" in row["name"]
-        assert "stale-display-name" not in row["name"]
-
-    @pytest.mark.django_db
-    def test_table_and_verify_resolve_the_same_stable_id_row(self, client, settings):
-        """The table and verify endpoint must prefer the same stable-ID interface."""
-        from django.urls import reverse
-
-        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_interface
-
-        server_key = configure_default_librenms_server(settings)
-        device = make_device("verify-table-resolution")
-        stable_match = make_interface(device, "NetBoxStable")
-        name_candidate = make_interface(device, "Ethernet1")
-        seed_mapping(stable_match, server_key, own=10, save=False)
-        stable_match.mtu = 9000
-        stable_match.save()
-        name_candidate.mtu = 1500
-        name_candidate.save()
-        seed_mapping(device, server_key, own=63001)
-        seed_interfaces_snapshot(device, [_snapshot_port(10, "Ethernet1", ifMtu=9000)], server_key=server_key)
-        user = _verify_superuser("table-resolution")
-
-        context = _table_context(user, device, server_key)
-        table_row = _table_row(context, 10)
-        table_name = str(context["table"].render_name(table_row["ifName"], table_row))
-        table_mtu = str(context["table"].render_mtu(table_row["ifMtu"], table_row))
-
-        client.force_login(user)
-        response = client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            data=json.dumps(
-                {
-                    "device_id": device.pk,
-                    "server_key": server_key,
-                    "interface_name_field": "ifName",
-                    "port_id": 10,
-                }
-            ),
-            content_type="application/json",
-        )
-
-        assert response.status_code == 200, response.content
-        formatted_row = json.loads(response.content)["formatted_row"]
-        verify_name = formatted_row["name"]
-        assert verify_name == table_name
-        assert formatted_row["mtu"] == table_mtu
-        assert "text-success" in formatted_row["mtu"]
-
-    @pytest.mark.django_db
-    def test_verify_keeps_view_only_interface_match_without_offering_relationship_write(self):
+    def test_the_row_keeps_a_view_only_match_without_offering_a_relationship_write(self):
         from dcim.models import Device, Interface
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
@@ -467,12 +322,10 @@ class TestSingleInterfaceVerifyView:
         )
         _seed_parent_and_child(device, child, parent)
 
-        response = _verify({"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
+        row = _row(user, device)
 
-        assert response.status_code == 200
-        row = json.loads(response.content)["formatted_row"]
-        assert "text-success" in row["name"]
-        assert "parent-sync-btn" not in row["parent"]
+        assert "text-success" in _name_cell(row)
+        assert "parent-sync-btn" not in row
 
     @pytest.mark.django_db
     def test_plugin_read_only_user_never_receives_relationship_write_button(self):
@@ -499,16 +352,14 @@ class TestSingleInterfaceVerifyView:
 
         context = _table_context(user, device)
         table_html = str(context["table"].render_parent(None, _table_row(context, 10)))
-        verify_response = _verify({"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
 
-        assert verify_response.status_code == 200, verify_response.content
         assert "parent-sync-btn" not in table_html
-        assert "parent-sync-btn" not in json.loads(verify_response.content)["formatted_row"]["parent"]
+        assert "parent-sync-btn" not in _row(user, device)
 
     @pytest.mark.django_db
     @pytest.mark.parametrize("migrated", [False, True], ids=["active-page", "migrated-page"])
-    def test_virtual_chassis_member_verify_uses_the_origin_page_mode(self, migrated):
-        """Member verification targets the selected member; a migrated master serves no row, so no button returns."""
+    def test_the_row_of_a_chassis_member_follows_the_mode_of_the_page(self, migrated):
+        """The link button posts to the member that owns the row; a migrated master serves no row, so no button returns."""
         from netbox_librenms_plugin.server_mappings import mark_migrated
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_virtual_chassis_members
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
@@ -527,27 +378,18 @@ class TestSingleInterfaceVerifyView:
             apply_mapping_change(page_device, mark_migrated(page_device, winner.pk, "default"))
             page_device.save()
 
-        response = _verify(
-            {
-                "device_id": selected_device.pk,
-                "origin_device_id": page_device.pk,
-                "interface_name_field": "ifName",
-                "port_id": 10,
-            },
-            make_superuser("verify-migrated-page"),
-        )
+        response = _read_row(make_superuser("verify-migrated-page"), page_device)
 
         if migrated:
             # The merge released the link of the master, so its snapshot no longer binds.
             assert response.status_code == 404, response.content
             return
         assert response.status_code == 200, response.content
-        parent_html = json.loads(response.content)["formatted_row"]["parent"]
-        assert "parent-sync-btn" in parent_html
-        assert f"/device/{selected_device.pk}/sync-interface-parent/" in parent_html
+        assert "parent-sync-btn" in response.content.decode()
+        assert f"/device/{selected_device.pk}/sync-interface-parent/" in response.content.decode()
 
     @pytest.mark.django_db
-    def test_verify_response_does_not_expose_inaccessible_vc_members(self):
+    def test_the_row_does_not_expose_inaccessible_chassis_members(self):
         from dcim.models import Device
 
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
@@ -563,20 +405,9 @@ class TestSingleInterfaceVerifyView:
         seed_mapping(page_device, "default", own=63001)
         seed_interfaces_snapshot(page_device, [_snapshot_port(10, "Ethernet2")])
 
-        response = _verify(
-            {
-                "device_id": selected_device.pk,
-                "origin_device_id": page_device.pk,
-                "interface_name_field": "ifName",
-                "port_id": 10,
-            },
-            user,
-        )
+        body = _row(user, page_device)
 
-        assert response.status_code == 200, response.content
-        formatted_row = json.loads(response.content)["formatted_row"]
-        body = response.content.decode()
-        assert "device_selection" not in formatted_row
+        assert selected_device.name in body
         assert hidden_device.name not in body
         # Match the pk as a device REFERENCE, not as a bare substring: `str(pk) in body`
         # also matches any rendered number (ifMtu 1500 collided with pk 1500), so the old
@@ -584,8 +415,8 @@ class TestSingleInterfaceVerifyView:
         assert f"/dcim/devices/{hidden_device.pk}/" not in body
 
     @pytest.mark.django_db
-    def test_verify_returns_no_row_from_the_snapshot_of_a_hidden_chassis_master(self):
-        """The snapshot belongs to the master that the user cannot view, so verify formats none of its ports."""
+    def test_no_row_is_read_from_the_snapshot_of_a_hidden_chassis_master(self):
+        """The snapshot belongs to the master that the user cannot view, so the row read shows none of its ports."""
         from dcim.models import Device, Interface
 
         from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
@@ -597,14 +428,13 @@ class TestSingleInterfaceVerifyView:
         seed_mapping(hidden_master, "default", own=63002)
         seed_interfaces_snapshot(page_device, [_snapshot_port(10, "Ethernet2")])
 
-        response = _verify({"device_id": page_device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
+        response = _read_row(user, page_device)
 
         assert response.status_code == 404, response.content
-        assert "formatted_row" not in json.loads(response.content)
         assert "Ethernet2" not in response.content.decode()
 
     @pytest.mark.django_db
-    def test_hidden_related_owner_stays_unavailable_through_verify_and_inline_post(self, settings):
+    def test_hidden_related_owner_stays_unavailable_through_the_row_and_the_inline_post(self, settings):
         from dcim.models import Device, Interface
 
         from netbox_librenms_plugin.tests.conftest import (
@@ -636,13 +466,7 @@ class TestSingleInterfaceVerifyView:
         context = _table_context(user, page_device, server_key)
         assert "parent-sync-btn" not in str(context["table"].render_parent(None, _table_row(context, 10)))
 
-        verify_response = _verify(
-            {"device_id": page_device.pk, "server_key": server_key, "interface_name_field": "ifName", "port_id": 10},
-            user,
-            server_key,
-        )
-        assert verify_response.status_code == 200, verify_response.content
-        assert "parent-sync-btn" not in json.loads(verify_response.content)["formatted_row"]["parent"]
+        assert "parent-sync-btn" not in _row(user, page_device, server_key=server_key)
 
         relationship_request = make_request(
             "post", {"port_id": "10", "parent_port_id": "20", "server_key": server_key}, user=user
@@ -657,26 +481,6 @@ class TestSingleInterfaceVerifyView:
         assert relationship_response.status_code == 404, relationship_response.content
         child.refresh_from_db()
         assert child.parent_id is None
-
-    @pytest.mark.django_db
-    @pytest.mark.parametrize("invalid_origin_id", [[], {}])
-    def test_verify_rejects_malformed_origin_device_id(self, invalid_origin_id):
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        device = make_device("verify-malformed-origin")
-
-        response = _verify(
-            {
-                "device_id": device.pk,
-                "origin_device_id": invalid_origin_id,
-                "interface_name_field": "ifName",
-                "port_id": 10,
-            },
-            _verify_superuser(f"malformed-origin-{type(invalid_origin_id).__name__}"),
-        )
-
-        assert response.status_code == 400
-        assert json.loads(response.content)["status"] == "error"
 
     @pytest.mark.django_db
     def test_view_only_non_lag_target_never_receives_lag_promotion_button(self, settings):
@@ -708,9 +512,6 @@ class TestSingleInterfaceVerifyView:
 
         context = _table_context(user, device, server_key)
         table_html = str(context["table"].render_parent(None, _table_row(context, 10)))
-        verify_response = _verify(
-            {"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10}, user, server_key
-        )
         inline_request = make_request(
             "post", {"port_id": "10", "lag_port_id": "20", "server_key": server_key}, user=user
         )
@@ -721,37 +522,18 @@ class TestSingleInterfaceVerifyView:
             object_id=device.pk,
         )
 
-        assert verify_response.status_code == 200, verify_response.content
         # Pin the refusal status: "!= 200" also passes for a 500 from an unrelated crash, and the
         # state assertions below hold after any failed request because nothing was written.
         assert inline_response.status_code == 403, inline_response.content
         assert "lag-sync-btn" not in table_html
-        assert "lag-sync-btn" not in json.loads(verify_response.content)["formatted_row"]["parent"]
+        assert "lag-sync-btn" not in _row(user, device, server_key=server_key)
         member.refresh_from_db()
         aggregate.refresh_from_db()
         assert member.lag_id is None
         assert aggregate.type != "lag"
 
     @pytest.mark.django_db
-    def test_verify_falls_back_when_interface_name_field_is_not_a_string(self):
-        from netbox_librenms_plugin.tests.conftest import make_device
-
-        device = make_device("verify-malformed-name-field")
-        seed_mapping(device, "default", own=63001)
-        seed_interfaces_snapshot(device, [_snapshot_port(10, "Ethernet1")])
-
-        response = _verify(
-            {"device_id": device.pk, "interface_name_field": ["ifName"], "port_id": 10},
-            _verify_superuser("malformed-name-field"),
-        )
-
-        assert response.status_code == 200
-        # 200 alone does not say how the list was handled: a regression that coerced it into a
-        # column name would also return 200. Pin the fallback to the default name column.
-        assert "Ethernet1" in json.loads(response.content)["formatted_row"]["name"]
-
-    @pytest.mark.django_db
-    def test_verify_queries_do_not_grow_with_the_interfaces_of_the_device(self):
+    def test_the_row_read_queries_do_not_grow_with_the_interfaces_of_the_device(self):
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
 
@@ -764,17 +546,24 @@ class TestSingleInterfaceVerifyView:
         user = _verify_superuser("query-count")
 
         def queries():
-            request = _verify_request({"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
             with CaptureQueriesContext(connection) as captured:
-                assert _interface_verify_view().post(request).status_code == 200
-            return len(captured)
+                _row(user, device)
+            # NetBox reads its configuration again when its cache does not have it.
+            return sum("core_configrevision" not in query["sql"] for query in captured)
 
+        def add_interfaces(count):
+            # A change of an interface also makes the read compute the rows again, so both counts are of a computation.
+            for _index in range(count):
+                port_id = next(ports)
+                seed_mapping(make_interface(device, f"unrelated-{port_id}"), own=port_id)
+
+        ports = itertools.count(1000)
         queries()
-        before = queries()
-        for index in range(10):
-            seed_mapping(make_interface(device, f"unrelated-{index}"), own=1000 + index)
+        add_interfaces(1)
+        few = queries()
+        add_interfaces(10)
 
-        assert queries() == before
+        assert queries() == few
 
 
 # ---------------------------------------------------------------------------
@@ -955,24 +744,6 @@ def _json_post(url, body, user):
 class TestVerifyEndpointsServerKeyGuard:
     """Verify endpoints reject forged or non-string server keys without a 500 or arbitrary cache access."""
 
-    def test_interface_verify_unhashable_server_key_degrades(self):
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        device = _make_vc_member_device(name="srvkey-if-dev")
-        request = _json_post(
-            "/plugins/librenms_plugin/verify-interface/",
-            {"device_id": device.pk, "interface_name": "eth0", "server_key": ["a"]},
-            _superuser("srvkey-if-su"),
-        )
-        view = SingleInterfaceVerifyView()
-        view.request = request
-
-        with _servers_settings(_GUARD_SERVERS):
-            response = view.post(request)
-
-        # JSON error/miss response — not a TypeError 500.
-        assert response.status_code in (200, 404)
-
     def test_module_verify_unhashable_server_key_degrades(self):
         from netbox_librenms_plugin.views.object_sync.devices import SingleModuleVerifyView
 
@@ -989,52 +760,6 @@ class TestVerifyEndpointsServerKeyGuard:
             response = view.post(request)
 
         assert response.status_code in (200, 404)
-
-    def test_vlan_overrides_unhashable_server_key_degrades(self):
-        from netbox_librenms_plugin.views.object_sync.devices import SaveVlanGroupOverridesView
-
-        device = _make_vc_member_device(name="srvkey-vlan-dev")
-        request = _json_post(
-            "/plugins/librenms_plugin/vlan-group-overrides/",
-            {"object_type": "device", "device_id": device.pk, "choices": {"10": "group:1"}, "server_key": ["a"]},
-            _superuser("srvkey-vlan-su"),
-        )
-        view = SaveVlanGroupOverridesView()
-        view.request = request
-
-        with _servers_settings(_GUARD_SERVERS):
-            response = view.post(request)
-
-        # Falls back and then 400s on the missing ports cache — never a TypeError 500.
-        assert response.status_code == 400
-
-    def test_interface_verify_forged_string_key_never_scopes_cache(self, monkeypatch):
-        from netbox_librenms_plugin import source_cache
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        device = _make_gate_device(name="srvkey-forged-dev")
-        request = _json_post(
-            "/plugins/librenms_plugin/verify-interface/",
-            {"device_id": device.pk, "interface_name": "eth0", "server_key": "evil-namespace"},
-            _superuser("srvkey-forged-su"),
-        )
-        view = SingleInterfaceVerifyView()
-        view.request = request
-
-        captured = {}
-        original_read = source_cache.read
-
-        def spy(subject, resource, server_key, *, user=None):
-            captured["server_key"] = server_key
-            return original_read(subject, resource, server_key, user=user)
-
-        monkeypatch.setattr(source_cache, "read", spy)
-
-        with _servers_settings(_GUARD_SERVERS):
-            view.post(request)
-
-        # The snapshot read ran, and on a configured server, never on the forged one.
-        assert captured["server_key"] in _GUARD_SERVERS
 
 
 @pytest.mark.django_db
@@ -1065,209 +790,6 @@ class TestParseRequestJsonRejectsNonObject:
 
         assert response.status_code == 400
         assert json.loads(response.content)["message"] == "JSON payload must be an object"
-
-
-@pytest.mark.django_db
-class TestInterfaceVerifyMalformedPortsCache:
-    """A malformed payload under the snapshot key must degrade to the 404 miss path."""
-
-    def test_corrupt_snapshot_degrades_to_the_miss(self):
-        from django.core.cache import cache as real_cache
-
-        from netbox_librenms_plugin import source_cache
-        from netbox_librenms_plugin.acquisition.registry import Resource
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        device = _make_gate_device(name="srvkey-corrupt-dev")
-        request = _json_post(
-            "/plugins/librenms_plugin/verify-interface/",
-            {"device_id": device.pk, "interface_name": "eth0", "server_key": "alpha"},
-            _superuser("srvkey-corrupt-su"),
-        )
-        view = SingleInterfaceVerifyView()
-        view.request = request
-
-        with _servers_settings(_GUARD_SERVERS):
-            cache_key = source_cache.snapshot_key(device, Resource.INTERFACES, "alpha")
-            real_cache.set(cache_key, ["corrupt", "legacy", "shape"], timeout=60)
-            response = view.post(request)
-
-        # Degrades to the not-found miss path instead of AttributeError-500.
-        assert response.status_code == 404
-        # A reader never deletes: a refresh replaces the entry.
-        assert real_cache.get(cache_key) == ["corrupt", "legacy", "shape"]
-
-
-@pytest.mark.django_db
-class TestVerifyViewObjectScope:
-    """Verify views restrict device lookup so constrained grants cannot reveal cached data outside their object scope."""
-
-    SERVER_KEY = "default"  # the only configured server in the test env
-
-    @staticmethod
-    def _constrained_user(in_scope_device):
-        from core.models import ObjectType
-        from dcim.models import Device
-        from django.contrib.auth import get_user_model
-        from users.models import ObjectPermission
-
-        user = get_user_model().objects.create_user(username="scoped-verify", password="x")
-        perm = ObjectPermission.objects.create(
-            name="scoped-view-device", actions=["view"], constraints={"pk": in_scope_device.pk}
-        )
-        perm.object_types.set([ObjectType.objects.get_for_model(Device)])
-        perm.users.set([user])
-        # Re-fetch to clear NetBox's per-request object-permission cache on the user.
-        return get_user_model().objects.get(pk=user.pk)
-
-    def _interface_verify_view(self, user):
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        view = SingleInterfaceVerifyView()
-        request = RequestFactory().post("/plugins/librenms_plugin/verify-interface/")
-        request.user = user
-        view.request = request
-        view.kwargs = {}
-        view.args = ()
-        return view
-
-    def test_out_of_scope_device_verify_raises_404(self):
-        """The verify endpoint 404s an out-of-scope device even with its snapshot stored (no data leak)."""
-        from django.http import Http404
-
-        in_scope = _make_gate_device(name="scope-in")
-        out_of_scope = _make_gate_device(name="scope-out")
-        user = self._constrained_user(in_scope)
-        view = self._interface_verify_view(user)
-
-        # Store the OUT-OF-SCOPE device's snapshot: with a raw get_object_or_404 the device
-        # resolves and the endpoint returns its row (the leak). restrict() drops it first.
-        seed_mapping(out_of_scope, self.SERVER_KEY, own=63001)
-        seed_interfaces_snapshot(out_of_scope, [_snapshot_port(1, "Gi0/0")], server_key=self.SERVER_KEY)
-        request = RequestFactory().post(
-            "/plugins/librenms_plugin/verify-interface/",
-            data=json.dumps(
-                {
-                    "device_id": out_of_scope.pk,
-                    "interface_name": "Gi0/0",
-                    "interface_name_field": "ifName",
-                    "server_key": self.SERVER_KEY,
-                }
-            ),
-            content_type="application/json",
-        )
-        request.user = user
-        view.request = request
-        # An out-of-scope pk 404s at the lookup like a nonexistent one, so the snapshot is never read.
-        with pytest.raises(Http404):
-            view.post(request)
-
-    def test_grant_scopes_lookup_to_covered_device(self):
-        """The restricted queryset the endpoint uses covers the in-scope device and excludes others."""
-        from dcim.models import Device
-
-        in_scope = _make_gate_device(name="scope-in-2")
-        out_of_scope = _make_gate_device(name="scope-out-2")
-        user = self._constrained_user(in_scope)
-
-        scoped = Device.objects.restrict(user, "view")
-        assert scoped.filter(pk=in_scope.pk).exists() is True
-        assert scoped.filter(pk=out_of_scope.pk).exists() is False
-
-
-@pytest.mark.django_db
-class TestSaveVlanGroupOverridesObjectScope:
-    """SaveVlanGroupOverridesView blocks plugin writers from updating devices outside their view scope."""
-
-    SERVER_KEY = "default"
-
-    @staticmethod
-    def _plugin_writer_scoped_to(in_scope_device):
-        """A real user with plugin write access AND a pk-constrained view_device grant (no superuser)."""
-        from core.models import ObjectType
-        from dcim.models import Device
-        from django.contrib.auth import get_user_model
-        from users.models import ObjectPermission
-
-        from netbox_librenms_plugin.models import LibreNMSSettings
-
-        user = get_user_model().objects.create_user(username="scoped-writer", password="x")
-
-        write = ObjectPermission.objects.create(name="plugin-write", actions=["change"])
-        write.object_types.set([ObjectType.objects.get_for_model(LibreNMSSettings)])
-        write.users.set([user])
-
-        view_dev = ObjectPermission.objects.create(
-            name="scoped-view-dev", actions=["view"], constraints={"pk": in_scope_device.pk}
-        )
-        view_dev.object_types.set([ObjectType.objects.get_for_model(Device)])
-        view_dev.users.set([user])
-
-        return get_user_model().objects.get(pk=user.pk)  # clear the per-request perm cache
-
-    def _view_and_request(self, user, device_pk):
-        from netbox_librenms_plugin.views.object_sync.devices import SaveVlanGroupOverridesView
-
-        view = SaveVlanGroupOverridesView()
-        request = RequestFactory().post(
-            "/plugins/librenms_plugin/save-vlan-overrides/",
-            data=json.dumps(
-                {
-                    "object_type": "device",
-                    "device_id": device_pk,
-                    "choices": {"10": "group:3"},
-                    "server_key": self.SERVER_KEY,
-                }
-            ),
-            content_type="application/json",
-        )
-        request.user = user
-        view.request = request
-        view.kwargs = {}
-        view.args = ()
-        return view, request
-
-    def test_out_of_scope_device_is_blocked(self):
-        """A plugin-writer scoped to another device cannot persist overrides for an out-of-scope device."""
-        from django.core.cache import cache as real_cache
-        from django.http import Http404
-
-        in_scope = _make_gate_device(name="ovr-in")
-        out_of_scope = _make_gate_device(name="ovr-out")
-        user = self._plugin_writer_scoped_to(in_scope)
-        view, request = self._view_and_request(user, out_of_scope.pk)
-
-        overrides_key = view.get_vlan_overrides_key(out_of_scope, self.SERVER_KEY)
-        real_cache.delete(overrides_key)
-        # Even with the snapshot stored (so the write path would otherwise proceed), the device
-        # must 404 at the restricted lookup before anything is persisted.
-        seed_mapping(out_of_scope, self.SERVER_KEY, own=63001)
-        seed_interfaces_snapshot(out_of_scope, [], server_key=self.SERVER_KEY)
-        try:
-            with pytest.raises(Http404):
-                view.post(request)
-            assert real_cache.get(overrides_key) is None  # nothing written for the out-of-scope device
-        finally:
-            real_cache.delete(overrides_key)
-
-    def test_in_scope_device_resolves_past_the_gate(self):
-        """The device the grant DOES cover resolves through restrict() (no over-block — reaches the write path)."""
-        from django.core.cache import cache as real_cache
-        from django.http import Http404, JsonResponse
-
-        in_scope = _make_gate_device(name="ovr-in-2")
-        user = self._plugin_writer_scoped_to(in_scope)
-        view, request = self._view_and_request(user, in_scope.pk)
-        try:
-            # Must NOT 404: an in-scope device is resolvable. (It then hits the ports-cache/TTL check,
-            # returning a JsonResponse either way — the point is the restricted lookup didn't block it.)
-            try:
-                response = view.post(request)
-            except Http404:
-                pytest.fail("in-scope device was wrongly blocked by restrict()")
-            assert isinstance(response, JsonResponse)
-        finally:
-            real_cache.delete(view.get_vlan_overrides_key(in_scope, self.SERVER_KEY))
 
 
 # ---------------------------------------------------------------------------
@@ -1327,30 +849,6 @@ def test_module_verify_rejects_an_out_of_range_device_id_like_its_siblings():
         "post",
         json_module.dumps({"device_id": _POSTGRES_BIGINT_MAX + 1, "ent_physical_index": 7}),
         user=_verify_superuser("bigint-module-device-id"),
-        path="/verify/",
-        content_type="application/json",
-    )
-
-    response = view.post(request)
-
-    assert response.status_code == 400
-    assert json_module.loads(response.content)["message"] == "No device ID provided"
-
-
-@pytest.mark.django_db
-def test_verify_rejects_a_device_id_beyond_the_bigint_range():
-    """An oversized primary key must fail validation here, not in the database driver."""
-    import json as json_module
-
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
-    from netbox_librenms_plugin.utils import _POSTGRES_BIGINT_MAX
-    from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-    view = SingleInterfaceVerifyView()
-    request = make_request(
-        "post",
-        json_module.dumps({"device_id": _POSTGRES_BIGINT_MAX + 1, "port_id": 10}),
-        user=_verify_superuser("bigint-device-id"),
         path="/verify/",
         content_type="application/json",
     )

@@ -16,7 +16,6 @@ from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
     make_interface,
-    make_virtual_chassis_members,
     make_vm,
 )
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports
@@ -53,12 +52,12 @@ def _make_iv(request=None):
     return v
 
 
-def _post_sync(client, settings, user, owner, port, *, extra=None):
+def _post_sync(client, settings, user, owner, port):
     """Seed *port* for *owner* and post the sync of that one row through the real URL, as *user*."""
     configure_default_librenms_server(settings)
     client.force_login(user)
     seed_ports(owner, [port])
-    return post_interface_sync(client, owner, [port["port_id"]], htmx=False, extra=extra)
+    return post_interface_sync(client, owner, [port["port_id"]], htmx=False)
 
 
 def _make_dv(request=None):
@@ -145,31 +144,6 @@ class TestSyncInterfacesGetObject:
 
 class TestSyncInterface:
     """Verify which real device or virtual chassis member receives each LibreNMS interface row."""
-
-    def test_device_vc_target_not_in_valid_ids_is_skipped(self, client, settings):
-        """An explicit device outside the chassis is refused without a fallback write."""
-        from dcim.models import Interface
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-
-        _vc, (host, _sibling) = make_virtual_chassis_members("sync-vc-outsider")
-        seed_mapping(host, "default", own=501)
-        outsider = seed_mapping(make_device("sync-vc-outsider-x"), "default", own=501)
-
-        response = _post_sync(
-            client,
-            settings,
-            make_superuser("sync-vc-outsider-user"),
-            host,
-            _record(ifName="eth0", port_id=10),
-            extra={"device_selection_10": str(outsider.pk)},
-        )
-
-        assert not Interface.objects.filter(device=host, name="eth0").exists()
-        assert not Interface.objects.filter(device=outsider, name="eth0").exists()
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: eth0 (selected target unavailable)."
-        ]
 
     def test_existing_interface_outside_the_change_grant_is_skipped(self, client, settings):
         """A natural-key match must not bypass the caller's constrained change grant."""

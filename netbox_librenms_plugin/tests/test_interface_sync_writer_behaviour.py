@@ -19,16 +19,19 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     SERVER_KEY,
     SYNCED,
+    answered,
     bound_interface,
+    choose_vlans,
+    interface_tab,
     post_interface_sync,
     seed_ports,
-    shown_vlan_choices,
+    sync_interface_row,
     sync_port,
     written_port_ids,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
+from netbox_librenms_plugin.tests.view_test_helpers import draft_state, grant, make_user_with_perms, messages_on
 from netbox_librenms_plugin.views.sync import interfaces as interface_views
 
 pytestmark = pytest.mark.django_db
@@ -76,8 +79,7 @@ def test_a_refused_row_does_not_stop_the_other_rows(client):
         refused.refresh_from_db()
         assert refused.last_updated == before
     assert set(device.interfaces.values_list("name", flat=True)) == {"twin-a", "twin-b", "eth3", "eth4"}
-    [skipped] = _warnings(response)
-    assert skipped.startswith("3 interface(s) skipped")
+    assert [text.partition(":")[0] for text in _warnings(response)] == ["eth1", "eth2", "eth3"]
     assert ("success", SYNCED) in messages_on(response.wsgi_request)
 
 
@@ -217,7 +219,8 @@ def test_a_link_that_needs_a_type_is_refused_and_reported_when_type_is_excluded(
     assert source.name in skipped and "type is excluded" in skipped
 
 
-def test_a_link_that_netbox_refuses_is_reported_and_keeps_the_other_values(client):
+@pytest.mark.parametrize("by", ["submit", "row action"])
+def test_a_link_that_netbox_refuses_is_reported_and_keeps_the_other_values(client, by):
     """NetBox accepts no LAG on a virtual interface, and the sync does not write the type."""
     device = _device("writer-link-refused")
     member = bound_interface(device, "eth1", 1, iface_type="virtual")
@@ -228,7 +231,10 @@ def test_a_link_that_netbox_refuses_is_reported_and_keeps_the_other_values(clien
         [port_pair(1, 100)],
     )
 
-    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("type",))
+    if by == "submit":
+        response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("type",))
+    else:
+        response = sync_interface_row(client, device, 1, exclude_columns=("type",))
 
     member.refresh_from_db()
     assert (member.description, member.lag_id) == ("uplink", None)
@@ -279,9 +285,7 @@ def test_each_state_of_a_vid_is_written_as_the_row_shows_it(client):
     device = _device("writer-vlan-states")
     interface = bound_interface(device, "eth1", 1)
     site_a, site_b = (_site_group(device, name) for name in ("states-a", "states-b"))
-    elsewhere = VLANGroup.objects.create(
-        name="states-elsewhere", slug="states-elsewhere", scope=Site.objects.create(name="states-x", slug="states-x")
-    )
+    elsewhere = _site_group(device, "states-elsewhere")
     in_global = VLAN.objects.create(vid=100, name="states-100")
     in_group = VLAN.objects.create(vid=200, name="states-200", group=site_a)
     VLAN.objects.create(vid=300, name="states-300-a", group=site_a)
@@ -294,6 +298,12 @@ def test_each_state_of_a_vid_is_written_as_the_row_shows_it(client):
     Interface.objects.filter(pk=interface.pk).update(mode="tagged", untagged_vlan=dropped)
     interface.tagged_vlans.set([*kept, dropped])
     seed_ports(device, [sync_port(1, "eth1", **port_vlans("tagged", 700, [100, 200, 300, 400, 500]))])
+    tab = interface_tab(client, device)
+    answered(choose_vlans(client, tab, device, 1, {500: "global"}))
+    answered(choose_vlans(client, interface_tab(client, device), device, 1, {500: f"group:{elsewhere.pk}"}))
+    # The chosen group of VID 500 leaves the scope of the device after the choice.
+    elsewhere.scope = Site.objects.create(name="states-x", slug="states-x")
+    elsewhere.save()
 
     post_interface_sync(
         client,
@@ -301,13 +311,7 @@ def test_each_state_of_a_vid_is_written_as_the_row_shows_it(client):
         [1],
         htmx=False,
         exclude_columns=("mac_address",),
-        extra={
-            "vlan_group_1_100": "global",
-            "vlan_group_1_200": f"group:{site_a.pk}",
-            "vlan_group_1_400": "global",
-            "vlan_group_1_500": f"group:{elsewhere.pk}",
-            "vlan_group_1_700": "global",
-        },
+        vlans={1: {100: "global", 200: f"group:{site_a.pk}", 400: "global", 700: "global"}},
     )
 
     interface.refresh_from_db()
@@ -329,7 +333,7 @@ def test_a_vlan_of_a_group_that_the_user_may_not_view_is_not_replaced_by_the_glo
     client.force_login(grant(user, "view", VLAN, constraints={"pk": shown.pk}))
 
     response = post_interface_sync(
-        client, device, [1], htmx=False, exclude_columns=("mac_address",), extra={"vlan_group_1_100": "global"}
+        client, device, [1], htmx=False, exclude_columns=("mac_address",), vlans={1: {100: "global"}}
     )
 
     interface.refresh_from_db()
@@ -344,24 +348,23 @@ def test_a_trunk_with_every_vid_is_offered_and_written(client):
     VLAN.objects.bulk_create(VLAN(vid=vid, name=f"full-trunk-{vid}", status="active") for vid in range(1, 4095))
     seed_ports(device, [sync_port(1, "eth1", **port_vlans("tagged", None, range(1, 4095)))])
 
-    choices = shown_vlan_choices(client, device)
-    assert choices == {f"vlan_group_1_{vid}": "global" for vid in range(1, 4095)}
-    post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",), extra=choices)
+    post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",))
 
     assert set(interface.tagged_vlans.values_list("vid", flat=True)) == set(range(1, 4095))
 
 
-@pytest.mark.parametrize("value", ["", "7", "group:x"])
+@pytest.mark.parametrize("value", ["7", "7_0", "group:x", "group:", "group:0", "group:-1", f"group:{10**40}", "None"])
 def test_a_posted_value_that_names_no_vlan_scope_is_refused(client, value):
+    """The answer is text, which the open dialog shows, and no row gets another choice."""
     device = _device("writer-bad-scope")
-    interface = bound_interface(device, "eth1", 1)
     seed_ports(device, [sync_port(1, "eth1", alias="uplink", **port_vlans("access", 100, []))])
+    tab = interface_tab(client, device)
 
-    response = post_interface_sync(client, device, [1], htmx=False, extra={"vlan_group_1_100": value})
+    response = choose_vlans(client, tab, device, 1, {100: value})
 
-    interface.refresh_from_db()
-    assert interface.description == ""
-    assert [level for level, _text in messages_on(response.wsgi_request)] == ["error"]
+    assert (response.status_code, response["Content-Type"]) == (400, "text/plain")
+    assert "VLAN 100" in response.content.decode()
+    assert draft_state(interface_tab(client, device)) == draft_state(tab)
 
 
 @pytest.mark.parametrize("auto_selected", [False, True], ids=["selected", "taken"])
@@ -384,7 +387,7 @@ def test_a_create_does_not_take_a_name_that_another_row_of_the_submit_frees(clie
         device,
         [1, 2] if auto_selected else [1, 2, 100],
         htmx=False,
-        extra={"auto_select_lag_members": "on"} if auto_selected else None,
+        auto_select=auto_selected,
     )
 
     child.refresh_from_db()
@@ -392,7 +395,10 @@ def test_a_create_does_not_take_a_name_that_another_row_of_the_submit_frees(clie
     assert written_port_ids(response) == {1, 2}
     assert (child.description, child.parent_id, holder.name) == ("one", None, "eth2")
     assert not device.interfaces.filter(name="eth9").exists()
-    assert any("eth9 " in text for text in _warnings(response))
+    *refused, unset_link = _warnings(response)
+    # The row of the parent offers nothing, so only the user's own selection of it can be refused.
+    assert [text.partition(":")[0] for text in refused] == ([] if auto_selected else ["eth9"])
+    assert "parent link to eth9 not synced" in unset_link
 
 
 def test_two_new_rows_with_one_name_create_one_interface(client):
@@ -551,8 +557,10 @@ def test_a_sync_without_the_row_of_the_aggregate_leaves_the_aggregate_as_it_is(c
     )
     before = Interface.objects.filter(pk=aggregate.pk).values().get()
 
-    extra = {"sync_one": "1"} if submit == "row action" else None
-    response = post_interface_sync(client, device, [1] if extra is None else [], htmx=False, extra=extra)
+    if submit == "row action":
+        response = sync_interface_row(client, device, 1, htmx=False)
+    else:
+        response = post_interface_sync(client, device, [1], htmx=False)
 
     member.refresh_from_db()
     assert Interface.objects.filter(pk=aggregate.pk).values().get() == before
@@ -599,13 +607,11 @@ def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(
     parent = make_interface(page, "Ethernet2/1")
     child = make_interface(page, "Ethernet2/1.10", iface_type="virtual")
     seed_ports(page, [sync_port(2, "Ethernet2/1"), sync_port(3, "Ethernet2/1.10", if_type="l2vlan")])
-    extra = {"device_selection_3": str(page.pk)}
+    selected, members = [3], {3: page.pk}
     if related_row == "selected":
-        extra["device_selection_2"] = str(member.pk)
-    elif related_row == "auto-selected":
-        extra["auto_select_lag_members"] = "on"
+        selected, members = [2, 3], {2: member.pk, 3: page.pk}
 
-    post_interface_sync(client, page, [2, 3] if related_row == "selected" else [3], htmx=False, extra=extra)
+    post_interface_sync(client, page, selected, htmx=False, members=members, auto_select=related_row == "auto-selected")
 
     child.refresh_from_db()
     assert _port_of(child) == 3
@@ -670,7 +676,7 @@ def test_a_link_that_matches_moves_when_the_same_sync_writes_the_lag_on_another_
         oob_ports=[sync_port(9001, "Port-channel1")],
     )
 
-    post_interface_sync(client, page, [1, 100], htmx=False, extra={"device_selection_100": str(other.pk)})
+    post_interface_sync(client, page, [1, 100], htmx=False, members={100: other.pk})
 
     member.refresh_from_db()
     assert member.lag_id == chosen.pk
@@ -685,9 +691,8 @@ def test_a_parent_row_is_created_when_a_rule_ignores_the_port_on_the_member_of_i
     make_interface(page, "Ethernet2/1")
     child = bound_interface(member, "Ethernet2/1.10", 3, iface_type="virtual")
     seed_ports(page, [sync_port(2, "Ethernet2/1"), sync_port(3, "Ethernet2/1.10", if_type="l2vlan")])
-    extra = {"device_selection_3": str(member.pk), "auto_select_lag_members": "on"}
 
-    post_interface_sync(client, page, [3], htmx=False, extra=extra)
+    post_interface_sync(client, page, [3], htmx=False, members={3: member.pk}, auto_select=True)
 
     child.refresh_from_db()
     assert child.parent == Interface.objects.get(device=member, name="Ethernet2/1")

@@ -208,8 +208,8 @@ class TestInterfaceNameGateModel:
 
         assert not VMInterface.objects.filter(virtual_machine=vm).exists()
         assert warnings == [
-            "1 interface(s) skipped: EEEEEEEEEEEEEEEEEEEE "
-            "(interface name is longer than the 8 characters NetBox stores)."
+            "EEEEEEEEEEEEEEEEEEEE: cannot be synced now "
+            "(interface name is longer than the 8 characters NetBox stores), so no longer selected."
         ]
 
     def test_a_vm_name_that_fits_still_syncs(self, client, settings):

@@ -6,7 +6,6 @@ from html import unescape
 import pytest
 from dcim.models import Device, Interface, Site
 from django.contrib.auth import get_user_model
-from django.urls import reverse
 from ipam.models import VLAN, VLANGroup
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
@@ -21,8 +20,11 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     SERVER_KEY,
     bound_interface,
+    interface_tab,
     post_interface_sync,
     seed_ports,
+    select_interfaces,
+    submit_interfaces,
     sync_page,
     sync_port,
     synced_interface,
@@ -59,7 +61,7 @@ def _exclude(user, *columns):
 def _row(client, owner, port_id):
     """Return the text of the markup of one row of the interfaces tab."""
     page = client.get(f"{sync_page(owner)}&server_key={SERVER_KEY}&interface_name_field=ifName").content.decode()
-    [row] = re.findall(rf'<tr[^>]*data-port-id="{port_id}"[^>]*>.*?</tr>', page, re.DOTALL)
+    [row] = re.findall(rf'<tr[^>]*data-row-key="{port_id}"[^>]*>.*?</tr>', page, re.DOTALL)
     return unescape(row)
 
 
@@ -96,7 +98,7 @@ def test_an_interface_that_the_user_may_not_change_says_so_on_the_page_and_in_th
     assert "Cannot sync" in differs and reason in differs
     assert not _offers_sync(differs) and not _offers_sync(in_sync)
     assert "Cannot sync" not in in_sync
-    assert _warnings(response) == [f"1 interface(s) skipped: eth1 ({reason})."]
+    assert written_port_ids(response) == set() and reason in " ".join(_warnings(response))
 
 
 @pytest.mark.parametrize("second_row", ["oob", "host"])
@@ -114,13 +116,13 @@ def test_a_port_id_that_two_rows_share_has_no_control_that_writes(client, second
 
     content = client.get(f"{sync_page(page)}&server_key={SERVER_KEY}&interface_name_field=ifName").content.decode()
 
-    rows = re.findall(r'<tr[^>]*data-port-id="1"[^>]*>.*?</tr>', content, re.DOTALL)
+    rows = re.findall(r"<tr[^>]*data-rule-state[^>]*>.*?</tr>", content, re.DOTALL)
     assert len(rows) == 2
     for row in rows:
         [checkbox] = re.findall(r'<input[^>]*name="select"[^>]*>', row)
-        [member] = re.findall(r'<select[^>]*name="device_selection_1"[^>]*>', row)
-        assert "disabled" in checkbox and "disabled" in member
-        assert "10(U)" in row and "vlan-edit-btn" not in row and "vlan-group-hidden" not in row
+        [member] = re.findall(r'<select[^>]*data-draft-choice="member"[^>]*>', row)
+        assert "disabled" in checkbox and "disabled" in member and "data-row-key" not in row
+        assert "10(U)" in row and "vlan-edit-btn" not in row
         assert not _offers_sync(row)
 
 
@@ -272,17 +274,6 @@ def test_two_rows_with_the_name_of_one_unbound_interface_name_the_duplicate(clie
     assert _offers_sync(row) is hidden
 
 
-def _verified_row(client, page, member, port_id):
-    """Return the cells of a row, as text, after the user chooses *member* on the page of *page*."""
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"),
-        {"device_id": member.pk, "origin_device_id": page.pk, "port_id": port_id, "server_key": SERVER_KEY},
-        content_type="application/json",
-    )
-    assert response.status_code == 200, response.content
-    return unescape(" ".join(str(cell) for cell in response.json()["formatted_row"].values()))
-
-
 @pytest.mark.parametrize("owner", ["chosen", "inferred"])
 def test_a_row_without_a_member_does_not_block_the_row_of_a_known_member_with_its_name(client, owner):
     """Port 11 can belong to any member, so it does not claim the interface of port 10 on the page device."""
@@ -299,9 +290,9 @@ def test_a_row_without_a_member_does_not_block_the_row_of_a_known_member_with_it
         ],
     )
 
-    shown = _verified_row(client, page, page, 10) if owner == "chosen" else _row(client, page, 10)
-    extra = {"device_selection_10": str(page.pk)} if owner == "chosen" else None
-    response = post_interface_sync(client, page, [10], htmx=False, extra=extra)
+    select_interfaces(client, page, [10], members={10: page.pk} if owner == "chosen" else None)
+    shown = _row(client, page, 10)
+    response = submit_interfaces(client, page, interface_tab(client, page), htmx=False)
 
     interface.refresh_from_db()
     assert _offers_sync(shown) and "Cannot sync" not in shown
@@ -315,13 +306,13 @@ def test_two_rows_with_the_same_chosen_member_and_name_are_both_refused(client):
     interface = make_interface(member, "Loopback0")
     seed_ports(page, [sync_port(port, "Loopback0", alias="uplink", if_type="softwareLoopback") for port in (10, 11)])
 
-    extra = {f"device_selection_{port}": str(member.pk) for port in (10, 11)}
-    response = post_interface_sync(client, page, [10, 11], htmx=False, extra=extra)
+    members = {port: member.pk for port in (10, 11)}
+    response = post_interface_sync(client, page, [10, 11], htmx=False, members=members)
 
     interface.refresh_from_db()
     assert written_port_ids(response) == set() and interface.description == ""
     [skipped] = _warnings(response)
-    assert skipped.count("for more than one port") == 2
+    assert skipped.count("Loopback0") == 2 and "for more than one port" in skipped
 
 
 def test_a_row_of_a_chassis_member_that_the_user_may_not_view_offers_no_control(client):
@@ -334,27 +325,11 @@ def test_a_row_of_a_chassis_member_that_the_user_may_not_view_offers_no_control(
 
     row = _row(client, page, 1)
 
-    [member_select] = re.findall(r'<select[^>]*name="device_selection_1".*?</select>', row, re.DOTALL)
+    [member_select] = re.findall(r'<select[^>]*data-draft-choice="member".*?</select>', row, re.DOTALL)
     assert re.findall(r'<option value="([^"]*)" selected>', member_select) == [""]
     assert member.name not in row
-    assert "vlan-edit-btn" not in row and "vlan-group-hidden" not in row
+    assert "vlan-edit-btn" not in row
     assert not _offers_sync(row)
-
-
-@pytest.mark.parametrize("port_id", [None, "", "0", "abc", True, [1]])
-def test_a_verify_without_a_usable_port_id_is_refused(client, port_id):
-    """A name does not say which row is meant, so the verify does not look for the row by its name."""
-    device = _device("page-verify-port-id")
-    seed_ports(device, [sync_port(1, "eth1")])
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"),
-        {"device_id": device.pk, "interface_name": "eth1", "port_id": port_id, "server_key": SERVER_KEY},
-        content_type="application/json",
-    )
-
-    assert response.status_code == 404
-    assert "port ID" in response.json()["message"]
 
 
 # ---------------------------------------------------------------------------
@@ -433,7 +408,7 @@ def _shows_port_9(client, owner, **filters):
     query |= {f"interfaces_{name}": text for name, text in filters.items()}
     response = client.get(sync_page(owner), query)
     assert response.status_code == 200
-    return 'data-port-id="9"' in response.content.decode()
+    return 'data-row-key="9"' in response.content.decode()
 
 
 @pytest.mark.parametrize("noted", [True, False], ids=["name written", "name excluded"])
@@ -596,6 +571,22 @@ def test_a_sync_reports_a_link_to_an_unproven_interface_only_when_the_page_shows
         assert "LAG link to Port-channel1 not synced" in skipped
 
 
+def test_a_present_link_that_stops_matching_after_the_approval_changes_only_the_message(client):
+    """No sync of this row writes the link, so the approval does not hold whether the link matches."""
+    page, member, aggregate = _member_of_an_unproven_lag("a controller row has the name")
+    Interface.objects.filter(pk=member.pk).update(lag=aggregate)
+    tab = select_interfaces(client, page, [1])
+    another = make_interface(page, "Port-channel2", iface_type="lag")
+    Interface.objects.filter(pk=member.pk).update(lag=another)
+
+    response = submit_interfaces(client, page, tab, htmx=False)
+
+    member.refresh_from_db()
+    assert (member.description, member.lag_id) == ("uplink", another.pk)
+    [skipped] = _warnings(response)
+    assert "LAG link to Port-channel1 not synced" in skipped
+
+
 @UNPROVEN_LAG
 def test_a_present_link_to_a_hidden_interface_reads_as_no_link(client, case):
     page, member, aggregate = _member_of_an_unproven_lag(case)
@@ -625,7 +616,7 @@ def test_a_controller_row_with_the_name_of_an_unbound_host_interface_is_refused(
     interface.refresh_from_db()
     reason = "host interface already uses this name"
     assert "Cannot sync" in row and reason in row and not _offers_sync(row)
-    assert _warnings(response) == [f"1 interface(s) skipped: bmc0 ({reason})."]
+    assert written_port_ids(response) == set() and reason in " ".join(_warnings(response))
     assert interface.description == ""
 
 

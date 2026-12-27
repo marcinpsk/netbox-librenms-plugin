@@ -1,5 +1,10 @@
 """Request-level tests for cross-tab cache consistency."""
 
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    post_interface_sync,
+    select_interfaces,
+    submit_interfaces,
+)
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_mapped_modules, seed_modules_snapshot
 
 import json
@@ -121,12 +126,6 @@ def _cache_key(data_type, obj, server_key):
     from netbox_librenms_plugin.sync_cache import sync_snapshot_key
 
     return sync_snapshot_key(obj, data_type, server_key)
-
-
-def _vlan_overrides_key(obj, server_key):
-    from netbox_librenms_plugin.sync_cache import sync_vlan_overrides_key
-
-    return sync_vlan_overrides_key(obj, server_key)
 
 
 def _seed_snapshot(data_type, obj, server_key, payload=None):
@@ -574,17 +573,8 @@ def test_an_attribute_only_interface_change_schedules_the_cache_transition(
     client.force_login(make_superuser("cache-attr-only-user"))
 
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-                kwargs={"object_type": "device", "object_id": device.pk},
-            ),
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-                "select": "7009",
-                "exclude_columns": "vlans",
-            },
+        response = post_interface_sync(
+            client, device, [7009], htmx=False, server_key="primary", exclude_columns=("vlans",)
         )
 
     assert response.status_code == 302
@@ -625,7 +615,6 @@ def test_committed_interface_sync_invalidates_only_mapped_page_and_shared_snapsh
         ],
         server_key="primary",
     )
-    cache.set(_vlan_overrides_key(page_device, "primary"), {"100": "1"}, timeout=300)
     for data_type in ("links", "inventory", "vlans"):
         _seed_snapshot(data_type, page_device, "primary")
     seed_ip_snapshot(page_device, [], server_key="primary")
@@ -635,37 +624,24 @@ def test_committed_interface_sync_invalidates_only_mapped_page_and_shared_snapsh
     for subject in (page_device, sibling):
         _seed_snapshot("vlans", subject, "secondary")
         seed_ip_snapshot(subject, [], server_key="secondary", source_id=42)
-    cache.set(_vlan_overrides_key(page_device, "secondary"), {"200": "2"}, timeout=300)
 
     for data_type in ("ports", "inventory", "vlans"):
         _seed_snapshot(data_type, page_device, "unmapped")
     seed_ip_snapshot(page_device, [], server_key="unmapped", source_id=41)
 
     client.force_login(make_superuser("cache-scope-user"))
-    sync_url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": page_device.pk},
-    )
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            sync_url,
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-                "select": "7001",
-                "exclude_columns": "vlans",
-            },
+        response = post_interface_sync(
+            client, page_device, [7001], htmx=False, server_key="primary", exclude_columns=("vlans",)
         )
 
     assert response.status_code == 302
     assert source_cache.read(page_device, Resource.INTERFACES, "primary") == source
-    assert cache.get(_vlan_overrides_key(page_device, "primary")) == {"100": "1"}
     for data_type in ("links", "ip_addresses", "inventory", "vlans"):
         assert cache.get(_cache_key(data_type, page_device, "primary")) is None
 
     for data_type in ("ports", "links", "inventory"):
         assert cache.get(_cache_key(data_type, page_device, "secondary")) is None
-    assert cache.get(_vlan_overrides_key(page_device, "secondary")) is None
     for data_type in ("ip_addresses", "vlans"):
         assert cache.get(_cache_key(data_type, page_device, "secondary")) is None
         assert cache.get(_cache_key(data_type, sibling, "secondary")) is not None
@@ -768,20 +744,10 @@ def test_a_sibling_refresh_clears_the_shared_tab_block_on_every_member(
     client.force_login(make_superuser("cache-shared-state-user"))
 
     # The sibling's own sync clears the shared cable snapshot and blocks its cable tab.
-    sync_url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": sibling.pk},
-    )
     with django_capture_on_commit_callbacks(execute=True):
         assert (
-            client.post(
-                sync_url,
-                {
-                    "server_key": "primary",
-                    "interface_name_field": "ifName",
-                    "select": "7481",
-                    "exclude_columns": "vlans",
-                },
+            post_interface_sync(
+                client, sibling, [7481], htmx=False, server_key="primary", exclude_columns=("vlans",)
             ).status_code
             == 302
         )
@@ -833,18 +799,8 @@ def test_fully_skipped_interface_request_preserves_all_snapshots(client, setting
     ip_snapshot = seed_ip_snapshot(device, [ip_address_row("198.18.20.10", 7010)], server_key="primary")
 
     client.force_login(make_superuser("cache-noop-user"))
-    sync_url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": device.pk},
-    )
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            sync_url,
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-            },
-        )
+        response = post_interface_sync(client, device, [], htmx=False, server_key="primary")
 
     assert response.status_code == 302
     assert source_cache.read(device, Resource.INTERFACES, "primary") == source
@@ -871,19 +827,14 @@ def test_selected_interface_that_already_matches_preserves_other_snapshots(
     )
 
     client.force_login(make_superuser("cache-interface-unchanged-user"))
-    sync_url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": device.pk},
-    )
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            sync_url,
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-                "select": "7002",
-                "exclude_columns": ["name", "type", "speed", "description", "mtu", "enabled", "mac_address", "vlans"],
-            },
+        response = post_interface_sync(
+            client,
+            device,
+            [7002],
+            htmx=False,
+            server_key="primary",
+            exclude_columns=("name", "type", "speed", "description", "mtu", "enabled", "mac_address", "vlans"),
         )
 
     assert response.status_code == 302
@@ -2890,20 +2841,10 @@ def test_source_snapshot_expiry_before_commit_callback_is_not_reversed(
     _seed_snapshot("links", device, "primary")
     source_key = _cache_key("ports", device, "primary")
     client.force_login(make_superuser("cache-source-expiry-user"))
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": device.pk},
-    )
 
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            url,
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-                "select": "7361",
-                "exclude_columns": "vlans",
-            },
+        response = post_interface_sync(
+            client, device, [7361], htmx=False, server_key="primary", exclude_columns=("vlans",)
         )
         cache.delete(source_key)
 
@@ -3024,10 +2965,8 @@ def test_cache_mutation_resolves_the_shared_owner_once_per_server(
         seed_ip_snapshot(page_device, [], server_key=server_key)
 
     client.force_login(make_superuser("cache-owner-resolution-user"))
-    sync_url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": "device", "object_id": page_device.pk},
-    )
+    # A real field change makes the sync a mutation: the description differs.
+    tab = select_interfaces(client, page_device, [7101], server_key="primary")
 
     from netbox_librenms_plugin import sync_cache
 
@@ -3047,15 +2986,7 @@ def test_cache_mutation_resolves_the_shared_owner_once_per_server(
     monkeypatch.setattr(sync_cache, "mapping_ownership", counting_ownership)
     monkeypatch.setattr(sync_cache.SyncCacheConsistency, "__init__", counting_init)
     with django_capture_on_commit_callbacks(execute=True):
-        response = client.post(
-            sync_url,
-            {
-                "server_key": "primary",
-                "interface_name_field": "ifName",
-                "select": "7101",
-                "description": "owner resolution",
-            },
-        )
+        response = submit_interfaces(client, page_device, tab, htmx=False, server_key="primary")
 
     assert response.status_code == 302
     assert resolutions, "the shared owner must still be resolved for the mapped server"

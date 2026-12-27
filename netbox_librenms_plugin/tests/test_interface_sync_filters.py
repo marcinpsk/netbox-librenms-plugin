@@ -6,7 +6,6 @@ the sync page loads, the full sync page, or the sync POST. NetBox interfaces, ru
 Chassis members are real rows.
 """
 
-import json
 import re
 from html import unescape
 from urllib.parse import parse_qs, urlencode
@@ -31,6 +30,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
     map_device_to_librenms,
 )
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import select_interfaces, submit_interfaces
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans, seed_interfaces_snapshot
 
@@ -38,7 +38,7 @@ SERVER_KEY = "default"
 LIBRENMS_ID = 4242
 STALE_PORT = 8679
 
-ROW = re.compile(r'<tr[^>]*data-port-id="(\d+)"[^>]*>.*?</tr>', re.S)
+ROW = re.compile(r'<tr[^>]*data-row-key="(\d+)"[^>]*>.*?</tr>', re.S)
 CELL = re.compile(r'<td[^>]*data-col="([^"]+)"[^>]*>(.*?)</td>', re.S)
 BLOCK_TAG = re.compile(r"</?(?:div|br|p|li)\b[^>]*>", re.I)
 TAG = re.compile(r"<[^>]+>")
@@ -216,8 +216,6 @@ class TestMatching:
 
         html = _tab(client, device, interfaces_per_page="25", interfaces_q="ETH117")
         assert list(_rows(html)) == [5117]
-        # The browser keys the selection on this text, so a selection never carries to another server.
-        assert re.search(r'data-sync-filter-tab="interfaces" data-selection-scope="[^"]*server_key=default', html)
         assert re.search(r"Showing 1-1 of 1\s*\(filtered from 120\)", html)
 
         first_page = _tab(client, device, interfaces_per_page="25", interfaces_q="eth0")
@@ -344,7 +342,6 @@ class TestWholeDeviceData:
             return (
                 int(re.search(r'id="interfaces-show-ignored-toggle".*?(\d+) ignored', html, re.S).group(1)),
                 int(re.search(r"(\d+) NetBox only interfaces", html).group(1)),
-                json.loads(unescape(re.search(r'data-blocked-port-ids="([^"]*)"', html).group(1))),
             )
 
         unfiltered = _tab(client, device)
@@ -352,8 +349,8 @@ class TestWholeDeviceData:
 
         assert list(_rows(filtered)) == [1001]
         assert whole_device(filtered) == whole_device(unfiltered)
-        ignored, netbox_only, blocked = whole_device(unfiltered)
-        assert (ignored, "1008" in blocked) == (1, True)
+        ignored, netbox_only = whole_device(unfiltered)
+        assert ignored == 1
         assert netbox_only >= 1
 
 
@@ -382,8 +379,8 @@ class TestInvalidFilters:
         assert _rows(html) == {}
         assert 'id="interfaces_filter-errors"' in html
         assert 'data-filter-invalid="true"' in html
-        # The tab names its selection scope also with no table, so the browser can drop other scopes.
-        assert re.search(r'data-sync-filter-tab="interfaces" data-selection-scope="[^"]*interface_name_field=', html)
+        # The page keeps the draft that Clear and the submit name.
+        assert re.search(r"<table[^>]*data-draft-id=", html)
         field = next(iter(params))
         if field in ("interfaces_sync_state", "interfaces_q"):
             assert re.search(rf'id="id_{field}"[^>]*aria-invalid="true"', html, re.S)
@@ -440,23 +437,12 @@ class TestInvalidFilters:
     def test_invalid_filter_does_not_refuse_the_sync_action(self, client, settings):
         client = _superuser_client(client, settings, "sync-action")
         device = _mixed_device("sync-action")
-        url = reverse(
-            "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-            kwargs={"object_type": "device", "object_id": device.pk},
-        )
-        query = urlencode({"interface_name_field": "ifName", "interfaces_sync_state": "bogus"})
+        tab = select_interfaces(client, device, [1003])
 
-        response = client.post(
-            f"{url}?{query}",
-            {"server_key": SERVER_KEY, "select": ["1003"], "exclude_columns": ["vlans"]},
-            HTTP_HX_REQUEST="true",
-        )
+        response = submit_interfaces(client, device, tab, exclude_columns=("vlans",), interfaces_sync_state="bogus")
 
         assert response.status_code == 200
         assert Interface.objects.filter(device=device, name="eth2").exists()
-        html = response.content.decode()
-        assert 'id="interfaces_filter-errors"' in html
-        assert _rows(html) == {}
 
 
 def _sync_url(obj):

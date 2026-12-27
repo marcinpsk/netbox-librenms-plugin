@@ -8,7 +8,10 @@ Target: 95%+ coverage
 from urllib.parse import urlencode
 
 import pytest
+from django.test import Client
+from django.urls import reverse
 
+from netbox_librenms_plugin.assessment.interfaces import snapshot_port_ids
 from netbox_librenms_plugin.assessment.vlans import VLANResolution, VLANState
 from netbox_librenms_plugin.interface_relationships import (
     build_interface_index,
@@ -24,7 +27,13 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    choose_vlans,
+    interface_tab,
+    post_interface_sync,
+    seed_ports,
+    sync_port,
+)
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
     seed_mapping,
@@ -44,13 +53,17 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_user_with_perms,
     make_view,
     message_texts,
-    missing_pk,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import post as _post
 
 
 # The views here are built with real requests and real users, so the whole file needs the DB.
 pytestmark = pytest.mark.django_db
+
+
+@pytest.fixture(autouse=True)
+def configured_server(settings):
+    configure_default_librenms_server(settings)
 
 
 # ---------------------------------------------------------------------------
@@ -136,20 +149,19 @@ def test_a_constrained_vlan_grant_also_skips_the_vlan_write(client, settings):
     ], "a silently skipped VLAN sync leaves the user with no way to tell why"
 
 
-def _sync_view(request=None):
-    """The real SyncInterfacesView with the configured LibreNMS client."""
-    from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+def _sync_as(user, owner, port_ids, **post_kwargs):
+    """Post the interface sync of *owner* through its real URL, as *user* or a superuser."""
+    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
 
-    view = make_view(SyncInterfacesView, request)
-    view._post_server_key = "default"
-    return view
+    client = Client()
+    client.force_login(user or make_superuser(f"{owner.name}-user"))
+    return post_interface_sync(client, owner, port_ids, htmx=False, **post_kwargs)
 
 
 def _post_sync(client, settings, owner, ports, port_ids, *, user=None, port_stack=(), oob_ports=None, **post_kwargs):
     """Seed *ports* for *owner* and post its interface sync through the real URL, as *user* or a superuser."""
     from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
 
-    configure_default_librenms_server(settings)
     client.force_login(user or make_superuser(f"{owner.name}-user"))
     seed_ports(owner, ports, port_stack, oob_ports=oob_ports)
     return post_interface_sync(client, owner, port_ids, htmx=False, **post_kwargs)
@@ -344,52 +356,6 @@ def test_interface_preference_save_checks_csrf_and_http_status():
     assert "if (!response.ok)" in handler
 
 
-def test_interface_member_verify_rebinds_replaced_vlan_controls():
-    """Replacing the VLAN cell must bind the new edit button before the user can click it."""
-    handler = _js_block(
-        _js_source(),
-        "function handleInterfaceChange(select, value)",
-        "function handleCableChange(select, value)",
-    )
-    vlan_repaint = "vlanCell.innerHTML = formattedRow.vlans;"
-    assert vlan_repaint in handler
-    assert "initializeVlanGroupSelects();" in handler[handler.index(vlan_repaint) :]
-
-
-def test_interface_member_verify_posts_the_origin_page_device():
-    """The verify response must preserve page-level migrated mode across a member change."""
-    handler = _js_block(
-        _js_source(),
-        "function handleInterfaceChange(select, value)",
-        "function handleCableChange(select, value)",
-    )
-    assert "origin_device_id:" in handler
-    assert "[data-interface-origin-device-id]" in handler
-
-
-def test_cross_page_parent_does_not_copy_child_member_target():
-    """An off-page parent is resolved independently instead of inheriting the child's owner."""
-    handler = _js_block(
-        _js_source(),
-        "function refreshRequiredSelections()",
-        "function _propagateToLagMembers(",
-    )
-
-    assert "_showRequiredRowCrossPageNotice" in handler
-    assert "auto_parent_port_id" not in handler
-    assert "device_selection_" not in handler
-
-
-def test_interface_verify_application_failure_is_reported():
-    """A 2xx rejection must expose its server-provided reason before rollback."""
-    rejected = _js_block(
-        _js_source(),
-        "// 2xx with data.status !== 'success'",
-        "rollbackToLastVerified();",
-    )
-    assert "console.error('Interface verification rejected:', data.error || data.message" in rejected
-
-
 def test_cable_verify_application_failure_is_reported():
     """A 2xx cable rejection must expose its server-provided reason before rollback."""
     handler = _js_block(
@@ -403,66 +369,9 @@ def test_cable_verify_application_failure_is_reported():
     assert handler.index(rejection_log) < handler.index("rollbackToLastVerified();", handler.index(rejection_log))
 
 
-def test_relationship_sync_missing_data_shows_alert_icon():
-    """A relationship button with incomplete data must show a visible failure state."""
-    rejected = _js_block(
-        _js_source(),
-        "if (!portId || !relatedPortId || !objectId || !url)",
-        "// Fail fast: a missing input",
-    )
-    assert "btn.innerHTML = '<i class=\"mdi mdi-alert text-danger\"></i>'" in rejected
-    assert "Required relationship data is unavailable." in rejected
-
-
-def test_cross_page_parent_notice_close_button_has_accessible_name():
-    """The icon-only notice close button must expose its purpose to screen readers."""
-    import re
-
-    notice = _js_block(
-        _js_source(),
-        "function _showRequiredRowCrossPageNotice(relatedName, kind)",
-        "// VIRTUAL CHASSIS & VRF HANDLING",
-    )
-    assert re.search(
-        r"closeBtn\.setAttribute\(\s*['\"]aria-label['\"]\s*,\s*['\"]Close['\"]\s*\)",
-        notice,
-    )
-
-
-def test_relationship_rows_are_matched_without_interpolated_selectors():
-    """
-    Requirement resolution indexes the rows instead of building a selector per port id.
-
-    The behaviour this protects (a port id that carries selector metacharacters still cascades)
-    is exercised for real in tests/browser/test_sync_cache_browser.py; this pins the structure
-    that makes it safe: no port id reaches a selector at all.
-    """
-    source = _js_source()
-    handler = _js_block(source, "function refreshRequiredSelections()", "function _propagateToLagMembers(")
-
-    assert "querySelectorAll(" not in handler, "requirement lookups must go through the row index"
-    assert 'data-member-of-lag="' not in source, "member lookups must go through the member index"
-    # The one CSS.escape left keys the cross-page notice on an interface name, not on a port id.
-    assert source.count("CSS.escape(") == 1, "no port id may be interpolated into a selector"
-
-
 def test_interface_select_all_has_one_change_handler():
     source = _js_source()
     assert source.count("toggleAll.addEventListener('change'") == 1
-
-
-def test_interface_bulk_selection_ignores_disabled_rows():
-    """Client bulk actions must match the browser form contract for disabled controls."""
-    source = _js_source()
-    table_handler = _js_block(source, "function initializeTableCheckboxes(tableId)", "function initializeCheckboxes()")
-    bulk_handler = _js_block(source, "function initializeBulkEditApply()", "function initializeCheckboxListeners()")
-    listeners = _js_block(source, "function initializeCheckboxListeners()", "function updateBulkActionButton()")
-    button_state = _js_block(source, "function updateBulkActionButton()", "// FILTER STALE MARKS")
-
-    assert 'td input[name="select"]:not(:disabled)' in table_handler
-    assert 'input[name="select"]:checked:not(:disabled)' in bulk_handler
-    assert 'input[name="select"]:not(:disabled)' in listeners
-    assert 'input[name="select"]:checked:not(:disabled)' in button_state
 
 
 # ===========================================================================
@@ -512,35 +421,11 @@ class TestSyncInterfacesViewGetObject:
 
 
 # ===========================================================================
-# SyncInterfacesView.get_selected_port_ids
+# SyncInterfacesView.read_snapshot
 # ===========================================================================
 
 
-class TestSyncInterfacesViewGetSelectedPortIds:
-    def test_empty_selection_returns_none(self):
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        view = object.__new__(SyncInterfacesView)
-        req = _make_request(post_data={})
-        result = view.get_selected_port_ids(req)
-        assert result is None
-        assert message_texts(req, "error") == ["No interfaces selected for synchronization."]
-
-    def test_with_selection_returns_set(self):
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        view = object.__new__(SyncInterfacesView)
-        req = _make_request(post_data={"select": ["10", "11"]})
-        result = view.get_selected_port_ids(req)
-        assert result == {10, 11}
-
-
-# ===========================================================================
-# SyncInterfacesView.read_assessment
-# ===========================================================================
-
-
-class TestSyncInterfacesViewReadAssessment:
+class TestSyncInterfacesViewReadSnapshot:
     @staticmethod
     def _case(tag, server_key="default"):
         from netbox_librenms_plugin.librenms_api import LibreNMSAPI
@@ -553,19 +438,18 @@ class TestSyncInterfacesViewReadAssessment:
 
     def test_cache_miss_warns_and_returns_none(self):
         view, request, device = self._case("miss")
-        result = view.read_assessment(request, device, "default")
+        result = view.read_snapshot(request, device, "default")
 
         assert result is None
         assert message_texts(request, "warning")
 
-    def test_cache_hit_returns_the_assessment(self):
+    def test_cache_hit_returns_the_snapshot(self):
         view, request, device = self._case("hit")
         seed_interfaces_snapshot(device, [{"port_id": 1, "ifName": "Gi0/1"}])
 
-        result = view.read_assessment(request, device, "default")
+        result = view.read_snapshot(request, device, "default")
 
-        assert [(row["port_id"], row["ifName"], row["_source"]) for row in result["ports"]] == [(1, "Gi0/1", "main")]
-        assert result["oob_incomplete"] is False
+        assert snapshot_port_ids(result) == [1]
 
     def test_malformed_cached_ports_treated_as_miss(self):
         """An unusable payload under the snapshot key reads as no snapshot, so the sync asks for a refresh."""
@@ -577,7 +461,7 @@ class TestSyncInterfacesViewReadAssessment:
         for index, bad in enumerate(({"ports": None}, "oops", [None], ["not-a-dict"])):
             view, request, device = self._case(f"malformed-{index}")
             cache.set(source_cache.snapshot_key(device, Resource.INTERFACES, "default"), bad)
-            result = view.read_assessment(request, device, "default")
+            result = view.read_snapshot(request, device, "default")
 
             assert result is None, f"malformed {bad!r} should be a miss"
             assert message_texts(request, "warning")
@@ -587,9 +471,9 @@ class TestSyncInterfacesViewReadAssessment:
         view, request, device = self._case("empty")
         seed_interfaces_snapshot(device, [])
 
-        result = view.read_assessment(request, device, "default")
+        result = view.read_snapshot(request, device, "default")
 
-        assert result["ports"] == []
+        assert snapshot_port_ids(result) == []
         assert message_texts(request, "warning") == []
 
 
@@ -1097,11 +981,8 @@ class TestInterfaceContextOOBRows:
         source.refresh_from_db()
         assert source.parent_id is None
 
-    def test_duplicate_cached_source_port_id_is_disabled_and_verify_rejects_it(self):
-        import json
-
+    def test_duplicate_cached_source_port_id_is_disabled_and_no_row_read_finds_it(self):
         from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
 
         device = seed_mapping(make_device("duplicate-cached-source-id"), "default", own=501)
         source = make_interface(device, "Ethernet1.100", iface_type="virtual")
@@ -1126,21 +1007,12 @@ class TestInterfaceContextOOBRows:
         assert len(duplicates) == 2
         assert all(row["sync_target_resolvable"] is False for row in duplicates)
 
-        verify_request = make_request(
-            "post",
-            json.dumps(
-                {
-                    "device_id": device.pk,
-                    "interface_name": "duplicate-source",
-                    "interface_name_field": "ifName",
-                    "port_id": 10,
-                }
-            ),
-            user=user,
-            path="/verify/",
-            content_type="application/json",
+        client = Client()
+        client.force_login(user)
+        kwargs = {"object_type": "device", "pk": device.pk, "row_key": "10"}
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:interface_row", kwargs=kwargs), {"server_key": "default"}
         )
-        response = make_view(SingleInterfaceVerifyView, verify_request).post(verify_request)
 
         assert response.status_code == 404
 
@@ -1267,9 +1139,7 @@ class TestInterfaceContextOOBRows:
         assert "parent-sync-btn" not in str(table.render_parent(None, source_row))
         vlan_html = str(table.render_vlans(None, source_row))
         assert hidden_group.name not in vlan_html
-        assert "vlan-group-hidden" not in vlan_html
         assert "vlan-edit-btn" not in vlan_html
-        assert "data-vlan-groups" not in vlan_html
 
         request = _make_request(
             {"port_id": "10", "interface_name_field": "ifName", "parent_port_id": "20"},
@@ -1336,15 +1206,13 @@ class TestInterfaceContextVirtualChassisOwner:
             "logical-row-owner",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        post_request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(selected_member_id),
-                "exclude_columns": ["vlans", "mac_address", "mtu", "speed", "type"],
-            },
-            user=user,
+        response = _sync_as(
+            user,
+            page_device,
+            [10],
+            members={10: selected_member_id},
+            exclude_columns=("vlans", "mac_address", "mtu", "speed", "type"),
         )
-        response = _post(_sync_view(), post_request, object_type="device", object_id=page_device.pk)
 
         assert response.status_code == 302
         correct.refresh_from_db()
@@ -1377,10 +1245,7 @@ class TestInterfaceContextVirtualChassisOwner:
     def test_remote_vc_row_uses_its_owner_rack_vlan_group(self):
         from dcim.models import Rack
         from django.contrib.contenttypes.models import ContentType
-        from django.core.cache import cache
         from ipam.models import VLAN, VLANGroup
-
-        from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
 
         _virtual_chassis, (member1, member2) = make_virtual_chassis_members("row-vlan-owner")
         seed_mapping(member1, "default", own=501)
@@ -1421,12 +1286,7 @@ class TestInterfaceContextVirtualChassisOwner:
             ],
         )
 
-        overrides_key = make_view(DeviceInterfaceTableView).get_vlan_overrides_key(member1, "default")
-        cache.set(overrides_key, {100: f"group:{group1.pk}"})
-        try:
-            _context, rows = _render(_make_request(), member1)
-        finally:
-            cache.delete(overrides_key)
+        _context, rows = _render(_make_request(), member1)
 
         port = _row(rows, 10)
         assert port["selected_object_id"] == member2.pk
@@ -1437,66 +1297,6 @@ class TestInterfaceContextVirtualChassisOwner:
         _context, rows = _render(_make_request(), member1)
         port = _row(rows, 10)
         assert port["plan"].vlans.untagged.resolution == VLANResolution(VLANState.MISSING, "global")
-
-    def test_verify_response_preserves_apply_to_all_vlan_group(self, client):
-        """A row verify must apply the cached group before rendering its hidden input."""
-        import json
-
-        from django.core.cache import cache
-        from django.urls import reverse
-        from ipam.models import VLANGroup
-
-        from netbox_librenms_plugin.tests.conftest import configured_server_key
-        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        device = seed_mapping(make_device("verify-vlan-group-override"), "default", own=501)
-        default_group = VLANGroup.objects.create(
-            name="Verify VLAN Group A",
-            slug="verify-vlan-group-a",
-        )
-        override_group = VLANGroup.objects.create(
-            name="Verify VLAN Group B",
-            slug="verify-vlan-group-b",
-        )
-        server_key = configured_server_key()
-        port = {
-            "port_id": 10,
-            "ifName": "Ethernet1",
-            "ifDescr": "Ethernet1",
-            "ifAlias": "",
-            "ifType": "ethernetCsmacd",
-            "ifSpeed": 1_000_000_000,
-            "ifPhysAddress": "",
-            "ifMtu": 1500,
-            "ifAdminStatus": "up",
-            **port_vlans(None, 100),
-        }
-        seed_interfaces_snapshot(device, [port], server_key=server_key)
-        overrides_key = SingleInterfaceVerifyView().get_vlan_overrides_key(device, server_key)
-        cache.set(overrides_key, {100: f"group:{override_group.pk}"})
-        client.force_login(make_superuser("verify-vlan-group-override"))
-
-        try:
-            response = client.post(
-                reverse("plugins:netbox_librenms_plugin:verify_interface"),
-                data=json.dumps(
-                    {
-                        "device_id": device.pk,
-                        "interface_name_field": "ifName",
-                        "port_id": 10,
-                        "server_key": server_key,
-                    }
-                ),
-                content_type="application/json",
-            )
-        finally:
-            cache.delete(overrides_key)
-
-        assert response.status_code == 200, response.content
-        vlan_html = json.loads(response.content)["formatted_row"]["vlans"]
-        assert f'name="vlan_group_10_100" value="group:{override_group.pk}"' in vlan_html
-        assert f'value="group:{default_group.pk}"' not in vlan_html
 
     def test_remote_vc_target_sync_uses_its_rack_vlan_lookup(self):
         from dcim.models import Device, Interface, Rack
@@ -1550,62 +1350,47 @@ class TestInterfaceContextVirtualChassisOwner:
         context, rows = _render(_make_request(), member1)
         (row,) = rows
         assert row["port_id"] == 10
-        assert 'name="device_selection_10"' in str(context["table"].render_device_selection(None, row))
-        assert 'name="vlan_group_10_100"' in str(context["table"].render_vlans(None, row))
+        assert 'data-draft-choice="member"' in str(context["table"].render_device_selection(None, row))
+        assert "vlan-edit-btn" in str(context["table"].render_vlans(None, row))
         # The sync path reads VLANs through the caller's restricted queryset, so this user needs
         # the IPAM view grants for the rack-scoped group selection under test to run at all.
         user = make_user_with_perms(
             "sync-vlan-owner",
             [("view", Device), ("add", Interface), ("change", Interface), ("view", VLANGroup), ("view", VLAN)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(member2.pk),
-                "vlan_group_10_100": f"group:{group2.pk}",
-                "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
 
-        response = _post(_sync_view(), request, object_type="device", object_id=member1.pk)
+        response = _sync_as(
+            user,
+            member1,
+            [10],
+            members={10: member2.pk},
+            vlans={10: {100: f"group:{group2.pk}"}},
+            exclude_columns=("mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         interface.refresh_from_db()
         assert interface.untagged_vlan_id == expected_vlan.pk
         assert interface.untagged_vlan_id != wrong_vlan.pk
 
-        # A group outside the scope of the member resolves to nothing: no VLAN of another scope takes its place.
-        stale_request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(member2.pk),
-                "vlan_group_10_100": f"group:{group1.pk}",
-                "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        seed(**port_vlans(None, 100))
+        # A group outside the scope of the member is no choice of this row.
+        client = Client()
+        client.force_login(user)
+        tab = interface_tab(client, member1)
+        refused = choose_vlans(client, tab, member1, 10, {100: f"group:{group1.pk}"})
 
-        stale_response = _post(_sync_view(), stale_request, object_type="device", object_id=member1.pk)
+        assert refused.status_code == 400
 
-        assert stale_response.status_code == 302
-        interface.refresh_from_db()
-        assert interface.untagged_vlan_id == expected_vlan.pk
-        assert Interface.objects.filter(untagged_vlan__isnull=False).count() == 1
-
-        clear_request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(member2.pk),
-                "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
         # LibreNMS now reports no VLAN on the port.
         seed(**port_vlans())
 
-        clear_response = _post(_sync_view(), clear_request, object_type="device", object_id=member1.pk)
+        clear_response = _sync_as(
+            user,
+            member1,
+            [10],
+            members={10: member2.pk},
+            exclude_columns=("mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert clear_response.status_code == 302
         interface.refresh_from_db()
@@ -1638,21 +1423,23 @@ class TestSyncInterfacesViewPost:
             "ifMtu": 1500,
             "ifAdminStatus": "up",
         }
-        request = _make_request(
-            post_data={"select": ["10"], "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"]},
-            user=make_superuser("outer-commit-integrity"),
-        )
-        view = _sync_view()
         seed_ports(device, [port])
 
         def raise_integrity_error(*args, **kwargs):
             raise IntegrityError("deferred FK violated at COMMIT")
 
         monkeypatch.setattr(interface_views, "apply_rows", raise_integrity_error)
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            make_superuser("outer-commit-integrity"),
+            device,
+            [10],
+            exclude_columns=("mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
-        assert any("rolled back by a concurrent change" in text for text in message_texts(request, "error"))
+        assert any(
+            "rolled back by a concurrent change" in text for text in message_texts(response.wsgi_request, "error")
+        )
 
     def test_excluding_type_does_not_promote_or_link_a_non_lag_aggregate(self):
         """The relationship pass must honor the form's explicit Type exclusion."""
@@ -1668,14 +1455,6 @@ class TestSyncInterfacesViewPost:
             "bulk-exclude-lag-type",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -1686,7 +1465,9 @@ class TestSyncInterfacesViewPost:
         )
         assert interface_rows(device)["port_stack_relationships"]["lag_members"] == {10: 20}
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         member.refresh_from_db()
@@ -1713,14 +1494,6 @@ class TestSyncInterfacesViewPost:
             "bulk-lag-type-repair",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10", "20"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -1742,7 +1515,9 @@ class TestSyncInterfacesViewPost:
             [port_pair(10, 20)],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [10, 20], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed")
+        )
 
         assert response.status_code == 302
         member.refresh_from_db()
@@ -1762,14 +1537,6 @@ class TestSyncInterfacesViewPost:
             "bulk-unbound-related-parent",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -1784,7 +1551,9 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [11], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         child.refresh_from_db()
@@ -1815,15 +1584,6 @@ class TestSyncInterfacesViewPost:
             "cross-page-parent-vlan",
             [("view", model) for model in (Device, VLAN, VLANGroup)] + [("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -1845,7 +1605,9 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [11], auto_select=True, exclude_columns=("mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         parent.refresh_from_db()
@@ -1869,17 +1631,7 @@ class TestSyncInterfacesViewPost:
             "cross-page-lag-member",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["100"],
-                "device_selection_100": str(page_device.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
 
-        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -1901,7 +1653,15 @@ class TestSyncInterfacesViewPost:
             [port_pair(10, 100)],
         )
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [100],
+            members={100: page_device.pk},
+            auto_select=True,
+            taken=[10],
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         aggregate.refresh_from_db()
@@ -1923,17 +1683,6 @@ class TestSyncInterfacesViewPost:
             "ifdescr-cross-page-member",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["100"],
-                "device_selection_100": str(member_device.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -1957,7 +1706,16 @@ class TestSyncInterfacesViewPost:
             [port_pair(10, 100)],
         )
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [100],
+            members={100: member_device.pk},
+            auto_select=True,
+            taken=[10],
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
         created_member = Interface.objects.get(device=member_device, name="uplink")
@@ -1979,17 +1737,6 @@ class TestSyncInterfacesViewPost:
             "cross-member-lag",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["100", "10"],
-                "device_selection_100": str(page_device.pk),
-                "device_selection_10": str(other_member.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -2011,7 +1758,14 @@ class TestSyncInterfacesViewPost:
             [port_pair(10, 100)],
         )
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [100, 10],
+            members={100: page_device.pk, 10: other_member.pk},
+            auto_select=True,
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         aggregate.refresh_from_db()
@@ -2035,17 +1789,6 @@ class TestSyncInterfacesViewPost:
             "cross-member-parent",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11", "10"],
-                "device_selection_11": str(other_member.pk),
-                "device_selection_10": str(page_device.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -2066,7 +1809,14 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [11, 10],
+            members={11: other_member.pk, 10: page_device.pk},
+            auto_select=True,
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         parent.refresh_from_db()
@@ -2074,49 +1824,6 @@ class TestSyncInterfacesViewPost:
         assert child.parent_id == parent.pk
         assert parent.device_id == page_device.pk
         assert child.device_id == other_member.pk
-
-    def test_invalid_selected_parent_target_does_not_fall_back_to_another_member(self):
-        from dcim.models import Device, Interface
-
-        _virtual_chassis, (page_device, other_member) = make_virtual_chassis_members("invalid-parent-target")
-        seed_mapping(page_device, "default", own=501)
-        outside_device = seed_mapping(make_device("invalid-parent-target-outside"), "default", own=501)
-        child = make_interface(page_device, "Ethernet1.100", iface_type="virtual")
-        existing_parent = make_interface(other_member, "Ethernet1")
-        seed_mapping(child, own=11, save=False)
-        seed_mapping(existing_parent, own=10, save=False)
-        child.save()
-        existing_parent.save()
-        user = make_user_with_perms(
-            "invalid-parent-target",
-            [("view", Device), ("add", Interface), ("change", Interface)],
-        )
-        request = _make_request(
-            post_data={
-                "select": ["11", "10"],
-                "device_selection_11": str(page_device.pk),
-                "device_selection_10": str(outside_device.pk),
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
-        seed_ports(
-            page_device,
-            [
-                {"port_id": 10, "ifName": "Ethernet1", "ifType": "ethernetCsmacd", "ifAdminStatus": "up"},
-                {"port_id": 11, "ifName": "Ethernet1.100", "ifType": "l2vlan", "ifAdminStatus": "up"},
-            ],
-        )
-        assert interface_rows(page_device)["port_stack_relationships"]["sub_interfaces"] == {11: 10}
-
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
-
-        assert response.status_code == 302
-        child.refresh_from_db()
-        existing_parent.refresh_from_db()
-        assert child.parent_id is None
-        assert existing_parent.device_id == other_member.pk
 
     def test_auto_selected_view_only_parent_keeps_its_existing_member_owner(self):
         from dcim.models import Device, Interface
@@ -2135,16 +1842,6 @@ class TestSyncInterfacesViewPost:
         )
         user = grant(user, "change", Interface, constraints={"pk": child.pk})
         user = grant(user, "view", Interface, constraints={"pk": parent.pk})
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "device_selection_11": str(page_device.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -2165,7 +1862,14 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [11],
+            members={11: page_device.pk},
+            auto_select=True,
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         child.refresh_from_db()
@@ -2185,16 +1889,6 @@ class TestSyncInterfacesViewPost:
             "unbound-logical-parent-owner",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "device_selection_11": str(child_member.pk),
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         # The L3 child pairs with Vlan100, a parent its name does not imply.
         seed_ports(
             page_device,
@@ -2206,7 +1900,14 @@ class TestSyncInterfacesViewPost:
         )
         assert interface_rows(page_device)["port_stack_relationships"]["sub_interfaces"] == {11: 10}
 
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
+        response = _sync_as(
+            user,
+            page_device,
+            [11],
+            members={11: child_member.pk},
+            auto_select=True,
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         child.refresh_from_db()
@@ -2227,15 +1928,6 @@ class TestSyncInterfacesViewPost:
             "nested-off-page-parent",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["12"],
-                "auto_select_lag_members": "1",
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         # Each name is its parent's name plus a ".N" suffix, so the assessment derives both edges.
         seed_ports(
             device,
@@ -2264,7 +1956,14 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user,
+            device,
+            [12],
+            auto_select=True,
+            taken=[10, 11],
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed"),
+        )
 
         assert response.status_code == 302
         grandparent = Interface.objects.get(device=device, name="Ethernet1")
@@ -2287,15 +1986,6 @@ class TestSyncInterfacesViewPost:
             "blank-selected-interface-name",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         # The L3 child pairs with Ethernet1, but it reports no ifDescr.
         seed_ports(
             device,
@@ -2307,12 +1997,18 @@ class TestSyncInterfacesViewPost:
         )
         assert interface_rows(device, "ifDescr")["port_stack_relationships"]["sub_interfaces"] == {11: 10}
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user,
+            device,
+            [11],
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
         child.refresh_from_db()
         assert child.parent_id is None
-        assert message_texts(request, "warning") == ["1 interface(s) skipped: (unnamed) (interface name is blank)."]
+        assert "interface name is blank" in " ".join(message_texts(response.wsgi_request, "warning"))
 
     def test_duplicate_display_name_sync_uses_selected_port_id_and_target(self):
         from dcim.models import Device, Interface
@@ -2332,17 +2028,6 @@ class TestSyncInterfacesViewPost:
             "stable-interface-selection",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(member1.pk),
-                "device_selection_11": str(member2.pk),
-                "exclude_columns": ["vlans", "mac_address", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             member1,
             [
@@ -2365,7 +2050,14 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=member1.pk)
+        response = _sync_as(
+            user,
+            member1,
+            [10],
+            members={10: member1.pk, 11: member2.pk},
+            exclude_columns=("vlans", "mac_address", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
         selected_interface.refresh_from_db()
@@ -2386,15 +2078,6 @@ class TestSyncInterfacesViewPost:
             "same-device-stable-selection",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "exclude_columns": ["vlans", "mac_address", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -2415,10 +2098,16 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user,
+            device,
+            [11],
+            exclude_columns=("vlans", "mac_address", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
-        _assert_snapshot_read(request)
+        _assert_snapshot_read(response.wsgi_request)
         existing.refresh_from_db()
         assert read_mapping(existing).own_id("default") == 10
         assert existing.description == "original port"
@@ -2436,15 +2125,6 @@ class TestSyncInterfacesViewPost:
             "same-vm-stable-selection",
             [("view", VirtualMachine), ("add", VMInterface), ("change", VMInterface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "exclude_columns": ["vlans", "mac_address", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             vm,
             [
@@ -2465,10 +2145,16 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="virtualmachine", object_id=vm.pk)
+        response = _sync_as(
+            user,
+            vm,
+            [11],
+            exclude_columns=("vlans", "mac_address", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
-        _assert_snapshot_read(request)
+        _assert_snapshot_read(response.wsgi_request)
         existing.refresh_from_db()
         assert read_mapping(existing).own_id("default") == 10
         assert existing.description == "original port"
@@ -2505,15 +2191,6 @@ class TestSyncInterfacesViewPost:
             save=True,
         )
         user = make_user_with_perms(f"corrupt-name-fallback-{object_type}", permissions)
-        request = _make_request(
-            post_data={
-                "select": ["11"],
-                "exclude_columns": ["vlans", "mac_address", "mtu", "speed", "type"],
-            },
-            get_data={"interface_name_field": "ifDescr"},
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             obj,
             [
@@ -2527,10 +2204,16 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type=object_type, object_id=obj.pk)
+        response = _sync_as(
+            user,
+            obj,
+            [11],
+            exclude_columns=("vlans", "mac_address", "mtu", "speed", "type"),
+            interface_name_field="ifDescr",
+        )
 
         assert response.status_code == 302
-        _assert_snapshot_read(request)
+        _assert_snapshot_read(response.wsgi_request)
         existing.refresh_from_db()
         assert stored_mapping_for_test(existing) == {"default": stored_entry}
         assert read_mapping(existing).own_id("default") is None
@@ -2552,18 +2235,12 @@ class TestSyncInterfacesViewPost:
             "oob-row-not-syncable",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["99"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         seed_ports(device, [], oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "eth0", "port_id": 99, "ifAdminStatus": "up"}])
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [99], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         assert Interface.objects.filter(device=device, name="eth0").exists(), (
@@ -2589,14 +2266,6 @@ class TestSyncInterfacesViewPost:
             "oob-sync-scope",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": selected_ports,
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(master)
         seed_ports(
             master,
@@ -2604,7 +2273,12 @@ class TestSyncInterfacesViewPost:
             oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "eth0", "port_id": 9402, "ifType": "ethernetCsmacd"}],
         )
 
-        response = _post(view, request, object_type="device", object_id=master.pk)
+        response = _sync_as(
+            user,
+            master,
+            selected_ports,
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         master_interface = Interface.objects.get(device=master, name="eth0")
@@ -2638,13 +2312,7 @@ class TestSyncInterfacesViewPost:
             bound = make_interface(page if case == "bound_page" else member, "old-port-name")
             seed_mapping(bound, own=9412, save=False)
             bound.save()
-        post_data = {
-            "select": ["9411", "9412"] if case == "host_both" else ["9412"],
-            "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-        }
-        if case == "explicit_page":
-            post_data["device_selection_9412"] = str(page.pk)
-        request = _make_request(post_data=post_data, user=user)
+        request = _make_request(user=user)
         seed_ports(page, host_rows, oob_ports=oob_rows)
 
         context, rows = _render(request, page)
@@ -2652,7 +2320,12 @@ class TestSyncInterfacesViewPost:
         if case != "hidden_member":
             assert _row(rows, 9412)["selected_object_id"] == (page.pk if case == "bound_page" else member.pk)
 
-        response = _post(_sync_view(), request, object_type="device", object_id=page.pk)
+        response = _sync_as(
+            user,
+            page,
+            [9411, 9412] if case == "host_both" else [9412],
+            members={9412: page.pk} if case == "explicit_page" else None,
+        )
         assert response.status_code == 302
         if case == "hidden_member":
             assert not Interface.objects.filter(device__in=[page, member]).exists()
@@ -2682,14 +2355,6 @@ class TestSyncInterfacesViewPost:
             "oob-shared-lom",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": [selected_port_id],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         # The host and the OOB controller report one MAC: a shared LOM port.
         mac = "aa:bb:cc:00:00:99"
@@ -2701,11 +2366,16 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user,
+            device,
+            [selected_port_id],
+            exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
+        )
 
         assert response.status_code == 302
         assert Interface.objects.filter(device=device, name="lom0").exists() is (selected_port_id == "99")
-        warnings = message_texts(request, "warning")
+        warnings = message_texts(response.wsgi_request, "warning")
         assert any("shared LOM" in text for text in warnings) is (selected_port_id == "98")
         assert not any("derived interface name" in text for text in warnings), (
             "the shared physical port must not be treated as a renameable name conflict"
@@ -2725,11 +2395,6 @@ class TestSyncInterfacesViewPost:
         )
         # A change grant shows the host interface; another scope hides it.
         user = grant(user, "change", Interface, constraints=None if viewable else {"name": "other"})
-        request = _make_request(
-            post_data={"select": ["98"], "exclude_columns": ["vlans", "mac_address"]},
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         # The host row is absent from LibreNMS, but its unbound NetBox interface remains.
         # This reaches the existing-interface guard after the snapshot collision check.
@@ -2747,16 +2412,18 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(user, device, [98])
 
         host_interface.refresh_from_db()
         assert response.status_code == 302
-        _assert_snapshot_read(request)
+        _assert_snapshot_read(response.wsgi_request)
         assert host_interface.description == "host interface"
         assert read_mapping(host_interface).own_id("default") is None
         assert Interface.objects.filter(device=device, name="lom0").count() == 1
         assert not Interface.objects.filter(device=device, name="lom0-oob").exists()
-        assert ("host interface already uses this name" in " ".join(message_texts(request, "warning"))) is viewable
+        assert (
+            "host interface already uses this name" in " ".join(message_texts(response.wsgi_request, "warning"))
+        ) is viewable
 
     def test_an_oob_row_uses_a_derived_name_when_only_it_is_selected(self):
         """The host owns its bare name even when only the OOB row is selected.
@@ -2776,14 +2443,6 @@ class TestSyncInterfacesViewPost:
         )
         # Only the OOB row is selected. The host row is present in the snapshot but unselected,
         # which is exactly the case where the collision used to go unnoticed.
-        request = _make_request(
-            post_data={
-                "select": ["8502"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         seed_ports(
             device,
@@ -2791,7 +2450,9 @@ class TestSyncInterfacesViewPost:
             oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "eth0", "port_id": 8502, "ifAdminStatus": "up"}],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [8502], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         derived = Interface.objects.get(device=device, name="eth0-oob")
@@ -2807,14 +2468,6 @@ class TestSyncInterfacesViewPost:
             "oob-collision-reported",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["8602"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         seed_ports(
             device,
@@ -2822,11 +2475,13 @@ class TestSyncInterfacesViewPost:
             oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "mgmt0", "port_id": 8602, "ifAdminStatus": "up"}],
         )
 
-        _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [8602], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         interface = Interface.objects.get(device=device, name="mgmt0-oob")
         assert read_mapping(interface).own_id("default") == 8602
-        assert message_texts(request, "warning") == []
+        assert message_texts(response.wsgi_request, "warning") == []
 
     def test_the_host_row_can_still_sync_its_own_name_after_an_oob_collision(self):
         """Host precedence is only real if the host row still gets its name afterwards."""
@@ -2839,19 +2494,14 @@ class TestSyncInterfacesViewPost:
         )
 
         def _sync(selected):
-            request = _make_request(
-                post_data={
-                    "select": selected,
-                    "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-                },
-                user=user,
-            )
             seed_ports(
                 device,
                 [{**_PORT_KEYS_UNSET, "ifName": "eth1", "port_id": 8701, "ifAdminStatus": "up"}],
                 oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "eth1", "port_id": 8702, "ifAdminStatus": "up"}],
             )
-            _post(_sync_view(), request, object_type="device", object_id=device.pk)
+            _sync_as(
+                user, device, selected, exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+            )
 
         # The OOB row goes first, so ordering cannot be what saves the host.
         _sync(["8702"])
@@ -2877,14 +2527,6 @@ class TestSyncInterfacesViewPost:
             "oob-unselected-lom",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["8801"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         # An unselected host port and the OOB controller report one MAC: a shared LOM port.
         mac = "aa:bb:cc:00:88:02"
@@ -2900,10 +2542,12 @@ class TestSyncInterfacesViewPost:
         )
         assert _row(interface_rows(device)["ports"], 8802)["_dedup_conflict"] is True
 
-        _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [8801], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert Interface.objects.filter(device=device, name="swp1").exists()
-        assert not any("lom1" in text for text in message_texts(request, "warning")), (
+        assert not any("lom1" in text for text in message_texts(response.wsgi_request, "warning")), (
             "an unselected row must not be reported as skipped"
         )
 
@@ -2930,14 +2574,6 @@ class TestSyncInterfacesViewPost:
             from netbox_librenms_plugin.tests.view_test_helpers import grant
 
             user = grant(user, "view", Interface)
-        request = _make_request(
-            post_data={
-                "select": ["8902"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         _link_oob(device)
         # Only the OOB row remains; the host port is gone from LibreNMS.
         seed_ports(
@@ -2946,16 +2582,17 @@ class TestSyncInterfacesViewPost:
             oob_ports=[{**_PORT_KEYS_UNSET, "ifName": "eno1", "port_id": 8902, "ifAdminStatus": "up"}],
         )
 
-        _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [8902], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         host_interface.refresh_from_db()
         assert read_mapping(host_interface).own_id("default") == 8901, "the host interface keeps its own port binding"
-        warnings = message_texts(request, "warning")
+        warnings = message_texts(response.wsgi_request, "warning")
         if bound_elsewhere:
             assert not Interface.objects.filter(device=device, name="eno1-oob").exists()
-            assert warnings == [
-                "1 interface(s) skipped: eno1-oob (LibreNMS port ID is already assigned to another NetBox interface)."
-            ]
+            [warning] = warnings
+            assert "eno1-oob" in warning and "already assigned to another NetBox interface" in warning
             foreign.refresh_from_db()
             assert read_mapping(foreign).own_id("default") == 8902
         else:
@@ -2971,14 +2608,6 @@ class TestSyncInterfacesViewPost:
             "duplicate-normalized-selected-id",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [
@@ -2987,14 +2616,13 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         assert not Interface.objects.filter(device=device).exists()
-        assert message_texts(request, "warning") == [
-            "Selected LibreNMS port IDs are duplicated in the cached interface data. "
-            "Refresh LibreNMS data and resolve the duplicate IDs before syncing."
-        ]
+        assert "port ID is duplicated in the cached data" in " ".join(message_texts(response.wsgi_request, "warning"))
 
     def test_duplicate_normalized_related_port_id_is_not_linked(self):
         from dcim.models import Device
@@ -3010,14 +2638,6 @@ class TestSyncInterfacesViewPost:
             "duplicate-normalized-related-id",
             [("view", Device), ("add", type(child)), ("change", type(child))],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         # The parent's port ID is duplicated, so the assessment derives no edge from it.
         seed_ports(
             device,
@@ -3028,10 +2648,12 @@ class TestSyncInterfacesViewPost:
             ],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
-        _assert_snapshot_read(request)
+        _assert_snapshot_read(response.wsgi_request)
         child.refresh_from_db()
         assert child.parent_id is None
 
@@ -3045,20 +2667,14 @@ class TestSyncInterfacesViewPost:
             "padded-stable-port-id",
             [("view", Device), ("add", Interface), ("change", Interface)],
         )
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
-        )
-        view = _sync_view()
         seed_ports(
             device,
             [{**_PORT_KEYS_UNSET, "port_id": "0010", "ifName": "newname", "ifAdminStatus": "up"}],
         )
 
-        response = _post(view, request, object_type="device", object_id=device.pk)
+        response = _sync_as(
+            user, device, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
+        )
 
         assert response.status_code == 302
         interface.refresh_from_db()
@@ -3175,9 +2791,8 @@ class TestSyncInterfacesViewSyncInterfaceDevice:
         before_local = Interface.objects.filter(pk=own_iface.pk).values().get()
         before_holder = Interface.objects.filter(pk=other_iface.pk).values().get()
         response = _post_sync(client, settings, dev, [librenms_port], [77])
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: Gi0/1 (LibreNMS port ID is already assigned to another NetBox interface)."
-        ]
+        [warning] = message_texts(response.wsgi_request, "warning")
+        assert "Gi0/1" in warning and "already assigned to another NetBox interface" in warning
 
         assert Interface.objects.filter(pk=own_iface.pk).values().get() == before_local
         assert Interface.objects.filter(pk=other_iface.pk).values().get() == before_holder
@@ -3190,59 +2805,10 @@ class TestSyncInterfacesViewSyncInterfaceDevice:
         seed_mapping(host, "default", own=501)
         port = {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10}
 
-        _post_sync(client, settings, host, [port], [10], extra={"device_selection_10": str(sibling.pk)})
+        _post_sync(client, settings, host, [port], [10], members={10: sibling.pk})
 
         assert Interface.objects.filter(device=sibling, name="Gi0/1").exists()
         assert not Interface.objects.filter(device=host, name="Gi0/1").exists()
-
-    def test_device_selection_invalid_is_skipped(self, client, settings):
-        """A device that is neither the page device nor a VC sibling is refused."""
-        from dcim.models import Interface
-
-        dev = seed_mapping(make_device("selinvalid-page"), "default", own=501)
-        other = seed_mapping(make_device("selinvalid-other"), "default", own=501)
-        port = {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10}
-
-        response = _post_sync(client, settings, dev, [port], [10], extra={"device_selection_10": str(other.pk)})
-
-        assert not Interface.objects.filter(device=dev, name="Gi0/1").exists()
-        assert not Interface.objects.filter(device=other, name="Gi0/1").exists()
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: Gi0/1 (selected target unavailable)."
-        ]
-
-    def test_device_selection_does_not_exist_is_skipped(self, client, settings):
-        from dcim.models import Device, Interface
-
-        dev = seed_mapping(make_device("selgone-page"), "default", own=501)
-        absent_pk = missing_pk(Device)
-        port = {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10}
-
-        response = _post_sync(client, settings, dev, [port], [10], extra={"device_selection_10": str(absent_pk)})
-
-        assert not Interface.objects.filter(device=dev, name="Gi0/1").exists()
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: Gi0/1 (selected target unavailable)."
-        ]
-
-    def test_explicit_vc_member_outside_grant_is_skipped(self, client, settings):
-        """A hidden posted target must not silently sync the row onto the page device."""
-        from dcim.models import Device, Interface
-
-        _vc, (host, sibling) = make_virtual_chassis_members("selhidden")
-        seed_mapping(host, "default", own=501)
-        user = make_user_with_perms("selhidden-user", [("add", Interface), ("change", Interface)])
-        user = grant(user, "view", Device, constraints={"pk": host.pk})
-        port = {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10}
-
-        response = _post_sync(
-            client, settings, host, [port], [10], user=user, extra={"device_selection_10": str(sibling.pk)}
-        )
-
-        assert not Interface.objects.filter(name="Gi0/1").exists()
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: Gi0/1 (selected target unavailable)."
-        ]
 
     @pytest.mark.django_db
     def test_device_port_id_prefers_existing_librenms_id_match(self, client, settings):
@@ -3294,9 +2860,8 @@ class TestSyncInterfacesViewSyncInterfaceDevice:
             "ifAdminStatus": "up",
         }
         response = _post_sync(client, settings, dev, [librenms_port], [77])
-        assert message_texts(response.wsgi_request, "warning") == [
-            "1 interface(s) skipped: Gi0/1 (LibreNMS port ID is already assigned to another NetBox interface)."
-        ]
+        [warning] = message_texts(response.wsgi_request, "warning")
+        assert "Gi0/1" in warning and "already assigned to another NetBox interface" in warning
         assert not Interface.objects.filter(device=dev, name="Gi0/1").exists()
 
 
@@ -4652,14 +4217,9 @@ class TestRelationshipSyncObjectScope:
             make_view(SyncInterfaceParentView), inline_request, object_type="device", object_id=device.pk
         )
 
-        bulk_request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
+        bulk_response = _sync_as(
+            user, device, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
         )
-        bulk_response = _post(_sync_view(), bulk_request, object_type="device", object_id=device.pk)
 
         assert inline_response.status_code == 404
         assert bulk_response.status_code == 302
@@ -4703,14 +4263,9 @@ class TestRelationshipSyncObjectScope:
             make_view(SyncInterfaceParentView), inline_request, object_type="device", object_id=member1.pk
         )
 
-        bulk_request = _make_request(
-            post_data={
-                "select": ["10"],
-                "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=user,
+        bulk_response = _sync_as(
+            user, member1, [10], exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type")
         )
-        bulk_response = _post(_sync_view(), bulk_request, object_type="device", object_id=member1.pk)
 
         assert inline_response.status_code == 404
         assert bulk_response.status_code == 302
@@ -4775,16 +4330,13 @@ def test_relationship_name_fallback_checks_host_and_oob_rows(client, settings, e
         port.update(ifDescr=port["ifName"], ifSpeed=1_000_000_000)
     seed_interfaces_snapshot(device, ports, port_stack, oob_ports=[{**oob_port, "ifType": "ethernetCsmacd"}])
     client.force_login(make_superuser("cross-source-parent-user"))
-    action = "sync_interface_parent" if endpoint == "inline" else "sync_selected_interfaces"
-    data = (
-        {"port_id": "10", "parent_port_id": "20", "interface_name_field": "ifName"}
-        if endpoint == "inline"
-        else {"select": ["10"], "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed", "type"]}
-    )
-    response = client.post(
-        reverse(f"plugins:netbox_librenms_plugin:{action}", kwargs={"object_type": "device", "object_id": device.pk}),
-        {**data, "server_key": "default"},
-    )
+    if endpoint == "inline":
+        data = {"port_id": "10", "parent_port_id": "20", "interface_name_field": "ifName", "server_key": "default"}
+        kwargs = {"object_type": "device", "object_id": device.pk}
+        response = client.post(reverse("plugins:netbox_librenms_plugin:sync_interface_parent", kwargs=kwargs), data)
+    else:
+        excluded = ("vlans", "mac_address", "description", "mtu", "speed", "type")
+        response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=excluded)
     allowed = bound_parent or not same_oob_name
     assert response.status_code == (302 if endpoint == "bulk" else 200 if allowed else 404)
     if endpoint == "bulk":

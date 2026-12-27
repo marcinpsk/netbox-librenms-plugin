@@ -117,6 +117,32 @@ def test_toggling_an_option_saves_the_whole_menu_once(page, menu_page):
     assert page.locator("#interface-sync-options-count").inner_text() == "2"
 
 
+def test_a_changed_column_choice_reads_the_tab_once_when_the_menu_closes(page, menu_page):
+    """The notes of the rows name the excluded columns, and a read replaces the menu that the user still has open."""
+    saved = menu_page()
+    page.evaluate(
+        """() => {
+            window.reads = 0;
+            document.addEventListener('lnms-results-stale', () => { window.reads += 1; });
+            document.querySelector('#interface-sync-options .dropdown-menu').classList.add('show');
+        }"""
+    )
+
+    page.check("#exclude-mtu")
+    page.check("#exclude-vlans")
+    _settle(page)
+    assert page.evaluate("window.reads") == 0
+    page.locator("#interface-sync-options").dispatch_event("hidden.bs.dropdown")
+    page.wait_for_function("window.reads > 0")
+
+    # The automatic selection changes no note: the draft writer sends it.
+    page.uncheck("#autoSelectLagMembers")
+    _settle(page)
+    page.locator("#interface-sync-options").dispatch_event("hidden.bs.dropdown")
+    page.wait_for_timeout(100)
+    assert (page.evaluate("window.reads"), len(saved)) == (1, 3)
+
+
 def test_reset_saves_the_factory_defaults_once(page, menu_page):
     saved = menu_page(interface={"auto_select": False, "excluded": ("name", "vlans", "description")})
     assert page.locator("#interface-sync-options-count").inner_text() == "4"
@@ -239,8 +265,9 @@ def test_a_swap_rendered_before_the_save_keeps_the_latest_choice(page, menu_page
     _settle(page)
 
     assert _checked(page, "#exclude-description")
-    assert not _checked(page, "#autoSelectLagMembers")
-    assert page.locator("#interface-sync-options-count").inner_text() == "2"
+    # The server renders the automatic selection from the draft, so the page does not change it.
+    assert _checked(page, "#autoSelectLagMembers")
+    assert page.locator("#interface-sync-options-count").inner_text() == "1"
     assert len(saved) == 2
 
 
@@ -280,24 +307,6 @@ def test_a_swap_sends_a_failed_save_again_with_the_latest_choice(page, menu_page
     _settle(page)
 
     assert len(saved) == 1
-
-
-# A sub-interface (4302) and the parent it requires (4301).
-TAB_ROWS = (
-    '<tr data-port-id="4301"><td data-col="selection">'
-    '<input type="checkbox" name="select" value="4301" id="cb-4301"></td><td>et-0/0/6</td></tr>'
-    '<tr data-port-id="4302" data-parent-port-id="4301" data-parent-name="et-0/0/6"><td data-col="selection">'
-    '<input type="checkbox" name="select" value="4302" id="cb-4302"></td><td>et-0/0/6.0</td></tr>'
-)
-
-
-def _tab_markup(**menu_state):
-    """The swappable interface tab: the menu and a table whose rows the server renders unchecked."""
-    return (
-        f"{_menu_markup(**menu_state)}"
-        '<table id="librenms-interface-table"><thead><tr><th><input type="checkbox" class="toggle"></th>'
-        f"<th>Name</th></tr></thead><tbody>{TAB_ROWS}</tbody></table>"
-    )
 
 
 # Two rows of the IP tab, whose selection the server draft keeps.
@@ -348,38 +357,6 @@ def swap_page(page):
         page.wait_for_function(f"document.getElementById('{menu_id}').dataset.initialized === 'true'")
 
     return _load, _swap
-
-
-def _selected(page):
-    return set(page.evaluate("Array.from(document.querySelectorAll('input[name=select]:checked')).map(cb => cb.value)"))
-
-
-def test_a_stale_swap_does_not_pull_in_a_parent_the_user_turned_auto_select_off_for(page, swap_page):
-    load, swap = swap_page
-    load(_tab_markup())
-    page.uncheck("#autoSelectLagMembers")
-    page.check("#cb-4302")
-    assert _selected(page) == {"4302"}
-
-    # The swap renders the stored preference from before the save: auto-select on.
-    swap(_tab_markup(), "interface-sync-options")
-
-    assert not _checked(page, "#autoSelectLagMembers")
-    assert _selected(page) == {"4302"}
-
-
-def test_a_stale_swap_keeps_the_parent_after_reset_turned_auto_select_on(page, swap_page):
-    load, swap = swap_page
-    load(_tab_markup(auto_select=False))
-    page.click("#reset-interface-sync-options")
-    page.check("#cb-4302")
-    assert _selected(page) == {"4301", "4302"}
-
-    # The swap renders the stored preference from before the Reset: auto-select off.
-    swap(_tab_markup(auto_select=False), "interface-sync-options")
-
-    assert _checked(page, "#autoSelectLagMembers")
-    assert _selected(page) == {"4301", "4302"}
 
 
 def test_a_stale_ip_swap_keeps_the_switches(page, swap_page):

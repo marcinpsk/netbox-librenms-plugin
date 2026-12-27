@@ -15,12 +15,18 @@ from .devices import (
     DeviceLibreNMSSyncView,
     DeviceModuleTableView,
     DeviceVLANTableView,
-    SaveVlanGroupOverridesView,
-    SingleInterfaceVerifyView,
     SingleModuleVerifyView,
-    SingleVlanGroupVerifyView,
 )
 from .identity_banner import IdentityBannerView
+from .interface_draft import (
+    InterfaceChoiceView,
+    InterfaceClearView,
+    InterfaceMembersView,
+    InterfaceOptionView,
+    InterfaceRowView,
+    InterfaceSelectionView,
+    InterfaceVLANsView,
+)
 from .vms import (
     VMInterfaceTableView,
     VMIPAddressTableView,

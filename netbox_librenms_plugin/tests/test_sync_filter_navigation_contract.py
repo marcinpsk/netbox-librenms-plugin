@@ -145,7 +145,7 @@ def _routes(owner, object_type):
         "fragment": plugin_url("sync_cache_fragment", object_type=object_type, pk=owner.pk, tab="interfaces"),
         "dialogs": {
             plugin_url(name, object_type=object_type, pk=owner.pk)
-            for name in ("netbox_only_interfaces", "interface_relationships")
+            for name in ("netbox_only_interfaces", "interface_relationships", "interface_members")
         },
         "type_help": plugin_url("interface_type_help"),
         "patterns": plugin_url("portstacklagpattern_list"),
@@ -197,10 +197,10 @@ def _classify(hop, page_path, routes):
         assert query["tab"] == ["interfaces"], url
         _assert_keeps(query, (*PAGE_FILTERS, "interfaces_show_ignored", "server_key"), url)
         return "page link"
-    if path in routes["dialogs"]:
-        # A dialog renders for the same page query.
+    if path in routes["dialogs"] or "/interface-vlans/" in path or "/interface-row/" in path:
+        # A dialog and a row read render for the same page query.
         _assert_keeps(query, (*KEEP_ALL, "server_key"), url)
-        return "dialog"
+        return "row read" if "/interface-row/" in path else "dialog"
     if path in (routes["refresh"], routes["sync"], routes["rebind"]):
         # A refresh, sync or Rebind comes back to the same filters and page, clamped to the last page.
         _assert_keeps(query, (*KEEP_ALL, "server_key"), url)
@@ -636,7 +636,7 @@ def _signatures(client, owner, field):
     """
     Return the selection scope of each tab that the full sync page renders, by tab.
 
-    The IP and VLANs tabs keep their selection in a server-side draft, so their scope is the draft of their table.
+    Every tab but the cable tab keeps its selection in a server-side draft, so its scope is the draft of its table.
     """
     response = client.get(
         reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[owner.pk]),
@@ -680,7 +680,7 @@ TAB_TABLES = {
     "vlans": ("librenms-vlan-table", "vlans"),
 }
 # The tabs that keep their selection in the server-side draft.
-DRAFT_TABS = {"ipaddresses", "vlans"}
+DRAFT_TABS = {"interfaces", "ipaddresses", "vlans"}
 
 
 @pytest.mark.django_db

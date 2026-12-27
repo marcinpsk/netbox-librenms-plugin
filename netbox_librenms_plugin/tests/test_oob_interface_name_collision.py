@@ -4,7 +4,6 @@ import pytest
 from dcim.models import Interface
 from django.contrib.messages import get_messages
 from django.core.cache import cache
-from django.urls import reverse
 
 from netbox_librenms_plugin.acquisition.coordinator import resource_owner
 from netbox_librenms_plugin.acquisition.registry import Resource
@@ -15,6 +14,11 @@ from netbox_librenms_plugin.tests.conftest import (
     make_interface,
     make_superuser,
     make_virtual_chassis_members,
+)
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    interface_tab,
+    post_interface_sync,
+    without_evidence,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
@@ -60,20 +64,14 @@ def _sync(
     target_devices=None,
 ):
     _seed(device, ports, oob_ports)
-    post_data = {
-        "server_key": SERVER_KEY,
-        "interface_name_field": name_field,
-        "select": [str(port_id) for port_id in selected],
-        "exclude_columns": exclude_columns or ["vlans", "mac_address", "description", "mtu", "speed", "type"],
-    }
-    for port_id, target in (target_devices or {}).items():
-        post_data[f"device_selection_{port_id}"] = str(target.pk)
-    return client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-            kwargs={"object_type": "device", "object_id": device.pk},
-        ),
-        post_data,
+    return post_interface_sync(
+        client,
+        device,
+        selected,
+        htmx=False,
+        members={port_id: target.pk for port_id, target in (target_devices or {}).items()},
+        interface_name_field=name_field,
+        exclude_columns=exclude_columns or ("vlans", "mac_address", "description", "mtu", "speed", "type"),
     )
 
 
@@ -122,7 +120,7 @@ def test_cross_source_duplicate_port_id_is_rejected_before_writes(client, settin
     assert response.status_code == 302
     assert not Interface.objects.filter(device=device).exists()
     response_messages = [str(message) for message in get_messages(response.wsgi_request)]
-    assert any("duplicated in the cached interface data" in message for message in response_messages)
+    assert any("claimed by both host and OOB rows" in message for message in response_messages)
 
 
 @pytest.mark.django_db
@@ -138,7 +136,6 @@ def test_two_oob_rows_contesting_one_synced_name_are_both_skipped(client, settin
     assert not Interface.objects.filter(device=device).exists()
     warnings = [str(message) for message in get_messages(response.wsgi_request)]
     assert sum(CONTESTED_REASON in message for message in warnings) == 1
-    assert "2 interface(s) skipped" in warnings[0]
 
 
 @pytest.mark.django_db
@@ -504,14 +501,10 @@ def test_cross_page_host_row_reserves_its_inferred_member_name(client, settings)
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("case", ["derived", "contested", "rebind"])
-def test_verify_preserves_the_full_table_name_and_action_metadata(client, settings, case):
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
-
+def test_the_row_read_is_the_row_of_the_table(client, settings, case):
     configure_default_librenms_server(settings)
-    device = seed_mapping(make_device("verify-name-metadata"), SERVER_KEY, own=71)
-    user = make_superuser("verify-name-metadata-user")
-    client.force_login(user)
+    device = seed_mapping(make_device("row-read-name-metadata"), SERVER_KEY, own=71)
+    client.force_login(make_superuser("row-read-name-metadata-user"))
     if case == "rebind":
         interface = make_interface(device, "eth0")
         seed_mapping(interface, SERVER_KEY, own=8501, save=False)
@@ -522,21 +515,13 @@ def test_verify_preserves_the_full_table_name_and_action_metadata(client, settin
         if case == "contested":
             ports.append(_port(8503, "eth0-oob"))
     _seed(device, ports, oob_ports)
-    request = make_request("get", {"server_key": SERVER_KEY}, user=user)
-    view = DeviceInterfaceTableView()
-    view.setup(request, pk=device.pk)
-    context = view.get_context_data(request, device, "ifName", server_key=SERVER_KEY)
-    record = next(row for row in context["table"].data if row["port_id"] == 8502)
-    expected = context["table"].format_interface_data(record)
-    # The browser sends the verify request with the page query, as the table render had it.
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface") + f"?server_key={SERVER_KEY}",
-        {"device_id": device.pk, "port_id": 8502, "server_key": SERVER_KEY, "interface_name_field": "ifName"},
-        content_type="application/json",
-    )
+    tab = interface_tab(client, device)
+    row = tab.rows["8502"]
+
+    response = client.get(row["hx-get"])
+
     assert response.status_code == 200
-    actual = response.json()["formatted_row"]
-    for key in ("parent", "actions"):
-        assert actual[key] == expected[key]
+    read = response.content.decode()
     marker = {"derived": "Will sync as eth0-oob", "contested": "Name conflict", "rebind": "Rebind"}[case]
-    assert marker in expected["parent"] + expected["actions"]
+    assert marker in read
+    assert without_evidence(read).strip() in without_evidence(tab.html)

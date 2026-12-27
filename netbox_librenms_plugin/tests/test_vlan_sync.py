@@ -167,27 +167,3 @@ class TestVlanSyncContentTemplateMigratedMode:
         assert "csrfmiddlewaretoken" in html
         assert 'name="action"' in html
         assert 'name="server_key"' in html
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize("scope", [None, "", "7", "group:", "group:0", "group:-1", f"group:{10**40}", 7, True, [], {}])
-def test_vlan_verification_rejects_a_malformed_scope(client, scope):
-    """A JSON value must not become another group or an implicit Global choice."""
-    from django.urls import reverse
-    from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
-
-    device = make_device("invalid-vlan-group")
-    client.force_login(make_superuser())
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_vlan_group"),
-        {
-            "object_type": "device",
-            "device_id": device.pk,
-            "interface_name": "eth0",
-            "vid": 100,
-            "scope": scope,
-        },
-        content_type="application/json",
-    )
-    assert response.status_code == 400
-    assert response.json()["message"] == "Invalid VLAN scope"

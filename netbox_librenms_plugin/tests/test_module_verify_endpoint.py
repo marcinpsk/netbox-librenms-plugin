@@ -1,10 +1,8 @@
 """
-Row rebuild coverage for the verify endpoints in ``views/object_sync/devices.py``.
+Row rebuild coverage for ``SingleModuleVerifyView``, which re-derives one module row from the cached inventory snapshot.
 
-``SingleModuleVerifyView`` re-derives one module row from the cached inventory snapshot the
-modules tab wrote, and ``SingleInterfaceVerifyView`` normalises a chassis member to its sync
-device first. The primary home for both is ``test_verify_views.py``; these cases live in their
-own file because higher branches of the PR stack grow that file's tail.
+Its primary home is ``test_verify_views.py``; these cases live in their own file because higher
+branches of the PR stack grow that file's tail.
 """
 
 import html
@@ -1126,31 +1124,6 @@ class TestSingleModuleVerifyRow:
 
         assert response.status_code == 409
         assert response.json() == {"status": "error", "message": VC_NUMBERING_MISMATCH}
-
-
-@pytest.mark.django_db
-class TestSingleInterfaceVerifyChassisGuard:
-    """A chassis member with no mapping owner stops before any cache read."""
-
-    def test_a_chassis_without_a_master_refuses_with_a_conflict(self, client, librenms_server):
-        """A virtual chassis without a master has no mapping owner, so the verify answers 409 and names it."""
-        from django.urls import reverse
-        from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
-        from netbox_librenms_plugin.tests.conftest import make_superuser, make_virtual_chassis_members
-
-        chassis, (device, _sibling) = make_virtual_chassis_members("iface-verify-vc")
-        chassis.master = None
-        chassis.save()
-        client.force_login(make_superuser("iface-verify-vc-user"))
-
-        response = client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            data=json.dumps({"device_id": device.pk, "port_id": 101, "server_key": SERVER_KEY}),
-            content_type="application/json",
-        )
-
-        assert response.status_code == 409
-        assert response.json() == {"error": NO_MASTER_MESSAGE}
 
 
 @pytest.mark.django_db(transaction=True)

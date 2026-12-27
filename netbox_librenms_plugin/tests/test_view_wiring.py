@@ -547,21 +547,12 @@ class TestRequiredObjectPermissionsWiring:
         assert ("delete", Interface) in perms_device
         assert ("delete", VMInterface) in perms_vm
 
-    def test_verify_views_have_object_permission_mixin_and_perms(self):
-        """Read-only verify endpoints must wire NetBoxObjectPermissionMixin so their declared gate enforces instead of raising AttributeError (a missing mixin 500s; mock-based perm tests mask it)."""
-        from netbox_librenms_plugin.views.object_sync.devices import (
-            SingleInterfaceVerifyView,
-            SingleModuleVerifyView,
-            SingleVlanGroupVerifyView,
-        )
+    def test_the_module_verify_view_has_the_permission_mixins_and_perms(self):
+        """A read-only verify endpoint must wire NetBoxObjectPermissionMixin so its declared gate enforces instead of raising AttributeError (a missing mixin 500s; mock-based perm tests mask it)."""
+        from netbox_librenms_plugin.views.object_sync.devices import SingleModuleVerifyView
 
-        # It requires the permissions of the object type that the request names, so it declares none on the class.
-        self._assert_has_mixins(SingleVlanGroupVerifyView)
-        for view_class in (SingleInterfaceVerifyView, SingleModuleVerifyView):
-            self._assert_has_mixins(view_class)
-            assert "POST" in view_class.required_object_permissions, (
-                f"{view_class.__name__} must declare a POST object-permission requirement"
-            )
+        self._assert_has_mixins(SingleModuleVerifyView)
+        assert "POST" in SingleModuleVerifyView.required_object_permissions
 
     def test_the_draft_views_have_the_permission_mixins(self):
         """The row reads and the draft commands set the subject's view gate per request, so both permission mixins must enforce it."""
@@ -3706,7 +3697,7 @@ class TestCacheKeysAreServerScoped:
     """Production cache-key calls include server_key so every LibreNMS server uses its own namespace."""
 
     # helper name -> number of positional args needed to reach server_key
-    HELPERS = {"get_cache_key": 3, "get_vlan_overrides_key": 2}
+    HELPERS = {"get_cache_key": 3}
 
     @classmethod
     def _scan(cls):

@@ -30,7 +30,7 @@ from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     _superuser_client,
     _tab,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import dialog_url
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import dialog_url, without_evidence
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -303,6 +303,8 @@ def test_another_netbox_release_does_not_read_the_rows(tab, computations, settin
     settings.RELEASE = replace(settings.RELEASE, version="0.0.0-other")
     assert source_cache.store(device, Resource.INTERFACES, snapshot)
 
-    assert rows() == original
+    assert [without_evidence(html) for html in rows().values()] == [
+        without_evidence(html) for html in original.values()
+    ]
     assert computations == [device.pk, device.pk]
     assert source_cache.read(device, Resource.INTERFACES, SERVER_KEY).snapshot_id == snapshot.snapshot_id

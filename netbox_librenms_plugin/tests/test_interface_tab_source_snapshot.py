@@ -277,7 +277,7 @@ def test_the_sync_writes_the_rows_that_the_tab_assessed(client, live_librenms):
     from ipam.models import VLAN
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, shown_vlan_choices
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
 
     device = _device("iface-snap-sync")
     client.force_login(make_superuser("iface-snap-sync-user"))
@@ -285,8 +285,7 @@ def test_the_sync_writes_the_rows_that_the_tab_assessed(client, live_librenms):
     _serve(live_librenms.server, [_port(1, "eth1", vlans=[{"vlan": 10, "untagged": 1}], ifVlan="10")])
     _refresh(client, device)
 
-    choices = shown_vlan_choices(client, device)
-    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",), extra=choices)
+    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",))
 
     interface = Interface.objects.get(device=device, name="eth1")
     assert (interface.mode, interface.untagged_vlan_id) == ("access", vlan.pk)
@@ -405,7 +404,11 @@ def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_
     from django.contrib import messages
 
     from netbox_librenms_plugin.tests.conftest import make_superuser, make_virtual_chassis_members
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+        choose_member,
+        interface_sync_url,
+        interface_tab,
+    )
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
@@ -414,6 +417,8 @@ def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_
     _serve(live_librenms.server, [_port(1, "eth1")])
     client.force_login(make_superuser("iface-hidden-master-admin"))
     assert _refreshed(_refresh(client, member))
+    choose_member(client, interface_tab(client, member), 1, member.pk)
+    token = interface_tab(client, member).rows["1"]["data-evidence"]
 
     user = make_user_with_perms(
         "iface-hidden-master", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
@@ -422,7 +427,7 @@ def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_
         user = grant(user, action, Interface)
     client.force_login(user)
 
-    response = post_interface_sync(client, member, [1], htmx=False, extra={"device_selection_1": str(member.pk)})
+    response = client.post(interface_sync_url(member), {"server_key": SERVER_KEY, "sync_one": "1", "evidence": token})
 
     assert not Interface.objects.filter(device__in=(master, member)).exists()
     assert _messages(response, messages.SUCCESS) == []

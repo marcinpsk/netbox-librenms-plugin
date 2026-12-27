@@ -12,10 +12,12 @@ and refuses only that address.
 
 import ast
 import inspect
+from urllib.parse import urlsplit
 
 import pytest
 from core.models import ObjectChange
 from dcim.models import Device, Interface, MACAddress
+from django.http import QueryDict
 from django.urls import reverse
 from ipam.models import VLAN, IPAddress, VLANGroup
 from virtualization.models import VirtualMachine, VMInterface
@@ -34,6 +36,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     SERVER_KEY,
     SYNCED,
     bound_interface,
+    post_interface_sync,
     seed_ports,
     sync_port,
     synced_interface,
@@ -103,25 +106,9 @@ def _interfaces(owner):
     return {interface.name: interface for interface in VMInterface.objects.filter(virtual_machine=owner)}
 
 
-def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx=False, vlans=()):
-    """
-    Post the interface sync of *owner* for *port_ids*; every column is synced unless excluded.
-
-    *vlans* names each ``<port ID>_<VID>`` that the form submits with the Global scope.
-    """
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": object_type, "object_id": owner.pk},
-    )
-    data = {
-        "server_key": SERVER_KEY,
-        "interface_name_field": "ifName",
-        "select": [str(port_id) for port_id in port_ids],
-        "exclude_columns": list(exclude_columns),
-        **{f"vlan_group_{key}": "global" for key in vlans},
-    }
-    headers = {"HTTP_HX_REQUEST": "true"} if htmx else {}
-    return client.post(url, data, **headers)
+def _post_sync(client, owner, port_ids, *, exclude_columns=(), htmx=False, vlans=None):
+    """Select *port_ids* and post the interface sync of *owner*; every column is synced unless excluded."""
+    return post_interface_sync(client, owner, port_ids, htmx=htmx, exclude_columns=exclude_columns, vlans=vlans)
 
 
 def _written_change_records():
@@ -154,7 +141,7 @@ def test_an_owner_that_leaves_the_view_scope_before_its_lock_gives_the_skip_not_
     monkeypatch.setattr(SyncInterfacesView, "_lock_owners", owner_leaves_the_view_scope)
     client.force_login(user)
 
-    response = _post_sync(client, owner, object_type, [1], exclude_columns=("vlans",))
+    response = _post_sync(client, owner, [1], exclude_columns=("vlans",))
 
     row.refresh_from_db()
     assert row.description == "old"
@@ -186,7 +173,7 @@ def test_a_new_row_outside_a_constrained_scope_refuses_the_whole_sync(
         )
     )
 
-    response = _post_sync(client, owner, object_type, [10, 11])
+    response = _post_sync(client, owner, [10, 11])
 
     assert messages_on(response.wsgi_request) == [_refused(f"private0 ({refused_action})")]
     assert len(attempts) == 1, "a refusal is not a lock conflict, so the sync does not run it again"
@@ -214,7 +201,7 @@ def test_the_relationship_pass_cannot_move_a_row_out_of_the_scope(client, attemp
 
     # The existing member is in sync already, so only the relationship pass writes it.
     response = _post_sync(
-        client, device, "device", [1], exclude_columns=("vlans", "mac_address") if member_exists else ("vlans",)
+        client, device, [1], exclude_columns=("vlans", "mac_address") if member_exists else ("vlans",)
     )
 
     assert messages_on(response.wsgi_request) == [_refused("eth1 (change)" if member_exists else "eth1 (add, change)")]
@@ -241,7 +228,7 @@ def test_a_row_that_the_relationship_pass_takes_out_of_the_scope_is_named(client
     change = [IN_SCOPE, {"name": "Po1", "type": "other"}]
     client.force_login(_user("written-scope-aggregate-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
+    response = _post_sync(client, device, [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("Po1 (change)")]
     assert Interface.objects.get(device=device, name="Po1").type == "other"
@@ -265,7 +252,7 @@ def test_the_relationship_pass_uses_the_selection_read_at_the_start_of_the_attem
     ]
     client.force_login(_user("written-scope-lag-final-state-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, [1], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     member.refresh_from_db()
@@ -293,7 +280,7 @@ def test_the_relationship_pass_takes_the_owner_visibility_from_the_selection(cli
     assert Device.objects.restrict(user, "view").filter(pk=device.pk).exists(), "precondition"
     client.force_login(user)
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, [1], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     member.refresh_from_db()
@@ -350,14 +337,12 @@ def test_a_port_bound_to_another_owner_is_refused_in_every_change_scope(
         )
     )
 
-    response = _post_sync(client, owner, object_type, [1], exclude_columns=("vlans",), htmx=True)
+    response = _post_sync(client, owner, [1], exclude_columns=("vlans",), htmx=True)
 
     local.refresh_from_db()
     foreign.refresh_from_db()
-    texts = messages_on(response.wsgi_request)
-    assert texts == [
-        ("warning", "1 interface(s) skipped: eth0 (LibreNMS port ID is already assigned to another NetBox interface).")
-    ]
+    [(level, text)] = messages_on(response.wsgi_request)
+    assert level == "warning" and "already assigned to another NetBox interface" in text
     assert local.description == "local-old"
     assert read_mapping(local).own_id(SERVER_KEY) is None
     assert (foreign.description, read_mapping(foreign).own_id(SERVER_KEY)) == ("foreign-old", 1)
@@ -382,7 +367,7 @@ def test_a_sync_whose_rows_are_all_in_scope_syncs_every_row(client, attempts, fl
     )
     client.force_login(_user("written-scope-inside-user", Device, Interface, add=IN_SCOPE, change=IN_SCOPE))
 
-    response = _post_sync(client, device, "device", [10, 11], vlans=["10_100"])
+    response = _post_sync(client, device, [10, 11], vlans={10: {100: "global"}})
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     assert len(attempts) == 1
@@ -404,7 +389,7 @@ def test_the_refusal_reaches_the_user_on_a_plain_and_an_htmx_submit(client, htmx
     seed_ports(device, [sync_port(10, "eth0"), sync_port(11, "private0")])
     client.force_login(_user(f"written-scope-answer-{htmx}-user", Device, Interface, add=IN_SCOPE))
 
-    response = _post_sync(client, device, "device", [10, 11], htmx=htmx)
+    response = _post_sync(client, device, [10, 11], htmx=htmx)
 
     refusal = _refused("private0 (add)")
     assert messages_on(response.wsgi_request) == [refusal]
@@ -413,8 +398,8 @@ def test_the_refusal_reaches_the_user_on_a_plain_and_an_htmx_submit(client, htmx
         assert refusal[1] in response.content.decode()
     else:
         assert response.status_code == 302
-        tab = reverse("dcim:device_librenms_sync", kwargs={"pk": device.pk}) + "?tab=interfaces"
-        assert response["Location"].startswith(tab)
+        assert urlsplit(response["Location"]).path == reverse("dcim:device_librenms_sync", kwargs={"pk": device.pk})
+        assert QueryDict(urlsplit(response["Location"]).query)["tab"] == "interfaces"
     assert _interfaces(device) == {}
 
 
@@ -427,7 +412,7 @@ def test_the_add_scope_is_checked_on_the_row_as_the_sync_wrote_it(client):
         _user("written-scope-written-row-user", Device, Interface, add={"description": "uplink", "mtu": 1500})
     )
 
-    response = _post_sync(client, device, "device", [10, 11])
+    response = _post_sync(client, device, [10, 11])
 
     assert messages_on(response.wsgi_request) == [_refused("eth1 (add)")]
     assert _interfaces(device) == {}
@@ -441,7 +426,7 @@ def test_the_add_scope_is_checked_after_the_vlan_write(client):
     seed_ports(device, [sync_port(10, "eth0", **port_vlans("access", 100, [])), sync_port(11, "eth1")])
     client.force_login(_user("written-scope-vlan-user", Device, Interface, add={"mode": "access"}))
 
-    response = _post_sync(client, device, "device", [10, 11])
+    response = _post_sync(client, device, [10, 11])
 
     assert messages_on(response.wsgi_request) == [_refused("eth1 (add)")]
     assert _interfaces(device) == {}
@@ -456,7 +441,7 @@ def test_a_change_of_only_the_tagged_vlans_is_checked(client):
     seed_ports(device, [sync_port(10, "eth0", **port_vlans(None, None, [100]))])
     client.force_login(_user("written-scope-tagged-user", Device, Interface, change={"tagged_vlans__isnull": True}))
 
-    response = _post_sync(client, device, "device", [10], exclude_columns=("mac_address",), vlans=["10_100"])
+    response = _post_sync(client, device, [10], exclude_columns=("mac_address",), vlans={10: {100: "global"}})
 
     assert messages_on(response.wsgi_request) == [_refused("eth0 (change)")]
     assert not interface.tagged_vlans.exists()
@@ -470,7 +455,7 @@ def test_a_write_that_takes_a_row_out_of_the_change_scope_gets_the_refusal_not_a
     seed_ports(device, [sync_port(1, "eth0", alias="new")])
     client.force_login(_user("written-scope-description-user", Device, Interface, change={"description": "old"}))
 
-    response = _post_sync(client, device, "device", [1])
+    response = _post_sync(client, device, [1])
 
     assert messages_on(response.wsgi_request) == [_refused("eth0 (change)")]
     assert len(attempts) == 1
@@ -488,7 +473,7 @@ def test_a_final_state_in_the_change_scope_is_saved_through_an_intermediate_stat
     change = [{"description": "old", "mode": "access"}, {"description": "new", "mode": "tagged"}]
     client.force_login(_user("written-scope-final-state-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1], vlans=["1_100"])
+    response = _post_sync(client, device, [1], vlans={1: {100: "global"}})
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     interface.refresh_from_db()
@@ -511,7 +496,7 @@ def test_the_attribute_pass_names_a_refused_row_that_the_user_may_only_change(cl
         _user("written-scope-hidden-row-user", Device, Interface, view=IN_SCOPE, change={"description": "old"})
     )
 
-    response = _post_sync(client, device, "device", [10, 11], exclude_columns=("vlans",))
+    response = _post_sync(client, device, [10, 11], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("eth0 (change), private0 (change)")]
 
@@ -530,7 +515,7 @@ def test_the_relationship_pass_names_a_refused_row_that_the_user_may_only_change
     change = [IN_SCOPE, {"type": "other"}]
     client.force_login(_user("written-scope-hidden-aggregate-user", Device, Interface, view=IN_SCOPE, change=change))
 
-    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
+    response = _post_sync(client, device, [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("private-current (change)")]
     assert Interface.objects.get(pk=aggregate.pk).type == "other"
@@ -610,7 +595,7 @@ def test_no_text_of_the_sync_names_a_row_that_the_user_may_not_see(client, scena
     assert private.exists() and not visible_to(private, user).exists(), "precondition: the private rows are hidden"
     client.force_login(user)
 
-    response = _post_sync(client, device, "device", port_ids, exclude_columns=exclude_columns, htmx=True)
+    response = _post_sync(client, device, port_ids, exclude_columns=exclude_columns, htmx=True)
 
     texts = [text for _level, text in messages_on(response.wsgi_request)]
     assert texts
@@ -713,7 +698,7 @@ def test_the_channel_children_that_netbox_renames_must_be_in_the_change_scope(cl
     }.get(scope, {"pk": parent.pk})
     client.force_login(_user(f"written-scope-channels-{scope}-user", Device, Interface, view=view, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans", "type"))
+    response = _post_sync(client, device, [1], exclude_columns=("vlans", "type"))
 
     parent.refresh_from_db()
     child.refresh_from_db()
@@ -743,7 +728,7 @@ def test_a_model_with_channels_but_without_the_channel_rename_of_netbox_fails_th
     monkeypatch.setattr(mixins, "InterfaceChannelRenameMixin", type("OtherChannelRename", (), {}))
 
     with pytest.raises(RuntimeError, match="channel"):
-        _post_sync(client, device, "device", [1], exclude_columns=("vlans", "type"))
+        _post_sync(client, device, [1], exclude_columns=("vlans", "type"))
 
     assert Interface.objects.get(pk=parent.pk).name == "eth-old"
 

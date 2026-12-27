@@ -1118,25 +1118,6 @@ class CacheMixin(SyncSubjectClaimMixin):
 
         return sync_snapshot_key(obj, data_type, server_key)
 
-    def get_vlan_overrides_key(self, obj, server_key):
-        """
-        Return the cache key of the VLAN scopes that the user applied to all rows.
-
-        The value maps each VID to its choice, ``global`` or ``group:<pk>``, so the choice holds on
-        every page of the table. Each LibreNMS server has its own key.
-
-        Args:
-            obj (Device): The device whose choices are cached.
-            server_key (str): The configured LibreNMS server key; a blank key raises ValueError.
-
-        Returns:
-            str: The cache key for the device and server.
-
-        """
-        from netbox_librenms_plugin.sync_cache import sync_vlan_overrides_key
-
-        return sync_vlan_overrides_key(obj, server_key)
-
 
 class VlanAssignmentMixin:
     """

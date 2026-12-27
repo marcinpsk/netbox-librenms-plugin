@@ -15,6 +15,7 @@ from netbox.config import get_config
 
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_interface
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _configure_test_server, _serve_librenms_ip_rows
@@ -329,26 +330,17 @@ class TestRenderingTheMenu:
 
         assert _menu_state(_tab(client, device)) == FACTORY_STATE
 
-    def test_the_tab_swapped_in_after_a_sync_keeps_the_saved_choice(self, client):
+    def test_the_tab_read_after_a_sync_keeps_the_saved_choice(self, client):
         device = self._device("sync-options-swap")
         client.force_login(_user("sync-options-swap-user"))
         saved = {"auto_select_lag_members": False, "exclude_columns": ["mac_address", "mtu"]}
         assert _save(client, saved).status_code == 200
 
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-                kwargs={"object_type": "device", "object_id": device.pk},
-            )
-            + "?interface_name_field=ifName",
-            {"server_key": SERVER_KEY, "select": [str(PORT_ID)], "exclude_columns": ["mac_address", "mtu"]},
-            HTTP_HX_REQUEST="true",
-        )
+        response = post_interface_sync(client, device, [PORT_ID], htmx=True, exclude_columns=("mac_address", "mtu"))
 
         assert response.status_code == 200
-        html = response.content.decode()
-        assert "Selected interfaces synced successfully." in html
-        assert _menu_state(html) == saved
+        assert "Selected interfaces synced successfully." in response.content.decode()
+        assert _menu_state(_tab(client, device)) == saved
 
     def test_a_saved_choice_is_not_shown_to_another_user(self, client):
         device = self._device("sync-options-other")

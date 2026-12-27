@@ -16,6 +16,14 @@ from django.urls import reverse
 
 from netbox_librenms_plugin.models import LibreNMSSettings
 from netbox_librenms_plugin.tests.conftest import make_device, make_virtual_chassis
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    answered,
+    choose_member,
+    choose_vlans,
+    dialog_url,
+    interface_tab,
+    post_interface_sync,
+)
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -470,9 +478,14 @@ def _interface_tab(client, device):
     return unescape(response.content.decode())
 
 
+def _unsigned(row):
+    """Return *row* without the signing time and the signature of its token, which differ between two renders."""
+    return re.sub(r'(data-evidence="[^:"]*:[^:"]*)[^"]*"', r'\1"', row)
+
+
 def _table_rows(html, attribute):
     return {
-        int(match.group(1)): match.group(0)
+        int(match.group(1)): _unsigned(match.group(0))
         for match in re.finditer(rf'<tr[^>]*{attribute}="([^"]+)"[^>]*>.*?</tr>', html, flags=re.S)
         if match.group(1).isdigit()
     }
@@ -520,13 +533,11 @@ def test_an_interface_row_on_a_hidden_member_names_no_member_and_offers_no_actio
     # A timestamp can hold these digits, so only a whole number counts.
     assert re.search(r"(?<!\d)799(?!\d)", html) is None
     assert f'data-device-id="{hidden.pk}"' not in html
-    for select in re.findall(
-        r"<select[^>]*vc-member-select.*?</select>|<select[^>]*bulk-vc-member.*?</select>", html, re.S
-    ):
+    for select in re.findall(r"<select[^>]*vc-member-select.*?</select>", html, re.S):
         assert f'value="{hidden.pk}"' not in select
-    (bulk,) = re.findall(r'<select id="bulk-vc-member-select".*?</select>', html, re.S)
-    assert re.findall(r'<option value="(\d+)"', bulk) == [str(page.pk)]
-    rows = _table_rows(html, "data-port-id")
+    dialog = client.get(dialog_url(page, "interface_members")).content.decode()
+    assert re.findall(r'<option value="(\d+)"', dialog) == [str(page.pk)]
+    rows = _table_rows(html, "data-row-key")
     assert f'value="{page.pk}" selected' in rows[700]
     for port_id in (701, 702, 703):
         row = rows[port_id]
@@ -534,57 +545,49 @@ def test_an_interface_row_on_a_hidden_member_names_no_member_and_offers_no_actio
         assert f'value="{page.pk}" selected' not in row
         assert 'name="sync_one"' not in row
         assert "data-device-id" not in row
+        assert "data-evidence" not in row
         (checkbox,) = re.findall(r'<input[^>]*name="select"[^>]*>', row)
         assert "disabled" in checkbox
-    blocked = json.loads(re.search(r'data-blocked-port-ids="(\[[^\]]*\])"', html).group(1))
-    assert {"701", "702", "703"} <= set(blocked)
-    assert "700" not in blocked
+    assert "data-evidence" in rows[700]
 
 
-def test_the_interface_verify_of_a_hidden_member_row_returns_no_hidden_identity(client, default_server):
+def test_the_row_read_of_a_hidden_member_row_returns_no_hidden_identity(client, default_server):
     from dcim.models import Interface
 
     from netbox_librenms_plugin.tests.conftest import make_interface
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
     from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
 
-    page, hidden = _chassis("iface-verify-scope")
+    page, hidden = _chassis("iface-read-scope")
     seed_mapping(page, "default", own=14211)
     bound = make_interface(hidden, "Ethernet9", iface_type="1000base-t")
     seed_mapping(bound, "default", own=712, save=True)
     seed_interfaces_snapshot(page, [_interface_port(712, "Ethernet9")], server_key="default")
-    client.force_login(_page_only_user("iface-verify-scope-user", page, extra=[("view", Interface, None)]))
+    client.force_login(_page_only_user("iface-read-scope-user", page, extra=[("view", Interface, None)]))
 
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"),
-        data=json.dumps({"device_id": page.pk, "origin_device_id": page.pk, "port_id": 712, "server_key": "default"}),
-        content_type="application/json",
+    row = _read_row(client, page, 712)
+
+    assert hidden.name not in row
+    assert hidden.get_absolute_url() not in row
+    assert bound.get_absolute_url() not in row
+    assert f'"{hidden.pk}"' not in row
+
+
+def _read_row(client, device, port_id):
+    """Return one interface row as the page reads it again after the change of a choice."""
+    url = reverse(
+        "plugins:netbox_librenms_plugin:interface_row",
+        kwargs={"object_type": "device", "pk": device.pk, "row_key": str(port_id)},
     )
-
-    body = json.dumps(response.json())
+    response = client.get(url, {"server_key": "default", "interface_name_field": "ifName"})
     assert response.status_code == 200
-    assert hidden.name not in body
-    assert hidden.get_absolute_url() not in body
-    assert bound.get_absolute_url() not in body
-    assert f'\\"{hidden.pk}\\"' not in body
+    return _unsigned(response.content.decode())
 
 
-def _verify_port(client, device, port_id):
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"),
-        data=json.dumps(
-            {"device_id": device.pk, "origin_device_id": device.pk, "port_id": port_id, "server_key": "default"}
-        ),
-        content_type="application/json",
-    )
-    assert response.status_code == 200
-    return json.dumps(response.json(), sort_keys=True)
-
-
-def test_an_interface_the_user_may_neither_view_nor_change_is_absent_from_the_tab_and_the_verify(
+def test_an_interface_the_user_may_neither_view_nor_change_is_absent_from_the_tab_and_the_row_read(
     client, default_server
 ):
-    """An interface outside the view and the change grant: the row and the verify read as if it did not exist."""
+    """An interface outside the view and the change grant: the row reads as if it did not exist."""
     from dcim.models import Device, Interface
 
     from netbox_librenms_plugin.tests.conftest import make_interface
@@ -603,16 +606,16 @@ def test_an_interface_the_user_may_neither_view_nor_change_is_absent_from_the_ta
     hidden_marks = (hidden.name, hidden.get_absolute_url(), hidden.type, f'"{hidden.pk}"')
 
     hidden_html = _interface_tab(client, owner)
-    hidden_verify = _verify_port(client, owner, 905)
+    hidden_read = _read_row(client, owner, 905)
     hidden.delete()
     absent_html = _interface_tab(client, owner)
-    absent_verify = _verify_port(client, owner, 905)
+    absent_read = _read_row(client, owner, 905)
 
     for mark in hidden_marks:
         assert mark not in hidden_html
-        assert mark not in hidden_verify
-    assert hidden_verify == absent_verify
-    assert _table_rows(hidden_html, "data-port-id")[905] == _table_rows(absent_html, "data-port-id")[905]
+        assert mark not in hidden_read
+    assert hidden_read == absent_read
+    assert _table_rows(hidden_html, "data-row-key")[905] == _table_rows(absent_html, "data-row-key")[905]
 
 
 def test_a_port_bound_on_an_interface_the_user_cannot_view_never_resolves_to_a_visible_namesake(client, default_server):
@@ -635,11 +638,11 @@ def test_a_port_bound_on_an_interface_the_user_cannot_view_never_resolves_to_a_v
         user = grant(user, action, Interface, constraints={"name": "Ethernet6"})
     client.force_login(user)
 
-    with_namesake = (_table_rows(_interface_tab(client, owner), "data-port-id")[906], _verify_port(client, owner, 906))
+    with_namesake = (_table_rows(_interface_tab(client, owner), "data-row-key")[906], _read_row(client, owner, 906))
     namesake.delete()
     without_namesake = (
-        _table_rows(_interface_tab(client, owner), "data-port-id")[906],
-        _verify_port(client, owner, 906),
+        _table_rows(_interface_tab(client, owner), "data-row-key")[906],
+        _read_row(client, owner, 906),
     )
 
     # The row compares with no interface in both cases: the namesake does not stand in for the bound port.
@@ -670,38 +673,15 @@ def test_a_hidden_members_platform_does_not_decide_its_rows(client, default_serv
     )
     client.force_login(_page_only_user("iface-hidden-platform-user", page, extra=[("view", Interface, None)]))
 
-    rows = _table_rows(_interface_tab(client, page), "data-port-id")
+    rows = _table_rows(_interface_tab(client, page), "data-row-key")
 
     # The row is decided on the global rules, which ignore nothing here.
     assert set(rows) == {740, 742}
 
 
-def test_a_visible_cross_member_lag_reads_the_same_in_the_table_and_the_verify(client, default_server):
-    """Interface A on member 1 is in LAG B on member 2, and LibreNMS reports no LAG: both show the NetBox-only LAG."""
-    from netbox_librenms_plugin.tests.conftest import make_interface, make_superuser
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
-
-    page, other = _chassis("rel-cross-member")
-    seed_mapping(page, "default", own=14271)
-    member = make_interface(page, "Gi1/0/1", iface_type="1000base-t")
-    seed_mapping(member, "default", own=901, save=True)
-    member.lag = make_interface(other, "Po2", iface_type="lag")
-    member.save()
-    seed_interfaces_snapshot(page, [_interface_port(901, "Gi1/0/1")], server_key="default")
-    client.force_login(make_superuser("rel-cross-member-user"))
-
-    row = _table_rows(_interface_tab(client, page), "data-port-id")[901]
-    table_cell = re.search(r'<td data-col="parent">(.*?)</td>', row, re.S).group(1)
-    verify_cell = json.loads(_verify_port(client, page, 901))["formatted_row"]["parent"]
-
-    assert table_cell
-    assert verify_cell == table_cell
-
-
 @pytest.mark.parametrize("relation", ["lag", "parent", "bridge"])
 def test_a_hidden_relationship_target_renders_the_same_as_no_target(client, default_server, relation):
-    """A visible interface whose LAG, parent or bridge the user cannot view: table and verify read as no target."""
+    """A visible interface whose LAG, parent or bridge the user cannot view: the row reads as with no target."""
     from dcim.models import Device, Interface
 
     from netbox_librenms_plugin.tests.conftest import make_interface
@@ -719,15 +699,15 @@ def test_a_hidden_relationship_target_renders_the_same_as_no_target(client, defa
 
     setattr(visible, relation, target)
     visible.save()
-    hidden_row = _table_rows(_interface_tab(client, owner), "data-port-id")[801]
-    hidden_verify = _verify_port(client, owner, 801)
+    hidden_row = _table_rows(_interface_tab(client, owner), "data-row-key")[801]
+    hidden_read = _read_row(client, owner, 801)
     setattr(visible, relation, None)
     visible.save()
-    absent_row = _table_rows(_interface_tab(client, owner), "data-port-id")[801]
-    absent_verify = _verify_port(client, owner, 801)
+    absent_row = _table_rows(_interface_tab(client, owner), "data-row-key")[801]
+    absent_read = _read_row(client, owner, 801)
 
     assert hidden_row == absent_row
-    assert hidden_verify == absent_verify
+    assert hidden_read == absent_read
 
 
 # =============================================================================
@@ -1194,10 +1174,10 @@ def test_the_interface_rows_follow_a_change_grant_that_a_related_object_moves(cl
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     client.force_login(grant(user, "change", Device, constraints={"tenant__name": tenant.name}))
 
-    shown = _table_rows(_interface_tab(client, page), "data-port-id")[951]
+    shown = _table_rows(_interface_tab(client, page), "data-row-key")[951]
     # The edit changes no device, interface or grant row: only the tenant that the grant reads.
     Tenant.objects.filter(pk=tenant.pk).update(name="Renamed Scope Tenant")
-    withheld = _table_rows(_interface_tab(client, page), "data-port-id")[951]
+    withheld = _table_rows(_interface_tab(client, page), "data-row-key")[951]
 
     assert f'value="{member.pk}" selected' in shown
     assert 'name="sync_one"' in shown
@@ -1226,9 +1206,9 @@ def test_the_platform_modal_lists_only_the_manufacturers_that_the_user_may_see(c
     assert list(response.context["manufacturers"]) == ([shown] if manufacturer_grant else [])
 
 
-@pytest.mark.parametrize("endpoint", ["verify_interface", "verify_cable"])
-def test_a_verify_accepts_a_member_that_the_user_may_only_change(client, default_server, endpoint):
-    """The member selector offers a change-only member, so the verify of that selection reads it too."""
+@pytest.mark.parametrize("tab", ["interfaces", "cables"])
+def test_the_choice_of_a_member_that_the_user_may_only_change_is_accepted(client, default_server, tab):
+    """The member selector offers a change-only member, so its choice is accepted too."""
     from dcim.models import Device, Interface
 
     from netbox_librenms_plugin.tests.source_snapshot_helpers import (
@@ -1238,7 +1218,7 @@ def test_a_verify_accepts_a_member_that_the_user_may_only_change(client, default
         seed_interfaces_snapshot,
     )
 
-    page, member = _chassis(f"verify-change-member-{endpoint}")
+    page, member = _chassis(f"choice-change-member-{tab}")
     seed_mapping(page, "default", own=14301)
     seed_interfaces_snapshot(page, [_interface_port(960, "Ethernet2/1")], server_key="default")
     seed_cables_snapshot(
@@ -1247,15 +1227,16 @@ def test_a_verify_accepts_a_member_that_the_user_may_only_change(client, default
         [port_row(960, "Ethernet2/1", device_id=14301, if_descr=None)],
         server_key="default",
     )
-    user = make_user_with_perms(f"verify-change-member-{endpoint}-user", [("view", Interface)])
+    user = make_user_with_perms(f"choice-change-member-{tab}-user", [("view", Interface)])
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     client.force_login(grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]}))
-    body = {"device_id": member.pk, "origin_device_id": page.pk, "server_key": "default"}
-    body.update({"port_id": 960} if endpoint == "verify_interface" else {"row_id": "960"})
 
-    response = client.post(
-        reverse(f"plugins:netbox_librenms_plugin:{endpoint}"), data=json.dumps(body), content_type="application/json"
-    )
+    if tab == "interfaces":
+        response = choose_member(client, interface_tab(client, page), 960, member.pk)
+    else:
+        body = {"device_id": member.pk, "origin_device_id": page.pk, "server_key": "default", "row_id": "960"}
+        url = reverse("plugins:netbox_librenms_plugin:verify_cable")
+        response = client.post(url, data=json.dumps(body), content_type="application/json")
 
     assert response.status_code == 200, response.content.decode()
 
@@ -1331,18 +1312,7 @@ def test_the_interface_sync_writes_on_a_member_that_the_user_may_only_change(cli
         )
     )
 
-    client.post(
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-            kwargs={"object_type": "device", "object_id": page.pk},
-        ),
-        {
-            "server_key": "default",
-            "interface_name_field": "ifName",
-            "select": "961",
-            "device_selection_961": member.pk,
-        },
-    )
+    post_interface_sync(client, page, [961], htmx=False, members={961: member.pk}, exclude_columns=())
 
     assert Interface.objects.get(name="Ethernet2/1").device == member
 
@@ -1428,9 +1398,9 @@ def test_the_cable_sync_cables_a_selected_member_that_the_user_may_only_change(c
     assert local.cable_id is not None and local.cable_id == remote_port.cable_id, response.content.decode()
 
 
-@pytest.mark.parametrize("action", ["vlan-verify", "vlan-overrides", "picker", "create"])
+@pytest.mark.parametrize("action", ["vlans", "picker", "create"])
 def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_change(client, default_server, action):
-    """The verify answers with the actions of the selected member, so each of them reads the member in the same scope."""
+    """The row shows the actions of its member, so each of them reads the member in the same scope."""
     from dcim.models import Cable, Device, Interface
     from ipam.models import VLAN, VLANGroup
 
@@ -1465,30 +1435,21 @@ def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_chang
         {"row_id": "965", "server_key": "default", "expected_local_id": local.pk},
     )
 
-    if action == "vlan-verify":
-        body = {
-            "object_type": "device",
-            "device_id": member.pk,
-            "interface_name": "Ethernet2/1",
-            "vlan_type": "U",
-            "vid": "10",
-            "scope": "global",
-        }
-        response = client.post(reverse(f"{base}:verify_vlan_group"), json.dumps(body), content_type="application/json")
-    elif action == "vlan-overrides":
-        body = {"object_type": "device", "device_id": member.pk, "choices": {"10": "global"}, "server_key": "default"}
-        url = reverse(f"{base}:save_vlan_group_overrides")
-        response = client.post(url, json.dumps(body), content_type="application/json")
+    if action == "vlans":
+        # The row stands for the interface of the member.
+        seed_mapping(local, "default", own=965)
+        tab = interface_tab(client, page)
+        assert client.get(dialog_url(page, "interface_vlans", row_key="965")).status_code == 200
+        answered(choose_vlans(client, tab, page, 965, {10: "global"}))
     else:
         response = client.get(reverse(f"{base}:cable_remote_{action}", args=[member.pk]), row)
+        assert response.status_code == 200, response.content.decode()
 
-    assert response.status_code == 200, response.content.decode()
 
-
-def test_the_rebind_of_a_verified_row_binds_an_interface_of_a_member_that_the_user_may_only_change(
+def test_the_rebind_of_a_chosen_member_binds_an_interface_of_a_member_that_the_user_may_only_change(
     client, default_server
 ):
-    """The verify of a change-only member gives a Rebind button whose URL names that member."""
+    """The row of a change-only member offers its Rebind, and the Rebind reads the choice."""
     from dcim.models import Interface
 
     from netbox_librenms_plugin.server_mappings import read_mapping
@@ -1503,21 +1464,12 @@ def test_the_rebind_of_a_verified_row_binds_an_interface_of_a_member_that_the_us
     client.force_login(
         _change_only_member_user("rebind-change-member-user", page, member, ("view", Interface), ("change", Interface))
     )
-    body = {
-        "device_id": member.pk,
-        "origin_device_id": page.pk,
-        "server_key": "default",
-        "port_id": 966,
-        "interface_name_field": "ifName",
-    }
-    verified = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"), json.dumps(body), content_type="application/json"
-    )
+    answered(choose_member(client, interface_tab(client, page), 966, member.pk))
     rebind_url = reverse(
         "plugins:netbox_librenms_plugin:rebind_interface_port",
-        kwargs={"object_type": "device", "object_id": member.pk},
+        kwargs={"object_type": "device", "object_id": page.pk},
     )
-    assert rebind_url in json.dumps(verified.json())
+    assert rebind_url in _read_row(client, page, 966)
 
     rebound = client.post(
         f"{rebind_url}?interface_name_field=ifName",
@@ -1525,7 +1477,6 @@ def test_the_rebind_of_a_verified_row_binds_an_interface_of_a_member_that_the_us
         follow=True,
     )
 
-    # The redirect ends on the sync page of the member, which the user may see too.
     assert rebound.status_code == 200
     holder.refresh_from_db()
     assert read_mapping(holder).own_id("default") == 966

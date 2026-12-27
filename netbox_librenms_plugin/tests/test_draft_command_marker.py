@@ -1,5 +1,5 @@
 """
-Guards for the templates of the tabs on the draft (IP Addresses, VLANs), which ``sync_draft.js`` drives.
+Guards for the templates of the tabs on the draft (Interfaces, IP Addresses, VLANs), which ``sync_draft.js`` drives.
 
 Every element that posts carries ``data-draft-command``. The draft writer keys on that marker alone: a post that
 it does not see as a command neither waits for the draft writes nor makes the READs sent before it stale, so an
@@ -25,6 +25,13 @@ import pytest
 PACKAGE = Path(__file__).resolve().parents[1]
 TEMPLATES = PACKAGE / "templates"
 TAB_VIEWS = {
+    "interfaces": (
+        "views/base/interfaces_view.py",
+        "views/object_sync/interface_draft.py",
+        "views/sync/interfaces.py",
+        "views/object_sync/cache_status.py",
+        "views/object_sync/devices.py",
+    ),
     "ipaddresses": ("views/base/ip_addresses_view.py", "views/sync/ip_addresses.py"),
     "vlans": ("views/base/vlan_table_view.py", "views/sync/vlans.py"),
 }
@@ -33,14 +40,14 @@ INCLUDE = re.compile(r"""\{%\s*include\s+["'](netbox_librenms_plugin/[\w/.-]+\.h
 # One opening tag; a template tag inside it can hold ">".
 OPENING_TAG = re.compile(r"<[a-zA-Z][\w-]*((?:[^>{]|\{[^}]*\})*)>")
 POSTS = re.compile(r"""\bmethod\s*=\s*["']post["']|\bhx-(?:post|put|patch|delete)\s*=""", re.IGNORECASE)
-MARKER = re.compile(r"""\bdata-draft-command\s*=\s*["'](?:draft|confirm|action|refresh)["']""")
+MARKER = re.compile(r"""\bdata-draft-command\s*=\s*["'](?:draft|confirm|choice|action|refresh)["']""")
 MODAL = re.compile(r"""\bclass\s*=\s*(?:"[^"]*(?<![\w-])modal(?![\w-])|'[^']*(?<![\w-])modal(?![\w-]))""")
 LOADS_DIALOG = re.compile(r"""(?=.*\bhx-get\s*=)(?=.*\bhx-target\s*=\s*["']\#htmx-modal-content["'])""", re.DOTALL)
 REPLACES_DIALOG = re.compile(r"""\bhx-sync\s*=\s*["']\#htmx-modal-content:replace["']""")
 
 
 # The tables of the tabs on the draft, which render some posting elements in Python.
-TAB_TABLES = ("tables/vlans.py", "tables/ipaddresses.py", "tables/draft_rows.py")
+TAB_TABLES = ("tables/interfaces.py", "tables/vlans.py", "tables/ipaddresses.py", "tables/draft_rows.py")
 
 
 def python_markup(path):
@@ -94,6 +101,18 @@ def unmarked_posting_tags(text):
 @pytest.mark.parametrize(
     ("tab", "templates"),
     [
+        (
+            "interfaces",
+            {
+                "_interface_sync_content.html",
+                "inc/_interface_sync_refresh.html",
+                "htmx/interface_members.html",
+                "htmx/interface_type_help.html",
+                "htmx/interface_vlans.html",
+                "htmx/netbox_only_interfaces.html",
+                "htmx/relationship_diagnostics.html",
+            },
+        ),
         (
             "ipaddresses",
             {

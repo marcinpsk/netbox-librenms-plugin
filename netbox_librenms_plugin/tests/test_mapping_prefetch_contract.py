@@ -9,7 +9,6 @@ missing prefetch changes no query count, so the spy tests catch it today and the
 catch it after the storage moves to its own tables.
 """
 
-import json
 import re
 
 import pytest
@@ -823,22 +822,23 @@ def test_the_interfaces_tab_of_a_virtual_machine_prefetches_its_interfaces(super
     _assert_prefetched(spy, vm, read=VMInterface)
 
 
+def _interface_row(client, device, port_id):
+    """Read one row of the interfaces tab of *device*, as its page does after a choice."""
+    url = reverse("plugins:netbox_librenms_plugin:interface_row", args=["device", device.pk, port_id])
+    response = client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"})
+    assert response.status_code == 200
+    return response
+
+
 @pytest.mark.django_db
-def test_an_interface_verify_prefetches_the_relationship_index(superuser_client):
-    """The verify repaint indexes the owner's interfaces by bound port, then enriches and renders the row's LAG."""
+def test_an_interface_row_read_prefetches_the_relationship_index(superuser_client):
+    """The row read indexes the owner's interfaces by bound port, then enriches and renders the row's LAG."""
     device = _interfaces_device("prefetch-verify", 6)
 
     with spy_mapping_reads() as spy:
-        response = superuser_client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            json.dumps(
-                {"device_id": device.pk, "port_id": 1001, "interface_name_field": "ifName", "server_key": SERVER_KEY}
-            ),
-            content_type="application/json",
-        )
+        response = _interface_row(superuser_client, device, 1001)
 
-    assert response.status_code == 200
-    assert "ae0" in response.json()["formatted_row"]["parent"]
+    assert "ae0" in response.content.decode()
     _assert_prefetched(spy, device, read=Interface)
 
 
@@ -1412,26 +1412,20 @@ def test_a_chassis_tab_loads_the_member_interfaces_once(superuser_client, tab):
 
 
 @pytest.mark.django_db
-def test_a_chassis_interface_verify_reads_the_member_identities_once(superuser_client):
-    """The verify repaint reads the bound port of every member's interfaces in one values query."""
+def test_a_chassis_interface_row_read_reads_the_member_identities_once(superuser_client):
+    """The row read reads the bound port of every member's interfaces in one values query."""
 
-    def verify(tag, members):
+    def read(tag, members):
         chassis, ports = _chassis_with_interfaces(tag, members)
         seed_interfaces_snapshot(chassis[0], ports, server_key=SERVER_KEY)
-        body = {"device_id": chassis[0].pk, "port_id": ports[0]["port_id"], "interface_name_field": "ifName"}
         with CaptureQueriesContext(connection) as queries:
-            response = superuser_client.post(
-                reverse("plugins:netbox_librenms_plugin:verify_interface"),
-                json.dumps({**body, "server_key": SERVER_KEY}),
-                content_type="application/json",
-            )
-        assert response.status_code == 200
+            _interface_row(superuser_client, chassis[0], ports[0]["port_id"])
         # A read of interface rows with their stored mapping; one per member before the batch.
         return sum(
             'FROM "dcim_interface"' in query["sql"] and "custom_field_data" in query["sql"]
             for query in queries.captured_queries
         )
 
-    verify("prefetch-verify-vc-warm", 2)
+    read("prefetch-row-vc-warm", 2)
 
-    assert verify("prefetch-verify-vc-2", 2) == verify("prefetch-verify-vc-6", 6)
+    assert read("prefetch-row-vc-2", 2) == read("prefetch-row-vc-6", 6)

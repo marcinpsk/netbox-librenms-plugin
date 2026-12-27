@@ -349,6 +349,7 @@ class TestInterfaceViewWithRealObjects:
         from dcim.models import Device, Interface
         from django.urls import reverse
 
+        from netbox_librenms_plugin.server_mappings import read_mapping
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
         settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]["default"]["cache_timeout"] = 300
@@ -407,7 +408,7 @@ class TestInterfaceViewWithRealObjects:
         html = response.content.decode()
 
         def interface_row(interface):
-            marker = f'data-interface="{interface.name}"'
+            marker = f'data-row-key="{read_mapping(interface).own_id("default")}"'
             marker_index = html.index(marker)
             return html[html.rindex("<tr", 0, marker_index) : html.index("</tr>", marker_index)]
 

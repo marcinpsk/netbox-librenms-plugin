@@ -160,7 +160,7 @@ class TestOwners:
     def test_the_chosen_member_wins_over_the_member_that_the_name_gives(self):
         first, second = _chassis("plan-member")
         ports = [sync_port(1, "Ethernet1/1"), sync_port(2, "Ethernet2/1"), sync_port(3, "mgmt0", if_type="other")]
-        plans = _plan(first, ports, members={1: (str(second.pk),)})
+        plans = _plan(first, ports, members={1: second.pk})
 
         assert [plans[port].owner for port in (1, 2, 3)] == [second, second, None]
         assert plans[3].operation is None
@@ -277,8 +277,6 @@ class TestVLANs:
         assert outcome(vlans={1: {10: GLOBAL, 20: GLOBAL}}) == (VLANState.RESOLVED, everywhere, missing)
         chosen = {10: scope_choice(groups[0].pk), 20: scope_choice(groups[0].pk)}
         assert outcome(vlans={1: chosen}) == (VLANState.RESOLVED, in_group[0], missing)
-        assert outcome(vlans={1: {}}) == (VLANState.AMBIGUOUS, None, VLANState.AMBIGUOUS)
-        assert outcome(vlans_for_all={10: GLOBAL}) == (VLANState.RESOLVED, everywhere, missing)
         assert outcome(vlans={1: {10: scope_choice(999_999), 20: GLOBAL}}) == (
             VLANState.UNAVAILABLE,
             None,

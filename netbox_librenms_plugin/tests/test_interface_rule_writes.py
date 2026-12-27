@@ -8,7 +8,6 @@ guard that keeps rule selection in ``interface_rules``.
 """
 
 import ast
-import json
 import re
 from html import unescape
 from pathlib import Path
@@ -31,6 +30,12 @@ from netbox_librenms_plugin.tests.conftest import (
     make_interface,
     make_superuser,
     make_virtual_chassis_members,
+)
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    post_interface_sync,
+    select_interfaces,
+    submit_interfaces,
+    sync_interface_row,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import (
@@ -91,39 +96,24 @@ def _po_lag_os():
     return PO_LAG_OS
 
 
-def _sync(client, owner, *, select=(), sync_one=None, extra=None, htmx=False):
-    data = {"server_key": SERVER_KEY, "select": [str(port_id) for port_id in select], **(extra or {})}
-    if sync_one is not None:
-        data["sync_one"] = str(sync_one)
-    url = (
-        reverse(
-            "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-            kwargs={"object_type": "device", "object_id": owner.pk},
-        )
-        + "?interface_name_field=ifName"
-    )
-    return client.post(url, data, **({"HTTP_HX_REQUEST": "true"} if htmx else {}))
+def _sync(client, owner, select, **post_kwargs):
+    return post_interface_sync(client, owner, select, htmx=False, exclude_columns=(), **post_kwargs)
 
 
 def _messages(response):
     return [str(message) for message in get_messages(response.wsgi_request)]
 
 
-def _messages_of(request):
-    return [str(message) for message in get_messages(request)]
+def _move_platform_after_the_read(monkeypatch, moved_to):
+    """Change the platform right after the sync view reads the page object, as a concurrent request does."""
+    real_read = SyncInterfacesView.get_object
 
-
-class _PlatformMovesAfterTheRead(SyncInterfacesView):
-    """The real sync view, with a concurrent platform change right after it reads the page device."""
-
-    def __init__(self, *, moved_to, **kwargs):
-        super().__init__(**kwargs)
-        self.moved_to = moved_to
-
-    def get_object(self, object_type, object_id):
-        obj = super().get_object(object_type, object_id)
-        type(obj).objects.filter(pk=obj.pk).update(platform=self.moved_to)
+    def read_then_move(self, object_type, object_id):
+        obj = real_read(self, object_type, object_id)
+        type(obj).objects.filter(pk=obj.pk).update(platform=moved_to)
         return obj
+
+    monkeypatch.setattr(SyncInterfacesView, "get_object", read_then_move)
 
 
 def _tab_row(client, owner, port_id):
@@ -132,7 +122,7 @@ def _tab_row(client, owner, port_id):
         kwargs={"object_type": "device", "pk": owner.pk, "tab": "interfaces"},
     )
     html = unescape(client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"}).content.decode())
-    match = re.search(rf'<tr[^>]*data-port-id="{port_id}"[^>]*>.*?</tr>', html, flags=re.S)
+    match = re.search(rf'<tr[^>]*data-row-key="{port_id}"[^>]*>.*?</tr>', html, flags=re.S)
     assert match is not None
     return match.group(0)
 
@@ -180,13 +170,15 @@ class TestAnIgnoredPortIsNeverWritten:
         device, rule = _ignore_vlans("rule-write-bulk")
         _seed(device, [_port(100, "eth0"), _port(101, "Vlan10", if_type="propVirtual")])
 
-        response = _sync(superuser_client, device, select=[100, 101])
+        response = _sync(superuser_client, device, [100, 101])
 
         assert list(Interface.objects.filter(device=device).values_list("name", flat=True)) == ["eth0"]
-        assert any(f"Vlan10 (ignored by interface rule {rule.pk} ({rule}))" in text for text in _messages(response))
+        assert any(
+            "Vlan10" in text and f"ignored by interface rule {rule.pk} ({rule})" in text for text in _messages(response)
+        )
 
     def test_a_sync_one_post_does_not_change_an_existing_interface(self, superuser_client):
-        device, rule = _ignore_vlans("rule-write-one")
+        device, _rule = _ignore_vlans("rule-write-one")
         existing = _bound(device, "Vlan10", 101, iface_type="virtual")
         existing.description = "keep"
         existing.mtu = 9000
@@ -195,17 +187,17 @@ class TestAnIgnoredPortIsNeverWritten:
         before = _state(existing)
         _seed(device, [_port(101, "Vlan10", if_type="propVirtual")])
 
-        response = _sync(superuser_client, device, sync_one=101)
+        response = sync_interface_row(superuser_client, device, 101, exclude_columns=())
 
         assert _state(existing) == before
-        assert any(f"Vlan10 (ignored by interface rule {rule.pk}" in text for text in _messages(response))
+        assert [message.level_tag for message in get_messages(response.wsgi_request)] == ["danger"]
 
     def test_column_exclusions_do_not_bypass_the_rules(self, superuser_client):
         device, _rule = _ignore_vlans("rule-write-excluded")
         _seed(device, [_port(101, "Vlan10", if_type="propVirtual")])
         excluded = ["name", "type", "speed", "vlans", "mac_address", "mtu", "enabled", "description"]
 
-        _sync(superuser_client, device, select=[101], extra={"exclude_columns": excluded})
+        post_interface_sync(superuser_client, device, [101], htmx=False, exclude_columns=excluded)
 
         assert not Interface.objects.filter(device=device).exists()
 
@@ -216,7 +208,7 @@ class TestAnIgnoredPortIsNeverWritten:
         del port["ifSpeed"]
         _seed(device, [port])
 
-        response = _sync(superuser_client, device, select=[100])
+        response = _sync(superuser_client, device, [100])
 
         assert not Interface.objects.filter(device=device).exists()
         assert any("record has no ifSpeed; refresh the data" in text for text in _messages(response))
@@ -237,12 +229,12 @@ class TestAnAmbiguousPortIsNeverWritten:
         before = _state(existing)
         _seed(device, [_port(400, "Te1/1"), _port(401, "Te2/1/1")])
 
-        response = _sync(superuser_client, device, select=[400, 401])
+        response = _sync(superuser_client, device, [400, 401])
 
         assert not Interface.objects.filter(device=device, name="Te1/1").exists()
         assert _state(existing) == before
-        (skipped,) = [text for text in _messages(response) if "skipped" in text]
-        assert skipped.count("match with equal rank") == 2
+        refused = " ".join(_messages(response))
+        assert "Te1/1" in refused and "Te2/1/1" in refused and "match with equal rank" in refused
 
 
 @pytest.mark.django_db
@@ -262,7 +254,7 @@ class TestASetTypeRuleAgreesWithTheTable:
         _seed(device, [_port(500, if_name, descr=if_descr)])
 
         before = _tab_row(superuser_client, device, 500)
-        _sync(superuser_client, device, sync_one=500)
+        sync_interface_row(superuser_client, device, 500, exclude_columns=())
         after = _tab_row(superuser_client, device, 500)
 
         assert _shown_type(before) == "10gbase-x-sfpp"
@@ -293,7 +285,7 @@ class TestLegacyRulesKeepTheirResult:
         _seed(device, [_port(600, "eth0", speed=speed_bps)])
 
         shown = _shown_type(_tab_row(superuser_client, device, 600))
-        _sync(superuser_client, device, sync_one=600)
+        sync_interface_row(superuser_client, device, 600, exclude_columns=())
 
         assert shown == expected
         existing.refresh_from_db()
@@ -310,34 +302,15 @@ class TestAChassisRowNeedsItsOwner:
         first.save()
         _seed(first, [_port(700, "Vlan10", if_type="propVirtual")])
 
-        refused = _sync(superuser_client, first, select=[700])
-        _sync(superuser_client, first, select=[700], extra={"device_selection_700": str(second.pk)})
+        refused = _sync(superuser_client, first, [700])
+        _sync(superuser_client, first, [700], members={700: second.pk})
 
-        assert any("Vlan10 (select the Virtual Chassis member that owns it)" in text for text in _messages(refused))
+        assert "select the Virtual Chassis member that owns it" in " ".join(_messages(refused))
         assert list(Interface.objects.filter(name="Vlan10").values_list("device_id", flat=True)) == [second.pk]
 
-    def test_two_members_posted_for_one_row_refuse_the_row(self, superuser_client):
-        _vc, (first, second) = make_virtual_chassis_members("rule-write-vc-twice")
-        seed_mapping(first, SERVER_KEY, own=67, save=False)
-        first.save()
-        _seed(first, [_port(702, "Vlan10", if_type="propVirtual")])
-
-        response = _sync(
-            superuser_client, first, select=[702], extra={"device_selection_702": [str(second.pk), str(first.pk)]}
-        )
-
-        assert not Interface.objects.filter(name="Vlan10").exists()
-        assert any(
-            "Vlan10 (the request names more than one Virtual Chassis member for it)" in text
-            for text in _messages(response)
-        )
-
-    @pytest.mark.parametrize("posted_parent_member", ["other-member", "both-members"])
-    def test_auto_select_decides_an_added_row_with_the_owner_the_writer_uses(
-        self, superuser_client, posted_parent_member
-    ):
-        _vc, (first, second) = make_virtual_chassis_members(f"rule-walk-owner-{posted_parent_member}")
-        platform = _platform(f"rule-walk-owner-{posted_parent_member}")
+    def test_auto_select_takes_no_row_that_a_rule_of_its_own_owner_ignores(self, superuser_client):
+        _vc, (first, second) = make_virtual_chassis_members("rule-walk-owner")
+        platform = _platform("rule-walk-owner")
         InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform, name_pattern="^Po1$")
         seed_mapping(first, SERVER_KEY, own=69, save=False)
         first.platform = platform
@@ -353,19 +326,8 @@ class TestAChassisRowNeedsItsOwner:
             ],
             [port_pair(10, 20), port_pair(30, 20)],
         )
-        # A forged member for the auto-added parent: the writer never reads it for that row.
-        forged = [str(second.pk)] if posted_parent_member == "other-member" else [str(first.pk), str(second.pk)]
 
-        _sync(
-            superuser_client,
-            first,
-            select=[30],
-            extra={
-                "auto_select_lag_members": "1",
-                "device_selection_30": str(second.pk),
-                "device_selection_20": forged,
-            },
-        )
+        _sync(superuser_client, first, [30], auto_select=True, members={30: second.pk})
 
         # Po1 is ignored on its inferred member, so neither it nor its member behind it is walked to.
         assert set(Interface.objects.filter(device__in=[first, second]).values_list("name", "device_id")) == {
@@ -388,17 +350,16 @@ class TestAChassisRowNeedsItsOwner:
         response = _sync(
             superuser_client,
             first,
-            select=[21],
-            extra={"auto_select_lag_members": "1", "device_selection_21": str(second.pk)},
+            [21],
+            auto_select=True,
+            members={21: second.pk},
         )
 
         # No member can be inferred for the logical parent, so the walk refuses it, and says so.
         assert list(Interface.objects.filter(device__in=[first, second]).values_list("name", "device_id")) == [
             ("Ethernet2.100", second.pk)
         ]
-        assert any(
-            "related row Vlan100 not synced: selected target unavailable" in text for text in _messages(response)
-        )
+        assert any("related row Vlan100 not synced" in text for text in _messages(response))
 
     def test_the_selected_members_platform_decides(self, superuser_client):
         _vc, (first, second) = make_virtual_chassis_members("rule-write-vc-platform")
@@ -409,8 +370,8 @@ class TestAChassisRowNeedsItsOwner:
         first.save()
         _seed(first, [_port(701, "Vlan10", if_type="propVirtual")])
 
-        _sync(superuser_client, first, select=[701], extra={"device_selection_701": str(first.pk)})
-        _sync(superuser_client, first, select=[701], extra={"device_selection_701": str(second.pk)})
+        _sync(superuser_client, first, [701], members={701: first.pk})
+        _sync(superuser_client, first, [701], members={701: second.pk})
 
         assert list(Interface.objects.filter(name="Vlan10").values_list("device_id", flat=True)) == [second.pk]
 
@@ -440,7 +401,7 @@ class TestRelationshipEdges:
         device, member, aggregate, other_lag = _lag_scenario("rule-edge-aggregate", "^Po")
         aggregate_before = _state(aggregate)
 
-        response = _sync(superuser_client, device, select=[10], extra={"auto_select_lag_members": "1"})
+        response = _sync(superuser_client, device, [10], auto_select=True)
 
         member.refresh_from_db()
         assert member.lag_id == other_lag.pk
@@ -450,7 +411,7 @@ class TestRelationshipEdges:
     def test_an_ignored_member_is_not_linked(self, superuser_client):
         device, member, _aggregate, other_lag = _lag_scenario("rule-edge-member", "^Gi")
 
-        _sync(superuser_client, device, select=[10, 20])
+        _sync(superuser_client, device, [10, 20])
 
         member.refresh_from_db()
         assert member.lag_id == other_lag.pk
@@ -488,7 +449,7 @@ class TestRelationshipEdges:
             [port_pair(10, 20), port_pair(11, 20), port_pair(30, 20)],
         )
 
-        _sync(superuser_client, device, select=[30], extra={"auto_select_lag_members": "1"})
+        _sync(superuser_client, device, [30], auto_select=True, taken=[10, 11, 20])
 
         created = set(Interface.objects.filter(device=device).values_list("name", flat=True))
         assert created == ({"Po1.100"} if ignored else {"Po1.100", "Po1", "Gi0/1", "Gi0/2"})
@@ -542,7 +503,7 @@ class TestPromotionFollowsTheSetType:
             assert response.status_code == 409
             assert reason in response.json()["error"]
         else:
-            response = _sync(superuser_client, device, select=[10], extra={"exclude_columns": ["vlans"]})
+            response = post_interface_sync(superuser_client, device, [10], htmx=False, exclude_columns=("vlans",))
             assert any(f"LAG link to Po1 not synced; {reason}" in text for text in _messages(response))
 
         # The bulk pass still syncs the member's own fields; its link and the aggregate stay.
@@ -566,7 +527,7 @@ class TestPromotionFollowsTheSetType:
             assert response.status_code == 409
             assert f"Gi0/1.10: {reason}" in response.json()["error"]
         else:
-            response = _sync(superuser_client, device, select=[10], extra={"exclude_columns": ["vlans"]})
+            response = post_interface_sync(superuser_client, device, [10], htmx=False, exclude_columns=("vlans",))
             assert any(f"parent link to Gi0/1 not synced; {reason}" in text for text in _messages(response))
 
         # The bulk pass still syncs the child's own fields; its link, its type and the parent stay.
@@ -588,7 +549,7 @@ class TestPromotionFollowsTheSetType:
         if single_row:
             assert _relink(superuser_client, device, relation, 10, 20).status_code == 200
         else:
-            _sync(superuser_client, device, select=[10, 20], extra={"exclude_columns": ["vlans"]})
+            post_interface_sync(superuser_client, device, [10, 20], htmx=False, exclude_columns=("vlans",))
 
         source.refresh_from_db()
         target.refresh_from_db()
@@ -598,17 +559,15 @@ class TestPromotionFollowsTheSetType:
             assert (source.parent_id, source.type) == (target.pk, "virtual")
 
 
-def _verify_row(client, device, port_id):
-    """Return the cells the verify repaint renders for one row."""
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_interface"),
-        json.dumps(
-            {"device_id": device.pk, "port_id": port_id, "interface_name_field": "ifName", "server_key": SERVER_KEY}
-        ),
-        content_type="application/json",
+def _read_row(client, device, port_id):
+    """Return the row that the page reads again after the change of a choice."""
+    url = reverse(
+        "plugins:netbox_librenms_plugin:interface_row",
+        kwargs={"object_type": "device", "pk": device.pk, "row_key": str(port_id)},
     )
+    response = client.get(url, {"interface_name_field": "ifName", "server_key": SERVER_KEY})
     assert response.status_code == 200, response.content
-    return {column: unescape(str(cell)) for column, cell in response.json()["formatted_row"].items()}
+    return unescape(response.content.decode())
 
 
 def _planning_rule(tag, platform, name, rule, netbox_type):
@@ -669,21 +628,21 @@ class TestATypeTheLinksRefuseIsKept:
         note = f"type kept: interface rule {created_rule.pk} ({created_rule}) sets {rule_type}: "
 
         before = _tab_row(superuser_client, device, 10)
-        _sync(superuser_client, device, select=[10, 20])
+        _sync(superuser_client, device, [10, 20])
         after = _tab_row(superuser_client, device, 10)
-        repaint = _verify_row(superuser_client, device, 10)
+        repaint = _read_row(superuser_client, device, 10)
 
         planned_after, partner_after = _state(planned), _state(partner)
         assert planned_after["type"] == planned_type
         for field in ("lag_id", "parent_id"):
             assert (planned_after[field], partner_after[field]) == (before_links[0][field], before_links[1][field])
-        for cell in (_type_cell(before), _type_cell(after), repaint["type"]):
+        for cell in (_type_cell(before), _type_cell(after), _type_cell(repaint)):
             assert note in cell and refusal in cell, cell
         assert _shown_type(after) == planned_type
         # A kept type is not a difference: the synced row is in sync, in the tab and in the repaint.
         assert "text-success" in _type_cell(after)
         assert 'name="sync_one"' not in after
-        assert 'name="sync_one"' not in repaint["actions"]
+        assert 'name="sync_one"' not in repaint
 
     def test_an_unrelated_netbox_error_holds_the_type_change(self, superuser_client):
         from netbox_librenms_plugin.tests.conftest import make_required_interface_custom_field
@@ -695,7 +654,7 @@ class TestATypeTheLinksRefuseIsKept:
         InterfaceTypeMapping.objects.create(librenms_type="keptUnrelatedType", netbox_type="1000base-t")
         _seed(device, [_port(10, "Gi0/1", if_type="keptUnrelatedType")])
 
-        _sync(superuser_client, device, select=[10])
+        _sync(superuser_client, device, [10])
         cell = _type_cell(_tab_row(superuser_client, device, 10))
 
         assert _state(interface)["type"] == "other"
@@ -714,7 +673,7 @@ class TestATypeTheLinksRefuseIsKept:
         InterfaceTypeMapping.objects.create(librenms_type="keptCreatedType", netbox_type="1000base-t")
         _seed(device, [_port(10, "Gi0/1", if_type="keptCreatedType")])
 
-        _sync(superuser_client, device, select=[10])
+        _sync(superuser_client, device, [10])
 
         assert Interface.objects.get(device=device, name="Gi0/1").type == "1000base-t"
 
@@ -751,8 +710,8 @@ def _netbox_refusal(interface, new_type):
 
 
 def _kept_cells(client, device, port_id):
-    """Return the Type cell of the tab and of the verify repaint for one row."""
-    return _type_cell(_tab_row(client, device, port_id)), _verify_row(client, device, port_id)["type"]
+    """Return the Type cell of the tab and of the row read for one row."""
+    return _type_cell(_tab_row(client, device, port_id)), _type_cell(_read_row(client, device, port_id))
 
 
 class _RuleKeyedByThePeer(CustomValidator):
@@ -786,12 +745,12 @@ class TestAKeptNoteShowsNetBoxsMessageOnlyToASuperuser:
         client.force_login(_viewer_of(f"{tag}-viewer", *((device, peer) if sees_peer else (device,))))
 
         row = _tab_row(client, device, 10)
-        repaint = _verify_row(client, device, 10)
+        repaint = _read_row(client, device, 10)
 
         note = f"type kept: interface rule {rule.pk} ({rule}) sets 10gbase-t: NetBox refuses the bridge field"
-        for cell in (_type_cell(row), repaint["type"]):
+        for cell in (_type_cell(row), _type_cell(repaint)):
             assert note in cell, cell
-        for rendered in (row, *repaint.values()):
+        for rendered in (row, repaint):
             assert peer.name not in str(rendered) and bridge.name not in str(rendered), rendered
 
     def test_a_superuser_is_shown_netboxs_message(self, superuser_client):
@@ -837,12 +796,12 @@ class TestAKeptNoteShowsNetBoxsMessageOnlyToASuperuser:
         client.force_login(_viewer_of("keptnotekey-viewer", device))
 
         row = _tab_row(client, device, 10)
-        repaint = _verify_row(client, device, 10)
+        repaint = _read_row(client, device, 10)
 
         note = f"type kept: interface rule {rule.pk} ({rule}) sets 10gbase-t: NetBox refuses the interface ("
-        for cell in (_type_cell(row), repaint["type"]):
+        for cell in (_type_cell(row), _type_cell(repaint)):
             assert note in cell, cell
-        for rendered in (row, *repaint.values()):
+        for rendered in (row, repaint):
             assert peer.name not in str(rendered) and bridge.name not in str(rendered), rendered
 
     @pytest.mark.parametrize("superuser", [False, True], ids=["restricted", "superuser"])
@@ -855,76 +814,39 @@ class TestAKeptNoteShowsNetBoxsMessageOnlyToASuperuser:
         client.force_login(make_superuser(f"{tag}-user") if superuser else _viewer_of(f"{tag}-viewer", device))
 
         row = _tab_row(client, device, 10)
-        repaint = _verify_row(client, device, 10)
+        repaint = _read_row(client, device, 10)
 
         note = f"type kept: interface rule {rule.pk} ({rule}) sets 10gbase-t: "
         shown = f"Bridged to {bridge} on {peer}." if superuser else "NetBox refuses the type field"
-        for cell in (_type_cell(row), repaint["type"]):
+        for cell in (_type_cell(row), _type_cell(repaint)):
             assert note + shown in cell, cell
         if not superuser:
-            for rendered in (row, *repaint.values()):
+            for rendered in (row, repaint):
                 assert peer.name not in str(rendered) and bridge.name not in str(rendered), rendered
 
 
 @pytest.mark.django_db
-def test_the_walk_decides_with_the_platform_read_under_the_lock(settings):
-    """A platform change after the request read the device, and before the lock, must not split the walk and the writer."""
+def test_the_writer_decides_a_taken_row_with_the_platform_read_under_the_lock(superuser_client, monkeypatch):
+    """A platform change after the request read the device, and before the lock, takes the approval of a row away."""
     from dcim.models import Device
-
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request, post
 
     platform_p, platform_q = _platform("rule-walk-lock-p"), _platform("rule-walk-lock-q")
     InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform_q, name_pattern="^Po1$")
     device = _device("rule-walk-lock", platform_p)
-    configure_default_librenms_server(settings)
-    view = _PlatformMovesAfterTheRead(moved_to=platform_q)
     _seed(
         device,
         [_port(10, "Gi0/1"), _port(20, "Po1", if_type="ieee8023adLag"), _port(30, "Po1.100", if_type="l2vlan")],
         [port_pair(10, 20), port_pair(30, 20)],
     )
-    request = make_request("post", {"server_key": SERVER_KEY, "select": ["30"], "auto_select_lag_members": "1"})
-    request.GET = request.GET.copy()
-    request.GET["interface_name_field"] = "ifName"
+    tab = select_interfaces(superuser_client, device, [30], auto_select=True)
+    _move_platform_after_the_read(monkeypatch, platform_q)
 
-    post(view, request, object_type="device", object_id=device.pk)
+    response = submit_interfaces(superuser_client, device, tab, htmx=False)
 
     assert Device.objects.get(pk=device.pk).platform_id == platform_q.pk
-    # Under the lock the device is on Q, where Po1 is ignored: neither Po1 nor its member behind it is synced.
-    assert set(Interface.objects.filter(device=device).values_list("name", flat=True)) == {"Po1.100"}
-    assert any("related row Po1 not synced: ignored by interface rule" in text for text in _messages_of(request))
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize("object_type", ["device", "virtualmachine"])
-def test_the_swapped_tab_renders_the_platform_the_writer_read(settings, object_type):
-    """The htmx response is rendered from the object as the sync locked it, not as the request first read it."""
-    from netbox_librenms_plugin.tests.conftest import make_vm
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request, post
-
-    platform_p, platform_q = _platform(f"rule-swap-{object_type}-p"), _platform(f"rule-swap-{object_type}-q")
-    InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform_q, name_pattern="^Vlan")
-    if object_type == "device":
-        owner = _device("rule-swap-device", platform_p)
-    else:
-        owner = make_vm("rule-swap-vm")
-        owner.platform = platform_p
-        seed_mapping(owner, SERVER_KEY, own=71, save=False)
-        owner.save()
-    configure_default_librenms_server(settings)
-    view = _PlatformMovesAfterTheRead(moved_to=platform_q)
-    _seed(owner, [_port(40, "eth0"), _port(41, "Vlan10", if_type="propVirtual")])
-    request = make_request("post", {"server_key": SERVER_KEY, "select": ["40"]}, HTTP_HX_REQUEST="true")
-    request.GET = request.GET.copy()
-    request.GET["interface_name_field"] = "ifName"
-
-    response = post(view, request, object_type=object_type, object_id=owner.pk)
-
-    html = unescape(response.content.decode())
-    assert response.status_code == 200
-    # Under the lock the owner is on Q, where Vlan10 is ignored: the fragment hides it and counts it.
-    assert "1 ignored" in html
-    assert 'data-port-id="41"' not in html
+    # Under the lock the device is on Q, where Po1 is ignored: no row syncs, as each showed a link to Po1.
+    assert not Interface.objects.filter(device=device).exists()
+    assert any("Po1" in text and "ignored by interface rule" in text for text in _messages(response))
 
 
 @pytest.mark.django_db
@@ -1074,7 +996,7 @@ class TestTheCableFarEndCreate:
 
 
 @pytest.mark.django_db
-def test_a_sync_post_and_the_tab_it_renders_read_the_rules_once(superuser_client):
+def test_a_sync_post_reads_the_rules_once(superuser_client):
     platform = _platform("rule-write-queries")
     InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform, name_pattern="^Vlan")
     InterfaceTypeMapping.objects.create(platform=platform, name_pattern="^eth", netbox_type="1000base-t")
@@ -1082,11 +1004,12 @@ def test_a_sync_post_and_the_tab_it_renders_read_the_rules_once(superuser_client
     ports = [_port(800 + index, f"eth{index}") for index in range(10)] + [_port(900, "Vlan10", if_type="propVirtual")]
     _seed(device, ports)
 
+    tab = select_interfaces(superuser_client, device, [800, 801, 900])
+
     with CaptureQueriesContext(connection) as queries:
-        response = _sync(superuser_client, device, select=[800, 801, 900], htmx=True)
+        response = submit_interfaces(superuser_client, device, tab)
 
     assert response.status_code == 200
-    assert "Showing 1-10 of 10" in response.content.decode()
     # The rows cache key counts the rule table with an aggregate; that query reads no rule.
     rule_reads = [q for q in queries.captured_queries if RULE_TABLE in q["sql"] and "rows_cache_count" not in q["sql"]]
     assert len(rule_reads) == 1

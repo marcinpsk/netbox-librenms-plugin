@@ -21,11 +21,15 @@
  * page does not show: the notice above the table states it. A bulk submit states what the page showed when the
  * user pressed it: the shown rows, the checked ones and that number.
  *
+ * A row of a table with data-draft-requires can require other rows (data-requires), which the server selects with
+ * it. The page ticks the shown ones at once, and each write states the evidence that it shows for them: this
+ * approves them. The answer of the server names the shown rows that are selected, and corrects the page.
+ *
  * Every element of a tab or its dialogs that posts carries data-draft-command, and that marker alone makes
  * its request a command of the writer. The value says what else the command does: "draft" names the user's
- * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
- * answers with new tab content, "action" does none of these. An element with hx-confirm asks first: its
- * command is admitted when the user confirms.
+ * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "choice" stores
+ * the choices of a dialog in the draft, "refresh" answers with new tab content, "action" does none of these. An
+ * element with hx-confirm asks first: its command is admitted when the user confirms.
  * A dialog that shows the draft opens from an element with data-draft-dialog, so its request waits for the writes.
  *
  * Every operation runs in ONE queue, one at a time in admission order (see admit()): the writes, the
@@ -43,7 +47,7 @@
     const DIALOG = '#htmx-modal';
     // What a user can change or press in a dialog. Its close buttons always work.
     const DIALOG_CONTROLS = ':is(button, input, select, textarea):enabled:not([data-bs-dismiss])';
-    const DIALOG_COMMANDS = new Set(['confirm']);
+    const DIALOG_COMMANDS = new Set(['confirm', 'choice']);
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
     const HIDDEN_HEADER = 'X-Draft-Hidden';
@@ -113,9 +117,9 @@
         failed: false,
         // Another window changed the draft: input waits for the fresh presentation, which this page reads.
         stale: false,
-        // The server refused a write: the page can show a state it does not have, so no command goes until a
-        // fresh presentation comes; row input still goes.
-        refused: false,
+        // The page shows a state that the server does not have (it refused a write, or a dialog changed the
+        // draft), so no command goes until a fresh presentation comes; row input still goes.
+        outdated: false,
         // The last choice this page sent per row, until a row READ shows the row again.
         choices: new Map(),
         // The row that the user clicked last: its draft ID and row key, or null.
@@ -436,10 +440,38 @@
         };
     }
 
+    // Whether the rows of the table can require other rows: then a write states the evidence that the page shows.
+    function hasRequiredRows() {
+        return writer.table?.dataset.draftRequires !== undefined;
+    }
+
+    // The evidence of the rows *keys* as the page shows it, by row key.
+    function shownTokens(keys) {
+        const wanted = new Set(keys);
+        const rows = Array.from(draftTable()?.querySelectorAll('tbody tr[data-evidence]') || []);
+        return Object.fromEntries(
+            rows.filter((row) => wanted.has(row.dataset.rowKey)).map((row) => [row.dataset.rowKey, row.dataset.evidence])
+        );
+    }
+
+    function requiredKeys(row) {
+        return (row.dataset.requires || '').split(' ').filter(Boolean);
+    }
+
+    function hiddenNotice() {
+        return writer.table?.closest('[data-sync-filter-tab]')?.querySelector('[data-hidden-selection]');
+    }
+
+    // The members dialog changes every selected row, so it needs one, on this page or on another.
+    function updateMembersButton() {
+        const button = writer.table?.closest('[data-sync-filter-tab]')?.querySelector('#bulk-vc-member-button');
+        if (button) button.disabled = !writer.hidden && !selectableBoxes(writer.table).some((box) => box.checked);
+    }
+
     // The server renders both forms of the notice above the table; the page shows the one of the current number.
     function showHidden(count) {
         writer.hidden = count;
-        const notice = writer.table.closest('[data-sync-filter-tab]')?.querySelector('[data-hidden-selection]');
+        const notice = hiddenNotice();
         if (!notice) return;
         notice.classList.toggle('d-none', count === 0);
         notice.querySelector('[data-hidden-one]').classList.toggle('d-none', count !== 1);
@@ -475,12 +507,14 @@
         writer.urls = {
             selection: table.dataset.selectionUrl,
             choice: table.dataset.choiceUrl,
+            option: table.dataset.optionUrl,
             clear: table.dataset.clearUrl,
             management: table.dataset.managementUrl,
         };
         writer.stale = false;
-        writer.refused = false;
+        writer.outdated = false;
         writer.choices.clear();
+        updateMembersButton();
         // Also while the navigation that brought the table waits for its end: that READ is the stale one.
         if (older) navigate(window.location.href, 'replace');
     }
@@ -585,6 +619,9 @@
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
         body.set('shown', JSON.stringify(shownKeys()));
+        if (hasRequiredRows()) {
+            body.set('tokens', JSON.stringify(op.kind === 'batch' ? op.tokens : shownTokens(shownKeys())));
+        }
         Object.entries(fields).forEach(([name, value]) => body.set(name, value));
         fetch(op.kind === 'batch' ? writer.urls.selection : op.url, {
             method: 'POST',
@@ -596,8 +633,9 @@
                 const revision = response.ok ? numberOf(response.headers.get(REVISION_HEADER)) : null;
                 const hidden = response.ok ? numberOf(response.headers.get(HIDDEN_HEADER)) : null;
                 if (revision !== null && hidden !== null) {
-                    acknowledge(response, revision, hidden);
-                } else if (response.ok) {
+                    return acknowledge(response, revision, hidden);
+                }
+                if (response.ok) {
                     // A success without these numbers is no answer of the draft, for example a login page.
                     failure(op);
                 } else if (response.status === 409) {
@@ -607,14 +645,18 @@
                 } else {
                     failure(op);
                 }
+                return null;
             }, () => failure(op))
             .finally(() => done(op));
     }
 
+    // Take the answer of a write; on a table with required rows its body says which shown rows are selected.
     function acknowledge(response, revision, hidden) {
         writer.revision = revision;
         writer.hiddenRows = response.headers.get(HIDDEN_ROWS_HEADER);
         showHidden(hidden);
+        updateMembersButton();
+        if (hasRequiredRows()) return response.json().then(showSelection, readResults);
         let events = {};
         try {
             events = JSON.parse(response.headers.get('HX-Trigger') || '{}');
@@ -623,6 +665,38 @@
         }
         if (events[ROW_STALE_EVENT]) readRow(events[ROW_STALE_EVENT].key);
         if (Object.hasOwn(events, RESULTS_STALE_EVENT)) readResults();
+        return null;
+    }
+
+    /**
+     * Show the selection that a write left, and read the rows that the page shows otherwise than the server.
+     *
+     * @param {{checked: string[], refused: string[], read: string[], hidden_refused: string[]}} state - The shown
+     *     rows that a submit writes, the selected ones that it refuses, the ones whose cells changed, and the names
+     *     of the refused rows that the page does not show.
+     * @returns {void}
+     */
+    function showSelection(state) {
+        const read = new Set(state.read);
+        // Later input is newer than this answer, and its own answer comes after it.
+        if (!writer.queue.some((op) => WRITES.has(op.kind))) {
+            const [checked, refused] = [new Set(state.checked), new Set(state.refused)];
+            draftTable()?.querySelectorAll('tbody tr[data-row-key]').forEach((row) => {
+                const key = row.dataset.rowKey;
+                const box = row.querySelector(ROW_CHECKBOX);
+                if (box && !box.disabled) box.checked = checked.has(key);
+                if ((row.dataset.evidenceChanged !== undefined) !== refused.has(key)) read.add(key);
+            });
+            updateMembersButton();
+            const names = hiddenNotice()?.querySelector('[data-hidden-refused]');
+            names?.classList.toggle('d-none', !state.hidden_refused.length);
+            names?.querySelector('[data-hidden-refused-names]').replaceChildren(state.hidden_refused.join(', '));
+        }
+        if (read.size === 1) {
+            readRow(read.values().next().value);
+        } else if (read.size) {
+            readResults();
+        }
     }
 
     /**
@@ -632,13 +706,18 @@
      *
      * @returns {void}
      */
-    function conflict() {
+    function dropDraft() {
+        if (writer.queue.some((op) => WRITES.has(op.kind))) showMessage(INPUT_LOST);
         writer.stale = true;
         dropQueued((op) => WRITES.has(op.kind), null);
         clearTimeout(writer.timer);
         writer.timer = null;
-        showMessage('The selection changed in another window. The tab now shows it; select again.');
         readResults();
+    }
+
+    function conflict() {
+        dropDraft();
+        showMessage('The selection changed in another window. The tab now shows it; select again.');
     }
 
     /**
@@ -651,7 +730,7 @@
     function refusal(op) {
         // The row shows the choice of the server again when the tab is read; a later choice stays.
         if (op.row && writer.choices.get(op.row) === op.fields.value) writer.choices.delete(op.row);
-        writer.refused = true;
+        writer.outdated = true;
         showMessage('The server refused this change. The tab now shows the saved selection.');
         // A queued action would act on what the page shows; the user acts again on the fresh presentation.
         dropQueued((other) => other.kind === 'command' && other.command !== 'refresh', null);
@@ -721,17 +800,31 @@
     // Input joins the batch at the tail; behind any other operation it starts a new batch, which goes after it.
     function tailBatch() {
         const tail = writer.queue.at(-1);
-        if (tail?.kind === 'batch') return tail.rows;
-        const batch = { kind: 'batch', rows: new Map(), run: sendWrite };
+        if (tail?.kind === 'batch') return tail;
+        const batch = { kind: 'batch', rows: new Map(), tokens: {}, run: sendWrite };
         writer.queue.push(batch);
-        return batch.rows;
+        return batch;
     }
 
     function setRowState(checkbox) {
         const row = checkbox.closest('tr[data-row-key]');
         if (!row) return;
         const checked = checkbox.checked;
-        tailBatch().set(row.dataset.rowKey, { state: checked ? 'on' : 'none', token: checked ? row.dataset.evidence : null });
+        const batch = tailBatch();
+        // A row that waits for its member shows no evidence: the user picks it and approves nothing.
+        const token = checked ? row.dataset.evidence ?? null : null;
+        batch.rows.set(row.dataset.rowKey, { state: checked ? 'on' : 'none', token });
+        if (checked) Object.assign(batch.tokens, shownTokens(requiredKeys(row)));
+    }
+
+    // Tick the shown rows that the checked rows require, as the server selects them; its answer corrects this.
+    function tickRequiredRows(boxes) {
+        if (!document.getElementById('autoSelectLagMembers')?.checked) return;
+        const required = new Set(boxes.filter((box) => box.checked).flatMap((box) => requiredKeys(box.closest('tr'))));
+        if (!required.size) return;
+        selectableBoxes(draftTable()).forEach((box) => {
+            if (required.has(box.closest('tr').dataset.rowKey)) box.checked = true;
+        });
     }
 
     /**
@@ -784,6 +877,8 @@
     function takeInput(boxes) {
         bumpInputEpoch();
         boxes.forEach(setRowState);
+        if (hasRequiredRows()) tickRequiredRows(boxes);
+        updateMembersButton();
         schedule();
         pump();
     }
@@ -820,8 +915,8 @@
                 ?? (Array.from(control.options).find((option) => option.defaultSelected) || control.options[0])?.value;
             // TomSelect can announce the value the row shows already; only a new value is a choice.
             if (control.value === shown) return;
-            if (!control.value && control.dataset.draftChoice === 'group') {
-                // The Backspace key of TomSelect empties the select; an empty group is no choice.
+            if (!control.value && ['group', 'member'].includes(control.dataset.draftChoice)) {
+                // The Backspace key of TomSelect empties the select; an empty value is no choice here.
                 if (control.tomselect) control.tomselect.setValue(shown, true);
                 else control.value = shown;
                 return;
@@ -829,6 +924,9 @@
             if (!accepts(table)) return;
             writer.choices.set(key, control.value);
             enqueue({ url: writer.urls.choice, row: key, fields: { row: key, value: control.value } });
+        } else if (control.matches('#autoSelectLagMembers') && draftTable()) {
+            if (!accepts(draftTable())) return;
+            enqueue({ url: writer.urls.option, fields: { auto_select: control.checked ? 'on' : 'off' } });
         } else if (control.matches('#set-primary-ip-toggle-cb') && draftTable()) {
             if (!accepts(draftTable())) return;
             const evidence = JSON.stringify(shownManagementEvidence(draftTable()));
@@ -870,13 +968,18 @@
     window.addEventListener('pagehide', function () {
         if (writer.stale || !writer.urls.selection || (writer.running && writes(writer.running))) return;
         const rows = new Map();
-        writer.queue.forEach((op) => op.kind === 'batch' && op.rows.forEach((state, key) => rows.set(key, state)));
+        const tokens = {};
+        writer.queue.filter((op) => op.kind === 'batch').forEach((op) => {
+            op.rows.forEach((state, key) => rows.set(key, state));
+            Object.assign(tokens, op.tokens);
+        });
         if (!rows.size) return;
         const body = new FormData();
         body.set('csrfmiddlewaretoken', csrfToken());
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
         body.set('shown', JSON.stringify(shownKeys()));
+        if (hasRequiredRows()) body.set('tokens', JSON.stringify(tokens));
         body.set('assignments', JSON.stringify(Object.fromEntries(rows)));
         navigator.sendBeacon(writer.urls.selection, body);
         writer.queue = writer.queue.filter((op) => op.kind !== 'batch');
@@ -890,8 +993,7 @@
     });
 
     function isBulkSubmit(event) {
-        const name = event.detail.triggeringEvent?.submitter?.name;
-        return name !== 'sync_one' && name !== 'create_vrf';
+        return !['sync_one', 'create_vrf', 'rebind_one'].includes(event.detail.triggeringEvent?.submitter?.name);
     }
 
     // Say that an action did not go, because the page replaced the control that the user pressed.
@@ -900,7 +1002,24 @@
     }
 
     /**
+     * Return whether an action of one row can go: the page shows the row with the choices that the draft holds.
+     *
+     * After a choice the row shows its old values until the page reads it again. The page also shows old values after
+     * a dialog changed the draft, after a refused write, and after another window changed the draft.
+     *
+     * @param {?string} key - The row key.
+     * @returns {boolean} False when the action must not go; the page then says so.
+     */
+    function takesRowAction(key) {
+        if (!writer.choices.has(key) && !writer.outdated && !writer.stale) return true;
+        reportNotSent();
+        return false;
+    }
+
+    /**
      * Lock the dialog of a command: from the press until the answer it takes no input, so it shows what goes.
+     *
+     * A control can wait for the answer of its own request, a check of its value: the command overtakes it.
      *
      * @param {HTMLElement} elt - The form of the dialog.
      * @returns {function(): void} Unlocks the dialog; a dialog that closed meanwhile stays locked.
@@ -909,6 +1028,7 @@
         const dialog = elt.closest(DIALOG);
         const controls = Array.from(dialog.querySelectorAll(DIALOG_CONTROLS));
         controls.forEach((control) => {
+            control.dispatchEvent(new CustomEvent('htmx:abort', { bubbles: true, detail: { elt: control } }));
             control.disabled = true;
         });
         // A disabled button loses the focus, and Escape works only while the focus is in the dialog.
@@ -970,9 +1090,9 @@
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
             run: (op) => {
-                // An operation before it replaced its element (a refresh), or the server refused a write and
+                // An operation before it replaced its element (a refresh), or the page shows an old state and
                 // the fresh presentation has not come: it never goes with what the page shows now.
-                if (!elt.isConnected || (writer.refused && command !== 'refresh')) {
+                if (!elt.isConnected || (writer.outdated && command !== 'refresh')) {
                     notSent();
                     done(op);
                     return;
@@ -1089,16 +1209,41 @@
         const revision = succeeded ? numberOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
         if (revision !== null) {
             writer.revision = revision;
+            // A dialog changed rows that the page still shows as they were; its answer asks for the results.
+            if (op.command === 'choice') writer.outdated = true;
+        } else if (op.command === 'choice' && op.xhr) {
+            refuseDialog(op, xhr);
         } else if (op.claims && op.xhr) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
-            if (writer.queue.some((other) => WRITES.has(other.kind))) showMessage(INPUT_LOST);
-            writer.stale = true;
-            dropQueued((other) => WRITES.has(other.kind), null);
-            readResults();
+            dropDraft();
         }
-        op.unlock?.();
+        // After a conflict the dialog shows the choices from before the change, so it must not store them.
+        if (xhr?.status !== 409) op.unlock?.();
         done(op);
+    }
+
+    /**
+     * Show why a dialog did not store its choices: in the dialog, or on the page when the user closed or left it.
+     *
+     * @param {Object} op - The command of the dialog.
+     * @param {XMLHttpRequest} xhr - Its answer, or a request without one.
+     * @returns {void}
+     */
+    function refuseDialog(op, xhr) {
+        const conflicts = xhr.status === 409;
+        if (conflicts) dropDraft();
+        const reason = conflicts
+            ? 'The selection changed in another window.'
+            : xhr.status
+              ? xhrErrorMessage(xhr)
+              : 'The server did not answer.';
+        if (op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show')) {
+            // The page shows no notice, which would cover the dialog.
+            showDialogRefusal(op.elt, `Not stored. ${reason}${conflicts ? ' Close this dialog and open it again.' : ''}`);
+        } else {
+            showMessage(`Not stored. ${reason}${conflicts ? ' The tab now shows it; select again.' : ''}`);
+        }
     }
 
     function isCommandAnswer(detail) {
@@ -1177,9 +1322,13 @@
                 parameters.set('hidden_rows', op.disclosure.hiddenRows);
             }
         }
-        if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {
+        if (['draft', 'confirm', 'choice'].includes(elt.dataset?.draftCommand) && writer.draftId) {
             parameters.set('draft_id', writer.draftId);
             parameters.set('expected_revision', String(writer.revision));
+        }
+        if (elt.dataset?.draftCommand === 'choice') {
+            parameters.set('shown', JSON.stringify(shownKeys()));
+            parameters.set('tokens', JSON.stringify(shownTokens(shownKeys())));
         }
     });
 
@@ -1309,10 +1458,11 @@
         pageSwap = false;
         const read = reads.get(event.detail.xhr);
         // An accepted READ of the page or of a filter is the fresh presentation that a refusal waits for.
-        if (read?.accepted && !read.rowKey) writer.refused = false;
+        if (read?.accepted && !read.rowKey) writer.outdated = false;
         // The row now shows the draft's choice: a choice after this swap compares with the row.
         if (read?.accepted && read.rowKey) writer.choices.delete(read.rowKey);
         adoptPresentation();
+        updateMembersButton();
     });
 
     document.addEventListener('htmx:afterSettle', function (event) {
@@ -1357,5 +1507,7 @@
         });
     });
 
-    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch, reportLeftError, reportNotSent });
+    window.librenmsSyncDraft = Object.freeze({
+        navigate, flush, bumpInputEpoch, reportLeftError, reportNotSent, takesRowAction,
+    });
 })();

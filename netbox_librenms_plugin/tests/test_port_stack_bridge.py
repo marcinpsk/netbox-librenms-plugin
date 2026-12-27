@@ -747,8 +747,8 @@ def test_default_linux_bridge_pattern_is_seeded():
     )
 
 
-def test_interface_selection_and_inline_action_include_bridge_dependencies():
-    """Keep bridge selection and inline POST wiring in the shared relationship JavaScript."""
+def test_the_inline_relationship_action_includes_the_bridge():
+    """Keep the inline POST wiring of a bridge in the shared relationship JavaScript."""
     from pathlib import Path
 
     import netbox_librenms_plugin
@@ -757,7 +757,6 @@ def test_interface_selection_and_inline_action_include_bridge_dependencies():
         Path(netbox_librenms_plugin.__file__).parent / "static" / "netbox_librenms_plugin" / "js" / "librenms_sync.js"
     ).read_text(encoding="utf-8")
 
-    assert "row.dataset.bridgePortId" in source
     assert ".lag-sync-btn, .parent-sync-btn, .bridge-sync-btn" in source
     assert "btn.dataset.bridgePortId" in source
     assert "`${relation}_port_id`" in source

@@ -1,15 +1,16 @@
-import json
 import logging
+from functools import partial
 
 from django.contrib import messages
-from django.core.cache import cache
+from django.template.loader import render_to_string
 from django.utils import timezone
 from django.views import View
 
-from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin import confirmation_intent, source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.assessment.interfaces import (
     InterfaceChoices,
+    InterfaceRowSync,
     assess_interfaces,
     plan_interface_rows,
     snapshot_port_ids,
@@ -31,9 +32,11 @@ from netbox_librenms_plugin.interface_relationships import (
 )
 from netbox_librenms_plugin.interface_state import load_interface_state, shown_foreign_ports
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
+from netbox_librenms_plugin.required_rows import RowRequirements, requirement_edges
 from netbox_librenms_plugin.server_mappings import port_holders
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, request_actor_id
 from netbox_librenms_plugin.sync_filters import filter_sync_table, parse_table_filters, show_ignored_interfaces
+from netbox_librenms_plugin.sync_rows import ROWS_TEMPLATE, DraftTab, draft_context
 from netbox_librenms_plugin.utils import (
     build_migrated_context,
     get_interface_name_field,
@@ -49,6 +52,75 @@ from netbox_librenms_plugin.views.mixins import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The draft choice that holds the pk of a row's Virtual Chassis member, as text.
+MEMBER_CHOICE = "member"
+# The draft choice that holds the VLAN scopes of a row: the choice value of ``assessment.vlans`` by VID, as text.
+VLANS_CHOICE = "vlans"
+
+
+def _is_interface_row_key(value):
+    """Return whether *value* is the key of an interface row: its canonical LibreNMS port ID as text."""
+    port_id = normalize_librenms_port_id(value) if isinstance(value, str) else None
+    return port_id is not None and str(port_id) == value
+
+
+INTERFACE_DRAFT = DraftTab(
+    tab=SyncTab.INTERFACES,
+    variant="interfaces",
+    resource=Resource.INTERFACES,
+    policy=confirmation_intent.RoutePolicy(
+        frozenset({(InterfaceRowSync.RESOURCE, InterfaceRowSync.ACTION, confirmation_intent.Role.PRIMARY)})
+    ),
+    is_row_key=_is_interface_row_key,
+    operation_key=lambda operation: str(operation.identity.port_id),
+    key_field="row_key",
+    row_label=lambda key: f"LibreNMS port {key}",
+    command_routes={
+        "data-selection-url": "interface_selection",
+        "data-choice-url": "interface_selection_choice",
+        "data-clear-url": "interface_selection_clear",
+        "data-option-url": "interface_selection_option",
+    },
+    row_route="interface_row",
+    auto_select=lambda request: interface_sync_options_menu(request)["auto_select_lag_members"],
+)
+
+
+def interface_choices(entries):
+    """Return the member and VLAN choices of the draft *entries*, as the planner reads them."""
+    return InterfaceChoices(
+        members={
+            int(key): int(entry.choices[MEMBER_CHOICE])
+            for key, entry in entries.items()
+            if MEMBER_CHOICE in entry.choices
+        },
+        vlans={
+            int(key): {int(vid): choice for vid, choice in entry.choices[VLANS_CHOICE].items()}
+            for key, entry in entries.items()
+            if VLANS_CHOICE in entry.choices
+        },
+    )
+
+
+def row_requirements(assessment, plans):
+    """Return the :class:`RowRequirements` of the rows of an assessment, from their *plans*."""
+    return RowRequirements(
+        requirement_edges(assessment["port_stack_relationships"]),
+        # Every row that the write check refuses, or that has no owner that the user may pick.
+        blocked=frozenset(str(plan.port_id) for plan in plans.values() if plan.is_blocked),
+    )
+
+
+def row_labels(rows, row_keys):
+    """Return the name that a text gives each row of *row_keys*, sorted; *rows* are the computed rows of the tab."""
+    labels = {row["row_key"]: row["plan"].label for row in rows["table_rows"]}
+    return sorted(labels.get(key) or INTERFACE_DRAFT.row_label(key) for key in row_keys)
+
+
+def _choices_key(choices):
+    """Return the part of the rows cache key that stands for *choices*."""
+    return sorted(choices.members.items()), sorted((port, sorted(vids.items())) for port, vids in choices.vlans.items())
 
 
 def assess_stored_snapshot(snapshot, interface_name_field):
@@ -312,13 +384,16 @@ class BaseInterfaceTableView(
         obj,
         interface_name_field,
         server_key,
-        cache_device,
         snapshot,
-        chassis,
-        *,
-        show_ignored,
+        choices,
     ):
-        """Return the computed rows, reused while the snapshot, the viewer and the NetBox rows they read are unchanged."""
+        """
+        Return the rows of the whole snapshot with *choices*, and the device-wide state around them.
+
+        The computed rows are reused while the snapshot, the choices, the viewer and the NetBox rows that they
+        read are unchanged.
+        """
+        chassis = self.sync_view_scope(obj).chassis
 
         def compute():
             return self._compute_interface_rows(
@@ -326,10 +401,9 @@ class BaseInterfaceTableView(
                 obj,
                 interface_name_field,
                 server_key,
-                cache_device,
                 assess_stored_snapshot(snapshot, interface_name_field),
                 chassis,
-                show_ignored=show_ignored,
+                choices,
             )
 
         if snapshot is None:
@@ -341,7 +415,6 @@ class BaseInterfaceTableView(
         holders = port_holders(snapshot_port_ids(snapshot), server=server_key)
         own_interfaces = {(interfaces.model._meta.label_lower, pk) for pk in interfaces.values_list("pk", flat=True)}
         key = rows_key(
-            cache_device.pk,
             # A row with no resolved member belongs to the viewed member, so each member page has its own rows.
             obj.pk,
             server_key,
@@ -350,8 +423,7 @@ class BaseInterfaceTableView(
             permission_fingerprint(request.user),
             permission_scope(request.user, owners, interfaces),
             interface_name_field,
-            show_ignored,
-            cache.get(self.get_vlan_overrides_key(cache_device, server_key)),
+            _choices_key(choices),
             netbox_fingerprint(owners, interfaces),
             # An interface of another owner can hold a port of the snapshot, and the user may view it or not.
             sorted(holders.items()),
@@ -365,11 +437,9 @@ class BaseInterfaceTableView(
         obj,
         interface_name_field,
         server_key,
-        cache_device,
         assessment,
         chassis,
-        *,
-        show_ignored,
+        choices,
     ):
         """
         Compute the rows of the interface table and the device-wide state around them.
@@ -380,7 +450,7 @@ class BaseInterfaceTableView(
         ``member_withheld`` and no member pk.
 
         Returns:
-            dict: The VLAN scope, the table rows (None without a snapshot), the counts, the NetBox-only list
+            dict: The VLAN scope, the rows, ignored ones too (None without a snapshot), the counts, the NetBox-only list
                 and the snapshot state the tab reports.
 
         """
@@ -402,7 +472,7 @@ class BaseInterfaceTableView(
             "vlan_scope_incomplete": any(scope.incomplete for scope in scopes),
             "table_rows": None,
             "ignored_count": 0,
-            "blocked_port_ids": [],
+            "requirements": None,
             "netbox_only_interfaces": [],
             "migrated": False,
             "oob_incomplete": False,
@@ -413,23 +483,20 @@ class BaseInterfaceTableView(
             return rows
 
         ports = assessment["ports"]
-        # The "apply to all" choices, under the key of the sync device: a member page reads the same ones.
-        choices = InterfaceChoices(vlans_for_all=cache.get(self.get_vlan_overrides_key(cache_device, server_key)) or {})
         plans = plan_interface_rows(assessment, choices, state, name_field=interface_name_field)
         project_rows(
             ports, assessment, state, plans, name_field=interface_name_field, can_write=self.has_write_permission()
         )
-        # Every port fed the matching and naming. Only now are ignored rows left out, and before
-        # pagination, so the page counts only the rows it shows.
-        shown = ports if show_ignored else [port for port in ports if not port["plan"].is_ignored]
         # Each row keeps its sync state (``_sync_state``), so the rows cache holds it and a filter reads it.
-        for port in shown:
+        for port in ports:
             row_sync_state(port, server_key=server_key)
+            # No control of a row that shares its port ID says which row it acts on.
+            port["row_key"] = None if port["plan"].port_id_shared else str(port["plan"].port_id)
+            port["operation"] = port["plan"].offered
         return rows | {
-            "table_rows": shown,
+            "table_rows": ports,
             "ignored_count": sum(port["plan"].is_ignored for port in ports),
-            # Every row the write check refuses, or that has no owner the user may pick: the browser walk skips them.
-            "blocked_port_ids": [port["port_id"] for port in ports if port["plan"].is_blocked],
+            "requirements": row_requirements(assessment, plans),
             "netbox_only_interfaces": self._netbox_only_interfaces(obj, state, plans),
             # A migrated donor hides the bulk form, so its rows must not carry a relationship button either.
             "migrated": bool(build_migrated_context(obj, server_key).get("migrated_to_marker")),
@@ -492,9 +559,6 @@ class BaseInterfaceTableView(
         """
         table = None
         filtered_from = None
-        # Every hop of the tab carries the page query, so the toggle is read from it only.
-        show_ignored = show_ignored_interfaces(request)
-
         if interface_name_field is None:
             interface_name_field = get_interface_name_field(request, obj)
         # The filters show their errors also when no snapshot is cached.
@@ -509,56 +573,38 @@ class BaseInterfaceTableView(
 
         # An unresolved key left self.librenms_api on the default server, so render an empty tab for the requested key.
         if snapshot is not None:
-            cache_device = source_cache.require_cached(
-                obj, Resource.INTERFACES, server_key, snapshot, user=request.user
-            )
-        else:
-            snapshot = (
-                None
-                if unresolved or server_key is None
-                else source_cache.read(obj, Resource.INTERFACES, server_key, user=request.user)
-            )
-            cache_device = (
-                source_cache.receipt_owner(obj, Resource.INTERFACES, server_key, snapshot, user=request.user)
-                if snapshot is not None
-                else None
-            )
-            if cache_device is None:
-                snapshot = None
-                cache_device = obj
+            source_cache.require_cached(obj, Resource.INTERFACES, server_key, snapshot, user=request.user)
+        elif not unresolved and server_key is not None:
+            snapshot = source_cache.read(obj, Resource.INTERFACES, server_key, user=request.user)
 
-        chassis = self.sync_view_scope(obj).chassis
-
+        draft = INTERFACE_DRAFT.open(request, obj, server_key, snapshot) if snapshot is not None else None
+        entries = draft.entries() if draft is not None else {}
         rows = self._interface_rows(
-            request,
-            obj,
-            interface_name_field,
-            server_key,
-            cache_device,
-            snapshot,
-            chassis,
-            show_ignored=show_ignored,
+            request, obj, interface_name_field, server_key, snapshot, interface_choices(entries)
         )
         vlan_groups = rows["vlan_groups"]
         hidden_ipam_permissions = rows["hidden_ipam_permissions"]
         vlan_scope_incomplete = rows["vlan_scope_incomplete"]
         ignored_count = rows["ignored_count"]
-        blocked_port_ids = rows["blocked_port_ids"]
         netbox_only_interfaces = rows["netbox_only_interfaces"]
-        if rows["table_rows"] is not None:
-            table_rows, migrated = rows["table_rows"], rows["migrated"]
-
-            def build_table(rows):
-                built = self.get_table(rows, obj, interface_name_field)
-                built.migrated_to_marker = migrated
-                # A filter reads the cell texts, and some follow the columns that the user excludes.
-                built.bind_request(request)
-                return built
-
-            # The filter runs after every whole-snapshot step above, so the counts, the ignored
-            # split and the blocked IDs describe the whole device.
-            table, filters, filtered_from = filter_sync_table(request, table_rows, build_table)
+        show_ignored = show_ignored_interfaces(request)
+        draft_state = {}
+        if draft is not None:
+            # The filter runs after every whole-snapshot step above, so the counts and the ignored split
+            # describe the whole device. Every hop of the tab carries the page query, so the toggle is read from it.
+            listed = [row for row in rows["table_rows"] if show_ignored or not row["plan"].is_ignored]
+            table, filters, filtered_from = filter_sync_table(
+                request, listed, partial(self._draft_table, request, obj, interface_name_field, rows)
+            )
             table.configure(request)
+            shown = [bound.record for bound in table.page.object_list] if filters.is_valid else []
+            self._show_rows(request, obj, server_key, shown, rows, draft)
+            INTERFACE_DRAFT.bind(table, request, obj, server_key, draft, filters)
+            offered = INTERFACE_DRAFT.offered(rows["table_rows"])
+            refused = INTERFACE_DRAFT.refused_rows(request, obj, server_key, entries, offered)
+            draft_state = draft_context(table, draft) | {
+                "hidden_refused": row_labels(rows, refused.keys() - {row["row_key"] for row in shown})
+            }
 
         cache_ttl = (
             source_cache.remaining_ttl(obj, Resource.INTERFACES, server_key, snapshot=snapshot)
@@ -573,8 +619,6 @@ class BaseInterfaceTableView(
             "vlan_groups": vlan_groups,
             "last_fetched": snapshot.finished_at if snapshot is not None else None,
             "cache_expiry": cache_expiry,
-            # The Bulk VC Member dialog offers only the members the user may view.
-            "virtual_chassis_members": list(chassis.visible) if getattr(obj, "virtual_chassis", None) else [],
             "interface_name_field": interface_name_field,
             "netbox_only_interfaces": netbox_only_interfaces,
             "server_key": server_key,
@@ -588,7 +632,42 @@ class BaseInterfaceTableView(
             "filters": filters,
             # The row count before the filter, shown only while a filter narrows the table.
             "filtered_from": filtered_from,
-            "sync_options": interface_sync_options_menu(request),
-            # The browser's related-row walk skips these, on this page and on every other.
-            "blocked_port_ids_json": json.dumps([str(port_id) for port_id in blocked_port_ids if port_id is not None]),
+            "sync_options": interface_sync_options_menu(request)
+            | ({"auto_select_lag_members": draft.auto_select} if draft is not None else {}),
+            **draft_state,
         }
+
+    def _draft_table(self, request, obj, interface_name_field, rows, records):
+        """Return the table of the row *records* of the computed *rows*."""
+        table = self.get_table(records, obj, interface_name_field)
+        table.migrated_to_marker = rows["migrated"]
+        # A filter reads the cell texts, and some follow the columns that the user excludes.
+        table.bind_request(request)
+        return table
+
+    @staticmethod
+    def _show_rows(request, obj, server_key, records, rows, draft):
+        """Add to each shown row what the *draft* says of it, its token, and the rows that a check of it takes along."""
+        INTERFACE_DRAFT.show_selection(request, obj, server_key, records, draft.entries())
+        context = confirmation_intent.context_for(request.user, obj, server_key)
+        for row in records:
+            key = row["row_key"]
+            row["evidence_token"] = row["plan"].evidence(context)
+            row["requires"] = sorted(rows["requirements"].required_by({key})) if key is not None else []
+
+    def draft_rows(self, request, obj, server_key, snapshot, entries):
+        """Return the computed rows of *snapshot* with the choices of the draft *entries*, as the tab shows them."""
+        return self._interface_rows(
+            request, obj, get_interface_name_field(request, obj), server_key, snapshot, interface_choices(entries)
+        )
+
+    def row_html(self, request, obj, server_key, snapshot, draft, row_key):
+        """Return the ``<tr>`` of one row as the tab's table renders it, or None when no current row has *row_key*."""
+        rows = self.draft_rows(request, obj, server_key, snapshot, draft.entries())
+        row = next((row for row in rows["table_rows"] if row["row_key"] == row_key), None)
+        if row is None:
+            return None
+        self._show_rows(request, obj, server_key, [row], rows, draft)
+        table = self._draft_table(request, obj, get_interface_name_field(request, obj), rows, [row])
+        table.configure(request)
+        return render_to_string(ROWS_TEMPLATE, {"rows": table.rows}, request=request)

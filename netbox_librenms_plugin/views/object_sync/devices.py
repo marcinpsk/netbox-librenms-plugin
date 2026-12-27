@@ -1,25 +1,14 @@
 import copy
 
 from dcim.models import Device
-from django.core.cache import cache
 from django.http import JsonResponse
 from django.views import View
-from ipam.models import VLAN, VLANGroup
 from utilities.permissions import get_permission_for_model
 from utilities.views import ViewTab, register_model_view
-from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin import source_cache
-from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.assessment.interfaces import InterfaceChoices, plan_interface_rows
-from netbox_librenms_plugin.assessment.vlans import choice_group, resolve_vlan
-from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
+from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN
 from netbox_librenms_plugin.inventory_tree import entity_index
-from netbox_librenms_plugin.interface_diff import vlan_css_class
-from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, GrantRefusal, GrantRefused, read_module_grant
-from netbox_librenms_plugin.mapping_owner import mapping_owner
-from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.tables.cables import (
     LibreNMSCableTable,
     VCCableTable,
@@ -30,19 +19,13 @@ from netbox_librenms_plugin.tables.interfaces import (
 )
 from netbox_librenms_plugin.tables.modules import LibreNMSModuleTable, VCModuleTable
 from netbox_librenms_plugin.utils import (
-    build_migrated_context,
     coerce_model_pk,
     get_interface_name_field,
-    get_interface_port_identity_sets,
-    normalize_vlan_vid,
 )
 
 from ..base.cables_view import BaseCableTableView
 from ..base.interfaces_view import (
     BaseInterfaceTableView,
-    interface_state,
-    project_rows,
-    read_interface_assessment,
 )
 from ..base.ip_addresses_view import BaseIPAddressTableView
 from ..base.librenms_sync_view import BaseLibreNMSSyncView
@@ -53,7 +36,6 @@ from ..mixins import (
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
-    VlanAssignmentMixin,
     parse_request_json,
     server_unavailable_json,
 )
@@ -130,162 +112,6 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
         return table
 
 
-class SingleInterfaceVerifyView(
-    LibreNMSPermissionMixin,
-    NetBoxObjectPermissionMixin,
-    LibreNMSAPIMixin,
-    VlanAssignmentMixin,
-    CacheMixin,
-    View,
-):
-    """Verify single interface data for a device via cached LibreNMS payload."""
-
-    # A fetch() caller reads the answer, so the middleware answers with a JSON error.
-    answers_json = True
-
-    # Read-only verify endpoint: require object-view permission (mirrors SingleModuleVerifyView).
-    required_object_permissions = {"POST": [("view", Device)]}
-
-    def _resolve_origin_device(self, data, selected_device):
-        """Resolve and validate the interface page's origin device."""
-        raw_origin_device_id = data.get("origin_device_id")
-        if raw_origin_device_id is None:
-            return selected_device, None
-
-        origin_device_id = coerce_model_pk(raw_origin_device_id)
-        if origin_device_id is None:
-            return None, JsonResponse(
-                {"status": "error", "message": "A valid origin device ID is required."},
-                status=400,
-            )
-        origin_device = self.visible_object_or_404(Device, pk=origin_device_id)
-        same_device = origin_device.pk == selected_device.pk
-        same_chassis = (
-            origin_device.virtual_chassis_id is not None
-            and origin_device.virtual_chassis_id == selected_device.virtual_chassis_id
-        )
-        if not same_device and not same_chassis:
-            return None, JsonResponse(
-                {"status": "error", "message": "The interface page and selected device do not match."},
-                status=400,
-            )
-        return origin_device, None
-
-    def post(self, request):
-        """Verify interface data against cached LibreNMS ports for a device."""
-        # Bind the request so require_object_permissions_json() (which reads self.request)
-        # works even when post() is invoked directly rather than through dispatch().
-        self.request = request
-
-        # Gate before resolving the device: a read-only verify endpoint, this only needs
-        # dcim.view_device (model-level, like SingleModuleVerifyView). Checking first means a
-        # user without it can't probe device IDs by observing 404-vs-200 from get_object_or_404.
-        if error := self.require_object_permissions_json("POST"):
-            return error
-
-        data, err = parse_request_json(request)
-        if err:
-            return err
-        selected_device_id = coerce_model_pk(data.get("device_id"))
-        posted_name_field = data.get("interface_name_field")
-
-        if selected_device_id is None:
-            return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
-        # Only honour a CONFIGURED string server_key (mirrors the cable/IP verify siblings):
-        # the raw value scopes cache reads and the per-server cf lookups below, so a forged
-        # key must not address another server's namespace — and a non-string value (e.g. a
-        # JSON list) is unhashable, so cf_dict.get(server_key) would TypeError-500 this
-        # endpoint. Anything unrecognized falls back to the degrading active-server resolve.
-        server_key = self.resolve_requested_server_key(data)
-        if server_key is None:
-            return server_unavailable_json()
-
-        # Restrict the lookup to the devices the caller may see (view or change): the gate above only
-        # checked the model-level view_device perm, so a site-scoped grant would otherwise read another
-        # device's cached verify payload by raw pk.
-        selected_device = self.visible_object_or_404(Device, pk=selected_device_id)
-        interface_name_field = (
-            posted_name_field
-            if is_supported_interface_name_field(posted_name_field)
-            else get_interface_name_field(request, selected_device)
-        )
-        origin_device, origin_error = self._resolve_origin_device(data, selected_device)
-        if origin_error:
-            return origin_error
-
-        # The device whose cache keys the sync view stored: the chassis master for a member.
-        primary_device = mapping_owner(selected_device)
-
-        assessment = read_interface_assessment(primary_device, server_key, interface_name_field, user=request.user)
-        if assessment is not None:
-            ports = assessment["ports"]
-            unique_port_ids, _names = get_interface_port_identity_sets(ports, interface_name_field)
-            # Prefer the stable port_id the client posts (data-port-id on the row): display
-            # names can collide (an OOB controller can reuse a host interface name), so a
-            # name-only match can recompute and patch the wrong cached row. Exclude OOB rows
-            # from both paths so a host row is never shadowed by a same-named controller port.
-            posted_port_id = normalize_librenms_port_id(data.get("port_id"))
-            if posted_port_id is None:
-                return JsonResponse(
-                    {"status": "error", "message": "A valid LibreNMS port ID is required."},
-                    status=404,
-                )
-            if posted_port_id not in unique_port_ids:
-                return JsonResponse(
-                    {"status": "error", "message": "Interface data is ambiguous. Refresh and retry."},
-                    status=404,
-                )
-            # A supplied stable port_id is authoritative: match only by it. If it misses, do not
-            # fall back to a display name that another host or OOB row can reuse.
-            port_data = next(
-                (p for p in ports if normalize_librenms_port_id(p.get("port_id")) == posted_port_id),
-                None,
-            )
-
-            if port_data:
-                self._project_row(
-                    origin_device, selected_device, assessment, port_data, interface_name_field, server_key
-                )
-                # The caller keeps its existing VC member selector. The verify response only
-                # repaints comparison and relationship cells, so it does not need another
-                # member dropdown in the JSON payload.
-                table = LibreNMSInterfaceTable(
-                    [],
-                    device=selected_device,
-                    interface_name_field=interface_name_field,
-                    server_key=server_key,
-                    user=request.user,
-                )
-                # Mirror the main table render: a migrated donor's verify response must not
-                # re-introduce a per-row relationship sync button (which posts directly).
-                table.migrated_to_marker = bool(
-                    build_migrated_context(origin_device, server_key).get("migrated_to_marker")
-                )
-                # The verify request carries the page query, so a repainted Rebind posts back to the same view.
-                table.bind_request(request)
-                return JsonResponse({"status": "success", "formatted_row": table.format_interface_data(port_data)})
-
-        return JsonResponse({"status": "error", "message": "Interface data not found"}, status=404)
-
-    def _project_row(self, origin_device, selected_device, assessment, port, name_field, server_key):
-        """Plan every row of the page as the tab does, with the selected member for this row, and project the row."""
-        chassis = self.sync_view_scope(origin_device).chassis
-        state = interface_state(
-            self,
-            origin_device,
-            members=chassis.attribution_members,
-            visible=chassis.visible,
-            ports=assessment["ports"],
-            server_key=server_key,
-        )
-        choices = InterfaceChoices(
-            members={normalize_librenms_port_id(port["port_id"]): (str(selected_device.pk),)},
-            vlans_for_all=cache.get(self.get_vlan_overrides_key(mapping_owner(origin_device), server_key)) or {},
-        )
-        plans = plan_interface_rows(assessment, choices, state, name_field=name_field)
-        project_rows([port], assessment, state, plans, name_field=name_field, can_write=self.has_write_permission())
-
-
 class SingleModuleVerifyView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
@@ -304,23 +130,21 @@ class SingleModuleVerifyView(
 
     def post(self, request):
         # Bind the request so require_object_permissions_json() (which reads self.request)
-        # works even when post() is invoked directly rather than through dispatch(), as the
-        # interface sibling already does.
+        # works even when post() is invoked directly rather than through dispatch().
         self.request = request
 
         data, err = parse_request_json(request)
         if err:
             return err
         # Gate BEFORE resolving the device: without this an unauthorized caller could probe
-        # arbitrary device IDs (existence via 404) through this endpoint (mirrors
-        # SingleInterfaceVerifyView).
+        # arbitrary device IDs (existence via 404) through this endpoint.
         if error := self.require_object_permissions_json("POST"):
             return error
         parsed = self._parse_request(data)
         if isinstance(parsed, JsonResponse):
             return parsed
         selected_device_id, page_device_id, ent_physical_index, row_depth = parsed
-        # Configured-string-key-or-fallback, mirroring SingleInterfaceVerifyView above: a
+        # Configured-string-key-or-fallback, so a
         # forged/non-string key must neither probe another namespace nor TypeError-500.
         server_key = self.resolve_requested_server_key(data)
         if server_key is None:
@@ -454,162 +278,6 @@ class SingleModuleVerifyView(
             and candidate.get("ent_physical_index") == ent_physical_index
         ]
         return next((c for c in candidates if c.get("depth", 0) == row_depth), None) or next(iter(candidates), None)
-
-
-# The page objects that show interface rows, by the object type that a request names.
-_ROW_OWNER_MODELS = {"device": Device, "virtualmachine": VirtualMachine}
-
-
-def _row_owner_model(data):
-    """Return the model that ``object_type`` of a VLAN dialog request names, or None: the primary key alone does not say it."""
-    object_type = data.get("object_type")
-    return _ROW_OWNER_MODELS.get(object_type) if isinstance(object_type, str) else None
-
-
-class SingleVlanGroupVerifyView(
-    LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, VlanAssignmentMixin, CacheMixin, View
-):
-    """
-    Resolve one VID of an interface in the scope that the user chooses in the VLAN dialog.
-
-    The answer names the state of the VID in this scope only (``VLANState``) and the colour of the
-    VLAN against the assignment of the interface.
-    """
-
-    # A fetch() caller reads the answer, so the middleware answers with a JSON error.
-    answers_json = True
-
-    def post(self, request):
-        data, err = parse_request_json(request)
-        if err:
-            return err
-        model = _row_owner_model(data)
-        if model is None:
-            return JsonResponse({"status": "error", "message": "Invalid object type"}, status=400)
-        # Gate BEFORE resolving the owner/VLAN group so an unauthorized caller can't probe
-        # object IDs (existence via 404) through this endpoint.
-        self.required_object_permissions = {"POST": [("view", model), ("view", VLANGroup), ("view", VLAN)]}
-        if error := self.require_object_permissions_json("POST"):
-            return error
-        device_id = coerce_model_pk(data.get("device_id"))
-        interface_name = data.get("interface_name")
-        vlan_type = data.get("vlan_type", "U")  # "U" or "T"
-        vid_str = data.get("vid", "") or data.get("untagged_vlan", "")
-
-        if device_id is None:
-            return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
-        if not vid_str:
-            return JsonResponse({"status": "error", "message": "No VID provided"}, status=400)
-
-        # Object-scope the lookup (see SingleInterfaceVerifyView): the gate only checked the model-level
-        # view permission, so an out-of-scope pk must 404 rather than expose the owner.
-        owner = self.visible_object_or_404(model, pk=device_id)
-        try:
-            vid = int(vid_str)
-        except (ValueError, TypeError):
-            return JsonResponse({"status": "error", "message": "Invalid VID"}, status=400)
-
-        scope = self.interface_vlan_scopes([owner], request.user)[owner.pk]
-        choice = data.get("scope")
-        try:
-            choice_group(choice)
-        except ValueError:
-            return JsonResponse({"status": "error", "message": "Invalid VLAN scope"}, status=400)
-
-        resolution = resolve_vlan(vid, choice, scope.ranks, scope.vlans)
-        # Compare only an interface in the view scope: a hidden one reads as a missing one.
-        interface = visible_to(owner.interfaces.all(), request.user).filter(name=interface_name).first()
-        return JsonResponse(
-            {
-                "status": "success",
-                "css_class": vlan_css_class(vlan_type, resolution, interface),
-                "state": resolution.state,
-            }
-        )
-
-
-class SaveVlanGroupOverridesView(
-    LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View
-):
-    """
-    Persist user VLAN-group-override selections in cache.
-
-    When the user edits VLAN group assignments in the modal and checks
-    "Apply to all interfaces", the JS posts the ``{vid: choice value}`` map here
-    so that subsequent table pages render with the same choices.
-    The overrides are stored with the same remaining TTL as the ports
-    cache so they expire together.
-    """
-
-    # A fetch() caller reads the answer, so the middleware answers with a JSON error.
-    answers_json = True
-
-    def post(self, request):
-        # Require plugin write permission to persist VLAN group overrides
-        if error := self.require_write_permission_json():
-            return error
-
-        data, err = parse_request_json(request)
-        if err:
-            return err
-        model = _row_owner_model(data)
-        device_id = coerce_model_pk(data.get("device_id"))
-        choices = self._parse_choices(data.get("choices"))
-
-        if model is None:
-            return JsonResponse({"status": "error", "message": "Invalid object type"}, status=400)
-        if device_id is None:
-            return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
-        if choices is None:
-            return JsonResponse({"status": "error", "message": "Invalid VLAN choices"}, status=400)
-        # Configured-string-key-or-fallback, mirroring the verify views: this WRITES the
-        # overrides into a server-scoped cache namespace, so a forged/non-string key must
-        # neither address an arbitrary namespace nor TypeError-500 the cf lookups below.
-        server_key = self.resolve_requested_server_key(data)
-        if server_key is None:
-            return server_unavailable_json()
-
-        # Object-scope the lookup: require_write_permission_json above only checks plugin-wide write
-        # access, so without this any plugin-writer could persist VLAN overrides for an object they
-        # can't even view (out-of-scope pk). Restrict fail-closes it to a 404 like a nonexistent id.
-        owner = self.visible_object_or_404(model, pk=device_id)
-
-        # Normalise to the chassis master so cache keys match what the sync view stored
-        sync_device = mapping_owner(owner)
-
-        # The overrides belong to the snapshot that every reader accepts, and they expire with it.
-        readable = source_cache.read(sync_device, Resource.INTERFACES, server_key, user=request.user) is not None
-        ports_ttl = source_cache.remaining_ttl(sync_device, Resource.INTERFACES, server_key) if readable else None
-        if ports_ttl is None:
-            return JsonResponse(
-                {"status": "error", "message": "No cached port data; refresh interfaces first"},
-                status=400,
-            )
-
-        # Merge with any existing overrides (user may save multiple times)
-        existing = cache.get(self.get_vlan_overrides_key(sync_device, server_key)) or {}
-        existing.update(choices)
-
-        cache.set(self.get_vlan_overrides_key(sync_device, server_key), existing, timeout=ports_ttl)
-
-        return JsonResponse({"status": "success"})
-
-    @staticmethod
-    def _parse_choices(raw_choices):
-        """Return the posted choice values by VID, or None when one of them names no VID or no scope."""
-        if not isinstance(raw_choices, dict):
-            return None
-        choices = {}
-        for raw_vid, choice in raw_choices.items():
-            vid = normalize_vlan_vid(raw_vid)
-            try:
-                choice_group(choice)
-            except ValueError:
-                return None
-            if vid is None:
-                return None
-            choices[vid] = choice
-        return choices
 
 
 class DeviceCableTableView(BaseCableTableView):

@@ -2,7 +2,7 @@
 
 import os
 from functools import partial
-from threading import Event
+from threading import Event, local
 
 import pytest
 
@@ -21,7 +21,14 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     run_in_threads,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import SYNCED, post_interface_sync, seed_ports
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    SYNCED,
+    post_interface_sync,
+    seed_ports,
+    sync_interface_row,
+    select_interfaces,
+    submit_interfaces,
+)
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans, seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
@@ -107,9 +114,7 @@ def test_selected_vc_target_is_locked_through_interface_sync(settings, monkeypat
             with connection.cursor() as cursor:
                 cursor.execute("SET lock_timeout = '500ms'")
                 cursor.execute("SET statement_timeout = '5s'")
-            return _post_from_this_thread(
-                user.pk, page_device, [101], extra={"device_selection_101": str(target_device.pk)}
-            )
+            return _post_from_this_thread(user.pk, page_device, [101], members={101: target_device.pk})
         finally:
             close_old_connections()
 
@@ -138,17 +143,15 @@ def test_selected_vc_target_is_locked_through_interface_sync(settings, monkeypat
     assert Interface.objects.filter(device=target_device, name="Gi0/1").exists()
 
 
-def _run_vlan_scope_sync(*, move_target, suffix, settings):
+def _run_vlan_scope_sync(monkeypatch, *, move_target, suffix, settings):
     """Run one VLAN-scope sync, optionally commit a target site change inside the lock window, and return its interface."""
     from dcim.models import Device, Site
-    from django.contrib.auth import get_user_model
     from django.contrib.contenttypes.models import ContentType
     from django.core.cache import cache
     from django.db import close_old_connections, connection
     from ipam.models import VLAN, VLANGroup
 
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_superuser, post
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
     from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
     _vc, (page_device, target_device) = make_virtual_chassis_members(f"sync-vlan-scope-{suffix}")
@@ -184,11 +187,14 @@ def _run_vlan_scope_sync(*, move_target, suffix, settings):
     target_lock_reached = Event()
     release_sync = Event()
 
-    class PausingSyncInterfacesView(SyncInterfacesView):
-        def _lock_selected_device_targets(self, obj):
-            target_lock_reached.set()
-            assert release_sync.wait(5), "test did not release the interface sync"
-            return super()._lock_selected_device_targets(obj)
+    real_lock = SyncInterfacesView._lock_selected_device_targets
+
+    def pause_before_the_target_lock(self, obj):
+        target_lock_reached.set()
+        assert release_sync.wait(5), "test did not release the interface sync"
+        return real_lock(self, obj)
+
+    monkeypatch.setattr(SyncInterfacesView, "_lock_selected_device_targets", pause_before_the_target_lock)
 
     def sync_interface():
         close_old_connections()
@@ -196,24 +202,14 @@ def _run_vlan_scope_sync(*, move_target, suffix, settings):
             with connection.cursor() as cursor:
                 cursor.execute("SET lock_timeout = '5s'")
                 cursor.execute("SET statement_timeout = '5s'")
-            thread_user = get_user_model().objects.get(pk=user.pk)
-            request = make_request(
-                "post",
-                {
-                    "select": ["10"],
-                    "server_key": server_key,
-                    "device_selection_10": str(target_device.pk),
-                    "vlan_group_10_100": f"group:{vlan_group.pk}",
-                    "exclude_columns": ["mac_address", "mtu", "speed", "type"],
-                },
-                user=thread_user,
+            _post_from_this_thread(
+                user.pk,
+                page_device,
+                [10],
+                members={10: target_device.pk},
+                vlans={10: {100: f"group:{vlan_group.pk}"}},
+                exclude_columns=("mac_address", "mtu", "speed", "type"),
             )
-            request.GET = request.GET.copy()
-            request.GET["interface_name_field"] = "ifName"
-            view = PausingSyncInterfacesView()
-            view._librenms_api = LibreNMSAPI(server_key=server_key)
-            response = post(view, request, object_type="device", object_id=page_device.pk)
-            assert response.status_code == 302
         finally:
             close_old_connections()
 
@@ -243,27 +239,27 @@ def _run_vlan_scope_sync(*, move_target, suffix, settings):
     finally:
         cache.delete(cache_key)
 
-    return target_device.interfaces.get(name="Ethernet2")
+    return target_device.interfaces.filter(name="Ethernet2").first()
 
 
-def test_vlan_scope_assigns_the_selected_group_without_a_race(settings):
-    """Positive control: the posted vlan_group key really does assign the VLAN."""
-    interface = _run_vlan_scope_sync(move_target=False, suffix="no-race", settings=settings)
+def test_vlan_scope_assigns_the_selected_group_without_a_race(settings, monkeypatch):
+    """Positive control: the chosen group really does assign the VLAN."""
+    interface = _run_vlan_scope_sync(monkeypatch, move_target=False, suffix="no-race", settings=settings)
 
     assert [vlan.vid for vlan in interface.tagged_vlans.all()] == [100]
 
 
-def test_vlan_scope_is_built_after_the_selected_vc_target_is_locked(settings):
-    """A site change must not commit between VLAN scope resolution and interface sync."""
-    interface = _run_vlan_scope_sync(move_target=True, suffix="race", settings=settings)
+def test_vlan_scope_is_built_after_the_selected_vc_target_is_locked(settings, monkeypatch):
+    """A site change that commits before the lock takes the group out of scope, so the approved row is not written."""
+    interface = _run_vlan_scope_sync(monkeypatch, move_target=True, suffix="race", settings=settings)
 
-    # Meaningful only because the control above assigns VLAN 100 through the same POST key.
-    assert list(interface.tagged_vlans.all()) == []
+    # Meaningful only because the control above writes the row with the same choices.
+    assert interface is None
 
 
-def test_auto_selected_owner_is_revalidated_after_vc_position_changes(client, settings):
-    """The owner of a row with no posted member comes from the chassis positions read under the lock."""
-    from dcim.models import Device, Interface
+def test_an_inferred_owner_that_the_chassis_positions_change_needs_a_new_approval(client, settings):
+    """The owner of a row with no chosen member comes from the chassis positions read under the lock."""
+    from dcim.models import Interface
 
     from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
 
@@ -283,35 +279,38 @@ def test_auto_selected_owner_is_revalidated_after_vc_position_changes(client, se
         "ifMtu": 1500,
         "ifAdminStatus": "up",
     }
-    # The page was rendered while old_position_two held position 2; the chassis changed since.
     seed_ports(page_device, [port])
-    Device.objects.filter(pk=old_position_two.pk).update(vc_position=None)
-    Device.objects.filter(pk=new_position_two.pk).update(vc_position=2)
-    Device.objects.filter(pk=old_position_two.pk).update(vc_position=3)
     client.force_login(make_superuser("sync-auto-position-user"))
+    # The user selects the row while old_position_two holds position 2.
+    tab = select_interfaces(client, page_device, [10])
+    for member, position in ((old_position_two, 4), (new_position_two, 2), (old_position_two, 3)):
+        member.vc_position = position
+        member.save()
+
+    submit_interfaces(client, page_device, tab, htmx=False, exclude_columns=())
+
+    assert not Interface.objects.filter(name="Ethernet2/1").exists()
 
     post_interface_sync(client, page_device, [10], htmx=False, exclude_columns=())
 
-    assert Interface.objects.filter(device=new_position_two, name="Ethernet2/1").exists()
-    assert not Interface.objects.filter(device=old_position_two, name="Ethernet2/1").exists()
+    assert Interface.objects.get(name="Ethernet2/1").device == new_position_two
 
 
-def test_inaccessible_selected_target_is_not_locked(settings):
-    """A forged inaccessible target must not block work on that Device."""
+def test_a_chassis_member_that_the_user_cannot_view_is_not_locked(settings):
+    """The sync of a row on a visible member must not wait for work on a hidden member."""
     from dcim.models import Device, Interface
     from django.db import close_old_connections, connection, transaction
 
-    from netbox_librenms_plugin.tests.conftest import make_device
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     configure_default_librenms_server(settings)
-    page_device = seed_mapping(make_device("restricted-target-page"), "default", own=501)
-    inaccessible_target = seed_mapping(make_device("restricted-target-hidden"), "default", own=501)
-    user = make_user_with_perms("restricted-target-user", [("add", Interface), ("change", Interface)])
+    _vc, (page_device, hidden_member) = make_virtual_chassis_members("hidden-member-lock")
+    seed_mapping(page_device, "default", own=501)
+    user = make_user_with_perms("hidden-member-lock-user", [("add", Interface), ("change", Interface)])
     user = grant(user, "view", Device, constraints={"id": page_device.pk})
-    seed_ports(page_device, [{**_PORT_KEYS_UNSET, "port_id": 10, "ifName": "Ethernet1", "ifAdminStatus": "up"}])
+    seed_ports(page_device, [{**_PORT_KEYS_UNSET, "port_id": 10, "ifName": "Ethernet1/1", "ifAdminStatus": "up"}])
 
-    def sync_forged_target():
+    def sync_the_visible_member():
         close_old_connections()
         try:
             with connection.cursor() as cursor:
@@ -323,7 +322,7 @@ def test_inaccessible_selected_target_is_not_locked(settings):
                 user.pk,
                 page_device,
                 [10],
-                extra={"device_selection_10": str(inaccessible_target.pk)},
+                members={10: page_device.pk},
                 exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
             )
         finally:
@@ -331,54 +330,11 @@ def test_inaccessible_selected_target_is_not_locked(settings):
 
     with bounded_executor(max_workers=1) as executor:
         with transaction.atomic():
-            Device.objects.select_for_update().get(pk=inaccessible_target.pk)
-            future = executor.submit(sync_forged_target)
+            Device.objects.select_for_update().get(pk=hidden_member.pk)
+            future = executor.submit(sync_the_visible_member)
             texts = future.result(timeout=5)
 
-    # The row is refused without a wait on the target: the sync ran, not the lock-conflict answer.
-    assert texts == ["1 interface(s) skipped: Ethernet1 (selected target unavailable)."]
-
-
-def test_viewable_outside_selected_target_is_not_locked(settings):
-    """A target outside the page Device scope must not be locked."""
-    from dcim.models import Device
-    from django.db import close_old_connections, connection, transaction
-
-    from netbox_librenms_plugin.tests.conftest import make_device
-    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-
-    configure_default_librenms_server(settings)
-    page_device = seed_mapping(make_device("outside-target-page"), "default", own=501)
-    outside_target = seed_mapping(make_device("outside-target-device"), "default", own=501)
-    user = make_superuser("outside-target-user")
-    seed_ports(page_device, [{**_PORT_KEYS_UNSET, "port_id": 10, "ifName": "Ethernet1", "ifAdminStatus": "up"}])
-
-    def sync_forged_target():
-        close_old_connections()
-        try:
-            with connection.cursor() as cursor:
-                # Below the caller's future.result(timeout=5): if this test regresses and the row
-                # IS locked, the lock timeout must fire first so the failure names the real cause.
-                cursor.execute("SET lock_timeout = '500ms'")
-                cursor.execute("SET statement_timeout = '5s'")
-            return _post_from_this_thread(
-                user.pk,
-                page_device,
-                [10],
-                extra={"device_selection_10": str(outside_target.pk)},
-                exclude_columns=("vlans", "mac_address", "description", "mtu", "speed", "type"),
-            )
-        finally:
-            close_old_connections()
-
-    with bounded_executor(max_workers=1) as executor:
-        with transaction.atomic():
-            Device.objects.select_for_update().get(pk=outside_target.pk)
-            future = executor.submit(sync_forged_target)
-            texts = future.result(timeout=5)
-
-    # The row is refused without a wait on the target: the sync ran, not the lock-conflict answer.
-    assert texts == ["1 interface(s) skipped: Ethernet1 (selected target unavailable)."]
+    assert texts == [SYNCED]
 
 
 def test_selected_vc_targets_lock_chassis_before_devices(client, settings):
@@ -400,7 +356,7 @@ def test_selected_vc_targets_lock_chassis_before_devices(client, settings):
         return execute(sql, params, many, context)
 
     with connection.execute_wrapper(record_locked_select):
-        post_interface_sync(client, page_device, [10], htmx=False, extra={"device_selection_10": str(target_device.pk)})
+        post_interface_sync(client, page_device, [10], htmx=False, members={10: target_device.pk})
 
     chassis_lock = next(index for index, sql in enumerate(locked_selects) if "dcim_virtualchassis" in sql)
     device_lock = next(index for index, sql in enumerate(locked_selects) if '"dcim_device"' in sql)
@@ -409,17 +365,21 @@ def test_selected_vc_targets_lock_chassis_before_devices(client, settings):
 
 def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypatch):
     """A second VM sync must not resolve the same unbound natural-key row concurrently."""
+    from django.contrib.auth import get_user_model
     from django.db import close_old_connections, connection
     from virtualization.models import VMInterface
 
     from netbox_librenms_plugin.tests.conftest import make_vm
-    from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
     from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
     server_key = configure_default_librenms_server(settings)
     vm = seed_mapping(make_vm("vm-duplicate-name-lock"), "default", own=501)
     VMInterface.objects.create(virtual_machine=vm, name="Ethernet")
-    user = make_superuser("vm-duplicate-name-lock-user")
+    users = {
+        port_id: get_user_model().objects.create(username=f"vm-duplicate-name-lock-{port_id}", is_superuser=True)
+        for port_id in (10, 11)
+    }
+    attempt = local()
     resolved = {10: Event(), 11: Event()}
     second_attempt_started = Event()
     release_first = Event()
@@ -427,18 +387,19 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
     real_attempt = SyncInterfacesView._sync_attempt
 
     def pause_after_the_plan(self, *args, **kwargs):
-        state, plans = real_plan(self, *args, **kwargs)
-        (port_id,) = plans
+        plans = real_plan(self, *args, **kwargs)
+        port_id = attempt.port_id
         resolved[port_id].set()
         if port_id == 10:
             assert release_first.wait(5), "test did not release the first VM sync"
-        return state, plans
+        return plans
 
-    def observed_attempt(self, visible_port_ids, *args, **kwargs):
+    def observed_attempt(self, submission):
         # The second post read its snapshot before it starts the attempt.
-        if 11 in visible_port_ids:
+        (attempt.port_id,) = map(int, submission.selected)
+        if attempt.port_id == 11:
             second_attempt_started.set()
-        return real_attempt(self, visible_port_ids, *args, **kwargs)
+        return real_attempt(self, submission)
 
     monkeypatch.setattr(SyncInterfacesView, "_plan_rows", pause_after_the_plan)
     monkeypatch.setattr(SyncInterfacesView, "_sync_attempt", observed_attempt)
@@ -456,10 +417,10 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
                 "ifDescr": "Ethernet",
                 "ifAdminStatus": "up",
             }
-            # Each sync reads its own snapshot, as two refreshes of the page would give.
+            # Each sync reads its own snapshot, as two refreshes of the page would give, and has its own selection.
             seed_ports(vm, [port])
             return _post_from_this_thread(
-                user.pk,
+                users[port_id].pk,
                 vm,
                 [port_id],
                 interface_name_field="ifDescr",
@@ -702,12 +663,13 @@ def test_a_merge_that_commits_while_a_write_waits_for_the_owner_lock_makes_the_s
 
     def post_action():
         kwargs = {"object_type": "device", "object_id": page_device.pk}
-        if action in ("bulk", "row"):
-            extra = {"sync_one": "1"} if action == "row" else None
-            return post_interface_sync(client, page_device, [1, 2], htmx=False, extra=extra)
+        if action == "bulk":
+            return post_interface_sync(client, page_device, [1, 2], htmx=False)
+        if action == "row":
+            return sync_interface_row(client, page_device, 1, htmx=False)
         if action == "rebind":
             url = reverse("plugins:netbox_librenms_plugin:rebind_interface_port", kwargs=kwargs)
-            data = {"rebind_one": "3", "rebind_expected_port_3": "9", "device_selection_3": str(page_device.pk)}
+            data = {"rebind_one": "3", "rebind_expected_port_3": "9"}
         else:
             url = reverse("plugins:netbox_librenms_plugin:sync_interface_parent", kwargs=kwargs)
             data = {"port_id": "2", "parent_port_id": "1"}
@@ -1001,7 +963,7 @@ def test_concurrent_cross_model_port_claim_refuses_without_partial_writes(settin
                     server_key,
                     Interface.objects.all(),
                 )
-            return _sync(client, loser, "virtualmachine" if winner_kind == "device" else "device", "009301")
+            return _sync(client, loser, 9301)
         finally:
             connections.close_all()
 

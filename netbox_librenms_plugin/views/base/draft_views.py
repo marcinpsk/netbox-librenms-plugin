@@ -38,6 +38,7 @@ UNDISCLOSED_SELECTION = "The tab did not show every selected row, so nothing was
 # The selected rows that a submit refuses for one reason; the names in brackets are the changed facts, or the
 # reason of the group.
 STALE_ROWS = "{}: not synced, changed after the selection ({}). Select again."
+INCOMPLETE_ROWS = "{}: not synced, {}."
 UNAPPROVED_ROWS = "{}: not synced, the approval is missing or too old. Select again."
 WITHDRAWN_ROWS = "{}: cannot be synced now ({}), so no longer selected."
 BLOCKED_ROWS = "{}: not synced, because of a dependency on {}, which was not synced."
@@ -57,6 +58,16 @@ class ApprovedRows:
     operations: dict
     withdrawn: frozenset
     refusals: tuple
+
+
+def results_stale(*, closes_dialog=False):
+    """
+    Return the HX-Trigger events that make the page read the tab again, and with *closes_dialog* close its dialog.
+
+    The browser fires them in this order: the read waits already when the dialog closes, so the page returns the
+    focus after the read replaced the rows.
+    """
+    return {RESULTS_STALE_EVENT: None, **({"closeModal": None} if closes_dialog else {})}
 
 
 def owner_model(object_type):
@@ -314,6 +325,8 @@ class DraftSubmitMixin:
         for key, problem in problems.items():
             if problem == "withdrawn":
                 reason = (WITHDRAWN_ROWS, reasons.get(key) or ROW_UNAVAILABLE, None)
+            elif problem == "incomplete":
+                reason = (INCOMPLETE_ROWS, reasons.get(key) or offered[key].path, None)
             elif problem == "changed":
                 alone = tab.verify_tokens(request, obj, server_key, [entries[key].evidence], offered)
                 reason = (STALE_ROWS, ", ".join(path for _keys, changed in alone.stale for path in changed), None)
@@ -339,12 +352,12 @@ class DraftSubmitMixin:
             messages.warning(request, text)
 
     @staticmethod
-    def undisclosed(draft, claim):
+    def undisclosed(draft, claim, normalize=None):
         """Put back the whole claim, and return the refusal of a submit whose page did not show each row."""
-        draft.restore(claim, claim.entries)
+        draft.restore(claim, claim.entries, normalize=normalize)
         return HttpResponse(UNDISCLOSED_SELECTION, status=409)
 
-    def settle(self, request, draft, claim, consumed):
+    def settle(self, request, draft, claim, consumed, withdrawn=frozenset(), normalize=None):
         """
         Take the *consumed* rows out of the selection; every other row of a claim goes back. A row keeps its choices.
 
@@ -353,13 +366,18 @@ class DraftSubmitMixin:
             draft (SelectionDraft | None): The draft of the snapshot, or None when none is stored.
             claim (Claim | None): The claim of a bulk submit.
             consumed (Set[str]): The keys of the rows that the submit wrote, or that offer no operation now.
+            withdrawn (Set[str]): The keys of the rows of a claim that offer no operation now, for a tab whose selected
+                rows take other rows: these can be taken again.
+            normalize (Callable | None): What the draft keeps of the rows that a selected row requires, for a tab
+                that takes them (``SelectionDraft.restore``).
 
         """
         if claim is not None:
             consumed = consumed & claim.entries.keys()
-            draft.restore(claim, claim.entries.keys() - consumed, consumed=consumed)
+            rest = claim.entries.keys() - consumed - withdrawn
+            draft.restore(claim, rest, consumed=consumed, withdrawn=withdrawn, normalize=normalize)
         elif draft is not None:
-            draft.release(self.posted_revision(request), consumed)
+            draft.release(self.posted_revision(request), consumed, normalize=normalize)
 
     @staticmethod
     def name_revision(response, draft):
@@ -382,10 +400,7 @@ class DraftSubmitMixin:
         response = render(request, "inc/messages.html")
         # Only the out-of-band messages swap; the target of the posting form stays as it is.
         response["HX-Reswap"] = "none"
-        trigger = {RESULTS_STALE_EVENT: None}
-        if closes_dialog:
-            trigger["closeModal"] = None
-        response["HX-Trigger"] = json.dumps(trigger)
+        response["HX-Trigger"] = json.dumps(results_stale(closes_dialog=closes_dialog))
         return self.name_revision(response, draft)
 
     @staticmethod
