@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_mapping_row
 from django.apps import apps
 
 from netbox_librenms_plugin import interface_apply, source_cache
@@ -664,6 +664,67 @@ def test_inline_relationship_rechecks_migrated_donor_after_lock():
     assert response.status_code == 409
     child.refresh_from_db()
     assert child.parent_id is None
+
+
+@pytest.mark.parametrize("action", ["bulk", "row", "rebind", "link"])
+@pytest.mark.parametrize("page", ["donor", "member of the donor's chassis"])
+def test_a_merge_that_commits_while_a_write_waits_for_the_owner_lock_makes_the_source_read_only(
+    client, settings, page, action
+):
+    """The merge marks the holder of the mapping, the chassis master, after the request read the snapshot."""
+    from dcim.models import Device
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import bound_interface, sync_port
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import commit_when_waited
+
+    server_key = configure_default_librenms_server(settings)
+    client.force_login(make_superuser("merge-race-user"))
+    if page == "donor":
+        donor = page_device = make_device("merge-race-donor")
+    else:
+        _chassis, (donor, page_device) = make_virtual_chassis_members("merge-race")
+    seed_mapping(donor, server_key, own=501)
+    winner = make_device("merge-race-winner")
+    parent = bound_interface(page_device, "Ethernet2/1", 1)
+    child = bound_interface(page_device, "Ethernet2/1.10", 2, iface_type="virtual")
+    # Port 3 reports the name of the interface that the gone port 9 holds.
+    stale = bound_interface(page_device, "Ethernet2/2", 9)
+    seed_ports(
+        page_device,
+        [
+            sync_port(1, "Ethernet2/1", alias="uplink"),
+            sync_port(2, "Ethernet2/1.10", if_type="l2vlan"),
+            sync_port(3, "Ethernet2/2"),
+        ],
+    )
+
+    def post_action():
+        kwargs = {"object_type": "device", "object_id": page_device.pk}
+        if action in ("bulk", "row"):
+            extra = {"sync_one": "1"} if action == "row" else None
+            return post_interface_sync(client, page_device, [1, 2], htmx=False, extra=extra)
+        if action == "rebind":
+            url = reverse("plugins:netbox_librenms_plugin:rebind_interface_port", kwargs=kwargs)
+            data = {"rebind_one": "3", "rebind_expected_port_3": "9", "device_selection_3": str(page_device.pk)}
+        else:
+            url = reverse("plugins:netbox_librenms_plugin:sync_interface_parent", kwargs=kwargs)
+            data = {"port_id": "2", "parent_port_id": "1"}
+        return client.post(f"{url}?interface_name_field=ifName", {"server_key": server_key, **data})
+
+    merged = seed_mapping(Device(), server_key, migrated_to=winner.pk, save=False)
+    response = commit_when_waited(lambda other: seed_mapping_row(donor, merged, connection=other), post_action)
+
+    texts = (
+        [response.json()["error"]]
+        if action == "link"
+        else [text for _level, text in messages_on(response.wsgi_request)]
+    )
+    assert len(texts) == 1 and "migrated" in texts[0]
+    for interface in (parent, child, stale):
+        interface.refresh_from_db()
+    assert (parent.description, child.parent_id, read_mapping(stale).own_id(server_key)) == ("", None, 9)
 
 
 def test_inline_relationship_does_not_lock_unrelated_interfaces():

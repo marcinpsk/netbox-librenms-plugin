@@ -51,6 +51,7 @@ from netbox_librenms_plugin.interface_sync import (
     interface_owner_platform_id,
 )
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
+from netbox_librenms_plugin.mapping_owner import mapping_owner
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     LibreNMSPortBindingConflict,
@@ -181,6 +182,15 @@ _DUPLICATED_SELECTION_MESSAGE = (
     "Selected LibreNMS port IDs are duplicated in the cached interface data. "
     "Refresh LibreNMS data and resolve the duplicate IDs before syncing."
 )
+
+
+MIGRATED_SOURCE_REASON = "This LibreNMS source has been migrated and is read-only"
+MIGRATED_SOURCE_MESSAGE = f"{MIGRATED_SOURCE_REASON}."
+
+
+def _is_migrated_source(obj, server_key):
+    """Return whether *obj* is a Device whose LibreNMS mapping on *server_key* was merged into another Device."""
+    return isinstance(obj, Device) and build_migrated_context(obj, server_key)["migrated_to_marker"] is not None
 
 
 def _duplicated_port_ids(ports_data):
@@ -411,7 +421,14 @@ class SyncInterfacesView(
         with collect_component_writes(self.request.user) as writes:
             owners = self._lock_owners(self.object)
             if not owners:
-                return self._unavailable_outcome(submitted, assessment["ports"], interface_name_field)
+                return self._refused_outcome(
+                    submitted, assessment["ports"], interface_name_field, TARGET_UNAVAILABLE_REASON
+                )
+            # A merge can commit after the read of the snapshot, and it marks the owner of the mapping.
+            if _is_migrated_source(mapping_owner(self.object), server_key):
+                return self._refused_outcome(
+                    submitted, assessment["ports"], interface_name_field, MIGRATED_SOURCE_REASON
+                )
             self._claim_ports(submitted, relations, assessment["ports"], server_key)
             state, plans = self._plan_rows(owners, choices, assessment, interface_name_field, server_key)
             taken, skipped = self._expand_related_rows(submitted, relations, assessment["ports"], plans)
@@ -445,11 +462,11 @@ class SyncInterfacesView(
         )
 
     @staticmethod
-    def _unavailable_outcome(submitted, ports, interface_name_field):
-        """Return the outcome of an attempt that finds no owner to lock: it skips every submitted row."""
+    def _refused_outcome(submitted, ports, interface_name_field, reason):
+        """Return the outcome of an attempt that skips every submitted row for one *reason*."""
         return _InterfaceSyncOutcome(
             skipped_conflicts=tuple(
-                _skipped_text(port.get(interface_name_field), TARGET_UNAVAILABLE_REASON)
+                _skipped_text(port.get(interface_name_field), reason)
                 for port in ports
                 if normalize_librenms_port_id(port.get("port_id")) in submitted
             ),
@@ -733,8 +750,8 @@ class RebindInterfacePortView(SyncInterfacesView):
         if server_key is None:
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self._tab_response(request, object_type, interface_name_field, None)
-        if isinstance(obj, Device) and build_migrated_context(obj, server_key).get("migrated_to_marker"):
-            messages.error(request, "This LibreNMS source has been migrated and is read-only.")
+        if _is_migrated_source(obj, server_key):
+            messages.error(request, MIGRATED_SOURCE_MESSAGE)
             return self._tab_response(request, object_type, interface_name_field, server_key)
         port_id = normalize_librenms_port_id(request.POST.get("rebind_one"))
         expected_port_id = normalize_librenms_port_id(request.POST.get(f"rebind_expected_port_{port_id}"))
@@ -791,6 +808,8 @@ class RebindInterfacePortView(SyncInterfacesView):
         owners = self._lock_owners(self.object)
         if not owners:
             raise _RebindRefusedError("The interface owner is no longer available.")
+        if _is_migrated_source(mapping_owner(self.object), server_key):
+            raise _RebindRefusedError(MIGRATED_SOURCE_MESSAGE)
         members = {port_id: tuple(self.request.POST.getlist(f"device_selection_{port_id}"))}
         state, plans = self._plan_rows(
             owners, InterfaceChoices(members=members), assessment, interface_name_field, server_key
@@ -798,8 +817,6 @@ class RebindInterfacePortView(SyncInterfacesView):
         plan = plans[port_id]
         if plan.owner is None or plan.owner_withheld:
             raise _RebindRefusedError(f"LibreNMS port {port_id} has no interface owner. Select one and try again.")
-        if state.model is Interface and read_mapping(plan.owner).migrated_to(server_key):
-            raise _RebindRefusedError("The row's device has been migrated and is read-only.")
         # A rebind writes the interface's binding, so the rules decide the port first.
         rule_refusal = decision_reason(plan.decision)
         if rule_refusal is not None:
@@ -1164,11 +1181,8 @@ class _BaseRelationshipSyncView(
     @staticmethod
     def _migrated_donor_error(obj, server_key):
         """Return a conflict response when a migrated Device is read-only."""
-        if isinstance(obj, Device) and build_migrated_context(obj, server_key).get("migrated_to_marker"):
-            return JsonResponse(
-                {"error": "This LibreNMS source has been migrated and is read-only."},
-                status=409,
-            )
+        if _is_migrated_source(obj, server_key):
+            return JsonResponse({"error": MIGRATED_SOURCE_MESSAGE}, status=409)
         return None
 
     def _required_permissions(self, object_type):
@@ -1382,7 +1396,7 @@ class _BaseRelationshipSyncView(
                 {"error": "The interface owner changed concurrently. Refresh and retry."},
                 status=409,
             )
-        if error := self._migrated_donor_error(obj, server_key):
+        if error := self._migrated_donor_error(mapping_owner(obj), server_key):
             return error
 
         model = VMInterface if isinstance(obj, VirtualMachine) else Interface
