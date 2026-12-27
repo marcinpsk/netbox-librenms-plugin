@@ -57,11 +57,17 @@ def _interface(tag, vids):
 @pytest.mark.parametrize(
     ("reported", "written"),
     [
-        pytest.param(("tagged", 100, []), ("tagged", 100, []), id="a trunk with one untagged VLAN stays a trunk"),
-        pytest.param(("access", 100, []), ("access", 100, []), id="an access port stays access"),
-        pytest.param(("access", 100, [200]), ("tagged", 100, [200]), id="a tagged VLAN makes the port tagged"),
-        pytest.param(("tagged", None, [100, 200]), ("tagged", None, [100, 200]), id="tagged VLANs only"),
-        pytest.param((), (None, None, []), id="no VLAN clears the mode and the VLANs"),
+        pytest.param(
+            port_vlans("tagged", 100, []), ("tagged", 100, []), id="a trunk with one untagged VLAN stays a trunk"
+        ),
+        pytest.param(port_vlans("access", 100, []), ("access", 100, []), id="an access port stays access"),
+        pytest.param(
+            port_vlans("access", 100, [200]), ("tagged", 100, [200]), id="a tagged VLAN makes the port tagged"
+        ),
+        pytest.param(port_vlans("tagged", None, [100, 200]), ("tagged", None, [100, 200]), id="tagged VLANs only"),
+        pytest.param(port_vlans(None, 100), ("access", 100, []), id="no mode and an untagged VLAN is an access port"),
+        pytest.param(port_vlans(None, None, [100]), ("tagged", None, [100]), id="no mode and a tagged VLAN is a trunk"),
+        pytest.param(port_vlans(), (None, None, []), id="no VLAN clears the mode and the VLANs"),
     ],
 )
 def test_a_sync_writes_the_mode_and_the_vlans_that_the_row_reports(sync, reported, written):
@@ -70,7 +76,7 @@ def test_a_sync_writes_the_mode_and_the_vlans_that_the_row_reports(sync, reporte
     interface.mode, interface.untagged_vlan = "access", vlans[1]
     interface.save()
 
-    assert sync(interface, port_vlans(*reported)) == written
+    assert sync(interface, reported) == written
 
 
 @pytest.mark.django_db

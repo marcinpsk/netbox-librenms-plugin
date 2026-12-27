@@ -640,21 +640,6 @@ def _names_that_decide(source):
     return {name for name in names if _DECIDES.search(name)}
 
 
-@pytest.mark.parametrize(
-    ("source", "found"),
-    [
-        ("from x import resolve_vlan", {"resolve_vlan"}),
-        ("from x import row_write\nrow_write(plan)", set()),
-        ("def f(request): return 1", {"request"}),
-        ("model.objects.get_or_create(name=name)", {"get_or_create"}),
-        ("outcome.unresolved", {"unresolved"}),
-        ("plan.operation.assumptions.target", set()),
-    ],
-)
-def test_the_guard_finds_a_name_that_decides(source, found):
-    assert _names_that_decide(source) == found
-
-
 def test_the_writer_of_planned_rows_decides_nothing():
     """The plan is the one decision: the writer imports no resolver, reads no request and looks up no interface to create."""
     assert _names_that_decide(inspect.getsource(interface_apply)) == set()

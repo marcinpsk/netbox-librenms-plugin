@@ -653,3 +653,88 @@ class TestGetVlanGroupsForScope:
         result = mixin._get_vlan_groups_for_scope(Site, [unsaved_site, valid_site])
 
         assert list(result) == [expected_group]
+
+
+class TestRenderServerKeyDegradation:
+    """LibreNMSAPIMixin._render_server_key degrades a misconfigured default to None and is shared across views."""
+
+    @pytest.mark.django_db
+    def test_render_server_key_returns_none_on_broken_default(self):
+        """A misconfigured default must not raise out of a render path; it degrades to None."""
+        from django.test import override_settings
+
+        from netbox_librenms_plugin.views.base.ip_addresses_view import BaseIPAddressTableView
+
+        view = object.__new__(BaseIPAddressTableView)
+        view._librenms_api = None  # live property -> LibreNMSAPI() would raise ValueError
+
+        with override_settings(PLUGINS_CONFIG={"netbox_librenms_plugin": {"servers": {"default": {}}}}):
+            assert view._render_server_key() is None
+
+    def test_render_server_key_is_shared_from_mixin(self):
+        """The IP and cable table views inherit ONE _render_server_key (no per-view duplicate)."""
+        from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+        from netbox_librenms_plugin.views.base.ip_addresses_view import BaseIPAddressTableView
+        from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin
+
+        assert BaseIPAddressTableView._render_server_key is LibreNMSAPIMixin._render_server_key
+        assert BaseCableTableView._render_server_key is LibreNMSAPIMixin._render_server_key
+
+    @pytest.mark.django_db
+    def test_sync_page_subclass_keeps_render_server_key_method_callable(self, settings):
+        """A real sync-page subclass must not shadow the mixin's render-key resolver."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceLibreNMSSyncView
+
+        configure_librenms_servers(settings, {"active": server_entry("active")})
+        view = DeviceLibreNMSSyncView()
+        view._librenms_api = LibreNMSAPI(server_key="active")
+
+        assert view._render_server_key() == "active"
+
+
+@pytest.mark.django_db  # the blank rebind reads the selected server from LibreNMSSettings
+class TestRebindApiForServerOrDefault:
+    """Verify that rebinding keeps valid keys and avoids the literal default when a configured key can resolve."""
+
+    _CONFIG = {
+        "netbox_librenms_plugin": {
+            "servers": {
+                "prod-a": {"librenms_url": "https://a.example", "api_token": "tok-a"},
+                "prod-b": {"librenms_url": "https://b.example", "api_token": "tok-b"},
+            }
+        }
+    }
+
+    def _mixin(self):
+        from netbox_librenms_plugin.views.mixins import LibreNMSAPIMixin
+
+        mixin = object.__new__(LibreNMSAPIMixin)
+        mixin._librenms_api = None
+        return mixin
+
+    def test_unresolvable_key_degrades_to_a_configured_server(self):
+        from django.test import override_settings
+
+        mixin = self._mixin()
+        with override_settings(PLUGINS_CONFIG=self._CONFIG):
+            resolved = mixin.rebind_api_for_server_or_default("server-that-was-deleted")
+
+        assert resolved in {"prod-a", "prod-b"}
+        assert resolved != "default"  # the literal would be a namespace nothing else reads
+        assert mixin._librenms_api.server_key == resolved  # and the client is actually bound to it
+
+    def test_resolvable_key_is_kept(self):
+        from django.test import override_settings
+
+        mixin = self._mixin()
+        with override_settings(PLUGINS_CONFIG=self._CONFIG):
+            assert mixin.rebind_api_for_server_or_default("prod-b") == "prod-b"
+
+    def test_falls_back_to_active_key_when_no_server_can_be_built(self):
+        """With nothing configurable at all, the degrade must still answer (and never raise)."""
+        from django.test import override_settings
+
+        mixin = self._mixin()
+        with override_settings(PLUGINS_CONFIG={"netbox_librenms_plugin": {"servers": {}}}):
+            assert mixin.rebind_api_for_server_or_default("anything") == "default"

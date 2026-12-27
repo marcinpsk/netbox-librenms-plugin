@@ -6,9 +6,11 @@ from html import unescape
 import pytest
 from dcim.models import Device, Interface
 from django.contrib.auth import get_user_model
-from ipam.models import VLAN
+from django.urls import reverse
+from ipam.models import VLAN, VLANGroup
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
+from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -230,6 +232,22 @@ def test_a_row_of_a_chassis_member_that_the_user_may_not_view_offers_no_control(
     assert not _offers_sync(row)
 
 
+@pytest.mark.parametrize("port_id", [None, "", "0", "abc", True, [1]])
+def test_a_verify_without_a_usable_port_id_is_refused(client, port_id):
+    """A name does not say which row is meant, so the verify does not look for the row by its name."""
+    device = _device("page-verify-port-id")
+    seed_ports(device, [sync_port(1, "eth1")])
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:verify_interface"),
+        {"device_id": device.pk, "interface_name": "eth1", "port_id": port_id, "server_key": SERVER_KEY},
+        content_type="application/json",
+    )
+
+    assert response.status_code == 404
+    assert "port ID" in response.json()["message"]
+
+
 # ---------------------------------------------------------------------------
 # Names of controller rows
 # ---------------------------------------------------------------------------
@@ -276,3 +294,87 @@ def test_a_link_that_only_a_sync_of_the_aggregate_refuses_says_so(client):
     assert "A sync that also writes Po1 does not set this link" in row and "sets type 1000base-t" in row
     assert "not synced" not in row
     assert member.lag_id == aggregate.pk
+
+
+def test_a_controller_row_with_the_name_of_an_unbound_host_interface_is_refused(client):
+    device = _device("page-oob-host-name", oob=502, oob_type="idrac")
+    interface = make_interface(device, "bmc0")
+    seed_ports(device, [], oob_ports=[sync_port(9, "bmc0", alias="management")])
+
+    row = _row(client, device, 9)
+    response = post_interface_sync(client, device, [9], htmx=False)
+
+    interface.refresh_from_db()
+    reason = "host interface already uses this name"
+    assert "Cannot sync" in row and reason in row and not _offers_sync(row)
+    assert _warnings(response) == [f"1 interface(s) skipped: bmc0 ({reason})."]
+    assert interface.description == ""
+
+
+@pytest.mark.parametrize("name", ["bmc0", "eth0"], ids=["own name", "derived name"])
+def test_a_synced_controller_row_shows_as_matched(client, name):
+    """The row is matched by its port ID, also with a name that the sync derived."""
+    device = _device("page-oob-matched", oob=502, oob_type="idrac")
+    seed_ports(device, [sync_port(1, "eth0")], oob_ports=[sync_port(9, name)])
+
+    post_interface_sync(client, device, [1, 9], htmx=False, exclude_columns=())
+    row = _row(client, device, 9)
+
+    created = Interface.objects.get(device=device, name="bmc0" if name == "bmc0" else "eth0-oob")
+    assert read_mapping(created).own_id(SERVER_KEY) == 9
+    assert not _offers_sync(row)
+    assert re.search(r'data-col="name"><span class="([^"]*)"', row).group(1) == "text-success"
+
+
+# ---------------------------------------------------------------------------
+# Cells
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "stored", "in_netbox", "css"),
+    [
+        ("U", "same", "one", "text-success"),
+        ("U", "other", "one", "text-warning"),
+        ("U", None, "one", "text-danger"),
+        ("U", "same", "none", "text-danger"),
+        ("U", "same", "two groups", "text-warning"),
+        ("T", "same", "one", "text-success"),
+        ("T", None, "one", "text-danger"),
+        ("T", "same", "two groups", "text-warning"),
+    ],
+)
+def test_the_colour_of_a_vlan_compares_the_vlan_of_the_row_with_the_interface(client, kind, stored, in_netbox, css):
+    """Green is the VLAN of the interface, orange another or an ambiguous one, red one that is not there."""
+    device = _device("page-vlan-colour")
+    interface = bound_interface(device, "eth1", 1)
+    groups = [VLANGroup.objects.create(name=f"colour-{n}", slug=f"colour-{n}") for n in (1, 2)]
+    count = {"one": 1, "none": 0, "two groups": 2}[in_netbox]
+    vlans = [VLAN.objects.create(vid=10, name=f"colour-{group.pk}", group=group) for group in groups[:count]]
+    other = VLAN.objects.create(vid=20, name="colour-other")
+    if stored is not None:
+        vlan = vlans[0] if stored == "same" and vlans else other
+        interface.mode, interface.untagged_vlan = ("access", vlan) if kind == "U" else ("tagged", None)
+        interface.save()
+        if kind == "T":
+            interface.tagged_vlans.set([vlan])
+    seed_ports(
+        device,
+        [sync_port(1, "eth1", **(port_vlans("access", 10) if kind == "U" else port_vlans("tagged", None, [10])))],
+    )
+
+    assert re.search(rf'<span class="([^"]*)">10\({kind}\)', _row(client, device, 1)).group(1) == css
+
+
+def test_an_alias_that_repeats_the_name_is_shown_and_written_as_no_description(client):
+    device = _device("page-alias-name")
+    interface = bound_interface(device, "eth1", 1)
+    Interface.objects.filter(pk=interface.pk).update(description="old")
+    seed_ports(device, [sync_port(1, "eth1", alias="eth1")])
+
+    [cell] = re.findall(r'<td data-col="description">(.*?)</td>', _row(client, device, 1), re.DOTALL)
+    post_interface_sync(client, device, [1], htmx=False)
+    interface.refresh_from_db()
+
+    assert "eth1" not in cell
+    assert interface.description == ""

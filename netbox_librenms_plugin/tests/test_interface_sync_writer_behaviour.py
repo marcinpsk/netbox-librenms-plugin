@@ -8,6 +8,7 @@ from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from ipam.models import VLAN, VLANGroup
 
+from netbox_librenms_plugin import interface_apply
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
@@ -514,3 +515,24 @@ def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(
         assert child.parent_id == parent.pk
     else:
         assert child.parent == Interface.objects.get(device=member, name="Ethernet2/1")
+
+
+def test_the_type_that_a_member_link_gives_keeps_a_concurrent_edit_of_the_aggregate(client, monkeypatch):
+    """Another user edits both interfaces after the attributes are written: the link step writes only its own columns."""
+    device = _device("writer-lag-concurrent")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)], [port_pair(1, 100)])
+    real_link_pass = interface_apply._write_links
+
+    def edit_first(*args):
+        Interface.objects.filter(pk__in=[member.pk, aggregate.pk]).update(description="edited")
+        return real_link_pass(*args)
+
+    monkeypatch.setattr(interface_apply, "_write_links", edit_first)
+    post_interface_sync(client, device, [1], htmx=False)
+
+    member.refresh_from_db()
+    aggregate.refresh_from_db()
+    assert (member.lag_id, aggregate.type) == (aggregate.pk, "lag")
+    assert (member.description, aggregate.description) == ("edited", "edited")
