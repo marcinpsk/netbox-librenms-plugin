@@ -555,11 +555,9 @@ class TestRequiredObjectPermissionsWiring:
             SingleVlanGroupVerifyView,
         )
 
-        for view_class in (
-            SingleInterfaceVerifyView,
-            SingleModuleVerifyView,
-            SingleVlanGroupVerifyView,
-        ):
+        # It requires the permissions of the object type that the request names, so it declares none on the class.
+        self._assert_has_mixins(SingleVlanGroupVerifyView)
+        for view_class in (SingleInterfaceVerifyView, SingleModuleVerifyView):
             self._assert_has_mixins(view_class)
             assert "POST" in view_class.required_object_permissions, (
                 f"{view_class.__name__} must declare a POST object-permission requirement"
@@ -1349,19 +1347,6 @@ class TestPostedSelectionsFailClosed:
         )
 
     @staticmethod
-    def _reports_rejected_selection(statements):
-        """Whether the handler records the invalid selection before it returns."""
-        import ast
-
-        return any(
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Attribute)
-            and call.func.attr == "_record_skipped_conflict"
-            for statement in statements
-            for call in ast.walk(statement)
-        )
-
-    @staticmethod
     def _is_none_guard(node, name):
         """Whether *node* checks that *name* is None."""
         import ast
@@ -1465,9 +1450,7 @@ class TestPostedSelectionsFailClosed:
                     last_statement = handler.body[-1] if handler.body else None
                     passes_to_terminal_none = terminal_none and isinstance(last_statement, ast.Pass)
                     returns_none = cls._returns_none(last_statement)
-                    rejects_selection = passes_to_terminal_none or returns_none
-                    reports_rejection = cls._reports_rejected_selection(handler.body[:-1])
-                    if catches_lookup_error and rejects_selection and not reports_rejection:
+                    if catches_lookup_error and (passes_to_terminal_none or returns_none):
                         if not cls._calls_reject_none(tree, function.name):
                             offenders.add((label, function.name, restricted_gets[0].lineno))
 
@@ -1492,7 +1475,7 @@ class TestPostedSelectionsFailClosed:
         offenders = sorted(self._scan())
         assert not offenders, (
             "posted object selection(s) degrade to no selection after a restricted lookup fails; "
-            f"raise or report the invalid selection instead: {offenders}"
+            f"raise for the invalid selection instead: {offenders}"
         )
 
     def test_the_scan_flags_the_old_vrf_pattern(self):

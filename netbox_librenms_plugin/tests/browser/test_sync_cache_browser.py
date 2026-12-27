@@ -2930,9 +2930,9 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
     select = page.locator("#modal-vlan-group")
 
     select.select_option("group:1")
-    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', 'group:1')")
+    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), 'device', '7', 501, 'T', 'group:1')")
     select.select_option("group:2")
-    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', 'group:2')")
+    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), 'device', '7', 501, 'T', 'group:2')")
     for _attempt in range(40):
         if held_routes.keys() >= {"group:1", "group:2"}:
             break

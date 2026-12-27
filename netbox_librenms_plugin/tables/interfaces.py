@@ -544,6 +544,7 @@ class LibreNMSInterfaceTable(tables.Table):
             '<button type="button" class="btn btn-sm btn-link p-0 ms-1 vlan-edit-btn" '
             'data-interface="{}" '
             'data-row-key="{}" '
+            'data-object-type="{}" '
             'data-device-id="{}" '
             "data-vlans='{}' "
             "data-vlan-groups='{}' "
@@ -551,6 +552,7 @@ class LibreNMSInterfaceTable(tables.Table):
             '<i class="mdi mdi-pencil"></i></button>',
             interface_name,
             row_key,
+            self.sync_object_type,
             record["selected_object_id"],
             # Escape the JSON for safe embedding in the HTML attributes.
             escape(self._vlan_modal_json(record, all_vlans)),

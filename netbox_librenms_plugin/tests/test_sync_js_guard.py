@@ -58,6 +58,7 @@ SYNC_SCRIPT_ALLOWED = {
     },
     "html": {
         "_renderVlanSummary",
+        "_showVlanState",
         "deleteSelectedInterfaces",
         "document:click .lag-sync-btn, .parent-sync-btn, .bridge-sync-btn",
         "handleCableChange",
@@ -67,7 +68,6 @@ SYNC_SCRIPT_ALLOWED = {
         "initializeVCReportButtons",
         "openVlanDetailModal",
         "syncConfirmModal",
-        "verifyVlanInGroup",
         "wireCopyButton",
     },
 }

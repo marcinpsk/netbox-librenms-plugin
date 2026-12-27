@@ -7,6 +7,7 @@ from django.views import View
 from ipam.models import VLAN, VLANGroup
 from utilities.permissions import get_permission_for_model
 from utilities.views import ViewTab, register_model_view
+from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
@@ -455,6 +456,16 @@ class SingleModuleVerifyView(
         return next((c for c in candidates if c.get("depth", 0) == row_depth), None) or next(iter(candidates), None)
 
 
+# The page objects that show interface rows, by the object type that a request names.
+_ROW_OWNER_MODELS = {"device": Device, "virtualmachine": VirtualMachine}
+
+
+def _row_owner_model(data):
+    """Return the model that ``object_type`` of a VLAN dialog request names, or None: the primary key alone does not say it."""
+    object_type = data.get("object_type")
+    return _ROW_OWNER_MODELS.get(object_type) if isinstance(object_type, str) else None
+
+
 class SingleVlanGroupVerifyView(
     LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, VlanAssignmentMixin, CacheMixin, View
 ):
@@ -468,37 +479,37 @@ class SingleVlanGroupVerifyView(
     # A fetch() caller reads the answer, so the middleware answers with a JSON error.
     answers_json = True
 
-    # Read-only verify endpoint that surfaces a device's interface VLAN assignments —
-    # require object-view permission on the underlying Device (mirrors the other verify views).
-    required_object_permissions = {"POST": [("view", Device), ("view", VLANGroup), ("view", VLAN)]}
-
     def post(self, request):
         data, err = parse_request_json(request)
         if err:
             return err
-        # Gate BEFORE resolving the device/VLAN group so an unauthorized caller can't probe
-        # device IDs (existence via 404) through this endpoint.
+        model = _row_owner_model(data)
+        if model is None:
+            return JsonResponse({"status": "error", "message": "Invalid object type"}, status=400)
+        # Gate BEFORE resolving the owner/VLAN group so an unauthorized caller can't probe
+        # object IDs (existence via 404) through this endpoint.
+        self.required_object_permissions = {"POST": [("view", model), ("view", VLANGroup), ("view", VLAN)]}
         if error := self.require_object_permissions_json("POST"):
             return error
-        device_id = data.get("device_id")
+        device_id = coerce_model_pk(data.get("device_id"))
         interface_name = data.get("interface_name")
         vlan_type = data.get("vlan_type", "U")  # "U" or "T"
         vid_str = data.get("vid", "") or data.get("untagged_vlan", "")
 
-        if not device_id:
+        if device_id is None:
             return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
         if not vid_str:
             return JsonResponse({"status": "error", "message": "No VID provided"}, status=400)
 
-        # Object-scope the lookup (see SingleInterfaceVerifyView): the gate only checked model-level
-        # view_device, so an out-of-scope pk must 404 rather than expose the device.
-        device = self.visible_object_or_404(Device, pk=device_id)
+        # Object-scope the lookup (see SingleInterfaceVerifyView): the gate only checked the model-level
+        # view permission, so an out-of-scope pk must 404 rather than expose the owner.
+        owner = self.visible_object_or_404(model, pk=device_id)
         try:
             vid = int(vid_str)
         except (ValueError, TypeError):
             return JsonResponse({"status": "error", "message": "Invalid VID"}, status=400)
 
-        scope = self.interface_vlan_scopes([device], request.user)[device.pk]
+        scope = self.interface_vlan_scopes([owner], request.user)[owner.pk]
         choice = data.get("scope")
         try:
             choice_group(choice)
@@ -507,7 +518,7 @@ class SingleVlanGroupVerifyView(
 
         resolution = resolve_vlan(vid, choice, scope.ranks, scope.vlans)
         # Compare only an interface in the view scope: a hidden one reads as a missing one.
-        interface = visible_to(device.interfaces.all(), request.user).filter(name=interface_name).first()
+        interface = visible_to(owner.interfaces.all(), request.user).filter(name=interface_name).first()
         return JsonResponse(
             {
                 "status": "success",
@@ -541,10 +552,13 @@ class SaveVlanGroupOverridesView(
         data, err = parse_request_json(request)
         if err:
             return err
-        device_id = data.get("device_id")
+        model = _row_owner_model(data)
+        device_id = coerce_model_pk(data.get("device_id"))
         choices = self._parse_choices(data.get("choices"))
 
-        if not device_id:
+        if model is None:
+            return JsonResponse({"status": "error", "message": "Invalid object type"}, status=400)
+        if device_id is None:
             return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
         if choices is None:
             return JsonResponse({"status": "error", "message": "Invalid VLAN choices"}, status=400)
@@ -556,12 +570,12 @@ class SaveVlanGroupOverridesView(
             return server_unavailable_json()
 
         # Object-scope the lookup: require_write_permission_json above only checks plugin-wide write
-        # access, so without this any plugin-writer could persist VLAN overrides for a device they
+        # access, so without this any plugin-writer could persist VLAN overrides for an object they
         # can't even view (out-of-scope pk). Restrict fail-closes it to a 404 like a nonexistent id.
-        device = self.visible_object_or_404(Device, pk=device_id)
+        owner = self.visible_object_or_404(model, pk=device_id)
 
         # Normalise to the chassis master so cache keys match what the sync view stored
-        sync_device = mapping_owner(device)
+        sync_device = mapping_owner(owner)
 
         # The overrides belong to the snapshot that every reader accepts, and they expire with it.
         readable = source_cache.read(sync_device, Resource.INTERFACES, server_key, user=request.user) is not None

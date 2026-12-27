@@ -244,6 +244,7 @@ class TestVLANVerifyEndpoints:
             client,
             "verify_vlan_group",
             {
+                "object_type": "device",
                 "device_id": device.pk,
                 "interface_name": interface.name,
                 "vid": 3203,
@@ -272,7 +273,12 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3205": "group:17"}},
+            {
+                "object_type": "device",
+                "device_id": device.pk,
+                "server_key": SERVER_KEY,
+                "choices": {"3205": "group:17"},
+            },
         )
 
         assert response.status_code == 200
@@ -293,7 +299,12 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3206": "group:18"}},
+            {
+                "object_type": "device",
+                "device_id": device.pk,
+                "server_key": SERVER_KEY,
+                "choices": {"3206": "group:18"},
+            },
         )
 
         assert response.status_code == 400
@@ -313,7 +324,12 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3207": "group:19"}},
+            {
+                "object_type": "device",
+                "device_id": device.pk,
+                "server_key": SERVER_KEY,
+                "choices": {"3207": "group:19"},
+            },
         )
 
         assert response.status_code == 400
@@ -347,7 +363,12 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3207": "group:19"}},
+            {
+                "object_type": "device",
+                "device_id": device.pk,
+                "server_key": SERVER_KEY,
+                "choices": {"3207": "group:19"},
+            },
         )
 
         assert response.status_code == 403

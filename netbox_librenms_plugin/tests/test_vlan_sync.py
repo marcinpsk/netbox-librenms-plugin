@@ -181,6 +181,7 @@ def test_vlan_verification_rejects_a_malformed_scope(client, scope):
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:verify_vlan_group"),
         {
+            "object_type": "device",
             "device_id": device.pk,
             "interface_name": "eth0",
             "vid": 100,

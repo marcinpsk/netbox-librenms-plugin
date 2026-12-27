@@ -996,7 +996,7 @@ class TestVerifyEndpointsServerKeyGuard:
         device = _make_vc_member_device(name="srvkey-vlan-dev")
         request = _json_post(
             "/plugins/librenms_plugin/vlan-group-overrides/",
-            {"device_id": device.pk, "choices": {"10": "group:1"}, "server_key": ["a"]},
+            {"object_type": "device", "device_id": device.pk, "choices": {"10": "group:1"}, "server_key": ["a"]},
             _superuser("srvkey-vlan-su"),
         )
         view = SaveVlanGroupOverridesView()
@@ -1211,7 +1211,14 @@ class TestSaveVlanGroupOverridesObjectScope:
         view = SaveVlanGroupOverridesView()
         request = RequestFactory().post(
             "/plugins/librenms_plugin/save-vlan-overrides/",
-            data=json.dumps({"device_id": device_pk, "choices": {"10": "group:3"}, "server_key": self.SERVER_KEY}),
+            data=json.dumps(
+                {
+                    "object_type": "device",
+                    "device_id": device_pk,
+                    "choices": {"10": "group:3"},
+                    "server_key": self.SERVER_KEY,
+                }
+            ),
             content_type="application/json",
         )
         request.user = user

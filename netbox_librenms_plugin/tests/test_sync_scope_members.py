@@ -1467,6 +1467,7 @@ def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_chang
 
     if action == "vlan-verify":
         body = {
+            "object_type": "device",
             "device_id": member.pk,
             "interface_name": "Ethernet2/1",
             "vlan_type": "U",
@@ -1475,7 +1476,7 @@ def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_chang
         }
         response = client.post(reverse(f"{base}:verify_vlan_group"), json.dumps(body), content_type="application/json")
     elif action == "vlan-overrides":
-        body = {"device_id": member.pk, "choices": {"10": "global"}, "server_key": "default"}
+        body = {"object_type": "device", "device_id": member.pk, "choices": {"10": "global"}, "server_key": "default"}
         url = reverse(f"{base}:save_vlan_group_overrides")
         response = client.post(url, json.dumps(body), content_type="application/json")
     else:
