@@ -5,6 +5,7 @@ from virtualization.models import VirtualMachine, VMInterface
 from dcim.models import Device, Interface
 
 from netbox_librenms_plugin.assessment.interfaces import InterfaceState
+from netbox_librenms_plugin.interface_relationships import with_validated_relations
 from netbox_librenms_plugin.server_mappings import (
     MappingRole,
     identity_q,
@@ -70,7 +71,7 @@ def load_interface_state(subject, *, members, visible_ids, user, server_key, por
     owner = "virtual_machine" if model is VMInterface else "device"
     queryset = model.objects.filter(**{f"{owner}_id__in": [member.pk for member in members]})
     relations = _RELATIONS[model]
-    loaded = queryset.select_related(owner, "untagged_vlan", *relations)
+    loaded = with_validated_relations(queryset)
     if model is Interface:
         # A planned type change asks each interface whether it has LAG members.
         loaded = loaded.prefetch_related("member_interfaces")

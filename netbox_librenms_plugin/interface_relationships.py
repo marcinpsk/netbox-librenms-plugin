@@ -130,6 +130,36 @@ def relationship_candidate_q(model, server_key, port_ids, names):
     return candidate_q
 
 
+# Every object that NetBox's clean() reads of an interface, by model.
+_VALIDATED_RELATIONS = {
+    Interface: (
+        "bridge__device__virtual_chassis",
+        "device__virtual_chassis",
+        "device__location",
+        "device__rack",
+        "device__site",
+        "lag__device__virtual_chassis",
+        "parent__device__virtual_chassis",
+        "primary_mac_address",
+        "untagged_vlan__site",
+    ),
+    VMInterface: (
+        "bridge__virtual_machine",
+        "parent__virtual_machine",
+        "primary_mac_address",
+        "untagged_vlan__site",
+        "virtual_machine__site",
+    ),
+}
+
+
+def with_validated_relations(interfaces):
+    """Return the *interfaces* queryset with every related object that NetBox validates an interface against."""
+    return interfaces.select_related(*_VALIDATED_RELATIONS[interfaces.model]).prefetch_related(
+        "primary_mac_address__assigned_object"
+    )
+
+
 def build_interface_index(obj, server_key, user=None, action="change", *, lock=False, allowed_ids=None):
     """Build an ambiguity-preserving interface index for repeated resolution."""
     interface_queryset = interface_queryset_for_object(obj)
@@ -140,25 +170,7 @@ def build_interface_index(obj, server_key, user=None, action="change", *, lock=F
         interface_queryset = interface_queryset.filter(pk__in=allowed_ids)
     elif user is not None:
         interface_queryset = interface_queryset.restrict(user, action)
-    if isinstance(obj, Device):
-        interface_queryset = interface_queryset.select_related(
-            "bridge__device__virtual_chassis",
-            "device__virtual_chassis",
-            "device__location",
-            "device__rack",
-            "device__site",
-            "lag__device__virtual_chassis",
-            "parent__device__virtual_chassis",
-            "untagged_vlan__site",
-        )
-    else:
-        interface_queryset = interface_queryset.select_related(
-            "bridge__virtual_machine",
-            "virtual_machine",
-            "virtual_machine__site",
-            "parent__virtual_machine",
-            "untagged_vlan__site",
-        )
+    interface_queryset = with_validated_relations(interface_queryset)
     if lock:
         interface_queryset = interface_queryset.select_for_update(of=("self",)).order_by("pk")
 

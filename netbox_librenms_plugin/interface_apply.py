@@ -14,7 +14,11 @@ from django.db import IntegrityError, transaction
 
 from netbox_librenms_plugin.assessment.interfaces import link_writes, row_write
 from netbox_librenms_plugin.interface_diff import type_change_refusal
-from netbox_librenms_plugin.interface_relationships import lag_aggregate_needs_promotion, parent_child_needs_promotion
+from netbox_librenms_plugin.interface_relationships import (
+    lag_aggregate_needs_promotion,
+    parent_child_needs_promotion,
+    with_validated_relations,
+)
 from netbox_librenms_plugin.interface_sync import (
     ApplicationResult,
     assign_interface_mac,
@@ -184,9 +188,8 @@ def _write_links(plans, state, known, outcome, excluded):
         return
     pks = {pk for *_, source, target in links for pk in (source, target)}
     # A late lock in one order: the attributes of every row are written.
-    locked = {
-        row.pk: row for row in state.model.objects.select_for_update(of=("self",)).filter(pk__in=pks).order_by("pk")
-    }
+    ends = with_validated_relations(state.model.objects.select_for_update(of=("self",)).filter(pk__in=pks))
+    locked = {row.pk: row for row in ends.order_by("pk")}
     for pk in pks:
         if pk not in locked:
             raise row_changed(known[pk].name)
