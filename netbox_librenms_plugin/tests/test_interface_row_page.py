@@ -8,6 +8,7 @@ from dcim.models import Device, Interface
 from django.contrib.auth import get_user_model
 from ipam.models import VLAN
 
+from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -26,11 +27,12 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     written_port_ids,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
 from netbox_librenms_plugin.utils import INTERFACE_SYNC_OPTIONS_PREFERENCE
 
 pytestmark = pytest.mark.django_db
+LAG_TYPE = "ieee8023adLag"
 
 
 @pytest.fixture(autouse=True)
@@ -252,3 +254,25 @@ def test_a_controller_row_with_a_host_name_shows_the_name_that_its_sync_creates(
     created = set(Interface.objects.filter(device=device).values_list("name", flat=True))
     assert created == (set() if contested else {f"{name}-oob"})
     assert written_port_ids(response) == (set() if contested else {9})
+
+
+# ---------------------------------------------------------------------------
+# Links
+# ---------------------------------------------------------------------------
+
+
+def test_a_link_that_only_a_sync_of_the_aggregate_refuses_says_so(client):
+    """The stored LAG gets the member, and a sync that also gives the aggregate the type of its rule refuses the link."""
+    device = _device("page-lag-rule")
+    InterfaceTypeMapping.objects.create(name_pattern="^Po1$", netbox_type="1000base-t")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type="lag")
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)], [port_pair(1, 100)])
+
+    row = _row(client, device, 1)
+    post_interface_sync(client, device, [1], htmx=False)
+    member.refresh_from_db()
+
+    assert "A sync that also writes Po1 does not set this link" in row and "sets type 1000base-t" in row
+    assert "not synced" not in row
+    assert member.lag_id == aggregate.pk

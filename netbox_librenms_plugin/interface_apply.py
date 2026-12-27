@@ -12,7 +12,7 @@ from functools import partial
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
-from netbox_librenms_plugin.assessment.interfaces import row_write
+from netbox_librenms_plugin.assessment.interfaces import link_writes, row_write
 from netbox_librenms_plugin.interface_diff import type_change_refusal
 from netbox_librenms_plugin.interface_relationships import lag_aggregate_needs_promotion, parent_child_needs_promotion
 from netbox_librenms_plugin.interface_sync import (
@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 
 CONCURRENT_CHANGE_REASON = "another operation changed NetBox during the sync"
 NAME_TAKEN_REASON = "another selected row takes its name"
-TARGET_MISSING_REASON = "no NetBox interface has its LibreNMS port"
+TARGET_MISSING_REASON = "NetBox has no interface that this sync can use for its LibreNMS port"
 
 
 def log_write(message, *args):
@@ -60,12 +60,12 @@ def apply_rows(rows, state, *, excluded):
     """
     Write *rows* in the transaction of the caller: first the attributes of every row, then the links.
 
-    The caller holds the owner locks and the port claims, and every row has an operation that was
-    planned against *state* in this transaction. No row is planned again: an interface that is not as
+    The caller holds the owner locks and the port claims, and every row was planned against *state* in
+    this transaction. No row is planned again: an interface that is not as
     it was planned raises a conflict, so the caller plans a new attempt.
 
     Args:
-        rows (Iterable[InterfaceRowPlan]): The rows to write, in the order of the page.
+        rows (Iterable[InterfaceRowPlan]): The selected rows, in the order of the page.
         state (InterfaceState): The state that the rows were planned against.
         excluded (Collection[str]): The columns that the form excludes.
 
@@ -79,10 +79,14 @@ def apply_rows(rows, state, *, excluded):
     outcome = Outcome()
     # The interface of each pk as this attempt knows it: as planned, or as it wrote it.
     known = {interface.pk: interface for interface in state.interfaces}
-    writes = {plan.port_id: (plan, row_write(plan, excluded)) for plan in rows}
+    plans = {plan.port_id: plan for plan in rows}
     # The names that the written rows took: every row was planned before the first one was written.
     taken_names = set()
-    for port_id, (plan, write) in writes.items():
+    for port_id, plan in plans.items():
+        if (reason := plan.refusal_for(excluded)) is not None:
+            outcome.refused[port_id] = reason
+            continue
+        write = row_write(plan, excluded)
         target = plan.operation.assumptions.target
         if (plan.owner.pk, write.columns.get("name")) in taken_names:
             outcome.refused[port_id] = NAME_TAKEN_REASON
@@ -99,7 +103,7 @@ def apply_rows(rows, state, *, excluded):
         if target is None:
             outcome.created.add(port_id)
         outcome.changed = outcome.changed or changed or target is None
-    _write_links(writes, state, known, outcome)
+    _write_links(plans, state, known, outcome, excluded)
     return outcome
 
 
@@ -161,17 +165,18 @@ def _require_type(row, new_type, planned):
         raise row_changed(planned.name)
 
 
-def _write_links(writes, state, known, outcome):
+def _write_links(plans, state, known, outcome, excluded):
     """Set the planned links of every written row, each in its own savepoint."""
     links = []
+    rows = {port_id: port_id in outcome.written for port_id in plans}
     for port_id, source in outcome.written.items():
-        write = writes[port_id][1]
-        outcome.refused_links += [(port_id, relation, reason) for relation, reason in write.withheld.items()]
-        for relation, link in write.relations.items():
+        for relation, link in link_writes(plans[port_id], excluded, rows).items():
             target = link.target
-            if target is None and link.when_synced in outcome.written:
-                target = outcome.written[link.when_synced].pk
-            if target is None:
+            if target is None and link.port_id in outcome.written:
+                target = outcome.written[link.port_id].pk
+            if link.refusal is not None:
+                outcome.refused_links.append((port_id, relation, link.refusal))
+            elif target is None:
                 outcome.refused_links.append((port_id, relation, TARGET_MISSING_REASON))
             elif link.promotes is not None or getattr(source, f"{relation}_id") != target:
                 links.append((port_id, relation, link, source.pk, target))

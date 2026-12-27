@@ -1117,7 +1117,7 @@ _TYPE_WRITERS = {
     ("interface_apply.py", "promote_lag_aggregate"): "the ratified LAG promotion and its restore",
     ("interface_apply.py", "promote_parent_child"): "the ratified parent promotion and its restore",
     ("assessment/interfaces.py", "_RowPlanner._resolve"): "the planned type of a row, from planned_interface_type",
-    ("assessment/interfaces.py", "_RowPlanner._promotion"): "the planned type of a row that gets a promoting link",
+    ("assessment/interfaces.py", "_link_type"): "the planned type of a row that gets a promoting link",
     ("__init__.py", "_ensure_librenms_id_custom_field"): "a CustomField, not an interface (create and update)",
 }
 

@@ -421,16 +421,12 @@ class SyncInterfacesView(
                 for port_id, plan in plans.items()
                 if port_id in submitted | taken
             }
-            refused = {port_id: reason for port_id, plan in rows.items() if (reason := plan.refusal_for(excluded))}
-            applied = apply_rows(
-                [plan for port_id, plan in rows.items() if port_id not in refused], state, excluded=excluded
-            )
+            applied = apply_rows(rows.values(), state, excluded=excluded)
         selection = _RowSelection.of_state(state)
         for port_id in applied.created:
             selection.add_created(applied.written[port_id].pk, rows[port_id].effects.name.value)
         selection.check_writes(writes)
-        refused |= applied.refused
-        skipped += [_skipped_text(plan.label, refused[port_id]) for port_id, plan in rows.items() if port_id in refused]
+        skipped += [_skipped_text(rows[port_id].label, reason) for port_id, reason in applied.refused.items()]
         skipped += [
             _skipped_text(selection.shown(applied.written[port_id]), rows[port_id].link_refusal(relation, reason))
             for port_id, relation, reason in applied.refused_links

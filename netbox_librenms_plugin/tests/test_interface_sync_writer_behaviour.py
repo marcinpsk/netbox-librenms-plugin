@@ -424,3 +424,93 @@ def test_a_rename_to_the_name_of_an_interface_that_the_same_sync_creates_is_refu
     assert written_port_ids(response) == {1}
     assert (interface.name, interface.description) == ("eth-old", "")
     assert _warnings(response) == ["1 interface(s) skipped: eth1 (another selected row takes its name)."]
+
+
+@pytest.mark.parametrize("type_excluded", [True, False])
+def test_a_type_rule_refuses_a_parent_link_only_when_the_sync_writes_the_type(client, type_excluded):
+    """The stored type accepts a parent, and the type of the rule does not."""
+    device = _device("writer-parent-rule")
+    InterfaceTypeMapping.objects.create(name_pattern=r"^eth2\.10$", netbox_type="1000base-t")
+    parent = bound_interface(device, "eth2", 2)
+    child = bound_interface(device, "eth2.10", 3, iface_type="virtual")
+    seed_ports(device, [sync_port(2, "eth2"), sync_port(3, "eth2.10", if_type="l2vlan")])
+    excluded = ("vlans", "type") if type_excluded else ("vlans",)
+
+    response = post_interface_sync(client, device, [3], htmx=False, exclude_columns=excluded)
+
+    child.refresh_from_db()
+    if type_excluded:
+        assert (child.parent_id, child.type) == (parent.pk, "virtual")
+        assert _warnings(response) == []
+    else:
+        assert (child.parent_id, child.type) == (None, "1000base-t")
+        assert "sets type 1000base-t" in _warnings(response)[0]
+
+
+@pytest.mark.parametrize(
+    ("stored", "selected", "type_excluded", "linked"),
+    [
+        ("lag", [1], False, True),
+        ("lag", [1, 100], False, False),
+        ("lag", [1, 100], True, True),
+        ("1000base-t", [1], False, False),
+    ],
+    ids=["aggregate not selected", "aggregate gets the type", "type excluded", "aggregate is no LAG now"],
+)
+def test_a_type_rule_of_the_aggregate_counts_only_when_the_sync_writes_it(
+    client, stored, selected, type_excluded, linked
+):
+    """The member link needs the type that the aggregate has at the end of the sync."""
+    device = _device("writer-lag-rule")
+    InterfaceTypeMapping.objects.create(name_pattern="^Po1$", netbox_type="1000base-t")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type=stored)
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)], [port_pair(1, 100)])
+    excluded = ("vlans", "type") if type_excluded else ("vlans",)
+
+    response = post_interface_sync(client, device, selected, htmx=False, exclude_columns=excluded)
+
+    member.refresh_from_db()
+    aggregate.refresh_from_db()
+    assert member.lag_id == (aggregate.pk if linked else None)
+    assert aggregate.type == ("lag" if linked else "1000base-t")
+    assert len(_warnings(response)) == (0 if linked else 1)
+
+
+def test_an_aggregate_that_the_sync_refuses_keeps_its_type_for_the_member_link(client):
+    """The selected aggregate is not written, so its rule gives it no type and the stored LAG gets the member."""
+    device = _device("writer-lag-refused")
+    InterfaceTypeMapping.objects.create(name_pattern="^P{70}$", netbox_type="1000base-t")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type="lag")
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "P" * 70, if_type=LAG_TYPE)], [port_pair(1, 100)])
+
+    post_interface_sync(client, device, [1, 100], htmx=False)
+
+    member.refresh_from_db()
+    aggregate.refresh_from_db()
+    assert (member.lag_id, aggregate.type) == (aggregate.pk, "lag")
+
+
+@pytest.mark.parametrize("related_row", ["not selected", "selected", "auto-selected"])
+def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(client, related_row):
+    """The unbound interfaces of the chassis are all on member 1, and the ports say member 2."""
+    _chassis, (page, member) = make_virtual_chassis_members("writer-namesake")
+    seed_mapping(page, SERVER_KEY, own=501)
+    parent = make_interface(page, "Ethernet2/1")
+    child = make_interface(page, "Ethernet2/1.10", iface_type="virtual")
+    seed_ports(page, [sync_port(2, "Ethernet2/1"), sync_port(3, "Ethernet2/1.10", if_type="l2vlan")])
+    extra = {"device_selection_3": str(page.pk)}
+    if related_row == "selected":
+        extra["device_selection_2"] = str(member.pk)
+    elif related_row == "auto-selected":
+        extra["auto_select_lag_members"] = "on"
+
+    post_interface_sync(client, page, [2, 3] if related_row == "selected" else [3], htmx=False, extra=extra)
+
+    child.refresh_from_db()
+    assert _port_of(child) == 3
+    if related_row == "not selected":
+        assert child.parent_id == parent.pk
+    else:
+        assert child.parent == Interface.objects.get(device=member, name="Ethernet2/1")

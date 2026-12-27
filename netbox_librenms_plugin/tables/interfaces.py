@@ -9,7 +9,7 @@ from django.utils.safestring import mark_safe
 from netbox.tables.columns import BooleanColumn, ToggleColumn
 from utilities.templatetags.helpers import humanize_speed
 
-from netbox_librenms_plugin.assessment.interfaces import row_write
+from netbox_librenms_plugin.assessment.interfaces import link_writes
 from netbox_librenms_plugin.assessment.vlans import VLANState, choice_group, scope_choice
 from netbox_librenms_plugin.constants import NAME_OWNER_STALE, OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import (
@@ -689,7 +689,8 @@ class LibreNMSInterfaceTable(tables.Table):
         # LAG membership is device-only: VMInterface has no `lag` field and SyncInterfaceLagView
         # 404s virtualmachine, so never render a LAG line/button on a VM table (it could only
         # error). Parent/sub-interface sync is still supported for VMs.
-        write = row_write(plan, self.excluded_columns) if plan.effects is not None else None
+        # What a sync of only this row does.
+        links = link_writes(plan, self.excluded_columns, {plan.port_id: True}) if plan.effects is not None else {}
         for relation, type_label in (("lag", "LAG"), ("parent", "Parent"), ("bridge", "Bridge")):
             sync_status = record.get(f"{relation}_sync_status")
             if sync_status is None or (relation == "lag" and self.sync_object_type == "virtualmachine"):
@@ -704,7 +705,7 @@ class LibreNMSInterfaceTable(tables.Table):
                     btn_class=f"{relation}-sync-btn",
                     data_related_key=f"data-{relation}-port-id",
                     target_resolvable=record.get(f"{relation}_target_resolvable", True),
-                    note=self._link_note(plan, write, relation) if sync_status in _REPORTED_LINK else "",
+                    note=self._link_note(plan, links.get(relation), relation) if sync_status in _REPORTED_LINK else "",
                 )
             )
 
@@ -718,16 +719,18 @@ class LibreNMSInterfaceTable(tables.Table):
                 pills.append(self._member_count_pill(member_names, icon, singular, plural, tooltip_prefix))
         return pills
 
-    @staticmethod
-    def _link_note(plan, write, relation):
-        """Return what a sync of the row does with a link that it does not simply set, or an empty string."""
-        if write is None:
+    def _link_note(self, plan, link, relation):
+        """Return what a sync does with a link that it does not simply set, or an empty string."""
+        if link is None:
             return ""
-        if (reason := write.withheld.get(relation)) is not None:
-            return plan.link_refusal(relation, reason)
-        outcome = write.relations.get(relation)
-        if outcome is not None and outcome.when_synced is not None:
-            return f"A sync sets this link only when it also writes {plan.relation_names[relation]}"
+        if link.refusal is not None:
+            return plan.link_refusal(relation, link.refusal)
+        name = plan.relation_names[relation]
+        if link.target is None:
+            return f"A sync sets this link only when it also writes {name}"
+        when_written = getattr(plan.effects, relation).as_synced.refusal
+        if when_written is not None and "type" not in self.excluded_columns:
+            return f"A sync that also writes {name} does not set this link; {when_written}"
         return ""
 
     def _rule_pill(self, record):

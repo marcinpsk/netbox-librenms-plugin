@@ -14,7 +14,9 @@ from netbox_librenms_plugin.assessment.interfaces import (
     TARGET_UNAVAILABLE_REASON,
     UNSAFE_MATCH_REASON,
     NameOutcome,
+    LinkType,
     RelationOutcome,
+    link_writes,
     row_write,
 )
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, VLANState, scope_choice
@@ -180,17 +182,19 @@ class TestRelations:
     def test_a_link_to_an_interface_that_does_not_exist_names_the_port_that_creates_it(self):
         plans = self._lag(_device("plan-lag-create"))
 
-        assert plans[1].effects.lag == RelationOutcome(when_synced=100, needs_type=True)
+        assert plans[1].effects.lag == RelationOutcome(port_id=100, as_is=LinkType("lag"))
         assert plans[100].effects.lag == NO_RELATION
 
     def test_a_link_to_an_existing_interface_names_the_type_change_that_it_needs(self):
         device = _device("plan-lag-promote")
         aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
 
-        assert self._lag(device)[1].effects.lag == RelationOutcome(target=aggregate.pk, promotes="lag", needs_type=True)
+        assert self._lag(device)[1].effects.lag == RelationOutcome(
+            port_id=100, target=aggregate.pk, as_is=LinkType("lag")
+        )
 
         Interface.objects.filter(pk=aggregate.pk).update(type="lag")
-        assert self._lag(device)[1].effects.lag == RelationOutcome(target=aggregate.pk)
+        assert self._lag(device)[1].effects.lag == RelationOutcome(port_id=100, target=aggregate.pk)
 
     def test_no_link_is_offered_when_the_user_may_not_change_the_type_of_the_aggregate(self):
         device = _device("plan-lag-permission")
@@ -198,16 +202,15 @@ class TestRelations:
         user = _user("plan-lag-permission-user", change={"name__startswith": "eth"})
         plan = self._lag(device, user=user)[1]
 
-        assert plan.effects.lag == NO_RELATION
-        assert "Po1" in plan.link_refusal("lag", plan.refused_relations["lag"])
+        link = link_writes(plan, (), {1: True})["lag"]
+        assert "Po1" in plan.link_refusal("lag", link.refusal)
 
     def test_no_link_is_offered_when_a_rule_gives_the_aggregate_another_type(self):
         device = _device("plan-lag-rule")
         InterfaceTypeMapping.objects.create(name_pattern="^Po1$", netbox_type="1000base-t")
         plan = self._lag(device)[1]
 
-        assert plan.effects.lag == NO_RELATION
-        assert "lag" in plan.refused_relations
+        assert link_writes(plan, (), {1: True})["lag"].refusal is not None
 
     def test_an_excluded_type_withholds_only_the_link_that_needs_it(self):
         device = _device("plan-type-excluded")
@@ -222,8 +225,8 @@ class TestRelations:
         bound_interface(device, "eth2.10", 3, iface_type="virtual")
         plans = _plan(device, ports, port_stack=[port_pair(1, 100)])
 
-        assert set(row_write(plans[1], {"type"}).withheld) == {"lag"}
-        assert set(row_write(plans[3], {"type"}).relations) == {"parent"}
+        assert link_writes(plans[1], {"type"}, {1: True})["lag"].refusal == "aggregate type is excluded"
+        assert link_writes(plans[3], {"type"}, {3: True})["parent"].refusal is None
         assert "type" not in row_write(plans[3], {"type"}).columns
 
 
