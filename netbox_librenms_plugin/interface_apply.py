@@ -12,7 +12,7 @@ from functools import partial
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
 
-from netbox_librenms_plugin.assessment.interfaces import link_writes, row_write
+from netbox_librenms_plugin.assessment.interfaces import RELATION_LABELS, link_writes, row_write
 from netbox_librenms_plugin.interface_diff import type_change_refusal
 from netbox_librenms_plugin.interface_relationships import (
     lag_aggregate_needs_promotion,
@@ -154,11 +154,14 @@ def _write_attributes(plan, write, state, target):
 
 
 def _require_planned(row, planned):
-    """Raise a conflict when *row* has not the name, the type and the LibreNMS mapping of the *planned* interface."""
+    """Raise a conflict when *row* has not the name, type, LibreNMS mapping and links of the *planned* interface."""
+    planned_links = {f"{relation}_id": getattr(planned, f"{relation}_id", None) for relation in RELATION_LABELS}
     if (
         row.name != planned.name
         or getattr(row, "type", None) != getattr(planned, "type", None)
         or read_mapping(row) != read_mapping(planned)
+        # A link that another operation adds stays, because a plan without a link writes none.
+        or any(pk is not None and getattr(row, column) != pk for column, pk in planned_links.items())
     ):
         raise row_changed(planned.name)
 

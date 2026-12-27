@@ -52,7 +52,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_from_change_record,
     seed_mapping,
 )
-from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_vlans, seed_ip_snapshot
+from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_pair, port_vlans, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     ip_tab,
@@ -233,6 +233,43 @@ def test_a_concurrent_lag_keeps_a_planned_virtual_type_from_being_stored(client,
 
     assert attempts.count == 2, "the plan does not fit the links any more, so the sync plans again"
     assert _column_values(interface, ["type", "lag_id"]) == {"type": "other", "lag_id": lag.pk}
+
+
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("relation", ["lag", "parent", "bridge"])
+def test_a_link_that_another_operation_clears_is_not_written_again(client, attempts, monkeypatch, relation):
+    """A rule ignores the port at the other end: the plan keeps the present link, but a sync may not set it."""
+    device = seed_mapping(make_device(f"late-write-cleared-{relation}"), SERVER_KEY, own=4)
+    source_name, target_name, target_type, pairs = {
+        "lag": ("eth10", "bond0", "lag", [port_pair(10, 100)]),
+        "parent": ("eth9.10", "eth9", "1000base-t", []),
+        "bridge": ("eth10", "br0", "bridge", [port_pair(10, 100)]),
+    }[relation]
+    target = bound_interface(device, target_name, 100, iface_type=target_type)
+    source = bound_interface(device, source_name, 10, iface_type="virtual" if relation == "parent" else "other")
+    Interface.objects.filter(pk=source.pk).update(**{relation: target})
+    InterfaceTypeMapping.objects.create(name_pattern=f"^{target_name}$", action="ignore")
+    seed_ports(
+        device, [sync_port(10, source_name, alias="uplink"), sync_port(100, target_name)], pairs, device={"os": "linux"}
+    )
+    client.force_login(make_superuser("late-write-cleared-user"))
+
+    with second_connection() as other:
+        commit_during_the_writer(
+            monkeypatch,
+            source.pk,
+            lambda: commit_row_change(other, Interface, source.pk, {f"{relation}_id": None}),
+            point=BEFORE_THE_FRESH_READ,
+        )
+        response = post_interface_sync(client, device, [10], htmx=False)
+
+    assert _column_values(source, ["description", f"{relation}_id"]) == {
+        "description": "uplink",
+        f"{relation}_id": None,
+    }
+    assert attempts.count == 2, "the row is not the planned one any more, so the sync plans again"
+    [skipped] = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
+    assert target_name in skipped
 
 
 # ---------------------------------------------------------------------------
