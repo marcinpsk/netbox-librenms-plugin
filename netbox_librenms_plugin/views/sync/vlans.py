@@ -710,7 +710,7 @@ class SyncVLANsView(
         if error := self.require_all_permissions("POST"):
             draft.restore(claim, claim.entries)
             return [], None, error
-        approval = self.approved_rows(request, obj, self._post_server_key, claim, offered, verification)
+        approval = self.approved_rows(request, obj, self._post_server_key, claim.entries, offered, verification)
         if tokens:
             return tokens, approval, None
         self.settle(request, draft, claim, approval.withdrawn)

@@ -115,6 +115,8 @@ class DraftTab:
     command_routes: dict[str, str]
     # The route name of the row read.
     row_route: str
+    # Returns the stored auto-select preference of the request user; None for a tab whose rows require no other row.
+    auto_select: Callable | None = None
 
     def _identity(self, request, obj, server_key, snapshot):
         scope = selection_scope(request, obj, server_key, self.tab.value)
@@ -129,6 +131,7 @@ class DraftTab:
         return SelectionDraft.open(
             *self._identity(request, obj, server_key, snapshot),
             published=lambda: self._published_generation(obj, server_key),
+            auto_select=self.auto_select is not None and self.auto_select(request),
         )
 
     def peek(self, request, obj, server_key, snapshot):
@@ -238,6 +241,15 @@ class DraftTab:
             return "expired"
         return None if signed == operation else "changed"
 
+    def refused_rows(self, request, obj, server_key, entries, offered):
+        """Return the :meth:`selection_problem` of each selected row of *entries* that a submit would refuse, by row key."""
+        problems = {
+            key: self.selection_problem(request, obj, server_key, entry, offered.get(key))
+            for key, entry in entries.items()
+            if entry.is_selected
+        }
+        return {key: problem for key, problem in problems.items() if problem is not None}
+
     def row_url(self, query, obj, server_key, row_key):
         """Return the row read URL of one row: the page query and the server on the row route."""
         path = reverse(
@@ -281,7 +293,7 @@ class DraftTab:
         for row in rows:
             key = row[self.key_field]
             entry = entries.get(key)
-            on = entry is not None and entry.intent == Intent.ON
+            on = entry is not None and entry.is_selected
             row["selection_problem"] = (
                 self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
             )
@@ -306,6 +318,9 @@ class DraftTab:
         for attribute, name in self.command_routes.items():
             path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs=kwargs)
             table.attrs[attribute] = query.url(path, {"server_key": server_key})
+        if self.auto_select is not None:
+            # The page's draft writer then states the tokens that the page shows.
+            table.attrs["data-draft-requires"] = "true"
         table.attrs["data-draft-id"] = draft.draft_id
         table.attrs["data-draft-revision"] = str(draft.revision)
         page = table.page.object_list if filters.is_valid else ()
