@@ -807,6 +807,7 @@ def plan_row(port, *, netbox_interface=None, rules=None, vlans=(), vlan_choices=
         viewable_ids=pks,
         changeable_ids=pks,
         port_holders={} if interface is None else {port_id: (model._meta.label_lower, interface.pk)},
+        shown_holder_ports=frozenset() if interface is None else frozenset({port_id}),
         rules=InterfaceRuleMatcher.load() if rules is None else rules,
         vlan_scopes={owner.pk: VLANScope(groups=groups, ranks={group.pk: 0 for group in groups}, vlans=vlans_by_vid)},
     )
@@ -816,13 +817,13 @@ def plan_row(port, *, netbox_interface=None, rules=None, vlans=(), vlan_choices=
 
 
 def stamp_row_plan(record, **kwargs):
-    """Plan a hand-built interface row (:func:`plan_row`) and project the plan on it; a key that it already has stays."""
+    """Plan a hand-built interface row (:func:`plan_row`) and project the plan on it, as the tab does."""
     from netbox_librenms_plugin.interface_diff import project_row
 
     port = {"_source": "main", **record}
     state, plan = plan_row(port, netbox_interface=record.get("netbox_interface"), **kwargs)
     project_row(port, plan, state.subject, "ifName")
-    record.update({key: value for key, value in port.items() if key not in record})
+    record.update(port)
     return record
 
 

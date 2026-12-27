@@ -246,6 +246,8 @@ SHARED_LOM_REASON = "shared LOM already synced from the host side"
 BOUND_ELSEWHERE_REASON = "LibreNMS port ID is already assigned to another NetBox interface"
 UNSAFE_MATCH_REASON = "port already mapped elsewhere or ambiguous"
 HOST_INTERFACE_NAME_REASON = "host interface already uses this name"
+NO_CHANGE_PERMISSION_REASON = "you have no permission to change its NetBox interface"
+DUPLICATE_NAME_REASON = "LibreNMS reports the name of an unbound NetBox interface for more than one port"
 
 # The relation fields of an interface, with the word that a text uses for each.
 RELATION_LABELS = {"lag": "LAG", "parent": "parent", "bridge": "bridge"}
@@ -287,6 +289,8 @@ class InterfaceState:
     viewable_ids: frozenset
     changeable_ids: frozenset
     port_holders: dict
+    # The held ports of which the user may view every holder.
+    shown_holder_ports: frozenset
     rules: InterfaceRuleMatcher
     # The VLAN scope by owner pk. An owner without an entry has HIDDEN_VLAN_SCOPE.
     vlan_scopes: dict = field(default_factory=dict)
@@ -443,6 +447,8 @@ class KeptName:
     reported: str
     # Why, when the name belongs to another LibreNMS port; else None.
     reason: str | None
+    # Whether the user may view the interface that holds the name.
+    holder_shown: bool
 
 
 @dataclass(frozen=True)
@@ -454,7 +460,7 @@ class InterfaceRowPlan:
     label: str | None
     # The operation, or None when the row is refused.
     operation: InterfaceRowSync | None
-    # Why no sync writes the row.
+    # Why no sync writes the row. A reader asks refusal_for() or shown_refusal(), which count the excluded columns.
     refusal: str | None = None
     # The refusal comes from an interface that the user may not view: the row reads as one without an interface.
     refusal_hidden: bool = False
@@ -463,6 +469,8 @@ class InterfaceRowPlan:
     # The owner, or None when the row has none. An owner that the user may not view is withheld.
     owner: object = None
     owner_withheld: bool = False
+    # More than one row of the snapshot has the port ID, so no control of these rows says which row it acts on.
+    port_id_shared: bool = False
     is_oob: bool = False
     decision: RuleDecision | None = None
     # The existing interface that stands for the port, which the user may view.
@@ -489,11 +497,6 @@ class InterfaceRowPlan:
     refused_relations: Mapping = field(default_factory=dict)
 
     @property
-    def shown_refusal(self):
-        """Return why no sync writes the row, or None for a row that the page offers."""
-        return None if self.refusal_hidden else self.refusal
-
-    @property
     def is_ignored(self):
         """Return whether an interface rule ignores the port."""
         return self.decision is not None and self.decision.kind is RuleDecisionKind.IGNORE
@@ -510,6 +513,10 @@ class InterfaceRowPlan:
     def refusal_for(self, excluded):
         """Return why a form that excludes the columns *excluded* cannot sync the row, or None."""
         return self.refusal or (None if "name" in excluded else self.name_refusal)
+
+    def shown_refusal(self, excluded):
+        """Return what the page says of :meth:`refusal_for`: None when only a hidden interface refuses the row."""
+        return None if self.refusal_hidden else self.refusal_for(excluded)
 
     def without_vlans(self):
         """Return the plan of the same row that leaves its VLANs."""
@@ -778,7 +785,7 @@ class _RowPlanner:
             interface = (
                 self.by_pk.get(holder[1]) if holder and holder[0] == self.state.model._meta.label_lower else None
             )
-            viewable = self._is_viewable(interface)
+            viewable = row.port_id in self.state.shown_holder_ports
             if holder is None or interface is None or getattr(interface, self.state.owner_field) != owner.pk:
                 if not viewable and name is None:
                     return None, self.rejected_names[row.port_id], True
@@ -794,13 +801,13 @@ class _RowPlanner:
                 # A controller row has no claim on a host interface by its name.
                 return None, HOST_INTERFACE_NAME_REASON if viewable else self._unsafe_match_reason(row), viewable
             # A name that two host rows report does not say which port the interface is.
-            if self.host_name_rows[(owner.pk, name)] > 1 or not name_match_may_be_port(
-                interface, server=self.state.server_key, port_id=row.port_id
-            ):
+            if not name_match_may_be_port(interface, server=self.state.server_key, port_id=row.port_id):
                 return None, self._unsafe_match_reason(row), viewable
+            if self.host_name_rows[(owner.pk, name)] > 1:
+                return None, DUPLICATE_NAME_REASON if viewable else UNSAFE_MATCH_REASON, viewable
         if interface.pk in self.state.changeable_ids:
             return interface, None, True
-        return interface if viewable else None, self._unsafe_match_reason(row), viewable
+        return (interface, NO_CHANGE_PERMISSION_REASON, True) if viewable else (None, UNSAFE_MATCH_REASON, False)
 
     def _reported_name(self, row):
         """Return the name that the row wants: also one that another port holds."""
@@ -838,7 +845,8 @@ class _RowPlanner:
         elif wanted != current:
             if (row.matched_owner.pk, wanted) in self.names_by_owner:
                 reason = REPORTED_NAME_PORT_COLLISION_REASON
-                row.kept_name = KeptName(wanted, reason if rejection == reason else None)
+                shown = self._is_viewable(self.names_by_owner[(row.matched_owner.pk, wanted)])
+                row.kept_name = KeptName(wanted, reason if rejection == reason else None, shown)
             else:
                 row.name = NameOutcome("rename", wanted)
 
@@ -991,6 +999,7 @@ class _RowPlanner:
             name_refusal=row.name_refusal,
             owner=row.owner,
             owner_withheld=row.owner is not None and row.owner.pk not in self.state.visible_ids,
+            port_id_shared=row.port_id not in self.unique_port_ids,
             is_oob=row.is_oob,
             decision=row.decision,
             interface=row.interface,

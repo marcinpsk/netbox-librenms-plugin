@@ -8,6 +8,7 @@ from ipam.models import VLAN, VLANGroup
 
 from netbox_librenms_plugin.assessment.interfaces import (
     BOUND_ELSEWHERE_REASON,
+    DUPLICATE_NAME_REASON,
     HOST_INTERFACE_NAME_REASON,
     NO_RELATION,
     TARGET_UNAVAILABLE_REASON,
@@ -102,7 +103,7 @@ class TestTheInterfaceOfARow:
         make_interface(device, "eth1")
         plans = _plan(device, [sync_port(1, "eth1"), sync_port(2, "eth1")])
 
-        assert [plans[port].refusal for port in (1, 2)] == [UNSAFE_MATCH_REASON] * 2
+        assert [plans[port].refusal for port in (1, 2)] == [DUPLICATE_NAME_REASON] * 2
 
     def test_a_controller_row_does_not_take_a_host_interface_by_its_name(self):
         device = seed_mapping(make_device("plan-oob-name"), SERVER_KEY, own=501, oob=502, oob_type="idrac")

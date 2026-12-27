@@ -17,7 +17,6 @@ from django.core.exceptions import ValidationError
 
 from netbox_librenms_plugin.assessment.vlans import VLANState
 from netbox_librenms_plugin.constants import (
-    DUPLICATE_PORT_ID_REASON,
     HOST_NAME_COLLISION_REASON,
     INTERFACE_SYNC_EXTRA_FIELDS,
     INTERFACE_SYNC_FIELD_PAIRS,
@@ -447,9 +446,8 @@ def project_row(port, plan, page_object, interface_name_field):
         HOST_NAME_COLLISION_REASON,
         REPORTED_NAME_PORT_COLLISION_REASON,
     )
-    port["synced_name_rejection_reason"] = plan.name_rejection
     port["reported_name_owner"] = plan.name_owner if plan.name_holder_shown else None
     port["reported_name_owner_changeable"] = plan.name_holder_shown and plan.name_holder_changeable
     port["member_withheld"] = plan.owner_withheld
     port["selected_object_id"] = None if plan.owner_withheld else (plan.owner or page_object).pk
-    port["sync_target_resolvable"] = not plan.owner_withheld and plan.refusal != DUPLICATE_PORT_ID_REASON
+    port["sync_target_resolvable"] = not plan.owner_withheld and not plan.port_id_shared

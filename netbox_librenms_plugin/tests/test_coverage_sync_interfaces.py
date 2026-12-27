@@ -24,7 +24,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
     seed_mapping,
@@ -659,14 +659,14 @@ class TestInterfaceContextOOBRows:
         seed_interfaces_snapshot(
             device,
             [
-                {"port_id": 9401, "ifName": "eth0", "ifType": "ethernetCsmacd"},
-                {"port_id": 9404, "ifName": "eth1", "ifType": "ethernetCsmacd"},
-                {"port_id": 9405, "ifName": "eth1-oob", "ifType": "ethernetCsmacd"},
+                sync_port(9401, "eth0"),
+                sync_port(9404, "eth1"),
+                sync_port(9405, "eth1-oob"),
             ],
             oob_ports=[
-                {"port_id": 9402, "ifName": "eth0", "ifType": "ethernetCsmacd"},
-                {"port_id": 9403, "ifName": "bmc0", "ifType": "ethernetCsmacd"},
-                {"port_id": 9406, "ifName": "eth1", "ifType": "ethernetCsmacd"},
+                sync_port(9402, "eth0"),
+                sync_port(9403, "bmc0"),
+                sync_port(9406, "eth1"),
             ],
         )
 
@@ -746,8 +746,8 @@ class TestInterfaceContextOOBRows:
         name = "x" * limit
         seed_interfaces_snapshot(
             device,
-            [{"port_id": 9601, "ifName": name, "ifType": "ethernetCsmacd"}],
-            oob_ports=[{"port_id": 9602, "ifName": name, "ifType": "ethernetCsmacd"}],
+            [sync_port(9601, name)],
+            oob_ports=[sync_port(9602, name)],
         )
 
         context, rows = _render(_make_request(), device)

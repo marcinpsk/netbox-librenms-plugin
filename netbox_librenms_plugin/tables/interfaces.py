@@ -537,8 +537,8 @@ class LibreNMSInterfaceTable(tables.Table):
         return json_module.dumps(options)
 
     def _render_vlan_edit_button(self, record, all_vlans, interface_name, row_key):
-        """Render the button that opens the VLAN group modal for this row; a withheld row has none."""
-        if record.get("member_withheld"):
+        """Render the button that opens the VLAN group modal for this row; a row that no choice can sync has none."""
+        if not record["sync_target_resolvable"]:
             return ""
         return format_html(
             '<button type="button" class="btn btn-sm btn-link p-0 ms-1 vlan-edit-btn" '
@@ -655,29 +655,24 @@ class LibreNMSInterfaceTable(tables.Table):
             pills.append(
                 self._info_pill("warning", "mdi-content-duplicate", "Shared LOM", "Same MAC seen on both main and OOB")
             )
-        rejection_reason = record.get("synced_name_rejection_reason")
-        name_owner = record.get("reported_name_owner")
-        if rejection_reason and name_owner is not None:
+        plan = record["plan"]
+        name_owner = record["reported_name_owner"]
+        refusal = plan.shown_refusal(self.excluded_columns)
+        if name_owner is not None:
             pills.append(
                 self._info_pill(
                     "danger", "mdi-alert-circle", f"Name held by port {name_owner.port_id}", name_owner.explanation()
                 )
             )
-        elif rejection_reason:
-            label = "Name conflict" if record.get("synced_name_contested") else "Cannot sync"
-            pills.append(
-                self._info_pill("danger", "mdi-alert-circle", label, f"The interface is not synced: {rejection_reason}")
-            )
-        elif record["plan"].shown_refusal and not self._row_rule_state(record) and not record.get("_dedup_conflict"):
-            pills.append(
-                self._info_pill(
-                    "danger",
-                    "mdi-alert-circle",
-                    "Cannot sync",
-                    f"The interface is not synced: {record['plan'].shown_refusal}",
+        elif refusal is not None:
+            # The rule pill or the Shared LOM marker already says why, and a row in sync needs no sync.
+            told = self._row_rule_state(record) or record.get("_dedup_conflict")
+            if not told and self.row_sync_state(record).state != ROW_IN_SYNC:
+                label = "Name conflict" if record["synced_name_contested"] else "Cannot sync"
+                pills.append(
+                    self._info_pill("danger", "mdi-alert-circle", label, f"The interface is not synced: {refusal}")
                 )
-            )
-        elif record.get("synced_name_is_derived") and not record.get("_dedup_conflict"):
+        elif record.get("synced_name_is_derived"):
             synced_name = record.get("synced_name")
             pills.append(
                 self._info_pill(
@@ -685,10 +680,16 @@ class LibreNMSInterfaceTable(tables.Table):
                 )
             )
 
+        kept_name = plan.kept_name if refusal is None and "name" not in self.excluded_columns else None
+        if kept_name is not None and kept_name.holder_shown:
+            name = plan.interface.name
+            note = f"A sync leaves the name {name}, because another NetBox interface has the name {kept_name.reported}"
+            pills.append(self._info_pill("warning", "mdi-form-textbox", f"Keeps name {name}", note))
+
         # LAG membership is device-only: VMInterface has no `lag` field and SyncInterfaceLagView
         # 404s virtualmachine, so never render a LAG line/button on a VM table (it could only
         # error). Parent/sub-interface sync is still supported for VMs.
-        write = row_write(record["plan"], self.excluded_columns) if record["plan"].effects is not None else None
+        write = row_write(plan, self.excluded_columns) if plan.effects is not None else None
         for relation, type_label in (("lag", "LAG"), ("parent", "Parent"), ("bridge", "Bridge")):
             sync_status = record.get(f"{relation}_sync_status")
             if sync_status is None or (relation == "lag" and self.sync_object_type == "virtualmachine"):
@@ -703,7 +704,7 @@ class LibreNMSInterfaceTable(tables.Table):
                     btn_class=f"{relation}-sync-btn",
                     data_related_key=f"data-{relation}-port-id",
                     target_resolvable=record.get(f"{relation}_target_resolvable", True),
-                    note=self._link_note(record["plan"], write, relation) if sync_status in _REPORTED_LINK else "",
+                    note=self._link_note(plan, write, relation) if sync_status in _REPORTED_LINK else "",
                 )
             )
 
@@ -1027,7 +1028,7 @@ class LibreNMSInterfaceTable(tables.Table):
         ):
             return _Pill("Rebind", lambda: self._render_rebind_button(plan.port_id, name_owner))
         # A refused row says why in its relationship cell.
-        if plan.shown_refusal is not None or self.row_sync_state(record).state == ROW_IN_SYNC:
+        if plan.shown_refusal(self.excluded_columns) is not None or self.row_sync_state(record).state == ROW_IN_SYNC:
             return None
         return _Pill(
             "Sync",

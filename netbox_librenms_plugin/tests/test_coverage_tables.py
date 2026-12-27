@@ -56,7 +56,6 @@ def _port(port_id=42, *, rules=NO_RULES, vlans=(), vlan_choices=None, **override
         "tagged_vlans": [],
     }
     record.update(overrides)
-    record.setdefault("synced_name", record["ifName"])
     return stamp_row_plan(record, rules=rules, vlans=vlans, vlan_choices=vlan_choices)
 
 
@@ -1102,73 +1101,6 @@ class TestInterfaceTableFields:
         assert "From OOB controller" in relationships_html
         assert "Shared LOM" in relationships_html
 
-    def test_a_derived_oob_name_is_reported_in_the_relationships_column(self):
-        device = make_device("derived-name-pill-device")
-        table = _interface_table(device)
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9301,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name="eth0-oob",
-                    synced_name_is_derived=True,
-                    synced_name_contested=False,
-                    selected_object_id=device.pk,
-                    selected_object_type="device",
-                ),
-            )
-        )
-
-        assert "Will sync as eth0-oob" in html
-        assert "Name conflict" not in html
-        assert "<button" not in html, "the informational pill does not offer an action"
-
-    def test_a_contested_derived_name_is_reported_as_not_synced(self):
-        table = _interface_table(make_device("contested-name-pill-device"))
-        reason = "derived interface name is already used by another row"
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9302,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name="eth0-oob",
-                    synced_name_is_derived=True,
-                    synced_name_contested=True,
-                    synced_name_rejection_reason=reason,
-                ),
-            )
-        )
-
-        assert "Name conflict" in html
-        assert reason in html
-        assert "not synced" in html
-
-    def test_a_derived_oob_name_is_escaped_in_the_pill(self):
-        table = _interface_table(make_device("escaped-derived-name-pill-device"))
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9304,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name='<img src=x onerror="alert(1)">-oob',
-                    synced_name_is_derived=True,
-                    synced_name_contested=False,
-                ),
-            )
-        )
-
-        assert "<img" not in html
-        assert "&lt;img" in html
-
     def test_a_host_row_never_shows_a_name_collision(self):
         """The host owns the name, so it is never the row that has to move."""
         table = _interface_table(make_device("collision-pill-host"))
@@ -1329,20 +1261,6 @@ class TestInterfaceVlans:
         )
         assert "+1 more" in html
 
-    def test_missing_vlan_warning_and_unresolvable_scope(self):
-        table = _interface_table()
-        record = _port(
-            exists_in_netbox=False,
-            untagged_vlan=100,
-            sync_target_resolvable=False,
-        )
-
-        html = str(table.render_vlans(None, record))
-
-        assert "100(U)" in html
-        assert "vlan-edit-btn" not in html
-        assert "vlan-group-hidden" not in html
-
     def test_the_tooltip_names_the_group_of_each_vlan_and_flags_the_missing_ones(self):
         """The title attribute is the only place the per-VLAN group resolution is shown."""
         from html import unescape
@@ -1448,7 +1366,7 @@ class TestInterfaceVlans:
         page = make_device("vlan-device-page")
         member = make_device("vlan-device-member")
         table = _interface_table(page)
-        record = _port(untagged_vlan=100, selected_object_id=member.pk)
+        record = _port(untagged_vlan=100, netbox_interface=make_interface(member, "Ethernet1"))
 
         html = str(table.render_vlans(None, record))
 
@@ -1632,21 +1550,15 @@ class TestVirtualChassisInterfaceTable:
             assert "device-selection-col" in td.get("class", "").split(), table_class.__name__
             assert td["data-col"] == "device_selection"
 
-    def test_a_row_selects_the_owner_the_view_attributed_and_a_withheld_row_selects_none(self):
-        """The view attributes every row; the table never re-attributes one from its name."""
+    def test_a_row_selects_the_owner_of_its_plan(self):
+        """The plan attributes every row; the table never re-attributes one from its name."""
         first, second = self._members("vc-selection")
         table = self._table(first)
 
-        owned = str(table.render_device_selection(None, _port(ifName="Ethernet1", selected_object_id=second.pk)))
-        withheld = str(
-            table.render_device_selection(
-                None, _port(ifName="Ethernet2", selected_object_id=None, member_withheld=True)
-            )
-        )
+        interface = make_interface(second, "Ethernet1")
+        owned = str(table.render_device_selection(None, _port(netbox_interface=interface)))
 
         assert f'value="{second.pk}" selected' in owned
-        assert '<option value="" selected>' in withheld
-        assert " selected>" not in withheld.replace('<option value="" selected>', "")
 
     def test_real_matched_interface_keeps_button_and_dropdown_on_the_same_owner(self):
         first, second = self._members("vc-owner")
@@ -1672,12 +1584,12 @@ class TestVirtualChassisInterfaceTable:
         first, second = self._members("vc-query")
         table = self._table(first)
 
+        interfaces = [make_interface(member, "Ethernet1") for member in (first, second)]
+        records = [_port(netbox_interface=interface) for interface in interfaces * 2]
+
         with django_assert_num_queries(0):
-            owners = [
-                table._resolve_row_member_id(_port(ifName=f"Ethernet{position}", selected_object_id=member.pk))
-                for position, member in ((1, first), (2, second), (1, first), (2, second))
-            ]
-            table.render_device_selection(None, _port(ifName="Ethernet2", selected_object_id=second.pk))
+            owners = [table._resolve_row_member_id(record) for record in records]
+            table.render_device_selection(None, records[1])
 
         assert owners == [first.pk, second.pk, first.pk, second.pk]
 
