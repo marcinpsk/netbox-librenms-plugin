@@ -18,6 +18,7 @@ from ipam.models import IPAddress, VLAN
 
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
 from netbox_librenms_plugin.tests.source_snapshot_helpers import link_row, port_row, seed_cables_snapshot
 from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -157,18 +158,7 @@ class TestInterfaceSynchronization:
         seed_interfaces_snapshot(device, [port], server_key=SERVER_KEY)
         _login(client, "interface-create-user")
 
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-                kwargs={"object_type": "device", "object_id": device.pk},
-            ),
-            {
-                "server_key": SERVER_KEY,
-                "interface_name_field": "ifName",
-                "select": "8101",
-                "exclude_columns": "vlans",
-            },
-        )
+        response = post_interface_sync(client, device, [8101], htmx=False, exclude_columns=("vlans",))
 
         assert response.status_code == 302
         interface = Interface.objects.get(device=device, name="Ethernet1/1")
@@ -181,13 +171,7 @@ class TestInterfaceSynchronization:
         seed_interfaces_snapshot(device, [], server_key=SERVER_KEY)
         _login(client, "interface-no-selection-user")
 
-        response = client.post(
-            reverse(
-                "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-                kwargs={"object_type": "device", "object_id": device.pk},
-            ),
-            {"server_key": SERVER_KEY, "interface_name_field": "ifName"},
-        )
+        response = post_interface_sync(client, device, [], htmx=False)
 
         assert response.status_code == 302
         assert not Interface.objects.filter(device=device).exists()
