@@ -833,9 +833,10 @@ class _RowPlanner:
             snapshot_complete=self.snapshot_complete,
             model=self.state.model,
         )
-        self.host_name_rows = Counter(
-            (owner_ids.get(row.port_id), self._syncable_name(row)) for row in rows.values() if not row.is_oob
-        )
+        hosts = [(row, self._syncable_name(row)) for row in rows.values() if not row.is_oob]
+        self.host_name_rows = Counter((owner_ids.get(row.port_id), name) for row, name in hosts)
+        # A row without an owner can belong to any member, so it claims no name from a row that has one.
+        self.owned_host_name_rows = Counter((row.owner.pk, name) for row, name in hosts if row.owner is not None)
 
     def _synced_names(self, owner_ids, bound_ports):
         """Return the name of each row, and why a row has none, against the names that *bound_ports* reserves."""
@@ -945,7 +946,8 @@ class _RowPlanner:
             # A name that two host rows report does not say which port the interface is.
             if not name_match_may_be_port(interface, server=self.state.server_key, port_id=row.port_id):
                 return None, self._unsafe_match_reason(row), viewable
-            if self.host_name_rows[(owner.pk, name)] > 1:
+            claims = self.host_name_rows if row.owner is None else self.owned_host_name_rows
+            if claims[(owner.pk, name)] > 1:
                 return None, DUPLICATE_NAME_REASON if viewable else UNSAFE_MATCH_REASON, viewable
         if interface.pk in self.state.changeable_ids:
             return interface, None, True

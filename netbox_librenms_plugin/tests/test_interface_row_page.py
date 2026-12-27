@@ -272,6 +272,58 @@ def test_two_rows_with_the_name_of_one_unbound_interface_name_the_duplicate(clie
     assert _offers_sync(row) is hidden
 
 
+def _verified_row(client, page, member, port_id):
+    """Return the cells of a row, as text, after the user chooses *member* on the page of *page*."""
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:verify_interface"),
+        {"device_id": member.pk, "origin_device_id": page.pk, "port_id": port_id, "server_key": SERVER_KEY},
+        content_type="application/json",
+    )
+    assert response.status_code == 200, response.content
+    return unescape(" ".join(str(cell) for cell in response.json()["formatted_row"].values()))
+
+
+@pytest.mark.parametrize("owner", ["chosen", "inferred"])
+def test_a_row_without_a_member_does_not_block_the_row_of_a_known_member_with_its_name(client, owner):
+    """Port 11 can belong to any member, so it does not claim the interface of port 10 on the page device."""
+    _chassis, (page, _member) = make_virtual_chassis_members("page-ownerless-twin")
+    seed_mapping(page, SERVER_KEY, own=501)
+    interface = make_interface(page, "Ethernet1/1")
+    # Only an Ethernet port gets its member from its name.
+    if_type = "softwareLoopback" if owner == "chosen" else "ethernetCsmacd"
+    seed_ports(
+        page,
+        [
+            sync_port(10, "Ethernet1/1", alias="uplink", if_type=if_type),
+            sync_port(11, "Ethernet1/1", if_type="softwareLoopback"),
+        ],
+    )
+
+    shown = _verified_row(client, page, page, 10) if owner == "chosen" else _row(client, page, 10)
+    extra = {"device_selection_10": str(page.pk)} if owner == "chosen" else None
+    response = post_interface_sync(client, page, [10], htmx=False, extra=extra)
+
+    interface.refresh_from_db()
+    assert _offers_sync(shown) and "Cannot sync" not in shown
+    assert _warnings(response) == []
+    assert (read_mapping(interface).own_id(SERVER_KEY), interface.description) == (10, "uplink")
+
+
+def test_two_rows_with_the_same_chosen_member_and_name_are_both_refused(client):
+    _chassis, (page, member) = make_virtual_chassis_members("page-owned-twins")
+    seed_mapping(page, SERVER_KEY, own=501)
+    interface = make_interface(member, "Loopback0")
+    seed_ports(page, [sync_port(port, "Loopback0", alias="uplink", if_type="softwareLoopback") for port in (10, 11)])
+
+    extra = {f"device_selection_{port}": str(member.pk) for port in (10, 11)}
+    response = post_interface_sync(client, page, [10, 11], htmx=False, extra=extra)
+
+    interface.refresh_from_db()
+    assert written_port_ids(response) == set() and interface.description == ""
+    [skipped] = _warnings(response)
+    assert skipped.count("for more than one port") == 2
+
+
 def test_a_row_of_a_chassis_member_that_the_user_may_not_view_offers_no_control(client):
     """The row selects no member, names none and has no VLAN edit."""
     _chassis, (page, member) = make_virtual_chassis_members("page-withheld")

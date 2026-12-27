@@ -106,6 +106,18 @@ class TestTheInterfaceOfARow:
 
         assert [plans[port].refusal for port in (1, 2)] == [DUPLICATE_NAME_REASON] * 2
 
+    def test_two_rows_without_a_member_do_not_show_the_interface_of_the_page_device_with_their_name(self):
+        _chassis, (page, _member) = make_virtual_chassis_members("plan-ownerless-twins")
+        seed_mapping(page, SERVER_KEY, own=501)
+        make_interface(page, "Loopback0")
+        ports = [sync_port(port, "Loopback0", if_type="softwareLoopback") for port in (1, 2)]
+
+        plans = _plan(page, ports)
+        alone = _plan(page, ports[:1])[1]
+
+        assert [(plans[port].owner, plans[port].interface) for port in (1, 2)] == [(None, None)] * 2
+        assert alone.owner is None and alone.interface.name == "Loopback0"
+
     def test_a_controller_row_does_not_take_a_host_interface_by_its_name(self):
         device = seed_mapping(make_device("plan-oob-name"), SERVER_KEY, own=501, oob=502, oob_type="idrac")
         make_interface(device, "bmc0")
