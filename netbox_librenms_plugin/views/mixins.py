@@ -1321,6 +1321,77 @@ class VlanAssignmentMixin:
         # Return sorted by name for consistent display
         return sorted(groups, key=lambda g: g.name.lower())
 
+    def interface_vlan_scopes(self, owners, user):
+        """
+        Return the VLAN scope of each interface owner, with a number of queries that does not depend on their number.
+
+        A scope whose groups or VLANs are not all viewable is incomplete: a VLAN that the user cannot
+        see reads as absent, and a write would clear it.
+
+        Args:
+            owners (Iterable[Device | VirtualMachine]): The owners that the user may view.
+            user: The requesting user, or None when no request is bound.
+
+        Returns:
+            dict[int, VLANScope]: The scope by owner pk.
+
+        """
+        from django.db.models import Count, Q
+        from ipam.models import VLAN, VLANGroup
+
+        from netbox_librenms_plugin.assessment.interfaces import VLANScope
+        from netbox_librenms_plugin.assessment.vlans import group_ranks
+
+        owners = list(owners)
+        restricted = user is not None and not user.is_superuser
+        groups = self.get_vlan_groups_for_devices(owners, user=user)
+        every_group = self.get_vlan_groups_for_devices(owners) if restricted else groups
+
+        def in_groups(some_groups):
+            return Q(group__in=[group.pk for group in some_groups]) | Q(group__isnull=True)
+
+        vlans_by_group = {}
+        for vlan in self._vlan_visible_queryset(VLAN, user).filter(in_groups(groups)).select_related("group"):
+            vlans_by_group.setdefault(vlan.group_id, []).append(vlan)
+        counts, missing = {}, set()
+        if restricted:
+            rows = VLAN.objects.filter(in_groups(every_group)).order_by().values_list("group").annotate(Count("pk"))
+            counts = dict(rows)
+            missing = {
+                permission
+                for model in (VLANGroup, VLAN)
+                if not user.has_perm(permission := get_permission_for_model(model, "view"))
+            }
+
+        scopes = {}
+        for owner in owners:
+            owner_groups = self.filter_vlan_groups_for_device(groups, owner)
+            scope_groups = self.filter_vlan_groups_for_device(every_group, owner)
+            vlans = {}
+            for group_id in (*(group.pk for group in owner_groups), None):
+                for vlan in vlans_by_group.get(group_id, ()):
+                    vlans.setdefault(vlan.vid, []).append(vlan)
+            scope_counts = {group_id: counts.get(group_id, 0) for group_id in (*(g.pk for g in scope_groups), None)}
+            # A permission is named only when its absence hides a row of the scope.
+            hides = {VLANGroup: bool(scope_groups), VLAN: any(scope_counts.values())}
+            hidden = tuple(
+                permission
+                for model in (VLANGroup, VLAN)
+                if hides[model] and (permission := get_permission_for_model(model, "view")) in missing
+            )
+            scopes[owner.pk] = VLANScope(
+                groups=tuple(owner_groups),
+                ranks=group_ranks(owner_groups, owner),
+                vlans=vlans,
+                hidden_permissions=hidden,
+                incomplete=restricted
+                and (
+                    len(owner_groups) != len(scope_groups)
+                    or any(len(vlans_by_group.get(pk, ())) != count for pk, count in scope_counts.items())
+                ),
+            )
+        return scopes
+
     def filter_vlan_groups_for_device(self, vlan_groups, device):
         """Restrict a preloaded VLAN group union to the scopes relevant to one device."""
         from dcim.models import Location, Rack, Region, Site, SiteGroup

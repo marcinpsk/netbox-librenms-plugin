@@ -13,6 +13,7 @@ from netbox_librenms_plugin.constants import (
     OOB_INVENTORY_SOURCE,
     RELATIONSHIP_KINDS,
 )
+from netbox_librenms_plugin.interface_rules import RuleDecisionKind, rule_names
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import (
     MappingRole,
@@ -71,6 +72,23 @@ class RelationshipResolutionContext:
     # The interfaces that a row may show as its LAG, parent or bridge: a hidden target reads as none.
     viewable_interface_ids: set
     can_write: bool
+
+
+def lag_aggregate_needs_promotion(aggregate):
+    """Return whether *aggregate* is an Interface that is not yet ``type=lag``."""
+    return isinstance(aggregate, Interface) and aggregate.type != "lag"
+
+
+def parent_child_needs_promotion(child):
+    """Return whether a physical device interface needs promotion before it can have a parent."""
+    return isinstance(child, Interface) and child.is_wired and getattr(child, "channel_id", None) is None
+
+
+def promotion_conflict(decision, target_type):
+    """Return why promoting an end to *target_type* would override its Set type rule, or None."""
+    if decision.kind is RuleDecisionKind.SET_TYPE and decision.netbox_type != target_type:
+        return f"interface {rule_names(decision.rules)} sets type {decision.netbox_type}, not {target_type}"
+    return None
 
 
 def interface_owner(interface):
