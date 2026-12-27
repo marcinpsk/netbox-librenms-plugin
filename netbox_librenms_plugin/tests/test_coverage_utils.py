@@ -91,12 +91,14 @@ class TestSerialScopeNormalization:
 class TestConvertSpeedToKbps:
     @pytest.mark.parametrize(
         ("value", "expected"),
-        [(None, None), (0, 0), (1, 0), (999, 0), (1_000, 1), (1_000_000_000, 1_000_000)],
+        [(None, None), (0, 0), (1, 0), (999, 0), (1_000, 1), (1_000_000_000, 1_000_000), (1e9, 1_000_000)],
     )
     def test_boundaries(self, value, expected):
         from netbox_librenms_plugin.utils import convert_speed_to_kbps
 
-        assert convert_speed_to_kbps(value) == expected
+        converted = convert_speed_to_kbps(value)
+
+        assert (converted, type(converted)) == (expected, type(expected))
 
     def test_non_numeric_value_raises_type_error(self):
         from netbox_librenms_plugin.utils import convert_speed_to_kbps
