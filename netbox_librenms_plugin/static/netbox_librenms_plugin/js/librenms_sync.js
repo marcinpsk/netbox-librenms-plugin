@@ -2530,6 +2530,11 @@ document.addEventListener('click', function (e) {
     if (!button?.form) return;
     e.preventDefault();
     confirmSyncAction(button.dataset.confirm, () => {
+        // A READ can replace the button while the question is open, and a removed form submits nothing.
+        if (!button.isConnected) {
+            window.librenmsSyncDraft.reportNotSent();
+            return;
+        }
         // htmx posts the submitter it last saw focused, so focus the button before the resubmit.
         button.focus();
         button.form.requestSubmit(button);

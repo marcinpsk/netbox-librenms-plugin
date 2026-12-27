@@ -1785,6 +1785,29 @@ def test_a_row_action_that_a_refresh_replaced_while_it_waited_is_refused_and_inp
     assert (server.commands[0][1]["draft_id"], server.commands[0][1]["expected_revision"]) == ("draft-1+", "0")
 
 
+@pytest.mark.parametrize("read", ["tab", "row"])
+def test_a_row_action_that_a_read_replaced_under_its_question_is_refused(page, read):
+    server = _DraftServer(page)
+    server.open()
+    row = page.locator(f'tr[data-row-key="{ROWS[2]}"]')
+    rendered = row.get_attribute("data-rendered")
+    row.locator('button[name="create_vrf"]').click()
+    expect(page.locator("#librenms-confirm-modal")).to_be_visible()
+
+    if read == "tab":
+        page.evaluate("document.dispatchEvent(new CustomEvent('lnms-results-stale'))")
+    else:
+        row.evaluate("row => row.dispatchEvent(new CustomEvent('librenms:row-read'))")
+    expect(row).not_to_have_attribute("data-rendered", rendered)
+    page.click("#librenms-confirm-modal [data-confirm-accept]")
+
+    # The button that the user confirmed is gone: the page says that the action was not sent.
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    expect(page.locator("#librenms-confirm-modal")).to_be_hidden()
+    assert server.submits == []
+    assert server.errors == []
+
+
 def _hidden_notice(page):
     return page.locator("[data-hidden-selection]")
 

@@ -880,6 +880,11 @@
         return name !== 'sync_one' && name !== 'create_vrf';
     }
 
+    // Say that an action did not go, because the page replaced the control that the user pressed.
+    function reportNotSent() {
+        showMessage('The tab changed; the action was not sent. Check the row and try again.');
+    }
+
     /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
@@ -899,7 +904,7 @@
         const submitter = event.detail.triggeringEvent?.submitter;
         const notSent = () => {
             refuse();
-            showMessage('The tab changed; the action was not sent. Check the row and try again.');
+            reportNotSent();
         };
         const claims = command === 'draft' && isBulkSubmit(event);
         admit({
@@ -1277,5 +1282,5 @@
         });
     });
 
-    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch, reportLeftError });
+    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch, reportLeftError, reportNotSent });
 })();
