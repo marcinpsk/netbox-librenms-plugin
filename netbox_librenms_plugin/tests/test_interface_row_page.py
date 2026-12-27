@@ -4,7 +4,7 @@ import re
 from html import unescape
 
 import pytest
-from dcim.models import Device, Interface
+from dcim.models import Device, Interface, Site
 from django.contrib.auth import get_user_model
 from django.urls import reverse
 from ipam.models import VLAN, VLANGroup
@@ -195,6 +195,25 @@ def test_a_port_that_other_interfaces_hold_is_refused_and_hidden_only_with_a_hid
     assert written_port_ids(response) == set()
     assert len(_warnings(response)) == 1
     assert ("Cannot sync" in row, _offers_sync(row)) == ((False, True) if hidden else (True, False))
+
+
+def test_a_refusal_goes_away_when_the_holder_of_the_port_leaves_the_view_of_the_user(client):
+    """The holder is on another device, so nothing on the page object changes when the constraint stops matching it."""
+    device, other = _device("page-holder-scope"), make_device("page-holder-scope-other")
+    other.site = Site.objects.create(name="page-holder-scope", slug="page-holder-scope")
+    other.save()
+    bound_interface(other, "held", 1)
+    seed_ports(device, [sync_port(1, "eth1")])
+    scope = {"device__site__slug__in": [device.site.slug, other.site.slug]}
+    client.force_login(_limited_user("page-holder-scope-user", view=scope, change=scope))
+    refused = _row(client, device, 1)
+
+    other.site.slug = "page-holder-scope-moved"
+    other.site.save()
+    offered = _row(client, device, 1)
+
+    assert ("Cannot sync" in refused, _offers_sync(refused)) == (True, False)
+    assert ("Cannot sync" in offered, _offers_sync(offered)) == (False, True)
 
 
 @pytest.mark.parametrize("hidden", [False, True], ids=["viewable", "hidden"])

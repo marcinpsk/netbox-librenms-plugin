@@ -18,21 +18,15 @@ from netbox_librenms_plugin.sync_view_scope import visible_to
 _RELATIONS = {Interface: ("lag", "parent", "bridge"), VMInterface: ("parent", "bridge")}
 
 
-def _shown_holder_ports(holders, own_interfaces, viewable_ids, user, server_key):
+def shown_foreign_ports(holders, own_interfaces, user, server_key):
     """
-    Return the ports of *holders* of which the user may view every holding interface, with its owner.
+    Return the ports of *holders* that no single interface of *own_interfaces* holds, when the user may view each holder.
 
-    A port that one loaded interface holds is decided from *viewable_ids*. Only a port with several
-    holders, or with a holder of another owner, needs the queries.
+    The owner of each holder must be viewable too. Without such a port no query runs.
     """
-    shown, unknown = set(), set()
-    for port_id, holder in holders.items():
-        if holder is None or holder not in own_interfaces:
-            unknown.add(port_id)
-        elif holder[1] in viewable_ids:
-            shown.add(port_id)
-    if not unknown:
-        return frozenset(shown)
+    foreign = {port_id for port_id, holder in holders.items() if holder is None or holder not in own_interfaces}
+    if not foreign:
+        return frozenset()
     hidden = set()
     for model, owner in ((Interface, Device), (VMInterface, VirtualMachine)):
         owner_field = "device" if owner is Device else "virtual_machine"
@@ -40,11 +34,11 @@ def _shown_holder_ports(holders, own_interfaces, viewable_ids, user, server_key)
             **{f"{owner_field}__in": visible_to(owner.objects.all(), user)}
         )
         held = model.objects.filter(
-            identity_q(model, server=server_key, identities=sorted(unknown), roles=(MappingRole.OWN, MappingRole.OOB))
+            identity_q(model, server=server_key, identities=sorted(foreign), roles=(MappingRole.OWN, MappingRole.OOB))
         )
         for record in read_mappings(held.exclude(pk__in=viewable.values("pk")), fields=("pk",)):
             hidden |= {record.mapping.own_id(server_key), record.mapping.oob_id(server_key)}
-    return frozenset(shown | (unknown - hidden))
+    return frozenset(foreign - hidden)
 
 
 def load_interface_state(subject, *, members, visible_ids, user, server_key, ports, rules, vlan_scopes, compared=False):
@@ -84,6 +78,9 @@ def load_interface_state(subject, *, members, visible_ids, user, server_key, por
     scoped = queryset.filter(**{f"{owner}_id__in": list(visible_ids)})
     viewable_ids = frozenset(visible_to(scoped, user).values_list("pk", flat=True))
     own_interfaces = {(model._meta.label_lower, interface.pk) for interface in interfaces}
+    shown_own_ports = {
+        port for port, holder in holders.items() if holder in own_interfaces and holder[1] in viewable_ids
+    }
     return InterfaceState(
         subject=subject,
         model=model,
@@ -94,7 +91,7 @@ def load_interface_state(subject, *, members, visible_ids, user, server_key, por
         viewable_ids=viewable_ids,
         changeable_ids=frozenset(scoped.restrict(user, "change").values_list("pk", flat=True)),
         port_holders=holders,
-        shown_holder_ports=_shown_holder_ports(holders, own_interfaces, viewable_ids, user, server_key),
+        shown_holder_ports=shown_foreign_ports(holders, own_interfaces, user, server_key) | shown_own_ports,
         rules=rules,
         vlan_scopes=vlan_scopes,
     )

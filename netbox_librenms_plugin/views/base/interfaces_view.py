@@ -29,7 +29,7 @@ from netbox_librenms_plugin.interface_relationships import (
     relationship_diagnostics_report,
     resolve_relationship_row,
 )
-from netbox_librenms_plugin.interface_state import load_interface_state
+from netbox_librenms_plugin.interface_state import load_interface_state, shown_foreign_ports
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import port_holders
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, request_actor_id
@@ -338,6 +338,8 @@ class BaseInterfaceTableView(
         owner_field = self.get_select_related_field(obj)
         interfaces = self.get_interfaces(obj).model.objects.filter(**{f"{owner_field}_id__in": owner_ids})
         owners = type(obj).objects.filter(pk__in=owner_ids)
+        holders = port_holders(snapshot_port_ids(snapshot), server=server_key)
+        own_interfaces = {(interfaces.model._meta.label_lower, pk) for pk in interfaces.values_list("pk", flat=True)}
         key = rows_key(
             cache_device.pk,
             # A row with no resolved member belongs to the viewed member, so each member page has its own rows.
@@ -351,8 +353,9 @@ class BaseInterfaceTableView(
             show_ignored,
             cache.get(self.get_vlan_overrides_key(cache_device, server_key)),
             netbox_fingerprint(owners, interfaces),
-            # An interface of another owner can hold a port of the snapshot.
-            sorted(port_holders(snapshot_port_ids(snapshot), server=server_key).items()),
+            # An interface of another owner can hold a port of the snapshot, and the user may view it or not.
+            sorted(holders.items()),
+            sorted(shown_foreign_ports(holders, own_interfaces, request.user, server_key)),
         )
         return cached_rows(key, compute)
 
