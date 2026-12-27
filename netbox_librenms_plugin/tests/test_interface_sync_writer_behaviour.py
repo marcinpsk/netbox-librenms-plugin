@@ -594,6 +594,26 @@ def test_a_stored_lag_gets_its_member_when_a_controller_row_has_its_name(client)
     assert member.lag_id == aggregate.pk
 
 
+def test_a_link_that_matches_moves_when_the_same_sync_writes_the_lag_on_another_member(client):
+    """The controller row makes the name ambiguous, and both members have the LAG: the selected row decides."""
+    _chassis, (page, other) = make_virtual_chassis_members("writer-lag-moves")
+    seed_mapping(page, SERVER_KEY, own=501, oob=502, oob_type="idrac")
+    present, chosen = (make_interface(device, "Port-channel1", iface_type="lag") for device in (page, other))
+    member = bound_interface(page, "Ethernet1/1", 1)
+    Interface.objects.filter(pk=member.pk).update(lag=present)
+    seed_ports(
+        page,
+        [sync_port(1, "Ethernet1/1"), sync_port(100, "Port-channel1", if_type=LAG_TYPE)],
+        [port_pair(1, 100)],
+        oob_ports=[sync_port(9001, "Port-channel1")],
+    )
+
+    post_interface_sync(client, page, [1, 100], htmx=False, extra={"device_selection_100": str(other.pk)})
+
+    member.refresh_from_db()
+    assert member.lag_id == chosen.pk
+
+
 def test_a_parent_row_is_created_when_a_rule_ignores_the_port_on_the_member_of_its_namesake(client):
     """The unbound interface of the other member may not stand for the port, so the child gets the new parent."""
     _chassis, (page, member) = make_virtual_chassis_members("writer-namesake-ignored")

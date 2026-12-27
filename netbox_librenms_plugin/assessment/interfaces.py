@@ -43,6 +43,7 @@ from netbox_librenms_plugin.interface_diff import (
 )
 from netbox_librenms_plugin.interface_relationships import (
     lag_aggregate_needs_promotion,
+    linked_interface_matches,
     parent_child_needs_promotion,
     promotion_conflict,
     resolve_port_relationships,
@@ -371,6 +372,8 @@ class RelationOutcome:
     target: int | None = None
     # The target is the only interface of the chassis with the name: a sync that selects the row does not use it.
     is_namesake: bool = False
+    # No target is proven, and the present link matches: it stays unless the sync also writes the row of the port.
+    keeps_match: bool = False
     # Whether the link must change the type of the aggregate or of the child, when the sync keeps that type.
     promotes_as_is: bool = False
     # The same, when the sync writes that type first.
@@ -595,7 +598,7 @@ def link_writes(plan, excluded, rows):
     writes = {relation: LinkWrite(refusal=reason) for relation, reason in plan.refused_relations.items()}
     for relation in RELATION_LABELS:
         outcome = getattr(plan.effects, relation)
-        if outcome != NO_RELATION:
+        if outcome != NO_RELATION and (not outcome.keeps_match or rows.get(outcome.port_id)):
             writes[relation] = _link_write(relation, outcome, "type" in excluded, rows)
     return writes
 
@@ -1013,13 +1016,16 @@ class _RowPlanner:
             target, is_namesake = self._relation_target(related, linked)
             related_name = (related.label or f"port {related.port_id}") if target is None else target.name
             names[relation] = related_name
+            keeps_match = target is None and self._is_match(linked, related)
             if target is None and not related.is_offered:
-                refused[relation] = f"{related_name}: {related.refusal}"
+                if not keeps_match:
+                    refused[relation] = f"{related_name}: {related.refusal}"
                 continue
             link = RelationOutcome(
                 port_id=related.port_id,
                 target=target.pk if target is not None else None,
                 is_namesake=is_namesake,
+                keeps_match=keeps_match,
                 **self._promotions(relation, row, related, target, related_name),
             )
             is_set = target is not None and linked == target.pk
@@ -1078,6 +1084,15 @@ class _RowPlanner:
                 if interface is not None and interface.pk != linked and self._is_refused_on(related, interface):
                     interface = None
         return (interface, is_namesake) if self._is_viewable(interface) else (None, False)
+
+    def _is_match(self, linked, related):
+        """Return whether the page shows the present link to the interface *linked* as a match for the related port."""
+        return linked in self.state.viewable_ids and linked_interface_matches(
+            self.by_pk[linked],
+            related.port,
+            interface_name_field=self.name_field,
+            server_key=self.state.server_key,
+        )
 
     def _chassis_namesake(self, row):
         """Return the one interface of the chassis with the name of a row whose member is not known, or None."""

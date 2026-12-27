@@ -546,6 +546,74 @@ def test_a_link_to_a_port_that_no_sync_can_write_gives_the_reason_on_the_page_an
     assert reason in note and note in skipped
 
 
+def _member_of_an_unproven_lag(case):
+    """
+    Return the page device, a bound member interface and an unbound LAG with the name that LibreNMS reports for port 100.
+
+    Nothing proves that the LAG is port 100: the chassis has it twice, or a second row reports its name.
+    """
+    ports = [sync_port(1, "Ethernet1/1", alias="uplink"), sync_port(100, "Port-channel1", if_type=LAG_TYPE)]
+    oob_ports = None
+    if case == "two members have the name":
+        _chassis, (page, other) = make_virtual_chassis_members("page-unproven")
+        seed_mapping(page, SERVER_KEY, own=501)
+        make_interface(other, "Port-channel1", iface_type="lag")
+    elif case == "two host rows have the name":
+        page = _device("page-unproven")
+        ports.append(sync_port(101, "Port-channel1", if_type=LAG_TYPE))
+    else:
+        page = _device("page-unproven", oob=502, oob_type="idrac")
+        oob_ports = [sync_port(9001, "Port-channel1")]
+    member = bound_interface(page, "Ethernet1/1", 1)
+    aggregate = make_interface(page, "Port-channel1", iface_type="lag")
+    seed_ports(page, ports, [port_pair(1, 100)], oob_ports=oob_ports)
+    return page, member, aggregate
+
+
+UNPROVEN_LAG = pytest.mark.parametrize(
+    "case", ["two members have the name", "two host rows have the name", "a controller row has the name"]
+)
+
+
+@UNPROVEN_LAG
+@pytest.mark.parametrize("stored", ["match", "another name", "no link"])
+def test_a_sync_reports_a_link_to_an_unproven_interface_only_when_the_page_shows_no_match(client, case, stored):
+    page, member, aggregate = _member_of_an_unproven_lag(case)
+    if stored == "another name":
+        aggregate = make_interface(page, "Port-channel2", iface_type="lag")
+    Interface.objects.filter(pk=member.pk).update(lag=None if stored == "no link" else aggregate)
+
+    title, _label = _lag_pill(_row(client, page, 1))
+    response = post_interface_sync(client, page, [1], htmx=False)
+
+    member.refresh_from_db()
+    assert (member.description, member.lag_id) == ("uplink", None if stored == "no link" else aggregate.pk)
+    if stored == "match":
+        assert (title, _warnings(response)) == ("LAG: Match", [])
+    else:
+        assert title.startswith("LAG: Not in NetBox. " if stored == "no link" else "LAG: Mismatch. ")
+        [skipped] = _warnings(response)
+        assert "LAG link to Port-channel1 not synced" in skipped
+
+
+@UNPROVEN_LAG
+def test_a_present_link_to_a_hidden_interface_reads_as_no_link(client, case):
+    page, member, aggregate = _member_of_an_unproven_lag(case)
+    user = make_user_with_perms("page-unproven-user", [("view", Device), ("add", Interface)])
+    for action in ("view", "change"):
+        user = grant(user, action, Interface, constraints={"pk": member.pk})
+    client.force_login(user)
+
+    def shown(lag):
+        Interface.objects.filter(pk=member.pk).update(lag=lag, description="")
+        title = _lag_pill(_row(client, page, 1))
+        return title, _warnings(post_interface_sync(client, page, [1], htmx=False))
+
+    linked = shown(aggregate)
+    assert linked == shown(None)
+    assert len(linked[1]) == 1
+
+
 def test_a_controller_row_with_the_name_of_an_unbound_host_interface_is_refused(client):
     device = _device("page-oob-host-name", oob=502, oob_type="idrac")
     interface = make_interface(device, "bmc0")

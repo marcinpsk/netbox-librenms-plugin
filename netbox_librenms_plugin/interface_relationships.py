@@ -862,6 +862,20 @@ def relationship_context(state, *, can_write):
     )
 
 
+def linked_interface_matches(interface, port, *, interface_name_field, server_key):
+    """
+    Return whether *interface*, at the other end of a present link, stands for the LibreNMS *port*.
+
+    The one definition of a link that matches, for its status on the page and for the row plan.
+    """
+    target_id = normalize_librenms_port_id(port.get("port_id"))
+    if not name_match_may_be_port(interface, server=server_key, port_id=target_id):
+        return False
+    if target_id is not None and normalize_librenms_port_id(read_mapping(interface).own_id(server_key)) is not None:
+        return True
+    return interface.name in (port.get("ifName"), port.get("ifDescr"), port.get(interface_name_field))
+
+
 def enrich_port_relationships(
     port,
     relationship_maps,
@@ -879,22 +893,6 @@ def enrich_port_relationships(
     port_id = normalize_librenms_port_id(port.get("port_id"))
     netbox_interface = port.get("netbox_interface")
 
-    def related_interface_matches(netbox_related, librenms_related):
-        if netbox_related is None or librenms_related is None:
-            return False
-        server = server_key or "default"
-        target_id = normalize_librenms_port_id(librenms_related.get("port_id"))
-        if not name_match_may_be_port(netbox_related, server=server, port_id=target_id):
-            return False
-        stored_id = normalize_librenms_port_id(read_mapping(netbox_related).own_id(server))
-        if stored_id is not None and target_id is not None:
-            return True
-        return netbox_related.name in (
-            librenms_related.get("ifName"),
-            librenms_related.get("ifDescr"),
-            librenms_related.get(interface_name_field),
-        )
-
     def relationship_context(port_id_to_related, related_attribute):
         related_port_id = normalize_librenms_port_id(port_id_to_related.get(port_id)) if port_id else None
         related_port = relationship_maps.ports_by_id.get(related_port_id) if related_port_id else None
@@ -902,7 +900,16 @@ def enrich_port_relationships(
         related_id = getattr(netbox_interface, f"{related_attribute}_id", None) if netbox_interface else None
         netbox_related = getattr(netbox_interface, related_attribute) if related_id in viewable_interface_ids else None
         if related_port_id and netbox_interface:
-            if netbox_related and related_interface_matches(netbox_related, related_port):
+            if (
+                netbox_related
+                and related_port
+                and linked_interface_matches(
+                    netbox_related,
+                    related_port,
+                    interface_name_field=interface_name_field,
+                    server_key=server_key or "default",
+                )
+            ):
                 status = "match"
             elif netbox_related:
                 status = "mismatch"
