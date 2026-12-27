@@ -504,9 +504,7 @@ class BaseInterfaceTableView(
             # snapshot, not the default's. An unresolved non-blank key scopes to that key (miss).
             server_key, unresolved = self.resolve_get_render_server_key(request)
 
-        # A key that no longer resolves left self.librenms_api bound to the DEFAULT server, so the
-        # per-interface librenms_id index (_get_object_librenms_ids) would be keyed on another server
-        # than the snapshot. Render empty, scoped to the requested key, instead.
+        # An unresolved key left self.librenms_api on the default server, so render an empty tab for the requested key.
         if snapshot is not None:
             cache_device = source_cache.require_cached(
                 obj, Resource.INTERFACES, server_key, snapshot, user=request.user

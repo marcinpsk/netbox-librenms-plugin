@@ -496,7 +496,6 @@ class InterfaceRowPlan:
     name_rejection: str | None = None
     # The LibreNMS port that holds the reported name, and its interface, for a rejected name.
     name_owner: ReportedNameOwner | None = None
-    name_holder: object = None
     name_holder_shown: bool = False
     name_holder_changeable: bool = False
     # The VLAN groups in the scope of the row, as the user may view them.
@@ -1048,7 +1047,6 @@ class _RowPlanner:
             kept_type=row.kept_type,
             name_rejection=self.rejected_names.get(row.port_id),
             name_owner=self.name_owners.get(row.port_id),
-            name_holder=holder,
             name_holder_shown=self._is_viewable(holder),
             name_holder_changeable=holder is not None and holder.pk in self.state.changeable_ids,
             vlan_groups=scope.groups,

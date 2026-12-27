@@ -1090,13 +1090,6 @@ def _user_scope(obj, user, locked_device_ids):
     return permitted
 
 
-def _relationship_selection(obj, locked_device_ids, viewable_names, changeable_ids):
-    """Return the ``_RowSelection`` of a single-row link from the scopes read for its locked rows."""
-    if isinstance(obj, Device):
-        return _RowSelection(Interface, frozenset(changeable_ids), viewable_names)
-    return _RowSelection(VMInterface, frozenset(changeable_ids), viewable_names)
-
-
 @dataclass(frozen=True)
 class _RelationshipLink:
     """The link that one attempt of a single-row relationship sync made."""
@@ -1392,8 +1385,9 @@ class _BaseRelationshipSyncView(
         if error := self._migrated_donor_error(obj, server_key):
             return error
 
+        model = VMInterface if isinstance(obj, VirtualMachine) else Interface
         candidate_q = relationship_candidate_q(
-            VMInterface if isinstance(obj, VirtualMachine) else Interface,
+            model,
             server_key,
             (source_port.get("port_id"), related_port.get("port_id")),
             (source_name, related_name),
@@ -1405,7 +1399,7 @@ class _BaseRelationshipSyncView(
             _user_scope(obj, request.user, locked_device_ids),
             candidate_q,
         )
-        selection = _relationship_selection(obj, locked_device_ids, viewable_names, changeable_ids)
+        selection = _RowSelection(model, frozenset(changeable_ids), viewable_names)
 
         _, err = resolve_interface_by_port_id(
             obj,

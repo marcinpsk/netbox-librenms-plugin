@@ -1120,14 +1120,13 @@ class CacheMixin(SyncSubjectClaimMixin):
 
     def get_vlan_overrides_key(self, obj, server_key):
         """
-        Get the cache key for user VLAN group override selections.
+        Return the cache key of the VLAN scopes that the user applied to all rows.
 
-        Stores a {vid_str: group_id_str} map so that "apply to all" VLAN
-        group choices persist across table pages. Including server_key scopes
-        overrides per-server to avoid leakage when multiple servers are configured.
+        The value maps each VID to its choice, ``global`` or ``group:<pk>``, so the choice holds on
+        every page of the table. Each LibreNMS server has its own key.
 
         Args:
-            obj (Device): The device whose VLAN group override selections are cached.
+            obj (Device): The device whose choices are cached.
             server_key (str): The configured LibreNMS server key; a blank key raises ValueError.
 
         Returns:
@@ -1141,14 +1140,9 @@ class CacheMixin(SyncSubjectClaimMixin):
 
 class VlanAssignmentMixin:
     """
-    Mixin providing VLAN assignment utilities for views.
+    Read the VLAN groups and VLANs that are in the scope of a device, as the user may view them.
 
-    Provides methods for:
-    - Getting relevant VLAN groups for a device based on scope hierarchy
-    - Building lookup maps for VLAN matching
-    - Selecting the most specific VLAN group based on device context
-    - Finding VLANs by VID within a specific group
-    - Updating interface VLAN assignments
+    ``assessment.vlans`` decides which of them a VID names, and ``interface_apply`` writes it.
     """
 
     @staticmethod
@@ -1321,7 +1315,10 @@ class VlanAssignmentMixin:
 
     def interface_vlan_scopes(self, owners, user):
         """
-        Return the VLAN scope of each interface owner, with a number of queries that does not depend on their number.
+        Return the VLAN scope of each interface owner.
+
+        The groups and the VLANs are read once for all owners. The objects that can scope a group (the
+        rack, the location, the site and their ancestors) cost queries for each owner.
 
         A scope whose groups or VLANs are not all viewable is incomplete: a VLAN that the user cannot
         see reads as absent, and a write would clear it.
