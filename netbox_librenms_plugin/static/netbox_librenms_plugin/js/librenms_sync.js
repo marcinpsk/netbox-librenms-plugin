@@ -2718,11 +2718,11 @@ function initializeVlanGroupSelects() {
 /**
  * Return the icon that says why a VLAN of the dialog has no NetBox VLAN, or an empty string.
  *
- * @param {string} state - The state of the VLAN in its scope, as the server resolves it.
+ * @param {string} state - The state of the VLAN in its scope: "unchecked", or as the server resolves it.
  * @returns {string} The icon markup. Its text is only in the title, so the accessible name repeats it.
  */
 function vlanStateIcon(state) {
-    if (state === 'resolved') return '';
+    if (state === 'resolved' || state === 'unchecked') return '';
     const ambiguous = state === 'ambiguous';
     const text = ambiguous
         ? 'Several NetBox VLANs match this VID—choose a VLAN group'
@@ -2740,6 +2740,7 @@ function vlanStateIcon(state) {
  */
 function vlanScopeText(state, scopeName) {
     if (state === 'resolved') return scopeName;
+    if (state === 'unchecked') return `${scopeName} (state not checked)`;
     return state === 'ambiguous' ? '\u26A0 Ambiguous' : '\u26A0 Not in NetBox';
 }
 
@@ -2873,7 +2874,7 @@ function _chosenVlanScopes(row) {
 /**
  * Give a rendered row the scopes that the user chose for it on an earlier page.
  *
- * A scope that the page rendered too keeps its rendered state. The server resolves every other one again.
+ * The page rendered the state of its own scope, so a VLAN with another chosen scope shows no state.
  *
  * @param {HTMLElement|null} btn - The edit button of the row.
  * @param {Object<string, string>} scopes - The chosen scope by VID.
@@ -2881,17 +2882,14 @@ function _chosenVlanScopes(row) {
  */
 function _restoreVlanScopes(btn, scopes) {
     if (!btn) return;
-    const rendered = JSON.parse(btn.dataset.vlans);
-    const choices = Object.entries(scopes).map(([vid, scope]) => [vid, {scope: scope, chosen: true}]);
-    _applyVlanScopes(btn, Object.fromEntries(choices));
-    JSON.parse(btn.dataset.vlans).forEach(({vid, type, scope}, index) => {
-        if (scope === rendered[index].scope) return;
-        _resolveVlanScope(btn.dataset.deviceId, btn.dataset.interface, vid, type, scope).then(({css, state}) => {
-            const current = JSON.parse(btn.dataset.vlans)[index];
-            if (current.scope !== scope) return;
-            _applyVlanScopes(btn, {[vid]: {scope: scope, css: css, state: state, chosen: current.chosen}});
-        }).catch(showVlanCheckFailure);
+    const choices = {};
+    JSON.parse(btn.dataset.vlans).forEach(({vid, scope: rendered}) => {
+        const scope = scopes[vid];
+        if (!scope) return;
+        choices[vid] = {scope: scope, chosen: true};
+        if (scope !== rendered) Object.assign(choices[vid], {css: 'text-muted', state: 'unchecked'});
     });
+    _applyVlanScopes(btn, choices);
 }
 
 /**
@@ -2952,42 +2950,14 @@ function _renderVlanSummary(summary, vlans) {
 }
 
 /**
- * Ask the server how one VID of an interface resolves in *scope*.
+ * Resolve a VLAN in the selected scope and show its state in the dialog. Save applies it to the row.
  *
- * @param {string} deviceId - The device that has the interface.
- * @param {string} interfaceName - The interface to compare with.
- * @param {number|string} vid - The VLAN ID.
- * @param {string} vlanType - "U" for untagged, "T" for tagged.
- * @param {string} scope - "global" or "group:<id>".
- * @returns {Promise<{css: string, state: string}>} The colour and the state of the VLAN.
+ * @param {HTMLSelectElement} select - The group dropdown in the modal
+ * @param {string} deviceId - Device ID for API call
+ * @param {number} vid - VLAN ID to verify
+ * @param {string} vlanType - "U" for untagged, "T" for tagged
+ * @param {string} scope - Selected scope: "global" or "group:<id>"
  */
-function _resolveVlanScope(deviceId, interfaceName, vid, vlanType, scope) {
-    const csrfToken = getCsrfToken();
-    if (!csrfToken) return Promise.reject(new Error('CSRF token not found'));
-    return fetch('/plugins/librenms_plugin/verify-vlan-group/', {
-        method: 'POST',
-        headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': csrfToken
-        },
-        body: JSON.stringify({
-            device_id: deviceId,
-            interface_name: interfaceName,
-            scope: scope,
-            vid: String(vid),
-            vlan_type: vlanType
-        })
-    }).then(response => {
-        if (!response.ok) return rejectWithRefusal(response, 'HTTP');
-        return response.json();
-    }).then(data => ({css: data.css_class, state: data.state}));
-}
-
-function showVlanCheckFailure(err) {
-    console.error('VLAN group verify failed:', err && err.message ? err.message : String(err));
-    showErrorToast(withFullStop(`The VLAN group check failed: ${err?.refusal || err?.message || err}`));
-}
-
 let pendingVlanVerifications = 0;
 
 function _vlanVerifyStart(saveBtn) {
@@ -3000,31 +2970,63 @@ function _vlanVerifyEnd(saveBtn) {
     if (saveBtn && pendingVlanVerifications === 0) saveBtn.disabled = false;
 }
 
-/**
- * Resolve a VLAN in the selected scope and show its state in the dialog. Save applies it to the row.
- *
- * @param {HTMLSelectElement} select - The group dropdown in the modal
- * @param {string} deviceId - Device ID for API call
- * @param {number} vid - VLAN ID to verify
- * @param {string} vlanType - "U" for untagged, "T" for tagged
- * @param {string} scope - Selected scope: "global" or "group:<id>"
- */
 function verifyVlanInGroup(select, deviceId, vid, vlanType, scope) {
-    _vlanVerifyStart(document.getElementById('saveVlanGroups'));
-    _resolveVlanScope(deviceId, select.dataset.interface, vid, vlanType, scope)
-        .then(({css, state}) => {
-            const row = select.closest('tr');
-            if (select.value !== scope || !row) return;
-            const vidSpan = row.querySelector('td:first-child span');
-            if (vidSpan) {
-                vidSpan.className = css;
-                vidSpan.innerHTML = vid + vlanStateIcon(state);
-            }
-            // The save handler reads the answer from the row of the dialog.
-            row.dataset.resolvedCss = css;
-            row.dataset.resolvedState = state;
+
+    const saveBtn = document.getElementById('saveVlanGroups');
+    _vlanVerifyStart(saveBtn);
+
+    const csrfToken = getCsrfToken();
+    if (!csrfToken) {
+        _vlanVerifyEnd(saveBtn);  // don't leave the Save button stuck disabled
+        return;
+    }
+
+    fetch('/plugins/librenms_plugin/verify-vlan-group/', {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'X-CSRFToken': csrfToken
+        },
+        body: JSON.stringify({
+            device_id: deviceId,
+            interface_name: select.dataset.interface,
+            scope: scope,
+            vid: String(vid),
+            vlan_type: vlanType
         })
-        .catch(showVlanCheckFailure)
+    })
+        .then(response => {
+            if (!response.ok) {
+                return rejectWithRefusal(response, 'HTTP');
+            }
+            return response.json();
+        })
+        .then(data => {
+            if (select.value !== scope) return;
+            if (data.status === 'success') {
+                const newCss = data.css_class;
+
+                // Update the VID color and warning icon in the modal row
+                const row = select.closest('tr');
+                if (row) {
+                    const vidSpan = row.querySelector('td:first-child span');
+                    if (vidSpan) {
+                        vidSpan.className = newCss;
+                        vidSpan.innerHTML = vid + vlanStateIcon(data.state);
+                    }
+                }
+
+                // Store the updated CSS on the modal row for the save handler to read
+                if (row) {
+                    row.dataset.resolvedCss = newCss;
+                    row.dataset.resolvedState = data.state;
+                }
+            }
+        })
+        .catch(err => {
+            console.error('VLAN group verify failed:', err && err.message ? err.message : String(err));
+            showErrorToast(withFullStop(`The VLAN group check failed: ${err?.refusal || err?.message || err}`));
+        })
         .finally(() => {
             const saveBtn = document.getElementById('saveVlanGroups');
             _vlanVerifyEnd(saveBtn);

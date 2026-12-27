@@ -37,7 +37,6 @@ _SELECTOR = re.compile(r"\.(?:closest|matches)\(\s*'([^']+)'")
 # The unconverted tabs' code and the page's UI preferences; B2 and B3 take the tabs' entries out.
 SYNC_SCRIPT_ALLOWED = {
     "fetch": {
-        "_resolveVlanScope",
         "checkSyncCacheStatus",
         "deleteSelectedInterfaces",
         "document:click .lag-sync-btn, .parent-sync-btn, .bridge-sync-btn",
@@ -48,6 +47,7 @@ SYNC_SCRIPT_ALLOWED = {
         "initializeVlanModalSave",
         "saveInterfaceNameFieldPreference",
         "sendSyncOptionPreference",
+        "verifyVlanInGroup",
     },
     "storage": {
         "pruneOtherSelectionScopes",
