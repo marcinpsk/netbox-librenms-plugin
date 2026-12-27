@@ -67,6 +67,9 @@ function showModal(el) {
                 hideModal(el);
             }
         });
+        el.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') hideModal(el);
+        });
         el._syncDismissHandlersBound = true;
     }
 
@@ -88,6 +91,8 @@ function showModal(el) {
     el.setAttribute('aria-modal', 'true');
     el.removeAttribute('aria-hidden');
     document.body.classList.add('modal-open');
+    // The keys of the user reach the modal, as Bootstrap has it.
+    el.focus();
     if (openBelow.length) {
         // A modal over an open modal gets its own backdrop, and both stack above the modal below.
         const top = Math.max(...openBelow.map((modal) => Number(getComputedStyle(modal).zIndex) || 1055));
@@ -2503,10 +2508,7 @@ function syncConfirmModal() {
         hideModal(modal);
         action?.();
     });
-    modal.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') hideModal(modal);
-        e.stopPropagation();
-    });
+    modal.addEventListener('keydown', (e) => e.stopPropagation());
     // A click or key inside the confirmation must not reach a modal below, which would close on it.
     modal.addEventListener('click', (e) => e.stopPropagation());
     document.body.appendChild(modal);
@@ -4457,20 +4459,6 @@ function setInterfaceNameFieldFromURL() {
     }
 }
 
-// The dialog loads its rows once, and htmx swaps no error answer, so a failed load replaces the spinner here.
-HTMX_FAILURE_EVENTS.forEach(name => {
-    document.body.addEventListener(name, function (event) {
-        const rows = event.target;
-        if (rows?.id !== 'netbox-only-interfaces-rows') return;
-        const alert = document.createElement('div');
-        alert.className = 'alert alert-warning mb-0';
-        alert.setAttribute('role', 'alert');
-        alert.textContent = 'The NetBox-only interfaces could not load. Refresh the Interfaces tab, then open this dialog again.';
-        rows.replaceChildren(alert);
-    });
-});
-
-
 // NetBox-only interfaces functionality
 function initializeNetBoxOnlyInterfaces() {
     // Select all checkbox functionality
@@ -4585,7 +4573,7 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
         })
         .then(data => {
             if (data.status === 'success') {
-                hideModal(document.getElementById('netboxOnlyInterfacesModal'));
+                closeHtmxModal();
             } else {
                 const message = data.error || 'Unknown error occurred';
                 console.error('Error deleting interfaces:', message);
@@ -5043,11 +5031,11 @@ document.addEventListener('htmx:afterSettle', function (event) {
     const htmxModal = document.getElementById('htmx-modal');
     if (htmxModal && (htmxModal === event.target || htmxModal.contains(event.target))) {
         updateHtmxModalLabel();
-        // Auto-show the shared HTMX modal whenever new content is swapped into
-        // it (e.g. the Add Bay Template flow). Buttons that target
+        // Auto-show the shared HTMX modal whenever a dialog is swapped into it
+        // (e.g. the Add Bay Template flow). Buttons that target
         // #htmx-modal-content via hx-get no longer need to wire their own
-        // bootstrap.Modal.show() call.
-        if (!htmxModal.classList.contains('show')) {
+        // bootstrap.Modal.show() call. A part of a dialog that the user closed opens nothing.
+        if (event.detail.target.matches('#htmx-modal, #htmx-modal-content') && !htmxModal.classList.contains('show')) {
             showModal(htmxModal);
         }
     }

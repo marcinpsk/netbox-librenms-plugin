@@ -63,46 +63,6 @@ def _navigation_loader():
     return re.search(r'<span[^>]*id="librenms-sync-nav".*?</span>', source, flags=re.S).group(0)
 
 
-def test_relationship_diagnostics_modal_opens_without_bootstrap(page):
-    from django.template import Context, Engine, Library
-
-    urls = Library()
-
-    @urls.simple_tag(name="url")
-    def url(name):
-        return "/patterns/"
-
-    engine = Engine()
-    engine.template_builtins.append(urls)
-    template = TEMPLATE_DIR / "inc" / "_relationship_diagnostics.html"
-    diagnostics = {
-        "pairs_seen": 1,
-        "pairs_usable": 1,
-        "pairs_unclassified": 0,
-        "ports_seen": 2,
-        "name_field": "ifName",
-        "verdict": "Every usable pair was classified.",
-        "kinds": [],
-        "patterns": {"lag": [], "bridge": [], "sap": []},
-    }
-    fragment = engine.from_string(template.read_text(encoding="utf-8")).render(
-        Context({"diagnostics": diagnostics}, use_l10n=False)
-    )
-    page.set_content(f"<style>.modal {{ display: none; }} .modal.show {{ display: block; }}</style>{fragment}")
-    _add_page_scripts(page)
-
-    assert page.evaluate("typeof bootstrap") == "undefined"
-    modal = page.locator("#relationshipDiagnosticsModal")
-    assert not modal.is_visible()
-    page.get_by_role("button", name=re.compile("Relationship data:")).click()
-    assert modal.is_visible()
-    assert modal.get_attribute("aria-modal") == "true"
-
-    modal.locator(".modal-footer button[data-bs-dismiss='modal']").click()
-    assert not modal.is_visible()
-    assert page.locator(".modal-backdrop").count() == 0
-
-
 def test_the_platform_row_opens_the_create_platform_modal_without_bootstrap(page):
     """The device and VM sync pages share the platform row; its Create & Sync button opens the real modal form."""
     from types import SimpleNamespace
@@ -4906,7 +4866,7 @@ def test_sync_table_fits_the_page_at_phone_width(page, table_id):
 def _load_netbox_only_controls(page):
     html = """<input name="csrfmiddlewaretoken" value="test-token">
       <input type="checkbox" id="select-all-netbox-interfaces">
-      <div id="netbox-only-interfaces-rows">
+      <div id="htmx-modal-content">
         <input type="checkbox" class="netbox-interface-checkbox" value="7">
       </div>
       <button id="confirm-delete-interfaces">Delete</button>"""
@@ -4934,7 +4894,7 @@ def test_netbox_only_delete_sends_one_request_after_reinitialization(page):
         ),
     )
     page.evaluate("""async () => {
-      await htmxTest.ajax('GET', '/netbox-only-rows/', {target: '#netbox-only-interfaces-rows'});
+      await htmxTest.ajax('GET', '/netbox-only-rows/', {target: '#htmx-modal-content'});
     }""")
     page.locator(".netbox-interface-checkbox").check()
 
@@ -4950,7 +4910,7 @@ def test_netbox_only_select_all_uses_only_the_current_rows_after_reinitializatio
     _load_netbox_only_controls(page)
     page.evaluate("""() => {
       window.oldNetboxCheckbox = document.querySelector('.netbox-interface-checkbox');
-      document.getElementById('netbox-only-interfaces-rows').innerHTML =
+      document.getElementById('htmx-modal-content').innerHTML =
         '<input type="checkbox" class="netbox-interface-checkbox" value="8">';
       initializeScripts();
     }""")
@@ -5040,67 +5000,6 @@ def test_an_ambiguous_vlan_submits_a_scope_only_after_the_user_chooses_one(page,
     expect(page.locator("#vlanDetailTableBody i.mdi-alert")).to_have_count(0)
     page.evaluate("document.getElementById('saveVlanGroups').click()")
     assert page.evaluate(submitted) == {"vlan_group_10_501": scope}
-
-
-NETBOX_ONLY_URL = "https://plugin.example.com/netbox-only-interfaces/?server_key=primary"
-
-
-def _netbox_only_rows():
-    from django.conf import settings
-    from django.template import Context, Engine
-
-    if not settings.configured:
-        settings.configure(USE_I18N=False, USE_TZ=True)
-    engine = Engine(dirs=[str(TEMPLATE_DIR.parent)])
-    interfaces = [{"id": pk, "name": f"eth{pk}", "type": "Other", "enabled": True, "url": f"/i/{pk}/"} for pk in (1, 2)]
-    return engine.get_template("netbox_librenms_plugin/inc/_netbox_only_interfaces.html").render(
-        Context({"interface_sync": {"netbox_only_interfaces": interfaces}, "migrated_to_marker": None})
-    )
-
-
-def test_the_netbox_only_dialog_loads_its_rows_when_it_opens(page):
-    requests = []
-    page.route(
-        NETBOX_ONLY_URL,
-        lambda route: (requests.append(route.request.url), route.fulfill(body=_netbox_only_rows()))[-1],
-    )
-    page.set_content(
-        f"""<div id="netboxOnlyInterfacesModal" style="display: none">
-              <div id="netbox-only-interfaces-rows" hx-get="{NETBOX_ONLY_URL}" hx-trigger="intersect once"
-                   hx-swap="innerHTML">Loading interfaces</div>
-            </div>"""
-    )
-    _add_page_scripts(page)
-    page.wait_for_timeout(300)
-    # A closed dialog loads nothing: a filter render can leave thousands of rows out.
-    assert requests == []
-
-    page.locator("#netboxOnlyInterfacesModal").evaluate("dialog => { dialog.style.display = 'block'; }")
-
-    expect(page.locator(".netbox-interface-checkbox")).to_have_count(2)
-    page.check("#select-all-netbox-interfaces")
-    expect(page.locator(".netbox-interface-checkbox:checked")).to_have_count(2)
-    assert requests == [NETBOX_ONLY_URL]
-
-
-@pytest.mark.parametrize("failure", ["not found", "network"])
-def test_a_failed_load_of_the_netbox_only_rows_replaces_the_spinner(page, failure):
-    # An expired snapshot answers 404, which htmx does not swap; a dropped connection answers nothing.
-    page.route(
-        NETBOX_ONLY_URL,
-        lambda route: route.fulfill(status=404, body="gone") if failure == "not found" else route.abort(),
-    )
-    page.set_content(
-        f"""<div id="netboxOnlyInterfacesModal" style="display: none">
-              <div id="netbox-only-interfaces-rows" hx-get="{NETBOX_ONLY_URL}" hx-trigger="intersect once"
-                   hx-swap="innerHTML"><div role="status"><span class="spinner-border"></span>Loading</div></div>
-            </div>"""
-    )
-    _add_page_scripts(page)
-    page.locator("#netboxOnlyInterfacesModal").evaluate("dialog => { dialog.style.display = 'block'; }")
-
-    expect(page.locator("#netbox-only-interfaces-rows [role=alert]")).to_have_count(1)
-    expect(page.locator("#netbox-only-interfaces-rows .spinner-border")).to_have_count(0)
 
 
 def test_a_history_restore_keeps_one_set_of_page_listeners_on_the_restored_controller(page):

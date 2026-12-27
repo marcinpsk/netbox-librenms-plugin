@@ -143,7 +143,11 @@ def _routes(owner, object_type):
         "rebind": plugin_url("rebind_interface_port", **object_kwargs),
         "refresh": plugin_url(f"{'device' if object_type == 'device' else 'vm'}_interface_sync", pk=owner.pk),
         "fragment": plugin_url("sync_cache_fragment", object_type=object_type, pk=owner.pk, tab="interfaces"),
-        "netbox_only": plugin_url("netbox_only_interfaces", object_type=object_type, pk=owner.pk),
+        "dialogs": {
+            plugin_url(name, object_type=object_type, pk=owner.pk)
+            for name in ("netbox_only_interfaces", "interface_relationships")
+        },
+        "type_help": plugin_url("interface_type_help"),
         "patterns": plugin_url("portstacklagpattern_list"),
     }
 
@@ -170,9 +174,9 @@ def _classify(hop, page_path, routes):
     if (
         "/sync-interface-" in path
         or path.startswith(("/dcim/interfaces/", "/virtualization/interfaces/"))
-        or path == routes["patterns"]
+        or path in (routes["patterns"], routes["type_help"])
     ):
-        # A relationship sync answers JSON and repaints one button; an object or rules link leaves the page.
+        # A relationship sync answers JSON and repaints one button; an object, rules or help link needs no page state.
         return "follow-up"
     if _is_filter_form(hop):
         return "filter form"
@@ -193,10 +197,10 @@ def _classify(hop, page_path, routes):
         assert query["tab"] == ["interfaces"], url
         _assert_keeps(query, (*PAGE_FILTERS, "interfaces_show_ignored", "server_key"), url)
         return "page link"
-    if path == routes["netbox_only"]:
-        # The NetBox-only dialog loads its rows for the same page query.
+    if path in routes["dialogs"]:
+        # A dialog renders for the same page query.
         _assert_keeps(query, (*KEEP_ALL, "server_key"), url)
-        return "netbox-only loader"
+        return "dialog"
     if path in (routes["refresh"], routes["sync"], routes["rebind"]):
         # A refresh, sync or Rebind comes back to the same filters and page, clamped to the last page.
         _assert_keeps(query, (*KEEP_ALL, "server_key"), url)

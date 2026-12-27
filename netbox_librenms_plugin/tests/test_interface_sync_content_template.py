@@ -23,6 +23,7 @@ class TestInterfaceSyncContentTemplateMigratedMode:
         server_key="default",
         netbox_only=(),
         winner=None,
+        winner_hidden=False,
         has_write=False,
     ):
         from django.contrib.auth.models import AnonymousUser
@@ -59,12 +60,13 @@ class TestInterfaceSyncContentTemplateMigratedMode:
             "interface_name_field": "ifName",
             "migrated_to_marker": migrated,
             "migrated_to_winner": winner,
+            "migrated_to_winner_hidden": winner_hidden,
             "has_write_permission": has_write,
         }
-        # The NetBox-only dialog loads its rows when it opens, so the tab is shown with them loaded.
+        # The NetBox-only dialog loads when it opens, so the tab is shown with it loaded.
         return render_to_string(
             "netbox_librenms_plugin/_interface_sync_content.html", ctx, request=request
-        ) + render_to_string("netbox_librenms_plugin/inc/_netbox_only_interfaces.html", ctx, request=request)
+        ) + render_to_string("netbox_librenms_plugin/htmx/netbox_only_interfaces.html", ctx, request=request)
 
     def test_migrated_mode_drops_form_but_keeps_csrf(self):
         html = self._render(
@@ -130,13 +132,15 @@ class TestInterfaceSyncContentTemplateMigratedMode:
         assert "to transfer that interface" in html
         assert "permanently remove them from NetBox" not in html
 
-    def test_migrated_warning_handles_missing_winner(self):
-        """With the marker present but the winner gone (stale), the warning must not instruct a Move to a non-existent winner."""
+    @pytest.mark.parametrize("state", ["hidden", "missing"])
+    def test_migrated_warning_tells_a_hidden_winner_from_a_missing_one(self, state):
+        """Without a winner that the viewer may see, the warning says why and instructs no Move."""
         html = self._render(
             migrated={"server_key": "default", "device_id": 1, "at": "now"},
             netbox_only=[{"id": 1, "name": "eth-only"}],
-            winner=None,
+            winner_hidden=state == "hidden",
         )
+        assert set(re.findall(r'data-migration-winner="([^"]+)"', html)) == {state}
         assert "to transfer that interface" not in html  # the move instruction is gated out
         assert "Moving an interface reassigns it" not in html
 
@@ -175,17 +179,6 @@ class TestInterfaceSyncContentTemplateMigratedMode:
             r'name="exclude_columns" value="name" id="exclude-name"[^>]*data-default-checked="false"', html
         )
         assert len(re.findall(r'name="exclude_columns"[^>]*data-default-checked="false"', html)) == 8
-
-    def test_interface_type_help_uses_the_shared_modal_helper(self):
-        """The info link opens through NetBox's modal helper instead of competing Bootstrap trigger state."""
-        from netbox_librenms_plugin.tests._html_helpers import extract_enclosing_tag
-
-        html = self._render(migrated=None)
-        link = extract_enclosing_tag(html, "mdi-help-circle", tag="<a")
-
-        assert "showModal(document.getElementById('interfaceTypeHelpModal'))" in link
-        assert "data-bs-toggle" not in link
-        assert "data-bs-target" not in link
 
     def test_migrated_move_button_hidden_for_read_only_users(self):
         """The migrated 'Move' action is a mutating HTMX POST; without write permission it must not render as a live button (it would only fail at the permission gate) — show muted 'read-only' text instead."""

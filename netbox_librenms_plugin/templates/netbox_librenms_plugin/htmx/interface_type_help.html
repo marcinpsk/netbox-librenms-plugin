@@ -1,0 +1,37 @@
+{# The explanation of the interface types, members and VLAN groups of the Interfaces tab. #}
+<div class="modal-header">
+    <h5 class="modal-title">NetBox Interface Sync Info</h5>
+    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+</div>
+<div class="modal-body">
+    <h5>Interface Type mapping</h5>
+    <p>Interface type mappings control how LibreNMS interface types are translated to NetBox interface types
+        during synchronization. These mappings can be customized in the plugin settings menu. The icons in
+        the interface list indicate the mapping status for each interface type:</p>
+    <ul>
+        <li><i class="mdi mdi-link-variant"></i> - A mapping is configured for this interface type</li>
+        <li><i class="mdi mdi-link-variant-off"></i> - No mapping is currently set for this interface type
+        </li>
+    </ul>
+    <h5>Virtual Chassis Member Selection</h5>
+    <p>For devices that are part of a virtual chassis, the plugin will attempt to select the correct virtual
+        chassis member by matching the first number in the interface name to the device position in the
+        virtual chassis. The selected device can be changed in the table before sync the interface.</p>
+    <p>When changing the selected device for an interface row, the data will be checked again against the
+        newly selected device.</p>
+    <h5>VLAN Group Selection</h5>
+    <p>Each VLAN in the VLANs column is automatically assigned to a VLAN group using a priority
+        scope order: <strong>Rack → Location → Site → Site Group → Region → Global</strong>.
+        The most specific scope that contains the VLAN wins. If a VLAN exists in only one group,
+        that group is selected regardless of scope. Click the <i class="mdi mdi-pencil"></i> icon
+        on any row to change the group assignment for individual VLANs.</p>
+    <p>Check <strong>Apply these groups to the same VLANs on all interfaces of the device, on every page and in every filter</strong> in the
+        dialog to apply your selection to every interface that shares the same VLAN IDs. This choice is
+        saved until you refresh the interfaces, so subsequent table pages will also use it.</p>
+    <p>VLANs shown with a <i class="mdi mdi-alert text-danger"></i>
+        warning icon do not exist in the selected VLAN group in NetBox yet. Use the <strong>VLAN Sync</strong> tab to create them
+        before syncing interfaces.</p>
+</div>
+<div class="modal-footer">
+    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+</div>

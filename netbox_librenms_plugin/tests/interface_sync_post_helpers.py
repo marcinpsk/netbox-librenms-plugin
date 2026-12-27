@@ -108,6 +108,15 @@ def sync_page(owner):
     return "http://testserver" + reverse(url_name, kwargs={"pk": owner.pk}) + "?tab=interfaces"
 
 
+def dialog_url(owner, dialog, *, interface_name_field="ifName", server_key=SERVER_KEY, **kwargs):
+    """Return the URL of one dialog of the interfaces tab, for example ``interface_relationships``."""
+    path = reverse(
+        f"plugins:netbox_librenms_plugin:{dialog}",
+        kwargs={"object_type": owner._meta.model_name, "pk": owner.pk, **kwargs},
+    )
+    return f"{path}?server_key={server_key}&interface_name_field={interface_name_field}"
+
+
 def shown_vlan_choices(client, owner, *, interface_name_field="ifName"):
     """Return the VLAN scope that the interfaces tab of *owner* submits for each VID, by form field."""
     page = client.get(f"{sync_page(owner)}&server_key={SERVER_KEY}&interface_name_field={interface_name_field}")

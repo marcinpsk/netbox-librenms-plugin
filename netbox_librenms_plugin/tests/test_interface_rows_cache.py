@@ -13,7 +13,6 @@ from uuid import uuid4
 import pytest
 from dcim.models import Device, Interface, MACAddress
 from django.contrib.auth import get_user_model
-from django.urls import reverse
 from ipam.models import VLAN
 from users.models import ObjectPermission
 
@@ -31,6 +30,7 @@ from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     _superuser_client,
     _tab,
 )
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import dialog_url
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
@@ -253,10 +253,7 @@ def test_each_chassis_member_page_computes_its_own_rows(client, settings, comput
 
 
 def _netbox_only(client, device):
-    url = reverse(
-        "plugins:netbox_librenms_plugin:netbox_only_interfaces", kwargs={"object_type": "device", "pk": device.pk}
-    )
-    return client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"})
+    return client.get(dialog_url(device, "netbox_only_interfaces"))
 
 
 def test_the_tab_leaves_the_netbox_only_rows_to_the_dialog(client, settings):
@@ -266,8 +263,8 @@ def test_the_tab_leaves_the_netbox_only_rows_to_the_dialog(client, settings):
     html = _tab(client, device)
     response = _netbox_only(client, device)
 
-    # The tab names the count and loads the rows when the dialog opens; the rows come from their own request.
-    assert 'id="netbox-only-interfaces-rows"' in html and "netbox-interface-checkbox" not in html
+    # The tab names the count; the rows come from the request of the dialog.
+    assert "netbox-interface-checkbox" not in html
     assert response.status_code == 200
     assert response["Cache-Control"] == "no-store"
     names = re.findall(r'aria-label="Select interface ([^"]+)"', response.content.decode())
@@ -285,6 +282,17 @@ def test_the_netbox_only_rows_need_a_view_of_the_device(client, settings):
 
     assert response.status_code in (403, 404)
     assert "orphan0" not in response.content.decode()
+
+
+@pytest.mark.parametrize("dialog", ["netbox_only_interfaces", "interface_relationships"])
+def test_the_snapshot_of_a_hidden_chassis_master_gives_no_dialog(client, settings, dialog):
+    admin = _superuser_client(client, settings, f"dialog-master-{dialog}")
+    _first, second = _chassis(f"dialog-master-{dialog}")
+    assert admin.get(dialog_url(second, dialog)).status_code == 200
+
+    client.force_login(make_user_with_perms(f"{dialog}-member", [("view", Device)], constraints={"pk": second.pk}))
+
+    assert client.get(dialog_url(second, dialog)).status_code == 404
 
 
 def test_another_netbox_release_does_not_read_the_rows(tab, computations, settings):

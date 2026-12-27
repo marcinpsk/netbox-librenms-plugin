@@ -33,6 +33,7 @@ REFRESH_URL = "https://plugin.example.com/plugins/librenms_plugin/devices/1/ipad
 FILTER_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/sync-tab-filter/ipaddresses/"
 MOVE_URL = "https://plugin.example.com/plugins/librenms_plugin/ip-addresses/7/move-to-winner/"
 VRF_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-row-vrf/"
+HELP_URL = "https://plugin.example.com/plugins/librenms_plugin/help/"
 ROWS = ("198.18.0.1/24", "198.18.0.2/24", "198.18.0.3/24", "198.18.0.4/24")
 MESSAGES = '<div id="django-messages" hx-swap-oob="true"><div class="toast">Created IP addresses</div></div>'
 # The management rows: one that the page shows and one that no page shows.
@@ -131,6 +132,7 @@ class _DraftServer:
             f"{FILTER_URL}**": "filter",
             MOVE_URL: "move",
             f"{VRF_URL}**": "vrf",
+            HELP_URL: "help",
         }
         for url, kind in routes.items():
             page.route(url, self._handler(kind))
@@ -198,6 +200,8 @@ class _DraftServer:
                 "body": MESSAGES,
                 "headers": {"HX-Reswap": "none", "HX-Trigger": json.dumps({"lnms-results-stale": None})},
             }
+        if kind == "help":
+            return {"status": 200, "content_type": "text/html", "body": '<div class="modal-body">Help</div>'}
         if kind == "move":
             # The plugin's answer to an htmx move: the messages out of band, and the event that reads the tab again.
             self.moved = True
@@ -334,6 +338,8 @@ class _DraftServer:
               <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
                 data-draft-command="refresh">
                 Refresh</button>
+              <button id="help" type="button" data-draft-dialog hx-get="{HELP_URL}" hx-target="#htmx-modal-content">
+                Help</button>
               <output id="revision">{self.revision}</output>
               {notice}
               <output id="moved">{"moved" if self.moved else "here"}</output>
@@ -378,7 +384,7 @@ class _DraftServer:
                     hx-trigger="librenms:load-fragment" hx-target="#ipaddress-sync-content" hx-swap="innerHTML"></span>
               <div id="ipaddresses"><div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div></div>
             </div>
-            <div id="htmx-modal" class="modal"><div class="modal-dialog"><div class="modal-content"
+            <div id="htmx-modal" class="modal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"
                 id="htmx-modal-content"></div></div></div>
             <div id="django-messages" hx-swap-oob="true"></div>"""
 
@@ -1371,6 +1377,58 @@ def test_back_closes_the_dialog_before_it_shows_the_page_and_the_focus_returns_t
     page.wait_for_function("document.activeElement !== document.body")
     assert _focus(page) == [ROWS[1], "sync_one"]
     assert server.errors == []
+
+
+def test_a_dialog_opens_after_the_writes_before_it_also_when_its_button_was_replaced(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold |= {"selection", "help"}
+    _box(page, ROWS[0]).check()
+    page.click("#help")
+    server.wait_for_commands(1)
+    assert [kind for kind, _route, _answer in server.held] == ["selection"]
+    server.release("selection")
+    server.wait_until(lambda: server.held)
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    rendered = row.get_attribute("data-rendered")
+    page.evaluate("document.body.dispatchEvent(new CustomEvent('lnms-results-stale', {bubbles: true}))")
+    expect(row).not_to_have_attribute("data-rendered", rendered)
+
+    server.release("help")
+
+    expect(page.locator("#htmx-modal")).to_contain_text("Help")
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    assert server.errors == []
+
+
+def test_back_during_the_request_of_a_dialog_opens_no_dialog(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    server.hold.add("help")
+    page.click("#help")
+    server.wait_until(lambda: server.held)
+
+    page.go_back()
+    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    server.release("help")
+    page.wait_for_timeout(300)
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+def test_escape_closes_a_dialog_and_the_focus_returns_to_its_button(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#help")
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.keyboard.press("Escape")
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert _focus(page) == "help"
 
 
 def test_back_does_not_wait_for_the_modal_that_netbox_renders_with_the_same_id(page):

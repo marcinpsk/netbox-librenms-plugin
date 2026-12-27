@@ -320,6 +320,19 @@ class TestTheTabRendersIt:
         assert response.status_code == 200
         return response.content.decode()
 
+    def _diagnostics(self, device):
+        """Return the text of the dialog that the Relationships button of the tab opens."""
+        from django.test import Client
+
+        from netbox_librenms_plugin.tests.interface_sync_post_helpers import dialog_url
+        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
+
+        client = Client()
+        client.force_login(make_superuser(f"stacked-{device.pk}-user"))
+        response = client.get(dialog_url(device, "interface_relationships"))
+        assert response.status_code == 200
+        return response.content.decode()
+
     def _seed(self, name, port_stack):
         device = make_device(name)
         interface = make_interface(device, "pnet0")
@@ -345,9 +358,8 @@ class TestTheTabRendersIt:
     def test_the_tab_says_why_the_column_is_empty(self):
         device = self._seed("stacked-diagnostics", self._eve_ng_stack())
 
-        html = self._get_tab(device)
-
-        assert "5 of 269 stack rows usable, 5 unclassified" in html
+        assert "5 of 269 stack rows usable, 5 unclassified" in self._get_tab(device)
+        html = self._diagnostics(device)
         assert "no rule says what kind of relationship" in html
         assert "dropped: an end names a port LibreNMS does not poll" in html
         assert "<code>eth0</code> &harr; <code>pnet0</code>" in html
@@ -357,5 +369,5 @@ class TestTheTabRendersIt:
 
         html = self._get_tab(device)
 
-        assert "no port_stack rows for this device" in html
         assert "stacked port</span>" not in html
+        assert "no port_stack rows for this device" in self._diagnostics(device)

@@ -26,6 +26,7 @@
  * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
  * answers with new tab content, "action" does none of these. An element with hx-confirm asks first: its
  * command is admitted when the user confirms.
+ * A dialog that shows the draft opens from an element with data-draft-dialog, so its request waits for the writes.
  *
  * Every operation runs in ONE queue, one at a time in admission order (see admit()): the writes, the
  * commands and the READs. So a READ never shows a state from before an operation admitted ahead of it.
@@ -38,6 +39,7 @@
     const NAVIGATION_LINKS = '#librenms-sync-tabs [data-sync-nav], #librenms-sync-tabs thead th > a[href^="?"]';
     const DRAFT_TABLE = 'table[data-draft-id]';
     const COMMAND = '[data-draft-command]';
+    const DIALOG_OPENER = '[data-draft-dialog]';
     const DIALOG = '#htmx-modal';
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
@@ -81,6 +83,8 @@
     let messageTimer = null;
     // The navigation and input epochs at which each READ was sent, by its XMLHttpRequest.
     const reads = new WeakMap();
+    // The value of departures at which each dialog request was sent, by its XMLHttpRequest.
+    const dialogs = new WeakMap();
     // True while htmx swaps the answer of a page READ, which holds the whole page.
     let pageSwap = false;
 
@@ -136,8 +140,9 @@
      *
      * The kinds: "batch" (row states), "write" (a choice or Set Primary IP), "command" (a marked element's
      * request), "navigation" (a READ of the loader), "filter" (a filter request that waits for its turn),
-     * "row" (a row READ) and "turn" (flush()). The supersession rules are these, and only these: a newer
-     * navigation removes the queued navigations, filters and row READs (reserveNavigation()); row states join
+     * "row" (a row READ), "dialog" (the request of a dialog that shows the draft) and "turn" (flush()). The
+     * supersession rules are these, and only these: a newer navigation removes the queued navigations, filters
+     * and row READs (reserveNavigation()); row states join
      * only the batch at the tail of the queue (tailBatch()); a choice replaces only a choice of its row at the
      * tail (enqueue()); a failed write drops every queued operation that is not a write (failure()); a
      * refused write drops the queued commands but a refresh, and refuses new ones until a fresh presentation
@@ -950,9 +955,24 @@
         });
     }
 
-    // A command (data-draft-command) and a filter request take their turn in the queue.
+    // A command (data-draft-command), a dialog of the draft and a filter request take their turn in the queue.
     document.addEventListener('htmx:confirm', function (event) {
         const elt = event.detail.elt;
+        if (elt.matches?.(DIALOG_OPENER)) {
+            event.preventDefault();
+            admit({
+                kind: 'dialog',
+                departures,
+                run: (op) => {
+                    if (op.departures === departures) {
+                        if (elt.isConnected) event.detail.issueRequest(true);
+                        else showMessage('The tab changed, so the dialog did not open. Open it again.');
+                    }
+                    done(op);
+                },
+            });
+            return;
+        }
         const command = elt.matches?.(COMMAND) ? elt.dataset.draftCommand : null;
         if (command) {
             const issue = event.detail.issueRequest;
@@ -1045,15 +1065,20 @@
         return isCommandAnswer(detail) && writer.running.departures !== departures;
     }
 
+    // Whether the request opens a dialog on a page that the user left since.
+    function isLeftDialog(xhr) {
+        return dialogs.has(xhr) && dialogs.get(xhr) !== departures;
+    }
+
     /**
-     * Show the error of a command as a page message when the user left its page.
+     * Show the error of a command or a dialog as a page message when the user left its page.
      *
      * @param {XMLHttpRequest} xhr - The failed request.
      * @param {string} text - The error.
      * @returns {boolean} Whether the user left the page; else the caller shows the error.
      */
     function reportLeftError(xhr, text) {
-        const left = isLeftCommand({ xhr });
+        const left = isLeftCommand({ xhr }) || isLeftDialog(xhr);
         if (left) showMessage(text);
         return left;
     }
@@ -1122,6 +1147,7 @@
             // Not an htmx event: htmx fires those on the element, which another script can remove meanwhile.
             xhr.addEventListener('loadend', () => finishCommand(op, xhr, xhr.status >= 200 && xhr.status < 300));
         }
+        if (elt.matches(DIALOG_OPENER)) dialogs.set(xhr, departures);
         if (elt.id === LOADER_ID) {
             const { url, history, navEpoch: epoch } = event.detail.requestConfig.triggeringEvent.detail;
             reads.set(xhr, { navEpoch: epoch, inputEpoch, url, history });
@@ -1169,6 +1195,10 @@
     document.addEventListener('htmx:beforeSwap', function (event) {
         const read = reads.get(event.detail.xhr);
         const sender = event.detail.requestConfig.elt;
+        if (isLeftDialog(event.detail.xhr)) {
+            event.detail.shouldSwap = false;
+            return;
+        }
         if (event.detail.target.closest(DIALOG) && !htmxSwapsNothing(event.detail.xhr)) {
             if (isLeftCommand(event.detail)) {
                 if (event.detail.shouldSwap) {

@@ -1,6 +1,13 @@
 """Views backing the LibreNMS sync tabs on Device and VM detail pages."""
 
-from .cache_status import NetBoxOnlyInterfacesView, SyncCacheFragmentView, SyncCacheStatusView, SyncTabFilterView
+from .cache_status import (
+    InterfaceDiagnosticsView,
+    InterfaceTypeHelpView,
+    NetBoxOnlyInterfacesView,
+    SyncCacheFragmentView,
+    SyncCacheStatusView,
+    SyncTabFilterView,
+)
 from .devices import (
     DeviceCableTableView,
     DeviceInterfaceTableView,
