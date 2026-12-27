@@ -503,6 +503,49 @@ def test_a_link_to_a_port_without_an_interface_names_the_row_that_must_be_synced
     assert (alone, member.lag) == (None, device.interfaces.get(name="Po1"))
 
 
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("no member", "select the Virtual Chassis member that owns it"),
+        ("ignored", "ignored by interface"),
+        ("held elsewhere", "LibreNMS port ID is already assigned to another NetBox interface"),
+    ],
+)
+@pytest.mark.parametrize("hidden_namesake", [False, True])
+def test_a_link_to_a_port_that_no_sync_can_write_gives_the_reason_on_the_page_and_in_the_sync(
+    client, case, reason, hidden_namesake
+):
+    """The related row is refused and has no interface that the user may view, so the link waits for nothing."""
+    _chassis, (page, member) = make_virtual_chassis_members("page-link-refused")
+    seed_mapping(page, SERVER_KEY, own=501)
+    child = bound_interface(member, "Ethernet2/1.10", 3, iface_type="virtual")
+    if case == "ignored":
+        InterfaceTypeMapping.objects.create(name_pattern="^Ethernet2/1$", action="ignore")
+    elif case == "held elsewhere":
+        bound_interface(make_device("page-link-refused-other"), "elsewhere", 2)
+    if hidden_namesake:
+        make_interface(member, "Ethernet2/1")
+    # Only an Ethernet port gets its member from its name.
+    if_type = "other" if case == "no member" else "ethernetCsmacd"
+    ports = [
+        sync_port(2, "Ethernet2/1", if_type=if_type),
+        sync_port(3, "Ethernet2/1.10", if_type="l2vlan", alias="uplink"),
+    ]
+    seed_ports(page, ports)
+    user = make_user_with_perms("page-link-refused-user", [("view", Device), ("add", Interface)])
+    user = grant(user, "view", Interface, constraints=[{"name": "Ethernet2/1.10"}, {"name": "elsewhere"}])
+    client.force_login(grant(user, "change", Interface, constraints={"name": "Ethernet2/1.10"}))
+
+    row = _row(client, page, 3)
+    response = post_interface_sync(client, page, [3], htmx=False)
+
+    child.refresh_from_db()
+    assert (child.description, child.parent_id) == ("uplink", None)
+    [skipped] = _warnings(response)
+    [note] = re.findall(r"parent link to Ethernet2/1 not synced; Ethernet2/1: [^\"]*", row)
+    assert reason in note and note in skipped
+
+
 def test_a_controller_row_with_the_name_of_an_unbound_host_interface_is_refused(client):
     device = _device("page-oob-host-name", oob=502, oob_type="idrac")
     interface = make_interface(device, "bmc0")

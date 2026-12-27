@@ -1011,9 +1011,11 @@ class _RowPlanner:
                 continue
             linked = getattr(row.interface, f"{relation}_id", None)
             target, is_namesake = self._relation_target(related, linked)
+            related_name = (related.label or f"port {related.port_id}") if target is None else target.name
+            names[relation] = related_name
             if target is None and not related.is_offered:
+                refused[relation] = f"{related_name}: {related.refusal}"
                 continue
-            names[relation] = related_name = self._reported_name(related) if target is None else target.name
             link = RelationOutcome(
                 port_id=related.port_id,
                 target=target.pk if target is not None else None,
