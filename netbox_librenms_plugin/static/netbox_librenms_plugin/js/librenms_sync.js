@@ -4619,12 +4619,13 @@ function initializeSyncFormSpinners() {
         if (!form || !button || form.dataset.spinnerInitialized) return;
 
         form.dataset.spinnerInitialized = 'true';
+        // In the capture phase: htmx sends or refuses the request in its own submit listener, which can run first.
         form.addEventListener('submit', function () {
             spinner.classList.remove('d-none');
             spinner.style.width = '1rem';
             spinner.style.height = '1rem';
             button.disabled = true;
-        });
+        }, true);
         // The events of another element in the form, such as a row that reads itself again, bubble here too.
         const restore = function (event) {
             if (event.target !== form) return;

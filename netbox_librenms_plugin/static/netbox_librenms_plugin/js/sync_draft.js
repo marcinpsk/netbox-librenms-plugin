@@ -41,6 +41,9 @@
     const COMMAND = '[data-draft-command]';
     const DIALOG_OPENER = '[data-draft-dialog]';
     const DIALOG = '#htmx-modal';
+    // What a user can change or press in a dialog. Its close buttons always work.
+    const DIALOG_CONTROLS = ':is(button, input, select, textarea):enabled:not([data-bs-dismiss])';
+    const DIALOG_COMMANDS = new Set(['confirm']);
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
     const HIDDEN_HEADER = 'X-Draft-Hidden';
@@ -52,6 +55,7 @@
     const MERGE_BANNER_ID = 'librenms-merge-banner';
     const BATCH_DELAY_MS = 100;
     const CONFLICT_NOTICE_MS = 10000;
+    const INPUT_LOST = 'This change was not saved. The tab now shows the saved selection; select again.';
     // The operations that write the draft with a fetch: a batch of row states, and a choice or Set Primary IP.
     const WRITES = new Set(['batch', 'write']);
     // The READs that a newer navigation replaces while they wait in the queue.
@@ -761,7 +765,7 @@
      */
     function accepts(table) {
         if (!writer.stale && table && table === writer.table) return true;
-        showMessage('This change was not saved. The tab now shows the saved selection; select again.');
+        showMessage(INPUT_LOST);
         readResults();
         return false;
     }
@@ -891,6 +895,28 @@
     }
 
     /**
+     * Lock the dialog of a command: from the press until the answer it takes no input, so it shows what goes.
+     *
+     * @param {HTMLElement} elt - The form of the dialog.
+     * @returns {function(): void} Unlocks the dialog; a dialog that closed meanwhile stays locked.
+     */
+    function lockDialog(elt) {
+        const dialog = elt.closest(DIALOG);
+        const controls = Array.from(dialog.querySelectorAll(DIALOG_CONTROLS));
+        controls.forEach((control) => {
+            control.disabled = true;
+        });
+        // A disabled button loses the focus, and Escape works only while the focus is in the dialog.
+        dialog.focus();
+        return () => {
+            if (!dialog.classList.contains('show')) return;
+            controls.forEach((control) => {
+                control.disabled = false;
+            });
+        };
+    }
+
+    /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
      * The command keeps the path, the submit button and the form values of its start, the evidence of the row
@@ -904,25 +930,37 @@
      */
     function admitCommand(event, command, issue) {
         const elt = event.detail.elt;
+        const values = elt instanceof HTMLFormElement ? new FormData(elt) : null;
+        const unlock = DIALOG_COMMANDS.has(command) ? lockDialog(elt) : null;
         // No request goes, so the page treats it as a request without an answer: the submit button works again.
-        const refuse = () => elt.dispatchEvent(new CustomEvent('librenmsRequestFailed', { bubbles: true, detail: { elt } }));
+        const refuse = () => {
+            unlock?.();
+            elt.dispatchEvent(new CustomEvent('librenmsRequestFailed', { bubbles: true, detail: { elt } }));
+        };
         const submitter = event.detail.triggeringEvent?.submitter;
         const notSent = () => {
             refuse();
             reportNotSent();
         };
         const claims = command === 'draft' && isBulkSubmit(event);
+        const row = submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+        // After a choice the row shows its old values until the page reads it again.
+        if (row !== null && writer.choices.has(row)) {
+            notSent();
+            return;
+        }
         admit({
             kind: 'command',
             command,
             elt,
+            unlock,
             claims,
             disclosure: claims ? disclosure() : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
-            values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
+            values,
             // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
-            row: submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+            row,
             departures,
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
@@ -1049,10 +1087,12 @@
         } else if (op.claims && op.xhr) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
+            if (writer.queue.some((other) => WRITES.has(other.kind))) showMessage(INPUT_LOST);
             writer.stale = true;
             dropQueued((other) => WRITES.has(other.kind), null);
             readResults();
         }
+        op.unlock?.();
         done(op);
     }
 

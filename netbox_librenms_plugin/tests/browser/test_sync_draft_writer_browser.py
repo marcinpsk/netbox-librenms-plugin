@@ -965,6 +965,8 @@ def test_a_submit_answer_without_a_revision_reads_the_tab_before_any_more_input(
     expect(page.locator("#revision")).to_have_text("7")
     page.wait_for_timeout(300)
     assert server.commands == []
+    # The tick is lost, and the page says so.
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
 
 
 def test_a_conflict_while_a_tab_click_waits_makes_the_tab_click_the_read_of_the_changed_draft(page):
@@ -1355,6 +1357,112 @@ def _focus(page):
             return row ? [row.dataset.rowKey, control.name] : control.id;
         }"""
     )
+
+
+def _open_confirmation(page):
+    """Open the dialog that confirms the change of a row, and return its server."""
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    return server
+
+
+def test_a_second_press_of_confirm_posts_once_and_says_nothing(page):
+    server = _open_confirmation(page)
+    server.hold.add("submit")
+
+    page.locator("#confirm-change").dblclick()
+    server.wait_until(lambda: server.held)
+    confirm = page.query_selector("#confirm-change")
+    server.hold.clear()
+    server.release("submit")
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    # A dialog that fades out still takes a press.
+    confirm.evaluate("button => button.click()")
+    page.wait_for_timeout(200)
+    assert [fields.get("force_conflict") for fields in server.submits] == [None, ROWS[1]]
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert server.errors == []
+
+
+def test_a_confirmation_takes_no_input_from_its_press_until_its_answer(page):
+    server = _open_confirmation(page)
+    server.hold.add("submit")
+    choice, confirm = page.locator('[name="force_conflict"]'), page.locator("#confirm-change")
+
+    confirm.click()
+    server.wait_until(lambda: server.held)
+
+    expect(confirm).to_be_disabled()
+    expect(choice).to_be_disabled()
+    expect(page.locator("#cancel-change")).to_be_enabled()
+    # The focus stays in the dialog, so its keys still work.
+    page.wait_for_timeout(100)
+    assert page.evaluate("document.activeElement.id") == "htmx-modal"
+    # The server asks for a check: the dialog stays open, and the user can answer.
+    _kind, route, _answer = server.held.pop()
+    route.fulfill(status=200, body=MESSAGES, headers={"HX-Reswap": "none"})
+    expect(confirm).to_be_enabled()
+    expect(choice).to_be_enabled()
+    server.hold.clear()
+    confirm.click()
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert [fields.get("force_conflict") for fields in server.submits] == [None, ROWS[1], ROWS[1]]
+
+
+def test_a_row_action_waits_until_the_page_shows_the_row_with_its_new_choice(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("choice")
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    row.locator("select").select_option("5")
+    server.wait_until(lambda: server.held)
+
+    row.locator('[name="sync_one"]').click()
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    server.hold.clear()
+    server.release("choice")
+    expect(row).to_have_attribute("data-evidence", f"token-{ROWS[1]}-5")
+    assert server.submits == []
+    row.locator('[name="sync_one"]').click()
+    server.wait_until(lambda: server.submits)
+    assert server.submits[0]["evidence"] == f"token-{ROWS[1]}-5"
+
+
+@pytest.mark.parametrize("rows", [None, VLAN_ROWS], ids=["ip", "vlan"])
+def test_the_sync_button_works_again_after_a_refused_submit(page, rows):
+    server = _DraftServer(page)
+    server.rows_html = rows
+    server.open()
+    server.answers["choice"] = [400]
+    server.hold.add("page")
+    page.locator("select[data-draft-choice]").first.select_option(index=1)
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+
+    # The page still shows what the server refused, so the submit does not go.
+    page.click("#sync-selected")
+
+    expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+    expect(page.locator("#sync-selected")).to_be_enabled()
+    assert server.submits == []
+
+
+def test_a_refused_row_action_leaves_the_sync_button_enabled(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("choice")
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] select').select_option("5")
+    server.wait_until(lambda: server.held)
+
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] [name="sync_one"]').click()
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+    expect(page.locator("#sync-selected")).to_be_enabled()
 
 
 def test_an_error_page_in_place_of_a_dialog_shows_no_html_source(page):
