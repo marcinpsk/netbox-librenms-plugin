@@ -13,7 +13,7 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import Page, expect
 
-from .conftest import SERVER_KEY, NetBoxAPI, recorded, recording_device_id
+from .conftest import SERVER_KEY, NetBoxAPI, recorded, recording_device_id, refresh_tab
 
 RECORDING = "iosxe-subinterfaces"
 LIBRENMS_ID = recording_device_id(RECORDING)
@@ -104,9 +104,8 @@ def ip_tab(logged_in_page: Page, netbox_url: str, netbox_api: NetBoxAPI, ip_devi
         netbox_api.delete(f"ipam/ip-addresses/{address['id']}")
     page = logged_in_page
     page.goto(_tab_url(netbox_url, ip_device["device"]))
-    with page.expect_response(lambda response: "/ipaddress-sync/" in response.url, timeout=60_000):
-        page.get_by_role("button", name="Refresh IP Addresses").click()
-    expect(_row(page, ROWS[0])).to_have_count(1, timeout=60_000)
+    refresh_tab(page, "ipaddresses", "Refresh IP Addresses")
+    expect(_row(page, ROWS[0])).to_have_count(1)
     page.wait_for_function("history.state && history.state.lnmsSync === true")
     return page
 

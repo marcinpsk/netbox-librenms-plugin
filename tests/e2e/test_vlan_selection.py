@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from playwright.sync_api import Page, expect
 
-from .conftest import SERVER_KEY, NetBoxAPI, recording_device_id
+from .conftest import SERVER_KEY, NetBoxAPI, recording_device_id, refresh_tab
 
 RECORDING = "iosxe-subinterfaces"
 LIBRENMS_ID = recording_device_id(RECORDING)
@@ -92,9 +92,8 @@ def vlan_tab(logged_in_page: Page, netbox_url: str, netbox_api: NetBoxAPI, vlan_
     page.goto(
         f"{netbox_url}/dcim/devices/{vlan_device['device']['id']}/librenms-sync/?tab=vlans&server_key={SERVER_KEY}"
     )
-    with page.expect_response(lambda response: "/vlan-sync/" in response.url, timeout=60_000):
-        page.get_by_role("button", name="Refresh VLANs").click()
-    expect(_row(page, 100)).to_have_count(1, timeout=60_000)
+    refresh_tab(page, "vlans", "Refresh VLANs")
+    expect(_row(page, 100)).to_have_count(1)
     page.wait_for_function("history.state && history.state.lnmsSync === true")
     return page
 
@@ -169,10 +168,13 @@ def test_back_closes_the_rename_dialog_and_a_confirmed_rename_keeps_the_group(
     (vlan,) = netbox_api.list("ipam/vlans", group_id=group_a["id"])
     netbox_api.update(f"ipam/vlans/{vlan['id']}", {"name": "Renamed in NetBox"})
     page.reload()
+    # A tab click replaces an earlier one that has no answer yet, so each tab must show to be in the history.
     page.locator("#cables-tab").click()
+    expect(page.locator("#cables-tab.active")).to_be_visible()
     page.locator("#vlans-tab").click()
-    expect(_row(page, 100)).to_have_count(1)
-    dialog = page.locator("#htmx-modal")
+    expect(page.locator("#vlans-tab.active")).to_be_visible()
+    # NetBox renders its own modal with the same ID after this one.
+    dialog = page.locator("#htmx-modal").first
     _row(page, 100).locator('button[name="sync_one"]').click()
     expect(dialog).to_be_visible()
 
@@ -181,6 +183,7 @@ def test_back_closes_the_rename_dialog_and_a_confirmed_rename_keeps_the_group(
     expect(dialog).to_be_hidden()
     expect(page.locator("#cables-tab.active")).to_be_visible()
     page.go_forward()
+    expect(page.locator("#vlans-tab.active")).to_be_visible()
     _row(page, 100).locator('button[name="sync_one"]').click()
     dialog.get_by_role("button", name="Apply all changes").click()
 
