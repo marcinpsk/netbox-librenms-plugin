@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 CONCURRENT_CHANGE_REASON = "another operation changed NetBox during the sync"
 NAME_TAKEN_REASON = "another selected row takes its name"
 TARGET_MISSING_REASON = "NetBox has no interface that this sync can use for its LibreNMS port"
+LINK_INVALID_REASON = "NetBox does not accept this link for the two interfaces"
 
 
 def log_write(message, *args):
@@ -217,6 +218,7 @@ def _write_link(port_id, relation, link, ends, outcome):
             apply_interface_relationship(source, relation, target, prepare_target, prepare_source)
     except (ValidationError, IntegrityError):
         logger.warning("Bulk sync: %s link %s -> %s was refused", relation, source.name, target.name, exc_info=True)
+        outcome.refused_links.append((port_id, relation, LINK_INVALID_REASON))
         return
     outcome.changed = True
     log_write("Bulk sync: set %s.%s = %s", source.name, relation, target.name)

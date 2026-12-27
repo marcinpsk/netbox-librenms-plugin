@@ -217,6 +217,25 @@ def test_a_link_that_needs_a_type_is_refused_and_reported_when_type_is_excluded(
     assert source.name in skipped and "type is excluded" in skipped
 
 
+def test_a_link_that_netbox_refuses_is_reported_and_keeps_the_other_values(client):
+    """NetBox accepts no LAG on a virtual interface, and the sync does not write the type."""
+    device = _device("writer-link-refused")
+    member = bound_interface(device, "eth1", 1, iface_type="virtual")
+    bound_interface(device, "Port-channel1", 100, iface_type="lag")
+    seed_ports(
+        device,
+        [sync_port(1, "eth1", alias="uplink"), sync_port(100, "Port-channel1", if_type=LAG_TYPE)],
+        [port_pair(1, 100)],
+    )
+
+    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("type",))
+
+    member.refresh_from_db()
+    assert (member.description, member.lag_id) == ("uplink", None)
+    [warning] = _warnings(response)
+    assert "eth1" in warning and "Port-channel1" in warning
+
+
 def test_a_chassis_row_without_a_member_is_refused(client):
     """No binding and no name evidence give the row an owner, so the sync asks for the member and writes nothing."""
     _chassis, (page, _other) = make_virtual_chassis_members("writer-no-member")
