@@ -12,6 +12,7 @@ from ipam.models import VLAN
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
+    make_device,
     make_superuser,
     make_virtual_chassis_members,
 )
@@ -24,7 +25,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     sync_port,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
 
 pytestmark = pytest.mark.django_db
 LAG_TYPE = "ieee8023adLag"
@@ -104,6 +105,43 @@ def test_the_tab_reads_the_same_for_more_rows_with_a_type_change(client):
 
     reads(1)
     assert _growth(reads(2), reads(20)) == {}
+
+
+def test_a_sync_looks_up_no_vlan_for_a_row_and_checks_its_port_once(client):
+    """The plan resolved every VID, so a row looks up no VLAN or group, and its write looks for one more holder of its port."""
+
+    def reads(rows, vids):
+        device = seed_mapping(make_device(f"queries-vlans-{rows}-{len(vids)}"), SERVER_KEY, own=rows * 100 + len(vids))
+        base = rows * 1000 + len(vids) * 10_000
+        ports = [sync_port(base + n, f"eth{n}", **port_vlans("tagged", None, vids)) for n in range(rows)]
+        for port in ports:
+            bound_interface(device, port["ifName"], port["port_id"])
+        seed_ports(device, ports)
+        extra = {f"vlan_group_{port['port_id']}_{vid}": "global" for port in ports for vid in vids}
+        with CaptureQueriesContext(connection) as captured:
+            post_interface_sync(
+                client,
+                device,
+                [port["port_id"] for port in ports],
+                htmx=False,
+                exclude_columns=("mac_address",),
+                extra=extra,
+            )
+        written = Interface.objects.filter(device=device, tagged_vlans__vid=vids[-1])
+        assert written.count() == rows
+        return [query["sql"] for query in captured.captured_queries if "SELECT" in query["sql"]]
+
+    VLAN.objects.bulk_create(VLAN(vid=vid, name=f"queries-{vid}", status="active") for vid in range(1, 21))
+    reads(1, [1])
+    few = reads(2, [1, 2])
+    more_rows = _growth(few, reads(20, [1, 2]))
+
+    # The write reads and sets the tagged VLANs of its interface through their own table.
+    vlan_lookups = [read for read in more_rows if '"ipam_vlan' in read and '"dcim_interface_tagged_vlans"' not in read]
+    holder_lookups = {re.search(r'"\w+"', read)[0]: n for read, n in more_rows.items() if "custom_field_data" in read}
+    assert vlan_lookups == []
+    assert holder_lookups == {'"dcim_interface"': (2, 20), '"virtualization_vminterface"': (2, 20)}
+    assert _growth(few, reads(2, list(range(1, 21)))) == {}
 
 
 def test_a_link_of_a_sync_reads_no_related_object(client):

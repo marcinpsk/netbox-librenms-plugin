@@ -41,7 +41,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_pair, port_vlans, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on, submit_ip_selection
-from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView, _skipped_text
 
 IN_SCOPE = {"name__startswith": "eth"}
 NO_LAG = {"lag__isnull": True}
@@ -635,11 +635,10 @@ def texts_that_read_a_name(tree):
             reads = (
                 isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and _reads_a_name(node.right)
             )
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        elif isinstance(node, ast.Call):
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
             values = [*node.args, *(keyword.value for keyword in node.keywords)]
-            reads = (node.func.attr == "format" and any(_reads_a_name(value) for value in values)) or (
-                node.func.attr == "_record_skipped_conflict" and bool(node.args) and _reads_a_name(node.args[0])
-            )
+            reads = called in ("format", _skipped_text.__name__) and any(_reads_a_name(value) for value in values)
         else:
             reads = False
         if reads:
@@ -655,7 +654,9 @@ def texts_that_read_a_name(tree):
         ("'%s kept' % (row.name,)", ["'%s kept' % (row.name,)"]),
         ("'{} kept'.format(row.name)", ["'{} kept'.format(row.name)"]),
         ("'{name} kept'.format(name=row.name)", ["'{name} kept'.format(name=row.name)"]),
-        ("self._record_skipped_conflict(row.name, 'why')", ["self._record_skipped_conflict(row.name, 'why')"]),
+        ("_skipped_text(row.name, 'why')", ["_skipped_text(row.name, 'why')"]),
+        ("_skipped_text(reason='why', name=row.name)", ["_skipped_text(reason='why', name=row.name)"]),
+        ("_skipped_text(selection.shown(row), 'why')", []),
         ("f'{self._shown(row)} kept'", []),
         ("'%s kept' % self._shown(row)", []),
         ("logger.warning('%s kept', row.name)", []),
@@ -673,7 +674,7 @@ def test_no_text_of_the_sync_view_takes_an_interface_name_past_the_display_rule(
     module = ast.parse(inspect.getsource(interfaces))
     view = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "SyncInterfacesView")
 
-    assert texts_that_read_a_name(view) == [], "an interface name reaches a text without _shown()"
+    assert texts_that_read_a_name(view) == [], "an interface name reaches a text without _RowSelection.shown()"
 
 
 # ---------------------------------------------------------------------------

@@ -3088,18 +3088,11 @@ class TestSyncInterfacesViewServerKeyAndRedirect:
 
 
 # ===========================================================================
-# SyncInterfacesView.sync_interface — Device paths
+# SyncInterfacesView — Device paths
 # ===========================================================================
 
 
 class TestSyncInterfacesViewSyncInterfaceDevice:
-    def _make_view(self, request=None):
-        """Return the real view with the lookup state prepared by post()."""
-        view = _sync_view(request)
-        view._lookup_maps = {}
-        view.interface_name_field = "ifName"
-        return view
-
     def test_an_oob_controller_port_syncs_onto_the_host_device(self, client, settings):
         """A server and its BMC are two LibreNMS devices but ONE device in NetBox.
 
@@ -3420,7 +3413,7 @@ class TestSyncInterfacesViewUpdateInterfaceAttributes:
 
 
 # ===========================================================================
-# SyncInterfacesView._sync_interface_relationships
+# interface_apply — LAG, parent and bridge links
 # ===========================================================================
 
 

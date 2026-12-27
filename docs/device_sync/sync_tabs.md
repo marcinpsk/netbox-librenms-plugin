@@ -38,7 +38,7 @@ A refresh needs the device's ports and port stack from LibreNMS. When the port s
 
 A VID of an interface goes to the VLAN of the most specific VLAN group that has it, or else to the global VLAN. The VLAN dialog of the row changes the group, or selects **No Group (Global)**. The change applies when you save the dialog. A selected row keeps the group that you chose for it on the other pages of the table. The plugin then looks for the VLAN only there. A VID can have no VLAN for two reasons: NetBox does not have the VLAN in that place, or several VLANs match and you did not select a group. The row then shows a warning and the sync writes the other values. The interface keeps its untagged VLAN, and it keeps a tagged VLAN that has this VID. When you cannot view every VLAN of the device's scope, the sync leaves the VLANs of the interface unchanged and says so.
 
-A LAG, parent or bridge link needs the other interface in NetBox. Sync both rows together, or sync the other row first. The sync writes the rest of the row without the link and names the missing interface. A LAG link needs an aggregate with the type LAG, and a parent link needs a virtual interface. The sync gives this type with the link, unless you exclude the type or an interface rule sets another type in the same sync.
+A LAG, parent or bridge link needs the other interface in NetBox. Sync both rows together, or sync the other row first. The sync writes the rest of the row without the link and names the missing interface. A LAG link needs an aggregate with the type LAG, and a parent link needs a virtual interface. The sync gives this type with the link. The sync refuses the link when the interface needs this type and you exclude the type, an interface rule sets another type for it, or you cannot change the aggregate. An interface that already has the type gets the link, unless the same sync gives it another type.
 
 The notes and buttons of a row follow a changed column choice in **Sync options** after the next load of the table.
 
@@ -46,7 +46,7 @@ In the [filter](#filters), **Sync state** shows the interfaces that match NetBox
 
 A new row cannot sync when its name is already used by a NetBox interface that is bound to a different LibreNMS port. The row shows that port. If the port is another row in the table, sync that row first, then sync this row. If LibreNMS no longer reports the port (for example, after the device was rediscovered), the row shows **Rebind**. Rebind moves only the LibreNMS binding of that interface to the row's port. The interface keeps its name, IP addresses, and cables. Rebind is not offered while the OOB controller data is incomplete.
 
-A row that already has an interface keeps the name of this interface when another interface uses the reported name. The row shows the name that it keeps, and the sync writes the other values. When LibreNMS reports the name of an unbound NetBox interface for two host ports, neither row can sync, because the name does not say which port the interface is.
+A row that already has an interface keeps the name of this interface when another interface uses the reported name. The row shows the name that it keeps, and the sync writes the other values. When LibreNMS reports the name of an unbound NetBox interface for two host ports of the same device, neither row can sync, because the name does not say which port the interface is. In a Virtual Chassis, a port without a member does not count.
 
 ## Cables
 

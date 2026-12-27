@@ -139,7 +139,7 @@ class TestSyncInterfacesGetObject:
 
 
 # ===========================================================================
-# SyncInterfacesView.sync_interface
+# SyncInterfacesView: the owner of each row
 # ===========================================================================
 
 

@@ -1,7 +1,5 @@
 """What one interface sync writes, refuses and reports: each test posts the form and reads the database and the messages."""
 
-import re
-
 import pytest
 from dcim.models import Device, Interface, Platform, Site
 from django.db import connection
@@ -31,6 +29,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
+from netbox_librenms_plugin.views.sync import interfaces as interface_views
 
 pytestmark = pytest.mark.django_db
 LAG_TYPE = "ieee8023adLag"
@@ -389,28 +388,67 @@ def test_two_new_rows_with_one_name_create_one_interface(client):
     assert _warnings(response) == ["1 interface(s) skipped: eth1 (another selected row takes its name)."]
 
 
-def test_a_sync_reads_netbox_with_the_same_queries_for_more_rows_and_vlans(client):
-    """The writer decides nothing, so one more row costs its own write and no lookup of a VLAN, group or mapping."""
-    device = _device("writer-query-count")
-    VLAN.objects.bulk_create(VLAN(vid=vid, name=f"count-{vid}", status="active") for vid in range(1, 21))
+def test_a_row_that_the_database_refuses_does_not_stop_the_other_rows(client, monkeypatch):
+    """Another user creates the interface of port 1 between the plan and the write, so only that row is refused."""
+    device = _device("writer-database-refusal")
+    other = bound_interface(device, "eth2", 2)
+    seed_ports(device, [sync_port(1, "eth1", alias="one"), sync_port(2, "eth2", alias="two"), sync_port(3, "eth3")])
+    real_apply = interface_views.apply_rows
 
-    def reads(first, count, vids):
-        ports = [sync_port(first + n, f"eth{first + n}", **port_vlans("tagged", None, vids)) for n in range(count)]
-        for port in ports:
-            bound_interface(device, port["ifName"], port["port_id"])
-        seed_ports(device, ports)
-        extra = {f"vlan_group_{port['port_id']}_{vid}": "global" for port in ports for vid in vids}
-        port_ids = [port["port_id"] for port in ports]
-        with CaptureQueriesContext(connection) as captured:
-            response = post_interface_sync(
-                client, device, port_ids, htmx=False, exclude_columns=("mac_address",), extra=extra
-            )
-        assert written_port_ids(response) == set(port_ids)
-        return [query["sql"] for query in captured.captured_queries if re.match(r'SELECT.* FROM "ipam_', query["sql"])]
+    def create_first(*args, **kwargs):
+        # bulk_create sends no signal, so the row is not one that the sync wrote.
+        Interface.objects.bulk_create([Interface(device=device, name="eth1", type="other")])
+        return real_apply(*args, **kwargs)
 
-    reads(1, 1, [1])
-    small, large = reads(10, 2, [1, 2]), reads(20, 2, range(1, 21))
-    assert len(small) == len(large)
+    monkeypatch.setattr(interface_views, "apply_rows", create_first)
+    response = post_interface_sync(client, device, [1, 2, 3], htmx=False)
+
+    other.refresh_from_db()
+    created = device.interfaces.get(name="eth1")
+    assert (_port_of(created), created.description) == (None, "")
+    assert (other.description, _port_of(device.interfaces.get(name="eth3"))) == ("two", 3)
+    assert _warnings(response) == [f"1 interface(s) skipped: eth1 ({interface_apply.CONCURRENT_CHANGE_REASON})."]
+    assert ("success", SYNCED) in messages_on(response.wsgi_request)
+
+
+@pytest.mark.parametrize("change", ["deleted", "renamed", "retyped", "bound to another port"])
+@pytest.mark.parametrize("relation", ["lag", "parent"])
+def test_a_link_target_that_changes_after_the_plan_stops_the_sync(client, monkeypatch, relation, change):
+    """The planned link names an interface that is not the planned one any more, so the attempt saves nothing."""
+    device = _device("writer-target-changed")
+    if relation == "lag":
+        source = bound_interface(device, "eth1", 1, iface_type="1000base-t")
+        target = bound_interface(device, "Po1", 100, iface_type="lag")
+        ports = [sync_port(1, "eth1", alias="uplink"), sync_port(100, "Po1", if_type=LAG_TYPE)]
+    else:
+        source = bound_interface(device, "eth2.10", 1, iface_type="virtual")
+        target = bound_interface(device, "eth2", 100, iface_type="1000base-t")
+        ports = [sync_port(1, "eth2.10", alias="uplink", if_type="l2vlan"), sync_port(100, "eth2")]
+    seed_ports(device, ports, [port_pair(1, 100)] if relation == "lag" else [])
+    post_interface_sync(client, device, [1], htmx=False)
+    source.refresh_from_db()
+    assert getattr(source, f"{relation}_id") == target.pk, "precondition: without a change the sync sets the link"
+    Interface.objects.filter(pk=source.pk).update(description="", **{relation: None})
+    real_link_pass = interface_apply._write_links
+
+    def change_first(*args):
+        row = Interface.objects.filter(pk=target.pk)
+        if change == "deleted":
+            row.delete()
+        elif change == "renamed":
+            row.update(name="renamed")
+        elif change == "retyped":
+            row.update(type="10gbase-t")
+        else:
+            seed_mapping(row.get(), SERVER_KEY, own=101)
+        return real_link_pass(*args)
+
+    monkeypatch.setattr(interface_apply, "_write_links", change_first)
+    response = post_interface_sync(client, device, [1], htmx=False)
+
+    source.refresh_from_db()
+    assert (source.description, getattr(source, f"{relation}_id")) == ("", None)
+    assert messages_on(response.wsgi_request)[-1][0] == "error"
 
 
 def test_a_rename_to_the_name_of_an_interface_that_the_same_sync_creates_is_refused(client):

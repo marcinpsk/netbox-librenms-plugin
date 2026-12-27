@@ -477,6 +477,32 @@ def test_a_link_that_only_a_sync_of_the_aggregate_refuses_says_so(client):
     assert member.lag_id == aggregate.pk
 
 
+def _lag_pill(row):
+    """Return the title and the label of the LAG pill of a row."""
+    [(title, label)] = re.findall(r'<span class="badge[^>]*title="(LAG:[^"]*)"[^>]*>.*?</i>([^<]*)', row)
+    return title, label
+
+
+def test_a_link_to_a_port_without_an_interface_names_the_row_that_must_be_synced_too(client):
+    device = _device("page-lag-absent")
+    member = bound_interface(device, "eth1", 1)
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)], [port_pair(1, 100)])
+
+    absent_title, label = _lag_pill(_row(client, device, 1))
+    post_interface_sync(client, device, [1], htmx=False)
+    member.refresh_from_db()
+    alone = member.lag_id
+    post_interface_sync(client, device, [100], htmx=False)
+    present_title, _label = _lag_pill(_row(client, device, 1))
+    post_interface_sync(client, device, [1], htmx=False)
+    member.refresh_from_db()
+
+    assert "Po1" in label
+    # The status text does not name the aggregate, so only the note does.
+    assert "Po1" in absent_title and "Po1" not in present_title
+    assert (alone, member.lag) == (None, device.interfaces.get(name="Po1"))
+
+
 def test_a_controller_row_with_the_name_of_an_unbound_host_interface_is_refused(client):
     device = _device("page-oob-host-name", oob=502, oob_type="idrac")
     interface = make_interface(device, "bmc0")
