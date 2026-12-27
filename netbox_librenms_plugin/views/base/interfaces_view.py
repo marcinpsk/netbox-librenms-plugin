@@ -551,6 +551,8 @@ class BaseInterfaceTableView(
             def build_table(rows):
                 built = self.get_table(rows, obj, interface_name_field)
                 built.migrated_to_marker = migrated
+                # A filter reads the cell texts, and some follow the columns that the user excludes.
+                built.bind_request(request)
                 return built
 
             # The filter runs after every whole-snapshot step above, so the counts, the ignored

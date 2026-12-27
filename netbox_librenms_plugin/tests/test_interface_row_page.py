@@ -427,6 +427,34 @@ def test_a_bound_controller_row_shows_the_new_name_only_while_its_sync_writes_it
     assert interface.name == "eth0-oob"
 
 
+def _shows_port_9(client, owner, **filters):
+    """Return whether the interfaces tab of *owner* shows port 9 with *filters*."""
+    query = {"server_key": SERVER_KEY, "interface_name_field": "ifName"}
+    query |= {f"interfaces_{name}": text for name, text in filters.items()}
+    response = client.get(sync_page(owner), query)
+    assert response.status_code == 200
+    return 'data-port-id="9"' in response.content.decode()
+
+
+@pytest.mark.parametrize("noted", [True, False], ids=["name written", "name excluded"])
+@pytest.mark.parametrize("case", ["derived name", "refused name"])
+def test_a_filter_reads_the_note_that_the_row_shows(client, user, case, noted):
+    """The note depends on the excluded columns, so the filter must read the same ones."""
+    device = _device("page-filter-excluded", oob=502, oob_type="idrac")
+    bound_interface(device, "old", 9)
+    if case == "derived name":
+        seed_ports(device, [sync_port(1, "eth0")], oob_ports=[sync_port(9, "eth0", alias="management")])
+    else:
+        seed_ports(device, [sync_port(9, "e" * 100, alias="uplink")], oob_ports=[])
+    note = "Will sync as" if case == "derived name" else "Cannot sync"
+    if not noted:
+        _exclude(user, "name")
+
+    assert (note in _row(client, device, 9)) is noted
+    assert _shows_port_9(client, device, filter_parent=note) is noted
+    assert _shows_port_9(client, device, q=note) is noted
+
+
 # ---------------------------------------------------------------------------
 # Links
 # ---------------------------------------------------------------------------
