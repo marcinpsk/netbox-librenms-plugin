@@ -39,8 +39,12 @@ def _answer(page, path, answer):
     )
 
 
-def _open(page, *rows):
-    """Serve one page of the interfaces table with *rows*, as ``(port ID, automatic scope[, offered groups])``."""
+def _open(page, *rows, verified=("text-danger", "missing")):
+    """
+    Serve one page of the interfaces table with *rows*, as ``(port ID, automatic scope[, offered groups])``.
+
+    *verified* is the colour and the state that the server answers for a scope.
+    """
     page.set_default_timeout(5000)
     html = f"""<!doctype html><html><body>
       <form id="sync-form" method="post" action="{SELECTION_PAGE_URL}/submit">
@@ -53,7 +57,7 @@ def _open(page, *rows):
         <input type="checkbox" id="applyVlanGroupToAll"><button type="button" id="saveVlanGroups">Save</button></div>
       </body></html>"""
     page.route(f"{SELECTION_PAGE_URL}**", lambda route: route.fulfill(status=200, content_type="text/html", body=html))
-    _answer(page, "verify-vlan-group", {"status": "success", "css_class": "text-danger", "state": "missing"})
+    _answer(page, "verify-vlan-group", {"status": "success", "css_class": verified[0], "state": verified[1]})
     _answer(page, "save-vlan-group-overrides", {"status": "success"})
     page.goto(SELECTION_PAGE_URL)
     _add_page_scripts(page)
@@ -131,17 +135,32 @@ def test_a_scope_that_the_user_chose_for_one_row_is_submitted_from_another_page(
     assert _submitted(page) == {"vlan_group_10_501": "group:1", "vlan_group_20_501": "global"}
 
 
-def test_a_scope_that_the_user_chose_for_one_row_shows_on_its_page_again(page):
+def test_a_scope_that_the_user_chose_for_one_row_shows_on_its_page_again_with_its_state_now(page):
+    """The page renders another scope, so the server answers again for the chosen one."""
+    _open(page, ("10", ""), verified=("text-success", "resolved"))
+    _check(page, "10")
+    _choose(page, "10", "group:1")
+    _open(page, ("20", "global"))
+    _open(page, ("10", "group:7"))
+
+    cell = page.locator("tr[data-port-id='10'] [data-col=vlans] > span")
+    expect(cell.locator("span")).to_have_class("text-danger")
+    assert "Not in NetBox" in cell.get_attribute("title")
+    assert _submitted(page) == {"vlan_group_10_501": "group:1"}
+
+
+def test_a_chosen_scope_that_the_page_renders_too_keeps_the_rendered_state(page):
+    """The VLAN was missing when the user chose the scope, and the page now shows that NetBox has it."""
     _open(page, ("10", ""))
     _check(page, "10")
     _choose(page, "10", "group:1")
-    # The automatic scope can be the chosen one for a time.
-    for rows in (("20", "global"), ("10", "group:1"), ("10", "group:7")):
-        _open(page, rows)
+    _open(page, ("10", "group:1"))
 
-    cell = page.locator("tr[data-port-id='10'] [data-col=vlans] > span")
-    assert "Not in NetBox" in cell.get_attribute("title")
-    assert cell.locator("span").get_attribute("class") == "text-danger"
+    assert "Not in NetBox" not in _tooltip(page, "10")
+    assert page.locator("tr[data-port-id='10'] [data-col=vlans] > span > span").get_attribute("class") == "text-success"
+
+    # The scope is still a choice of the user, so it replaces another automatic scope.
+    _open(page, ("10", "group:7"))
     assert _submitted(page) == {"vlan_group_10_501": "group:1"}
 
 
