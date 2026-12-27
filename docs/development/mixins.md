@@ -47,14 +47,12 @@ The plugin therefore retains a two-tier permission model: plugin permissions con
 
 **VlanAssignmentMixin**
 
-  - Provides VLAN group resolution and assignment logic used by both the Interfaces tab (per-interface VLAN assignments) and the VLANs tab (VLAN object sync).
+  - Reads the VLAN groups and the VLANs in the scope of a device, for the Interfaces tab and the VLANs tab. `resolve_vlan` in `assessment/vlans.py` decides which VLAN a VID stands for.
   - Resolves which VLAN groups are relevant to a device based on a scope hierarchy: Rack → Location → Site → SiteGroup → Region → Global.
   - Methods:
     - `get_vlan_groups_for_device(device)`: Returns all VLAN groups relevant to the device based on scope hierarchy.
-    - `_build_vlan_lookup_maps(vlan_groups)`: Builds lookup dictionaries mapping VIDs to groups, VLANs, and names.
-    - `_select_most_specific_group(groups, device)`: Resolves ambiguity when a VID exists in multiple groups by selecting the most specific scope.
-    - `_find_vlan_in_group(vid, vlan_group_id, lookup_maps)`: Finds a VLAN by VID, preferring the specified group.
-    - `_update_interface_vlan_assignment(interface, vlan_data, vlan_group_map, lookup_maps)`: Updates interface mode, untagged VLAN, and tagged VLANs in NetBox.
+    - `vlans_by_vid(vlan_groups)`: Returns the VLANs of the groups and the global VLANs, by VID.
+    - `interface_vlan_scopes(owners, user)`: Returns the groups, the VLANs and the missing view permissions of each interface owner.
 
 ### How to Use Mixins
 
