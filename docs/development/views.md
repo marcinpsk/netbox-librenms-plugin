@@ -59,7 +59,7 @@ class DeviceVLANTableView(BaseVLANTableView):
 
 `BaseVLANTableView` additionally inherits `VlanAssignmentMixin` for VLAN group scope resolution. It fetches device VLANs from LibreNMS, compares them against NetBox VLAN objects across relevant VLAN groups, and renders a color-coded table with per-VLAN group dropdowns.
 
-The IP Addresses and VLANs tabs keep the selected rows and the row choices in a draft on the server. `views/base/draft_views.py` has the shared views and mixins: the selection, clear and choice commands, the read of one row, and the claim, refusal and settle steps of a submit. A `DraftTab` (`sync_rows.py`) describes what is specific to one tab.
+The Interfaces, IP Addresses and VLANs tabs keep the selected rows and the row choices in a draft on the server. `views/base/draft_views.py` has the shared views and mixins: the selection, clear and choice commands, the read of one row, and the claim, refusal and settle steps of a submit. A `DraftTab` (`sync_rows.py`) describes what is specific to one tab. On the Interfaces tab a selected row can require other rows: `required_rows.py` decides which, and each draft command stores the result, so a submit adds no row.
 
 ### Customizing or Adding Views
 

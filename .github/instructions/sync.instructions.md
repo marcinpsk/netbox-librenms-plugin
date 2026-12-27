@@ -84,21 +84,20 @@ class SyncSomeResourceView(
 - Constructor takes contextual params (e.g., `device`, `interface_name_field`, `vlan_groups`) to customize rendering.
 - Tables set `self.tab` and `self.prefix` for multi-table pagination via `get_table_paginate_count()`.
 - Row attrs include `data-*` attributes for JavaScript filtering and identification.
-- VLAN columns use `render_vlans()` with hidden inputs for per-row group selection and JSON data for modals.
+- The VLAN column shows the planned VLANs of a row, and its button opens the VLAN dialog of the row (`htmx/interface_vlans.html`).
 
 ## Key Mixins Used by Sync Views
 - **`LibreNMSAPIMixin`** — lazy-creates `LibreNMSAPI` instance via `self.librenms_api` property. Also provides `get_server_info()` for template context.
-- **`CacheMixin`**: generates consistent cache keys via `get_cache_key(obj, data_type, server_key)`. Also provides `get_vlan_overrides_key(obj, server_key)` for VLAN group override persistence.
+- **`CacheMixin`**: generates consistent cache keys via `get_cache_key(obj, data_type, server_key)`.
 - **`VlanAssignmentMixin`** — VLAN group scope resolution: Rack → Location → Site → SiteGroup → Region → Global. Used by interface and VLAN sync for auto-selecting the most-specific VLAN group and building lookup maps.
 
 ## JavaScript (`librenms_sync.js`)
 - Not wrapped in an IIFE — functions are global. Master initializer `initializeScripts()` runs on `DOMContentLoaded` and `htmx:afterSwap`.
 - **Key function groups:**
-  - Checkbox management: `initializeTableCheckboxes()`, `updateBulkActionButton()`.
-  - TomSelect dropdowns: `initializeVCMemberSelect()`, `initializeVRFSelects()`, `initializeVlanGroupSelects()`. Uses `TOMSELECT_INIT_DELAY_MS = 100` for delayed initialization after HTMX swaps.
-  - Verification: `handleInterfaceChange()`, `handleCableChange()` — POST to single-item verify endpoints.
-  - VLAN modals: `openVlanDetailModal()`, `verifyVlanInGroup()` — per-interface VLAN detail editing.
-  - Bulk operations: `initializeBulkEditApply()`, `deleteSelectedInterfaces()`.
+  - Checkbox management: `initializeTableCheckboxes()`.
+  - TomSelect dropdowns: `initializeVCMemberSelect()`, `initializeVRFSelects()`. Uses `TOMSELECT_INIT_DELAY_MS = 100` for delayed initialization after HTMX swaps.
+  - Verification: `handleCableChange()`, `handleModuleChange()` — POST to single-item verify endpoints.
+  - Bulk operations: `deleteSelectedInterfaces()`.
   - Table filters: the server filters each sync table (`sync_filters.py`, `sync_query.py`). The script keeps the
     filter panel state (`initializeFilterDisclosures()`) and marks a repainted row of a filtered table (`markFilterStaleRow()`).
   - URL/tab state: `activeSyncTab()`, `getDeviceIdFromUrl()`, `setInterfaceNameFieldFromURL()`.
@@ -112,8 +111,11 @@ The tab, verify and sync readers use the same assessor. The web adapter adds URL
 write an interface binding. VLAN source indexes and render comparisons are in `assessment/vlans.py`.
 `resolve_vlan()` there is the only rule that picks the VLAN of a VID in a chosen or automatic scope.
 
-The IP and VLANs tabs keep the selection and the row choices in the user's server draft. `sync_rows.DraftTab`
-holds what differs between them, and `views/base/draft_views.py` holds the shared commands and submit steps.
+The Interfaces, IP and VLANs tabs keep the selection and the row choices in the user's server draft.
+`sync_rows.DraftTab` holds what differs between them, and `views/base/draft_views.py` holds the shared commands
+and submit steps. An interface row can require other rows. Only `required_rows.py` decides which, and a draft
+command stores the result: a submit never adds a row. The submit checks each stored row against a new plan before
+`interface_apply.py` writes it.
 
 Snapshot keys and tab-state keys use one versioned namespace. A failed refresh in another plugin
 version or NetBox release does not change the current version's tab state.
