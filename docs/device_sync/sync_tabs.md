@@ -40,6 +40,8 @@ A VID of an interface goes to the VLAN of the most specific VLAN group that has 
 
 A LAG, parent or bridge link needs the other interface in NetBox. Sync both rows together, or sync the other row first. The sync writes the rest of the row without the link and names the missing interface. A LAG link needs an aggregate with the type LAG, and a parent link needs a virtual interface. The sync gives this type with the link, unless you exclude the type or an interface rule sets another type in the same sync.
 
+The notes and buttons of a row follow a changed column choice in **Sync options** after the next load of the table.
+
 In the [filter](#filters), **Sync state** shows the interfaces that match NetBox, the interfaces with a different value in NetBox, or the interfaces that NetBox does not have. An ignored, ambiguous or incomplete row is in no state. The counts of ignored and NetBox-only interfaces describe the whole device, also under a filter.
 
 A new row cannot sync when its name is already used by a NetBox interface that is bound to a different LibreNMS port. The row shows that port. If the port is another row in the table, sync that row first, then sync this row. If LibreNMS no longer reports the port (for example, after the device was rediscovered), the row shows **Rebind**. Rebind moves only the LibreNMS binding of that interface to the row's port. The interface keeps its name, IP addresses, and cables. Rebind is not offered while the OOB controller data is incomplete.
