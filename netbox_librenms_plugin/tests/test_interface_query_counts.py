@@ -8,6 +8,7 @@ from dcim.models import Interface, MACAddress
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from ipam.models import VLAN
+from netbox import context
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.conftest import (
@@ -104,7 +105,12 @@ def test_the_tab_reads_the_same_for_more_rows_with_a_type_change(client):
         return [query["sql"] for query in captured.captured_queries if "core_configrevision" not in query["sql"]]
 
     reads(1)
-    assert _growth(reads(2), reads(20)) == {}
+    more_rows = Counter()
+    for read, (few, many) in _growth(reads(2), reads(20)).items():
+        more_rows[re.search(r'"\w+"', read)[0]] += many - few
+    # NetBox 4.4 has no query cache, so its clean() looks up the custom fields of the interface model for each row.
+    uncached = {} if hasattr(context, "query_cache") else {'"core_objecttype"': 18, '"extras_customfield"': 18}
+    assert more_rows == uncached
 
 
 def test_a_sync_looks_up_no_vlan_for_a_row_and_checks_its_port_once(client):
