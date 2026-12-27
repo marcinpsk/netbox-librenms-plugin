@@ -139,6 +139,13 @@ def _messages(response):
     return [str(message) for message in get_messages(response.wsgi_request)]
 
 
+def test_the_tab_says_beside_its_button_that_a_sync_needs_javascript(client, tab):
+    before_the_button = ip_tab(client, tab).html.split('form="ipaddress-sync-form"')[0]
+
+    (line,) = re.findall(r"<noscript>(.+?)</noscript>", before_the_button, re.S)
+    assert "<button" not in line and re.sub(r"<[^>]+>|\s", "", line)
+
+
 class TestTheRowRead:
     """The row read answers the row exactly as the tab renders it, for the same draft."""
 
