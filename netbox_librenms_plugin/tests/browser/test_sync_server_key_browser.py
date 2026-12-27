@@ -115,7 +115,7 @@ def test_vlan_overrides_post_the_server_key_of_the_sync_page(page):
         """() => document.getElementById('librenms-sync-tabs').insertAdjacentHTML('beforeend', `
           <div id="vlanDetailModal" data-current-device-id="1" data-current-row-key="10">
             <div class="modal-body"><table><tbody id="vlanDetailTableBody"><tr><td>
-              <select class="vlan-modal-group-select" data-vid="100"><option value="2" selected>group</option></select>
+              <select class="vlan-modal-group-select" data-vid="100"><option value="group:2" selected>group</option></select>
             </td></tr></tbody></table></div>
             <input type="checkbox" id="applyVlanGroupToAll" checked>
             <button id="saveVlanGroups">Save</button>
@@ -128,4 +128,4 @@ def test_vlan_overrides_post_the_server_key_of_the_sync_page(page):
         page.locator("#saveVlanGroups").click()
 
     assert _json_server_key(info.value) == "secondary"
-    assert info.value.post_data_json["vid_group_map"] == {"100": "2"}
+    assert info.value.post_data_json["choices"] == {"100": "group:2"}

@@ -1,7 +1,7 @@
 """Where a VID resolves in NetBox: the choice of a scope, and what a row offers for it."""
 
 import pytest
-from dcim.models import Location, Site
+from dcim.models import Location, Rack, Region, Site, SiteGroup
 from django.contrib.contenttypes.models import ContentType
 from ipam.models import VLAN, VLANGroup
 
@@ -56,6 +56,25 @@ class TestTheAutomaticRule:
             scope_choice(site.pk),
             site_vlan,
         )
+
+    def test_the_nearest_scope_of_the_device_ranks_first(self):
+        """Rack, location, parent location, site, site group, region, no scope; a scope that is not the device's is last."""
+        region = Region.objects.create(name="Res region", slug="res-region")
+        site_group = SiteGroup.objects.create(name="Res sites", slug="res-sites")
+        site = Site.objects.create(name="Res rank site", slug="res-rank-site", region=region, group=site_group)
+        floor = Location.objects.create(name="Res floor", slug="res-floor", site=site, status="active")
+        cage = Location.objects.create(name="Res cage", slug="res-cage", site=site, status="active", parent=floor)
+        rack = Rack.objects.create(name="Res rack", site=site, location=cage, status="active")
+        elsewhere = Site.objects.create(name="Res elsewhere", slug="res-elsewhere")
+        device = make_device("vlan-res-rank")
+        device.site, device.location, device.rack = site, cage, rack
+        scopes = [rack, cage, floor, site, site_group, region, None, elsewhere]
+        groups = [_group(f"Res rank {index}", scope) for index, scope in enumerate(scopes)]
+
+        ranks = group_ranks(groups, device)
+
+        assert sorted(ranks, key=ranks.get) == [group.pk for group in groups]
+        assert len(set(ranks.values())) == len(groups)
 
     def test_two_groups_that_match_equally_are_ambiguous_and_name_no_scope(self):
         device = make_device("vlan-res-tie")

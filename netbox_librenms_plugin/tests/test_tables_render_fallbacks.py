@@ -11,11 +11,11 @@ from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_interface,
     make_virtual_chassis,
-    stamp_rule_decision,
+    stamp_row_plan,
 )
 
 
-def _port(port_id=42, **overrides):
+def _port(port_id=42, *, vlans=(), **overrides):
     """Return one complete LibreNMS interface record."""
     record = {
         "port_id": port_id,
@@ -29,12 +29,10 @@ def _port(port_id=42, **overrides):
         "ifAdminStatus": "up",
         "untagged_vlan": None,
         "tagged_vlans": [],
-        "missing_vlans": [],
-        "vlan_group_map": {},
     }
     record.update(overrides)
     record.setdefault("synced_name", record["ifName"])
-    return stamp_rule_decision(record)
+    return stamp_row_plan(record, vlans=vlans)
 
 
 def _interface_table(device=None, *, data=None, server_key="default"):
@@ -58,6 +56,7 @@ class TestUntaggedVlanComparison:
         interface = make_interface(device, "Ethernet1")
         group = VLANGroup.objects.create(name="Untagged mismatch group", slug="untagged-mismatch-group")
         stored = VLAN.objects.create(vid=300, name="Untagged 300", group=group, status="active")
+        reported = VLAN.objects.create(vid=100, name="Untagged 100", group=group, status="active")
         interface.mode = "tagged"
         interface.untagged_vlan = stored
         interface.save()
@@ -65,7 +64,7 @@ class TestUntaggedVlanComparison:
             exists_in_netbox=True,
             netbox_interface=interface,
             untagged_vlan=100,
-            vlan_group_map={100: {"group_id": str(group.pk), "group_name": group.name}},
+            vlans=[reported, stored],
         )
 
         html = str(_interface_table(device).render_vlans(None, record))

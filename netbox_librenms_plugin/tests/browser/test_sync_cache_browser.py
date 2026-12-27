@@ -2910,55 +2910,54 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
           <table><tbody><tr id="modal-vlan-row">
             <td><span class="text-danger">501</span></td>
             <td><select id="modal-vlan-group" data-interface="Ethernet1">
-              <option value="" selected>Global</option>
-              <option value="1">Group A</option>
-              <option value="2">Group B</option>
+              <option value="global" selected>Global</option>
+              <option value="group:1">Group A</option>
+              <option value="group:2">Group B</option>
             </select></td>
           </tr></tbody></table>
         </div>
         <button class="vlan-edit-btn" data-row-key="port-1"
-                data-vlans='[{"vid": 501, "css": "text-danger", "missing": true}]'>Edit</button>
+                data-vlans='[{"vid": 501, "css": "text-danger", "state": "missing"}]'>Edit</button>
         """
     )
     held_routes = {}
 
     def hold_verification(route):
-        group_id = json.loads(route.request.post_data)["vlan_group_id"]
-        held_routes[str(group_id)] = route
+        held_routes[json.loads(route.request.post_data)["scope"]] = route
 
     page.route("**/plugins/librenms_plugin/verify-vlan-group/", hold_verification)
     _add_page_scripts(page)
     select = page.locator("#modal-vlan-group")
 
-    select.select_option("1")
-    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', '1')")
-    select.select_option("2")
-    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', '2')")
+    select.select_option("group:1")
+    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', 'group:1')")
+    select.select_option("group:2")
+    page.evaluate("verifyVlanInGroup(document.getElementById('modal-vlan-group'), '7', 501, 'T', 'group:2')")
     for _attempt in range(40):
-        if held_routes.keys() >= {"1", "2"}:
+        if held_routes.keys() >= {"group:1", "group:2"}:
             break
         page.wait_for_timeout(25)
-    assert held_routes.keys() >= {"1", "2"}
+    assert held_routes.keys() >= {"group:1", "group:2"}
 
-    held_routes["2"].fulfill(
+    held_routes["group:2"].fulfill(
         status=200,
         content_type="application/json",
-        body=json.dumps({"status": "success", "css_class": "text-warning", "is_missing": True}),
+        body=json.dumps({"status": "success", "css_class": "text-warning", "state": "missing"}),
     )
     page.wait_for_function("document.getElementById('modal-vlan-row').dataset.resolvedCss === 'text-warning'")
-    held_routes["1"].fulfill(
+    held_routes["group:1"].fulfill(
         status=200,
         content_type="application/json",
-        body=json.dumps({"status": "success", "css_class": "text-success", "is_missing": False}),
+        body=json.dumps({"status": "success", "css_class": "text-success", "state": "resolved"}),
     )
     page.wait_for_timeout(100)
 
     row = page.locator("#modal-vlan-row")
     button_vlans = json.loads(page.locator('.vlan-edit-btn[data-row-key="port-1"]').get_attribute("data-vlans"))
-    assert select.input_value() == "2"
+    assert select.input_value() == "group:2"
     assert row.get_attribute("data-resolved-css") == "text-warning"
     assert row.locator("td:first-child span").get_attribute("class") == "text-warning"
-    assert button_vlans == [{"vid": 501, "css": "text-warning", "missing": True}]
+    assert button_vlans == [{"vid": 501, "css": "text-warning", "state": "missing"}]
     assert not page.locator("#saveVlanGroups").is_disabled()
 
 
@@ -4964,8 +4963,11 @@ def test_netbox_only_select_all_uses_only_the_current_rows_after_reinitializatio
 
 def test_vlan_modal_warning_icons_are_named_by_their_titles(page):
     """The missing-VLAN warnings carry their text only in the title, so it is also their accessible name."""
-    vlans = [{"vid": 501, "type": "T", "missing": True}, {"vid": 502, "type": "T", "missing": False, "group_id": ""}]
-    groups = [{"id": "", "name": "Global"}, {"id": 1, "name": "Group A"}]
+    vlans = [
+        {"vid": 501, "type": "T", "state": "missing", "scope": "global"},
+        {"vid": 502, "type": "T", "state": "resolved", "scope": "global"},
+    ]
+    groups = [{"id": "global", "name": "Global"}, {"id": "group:1", "name": "Group A"}]
     page.set_content(
         f"""
         <input name="csrfmiddlewaretoken" value="test-token">
@@ -4980,14 +4982,14 @@ def test_vlan_modal_warning_icons_are_named_by_their_titles(page):
         lambda route: route.fulfill(
             status=200,
             content_type="application/json",
-            body=json.dumps({"status": "success", "css_class": "text-danger", "is_missing": True}),
+            body=json.dumps({"status": "success", "css_class": "text-danger", "state": "missing"}),
         ),
     )
     _add_page_scripts(page)
 
     page.evaluate("openVlanDetailModal(document.getElementById('edit'))")
     second = page.locator("#vlanDetailTableBody tr").nth(1)
-    second.locator("select").select_option("1")
+    second.locator("select").select_option("group:1")
     expect(second.locator("i.mdi-alert")).to_have_count(1)
 
     icons = page.locator("#vlanDetailTableBody i[title]")
@@ -4996,6 +4998,48 @@ def test_vlan_modal_warning_icons_are_named_by_their_titles(page):
         icon = icons.nth(index)
         assert icon.get_attribute("role") == "img"
         assert icon.get_attribute("aria-label") == icon.get_attribute("title")
+
+
+@pytest.mark.parametrize("scope", ["global", "group:1"])
+def test_an_ambiguous_vlan_submits_a_scope_only_after_the_user_chooses_one(page, scope):
+    """The dialog shows no chosen scope, a save without a choice changes nothing, and Global is a choice."""
+    vlans = [{"vid": 501, "type": "T", "state": "ambiguous", "scope": "", "css": "text-warning"}]
+    groups = [{"id": "global", "name": "Global"}, {"id": "group:1", "name": "Group A"}]
+    page.set_content(
+        f"""
+        <input name="csrfmiddlewaretoken" value="test-token">
+        <span id="vlanModalInterfaceName"></span>
+        <div id="vlanDetailModal"><table><tbody id="vlanDetailTableBody"></tbody></table>
+          <button id="saveVlanGroups">Save</button></div>
+        <table><tr data-port-id="10"><td><span title="">501(T)</span><button id="edit" class="vlan-edit-btn"
+          data-interface="Ethernet1" data-row-key="10" data-device-id="7" data-vlans='{escape(json.dumps(vlans))}'
+          data-vlan-groups='{escape(json.dumps(groups))}'>Edit</button></td></tr></table>
+        <form id="sync"><input type="hidden" class="vlan-group-hidden" name="vlan_group_10_501" value="" disabled></form>
+        """
+    )
+    page.route(
+        "**/plugins/librenms_plugin/verify-vlan-group/",
+        lambda route: route.fulfill(
+            status=200,
+            content_type="application/json",
+            body=json.dumps({"status": "success", "css_class": "text-danger", "state": "resolved"}),
+        ),
+    )
+    _add_page_scripts(page)
+    page.evaluate("initializeVlanModalSave()")
+    submitted = "Object.fromEntries(new FormData(document.getElementById('sync')))"
+
+    page.evaluate("openVlanDetailModal(document.getElementById('edit'))")
+    assert page.locator("#vlanDetailTableBody select").input_value() == ""
+    page.evaluate("document.getElementById('saveVlanGroups').click()")
+    assert page.evaluate(submitted) == {}
+
+    page.evaluate("openVlanDetailModal(document.getElementById('edit'))")
+    with page.expect_response("**/verify-vlan-group/"):
+        page.locator("#vlanDetailTableBody select").select_option(scope)
+    expect(page.locator("#vlanDetailTableBody i.mdi-alert")).to_have_count(0)
+    page.evaluate("document.getElementById('saveVlanGroups').click()")
+    assert page.evaluate(submitted) == {"vlan_group_10_501": scope}
 
 
 NETBOX_ONLY_URL = "https://plugin.example.com/netbox-only-interfaces/?server_key=primary"

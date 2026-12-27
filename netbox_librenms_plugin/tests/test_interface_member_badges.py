@@ -10,7 +10,7 @@ table render and the single-row verify read the same definition.
 
 import pytest
 
-from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_rule_decision
+from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_row_plan
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
 SERVER_KEY = "default"
@@ -82,7 +82,7 @@ def _enriched_rows(cached_data=None, interface_name_field="ifName"):
         row["netbox_interface"] = None
         row["exists_in_netbox"] = False
         enrich_port_relationships(row, maps, interface_name_field, SERVER_KEY, viewable_interface_ids=set())
-        stamp_rule_decision(row)
+        stamp_row_plan(row)
     return rows
 
 

@@ -1,12 +1,10 @@
 """
-One definition of how a LibreNMS port row differs from the NetBox interface it syncs onto.
+One definition of how the plan of an interface row differs from the NetBox interface it syncs onto.
 
-The interface table paints its columns from this, and the per-row sync button is shown from it,
-so "out of sync" is decided in a single place. Every comparison asks the same question the sync
-writer answers: would ``update_interface_from_port`` (plus the VLAN assignment that follows it)
-change NetBox? The rule set is therefore built from the same field schema the writer uses, and
-reuses the writer's own normalisers, so a row cannot be painted green against a sync that would
-still write, or amber against one that would not.
+The planner (``assessment.interfaces``) decides every value that a sync writes. This module compares
+those values with the interface, so the table paints its columns, the per-row sync button and the
+sync-state filter from one verdict, and none of them decides a value again. It also holds the
+normalisers that turn a LibreNMS port field into the value that NetBox stores.
 """
 
 import copy
@@ -17,16 +15,18 @@ from dcim.fields import MACAddressField
 from dcim.models import Interface
 from django.core.exceptions import ValidationError
 
-from netbox_librenms_plugin.constants import INTERFACE_SYNC_EXTRA_FIELDS, INTERFACE_SYNC_FIELD_PAIRS
+from netbox_librenms_plugin.assessment.vlans import VLANState
+from netbox_librenms_plugin.constants import (
+    DUPLICATE_PORT_ID_REASON,
+    HOST_NAME_COLLISION_REASON,
+    INTERFACE_SYNC_EXTRA_FIELDS,
+    INTERFACE_SYNC_FIELD_PAIRS,
+    REPORTED_NAME_PORT_COLLISION_REASON,
+)
 from netbox_librenms_plugin.interface_rules import RuleDecisionKind, rule_names
-from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.utils import (
     bounded_interface_text,
-    check_vlan_group_matches,
-    coerce_interface_mtu,
-    convert_speed_to_kbps,
-    effective_vlan_mode,
     hidden_refusal_text,
     is_active_superuser,
     netbox_interface_clean,
@@ -72,27 +72,6 @@ _REQUIRED_ATTRIBUTE = {
     "mac_address": "mac_addresses",
     "vlans": "mode",
 }
-
-
-class VlanRowContext(NamedTuple):
-    """One row's VLAN evidence plus the NetBox assignment it is compared against."""
-
-    group_map: dict
-    missing: list
-    exists_in_netbox: bool
-    netbox_untagged_vid: int | None
-    netbox_untagged_group_id: int | None
-    netbox_tagged_vids: set
-    netbox_tagged_group_ids: dict
-
-
-class DiffContext(NamedTuple):
-    """Everything a row comparison needs beyond the row and the NetBox interface itself."""
-
-    interface_name_field: str
-    server_key: str
-    netbox_type: str | None
-    vlan_context: object | None
 
 
 class RowSyncState(NamedTuple):
@@ -306,38 +285,13 @@ def planned_interface_type(interface, decision, *, created):
     return PlannedType(interface.type, KeptType(rule_names(decision.rules), new_type, refusal))
 
 
-def parse_vlan_group_id(group_id_str):
-    """Normalise a VLAN group ID from the row's selection map to int or None."""
-    return int(group_id_str) if group_id_str else None
+def _name_differs(plan, interface, server_key):
+    # A name that another LibreNMS port holds is a conflict that the row names, not a difference.
+    return plan.synced_name is not None and plan.synced_name != interface.name
 
 
-def _name_differs(port, interface, context):
-    expected_name = port["synced_name"]
-    return expected_name is not None and expected_name != interface.name
-
-
-def _type_differs(port, interface, context):
-    return interface.type != context.netbox_type
-
-
-def _speed_differs(port, interface, context):
-    return convert_speed_to_kbps(port.get("ifSpeed")) != interface.speed
-
-
-def _description_differs(port, interface, context):
-    return synced_description(port, type(interface)) != interface.description
-
-
-def _mtu_differs(port, interface, context):
-    return coerce_interface_mtu(port.get("ifMtu")) != interface.mtu
-
-
-def _enabled_differs(port, interface, context):
-    return interface_enabled_from_port(port) != interface.enabled
-
-
-def _mac_address_differs(port, interface, context):
-    mac_address = syncable_mac_address(port.get("ifPhysAddress"))
+def _mac_address_differs(plan, interface, server_key):
+    mac_address = plan.effects.mac_address
     if mac_address is None:
         # The writer skips a MAC it cannot store, so it cannot change anything.
         return False
@@ -349,90 +303,39 @@ def _mac_address_differs(port, interface, context):
     return False
 
 
-def _librenms_id_differs(port, interface, context):
-    port_id = normalize_librenms_port_id(port.get("port_id"))
-    if port_id is None:
+def _librenms_id_differs(plan, interface, server_key):
+    stored = read_mapping(interface).own_id(server_key)
+    return stored is None or str(stored) != str(plan.port_id)
+
+
+def _vlans_differ(plan, interface, server_key):
+    vlans = plan.vlans
+    if vlans is None or plan.effects.vlans is None:
+        # No sync writes a VLAN of this row.
         return False
-    stored = read_mapping(interface).own_id(context.server_key)
-    return stored is None or str(stored) != str(port_id)
-
-
-def _vlan_group_mismatch(vlan_type, vid, context):
-    """Return whether the group selected for one VLAN differs from the group NetBox assigned."""
-    selected_group_id = parse_vlan_group_id(context.group_map.get(vid, {}).get("group_id", ""))
-    return not check_vlan_group_matches(
-        vlan_type,
-        vid,
-        selected_group_id,
-        context.netbox_untagged_group_id,
-        context.netbox_tagged_group_ids,
-        context.netbox_untagged_vid,
-        context.netbox_tagged_vids,
-    )
-
-
-def _vlans_differ(port, interface, context):
-    vlan_context = context.vlan_context
-    if vlan_context is None:
-        return False
-    reported_untagged = port.get("untagged_vlan")
-    reported_tagged = list(port.get("tagged_vlans") or [])
-
-    if (interface.mode or None) != effective_vlan_mode(port):
+    if (interface.mode or None) != vlans.mode:
         return True
-
-    # A VLAN that resolves to no NetBox group is left out of the write, so it is compared as
-    # absent rather than as the value the sync would store.
-    expected_untagged = reported_untagged
-    if not reported_untagged or reported_untagged in vlan_context.missing:
-        expected_untagged = None
-    if expected_untagged != vlan_context.netbox_untagged_vid:
+    # A VID that is not resolved keeps the row out of sync until the user or NetBox resolves it.
+    outcomes = (*vlans.tagged, *((vlans.untagged,) if vlans.untagged else ()))
+    if any(outcome.vlan is None for outcome in outcomes):
         return True
-    if expected_untagged is not None and _vlan_group_mismatch("U", expected_untagged, vlan_context):
+    if (vlans.untagged.vlan.pk if vlans.untagged else None) != interface.untagged_vlan_id:
         return True
-
-    expected_tagged = {vid for vid in reported_tagged if vid not in vlan_context.missing}
-    if expected_tagged != vlan_context.netbox_tagged_vids:
-        return True
-    return any(_vlan_group_mismatch("T", vid, vlan_context) for vid in expected_tagged)
+    return {outcome.vlan.pk for outcome in vlans.tagged} != {vlan.pk for vlan in interface.tagged_vlans.all()}
 
 
+def _value_differs(field, plan, interface):
+    """Return whether the planned value of a plain column differs from the stored one."""
+    return getattr(plan.effects, field) != getattr(interface, field)
+
+
+# The fields whose comparison is more than one column; the rest compare the planned value.
 _RULES = {
     "name": _name_differs,
-    "type": _type_differs,
-    "speed": _speed_differs,
-    "description": _description_differs,
-    "mtu": _mtu_differs,
-    "enabled": _enabled_differs,
     "mac_address": _mac_address_differs,
     "librenms_id": _librenms_id_differs,
     "vlans": _vlans_differ,
 }
-
-
-def vlan_row_context(record):
-    """Bundle the row's VLAN evidence with the NetBox assignments it is compared against."""
-    netbox_untagged_vid = None
-    netbox_untagged_group_id = None
-    netbox_tagged_vids = set()
-    netbox_tagged_group_ids = {}
-    netbox_interface = record.get("netbox_interface")
-    if netbox_interface:
-        if netbox_interface.untagged_vlan:
-            netbox_untagged_vid = netbox_interface.untagged_vlan.vid
-            netbox_untagged_group_id = netbox_interface.untagged_vlan.group_id
-        for vlan in netbox_interface.tagged_vlans.all():
-            netbox_tagged_vids.add(vlan.vid)
-            netbox_tagged_group_ids[vlan.vid] = vlan.group_id
-    return VlanRowContext(
-        group_map=record.get("vlan_group_map", {}),
-        missing=record.get("missing_vlans", []),
-        exists_in_netbox=record.get("exists_in_netbox", False),
-        netbox_untagged_vid=netbox_untagged_vid,
-        netbox_untagged_group_id=netbox_untagged_group_id,
-        netbox_tagged_vids=netbox_tagged_vids,
-        netbox_tagged_group_ids=netbox_tagged_group_ids,
-    )
 
 
 def blocked_row_state(decision):
@@ -440,18 +343,15 @@ def blocked_row_state(decision):
     return ROW_OWNER_UNRESOLVED if decision is None else _BLOCKED_ROW_STATE_BY_KIND.get(decision.kind)
 
 
-def row_sync_state(record, *, interface_name_field, server_key):
+def row_sync_state(record, *, server_key):
     """
-    Return how one interface table row compares to the NetBox interface it resolved to.
+    Return how one interface table row compares with the NetBox interface of its plan.
 
     Computed once per row and kept on the row as ``_sync_state``, because every coloured column, the
-    row's sync button and the sync-state filter read the same verdict. ``format_interface_data`` drops
-    the cached value when it re-resolves a row, so a member switch cannot repaint against the
-    previous member.
+    row's sync button and the sync-state filter read the same verdict.
 
     Args:
-        record (dict): The interface table row, with its ``rule_decision``.
-        interface_name_field (str): The LibreNMS port field currently acting as the interface name.
+        record (dict): The interface table row, with its ``plan``.
         server_key (str): The LibreNMS server the row's port_id belongs to.
 
     Returns:
@@ -460,56 +360,96 @@ def row_sync_state(record, *, interface_name_field, server_key):
     """
     state = record.get("_sync_state")
     if state is None:
-        state = compute_row_sync_state(
-            record,
-            interface_name_field=interface_name_field,
-            server_key=server_key,
-            decision=record["rule_decision"],
-            vlan_context=vlan_row_context(record),
-        )
-        record["_sync_state"] = state
+        state = record["_sync_state"] = plan_sync_state(record["plan"], server_key=server_key)
     return state
 
 
-def compute_row_sync_state(port, *, interface_name_field, server_key, decision, vlan_context=None):
+def plan_sync_state(plan, *, server_key):
     """
-    Return the sync state of one LibreNMS row against the NetBox interface it resolved to.
+    Return the sync state of the plan of one row against the NetBox interface that the user may view.
 
     Args:
-        port (dict): The interface table row, carrying ``netbox_interface`` and ``exists_in_netbox``.
-        interface_name_field (str): The LibreNMS port field currently acting as the interface name.
+        plan (InterfaceRowPlan): The plan of the row.
         server_key (str): The LibreNMS server the row's port_id belongs to.
-        decision (RuleDecision | None): The interface write check for the row's owner
-            (``check_interface_write``), or None when the row's owner is unresolved. The writer
-            writes the type ``planned_interface_type`` plans from it.
-        vlan_context: The row's VLAN evidence bundled with the NetBox assignment it is compared
-            against, or None to leave VLANs out of the comparison.
 
     Returns:
         RowSyncState: The row state and each field's verdict.
 
     """
     # A blocked row is decided before absence: no sync may create it either.
-    blocked_state = blocked_row_state(decision)
+    blocked_state = blocked_row_state(plan.decision)
     if blocked_state is not None:
         return RowSyncState(blocked_state, dict.fromkeys(SYNC_FIELDS, NOT_SYNCED))
 
-    interface = port.get("netbox_interface")
-    if not port.get("exists_in_netbox") or interface is None:
+    interface = plan.interface
+    if interface is None:
         return RowSyncState(ROW_ABSENT, dict.fromkeys(SYNC_FIELDS, ABSENT))
 
-    planned_type = planned_interface_type(interface, decision, created=False)
-    context = DiffContext(
-        interface_name_field=interface_name_field,
-        server_key=server_key,
-        netbox_type=planned_type.value,
-        vlan_context=vlan_context,
-    )
     fields = {}
     for field in SYNC_FIELDS:
         if field in _REQUIRED_ATTRIBUTE and not hasattr(interface, _REQUIRED_ATTRIBUTE[field]):
             fields[field] = MATCHES
             continue
-        fields[field] = DIFFERS if _RULES[field](port, interface, context) else MATCHES
+        rule = _RULES.get(field)
+        differs = _value_differs(field, plan, interface) if rule is None else rule(plan, interface, server_key)
+        fields[field] = DIFFERS if differs else MATCHES
     state = ROW_DIFFERS if DIFFERS in fields.values() else ROW_IN_SYNC
-    return RowSyncState(state, fields, planned_type.kept)
+    return RowSyncState(state, fields, plan.kept_type)
+
+
+def vlan_css_class(vlan_type, resolution, interface):
+    """
+    Return the colour of one VLAN of a row, by its resolution and the VLANs of the interface.
+
+    Args:
+        vlan_type (str): ``U`` for the untagged VLAN, ``T`` for a tagged one.
+        resolution (VLANResolution): Where the VID resolves in NetBox.
+        interface (Interface | VMInterface | None): The interface that the user may view.
+
+    Returns:
+        str: Green for the VLAN that the interface has, orange for another one of the same VID or an
+            ambiguous VID, red for a VLAN that NetBox or the interface does not have.
+
+    """
+    if resolution.state is VLANState.AMBIGUOUS:
+        return "text-warning"
+    if interface is None or resolution.vlan is None:
+        return "text-danger"
+    if vlan_type == "U":
+        if interface.untagged_vlan_id is None:
+            return "text-danger"
+        return "text-success" if interface.untagged_vlan_id == resolution.vlan.pk else "text-warning"
+    tagged = interface.tagged_vlans.all()
+    if any(vlan.pk == resolution.vlan.pk for vlan in tagged):
+        return "text-success"
+    return "text-warning" if any(vlan.vid == resolution.vlan.vid for vlan in tagged) else "text-danger"
+
+
+def project_row(port, plan, page_object, interface_name_field):
+    """
+    Set the keys that the table reads of one row from its *plan*.
+
+    Only what the user may view is set: a hidden interface, name holder or owner is not named.
+
+    Args:
+        port (dict): The port row, changed in place.
+        plan (InterfaceRowPlan): The plan of the row.
+        page_object (Device | VirtualMachine): The object of the page. A row without an owner acts on it.
+        interface_name_field (str): The port field that names an interface.
+
+    """
+    port["port_id"] = plan.port_id
+    port["plan"] = plan
+    port["netbox_interface"] = plan.interface
+    port["synced_name"] = plan.synced_name
+    port["synced_name_is_derived"] = plan.synced_name is not None and plan.synced_name != port.get(interface_name_field)
+    port["synced_name_contested"] = plan.name_rejection in (
+        HOST_NAME_COLLISION_REASON,
+        REPORTED_NAME_PORT_COLLISION_REASON,
+    )
+    port["synced_name_rejection_reason"] = plan.name_rejection
+    port["reported_name_owner"] = plan.name_owner if plan.name_holder_shown else None
+    port["reported_name_owner_changeable"] = plan.name_holder_shown and plan.name_holder_changeable
+    port["member_withheld"] = plan.owner_withheld
+    port["selected_object_id"] = None if plan.owner_withheld else (plan.owner or page_object).pk
+    port["sync_target_resolvable"] = not plan.owner_withheld and plan.refusal != DUPLICATE_PORT_ID_REASON

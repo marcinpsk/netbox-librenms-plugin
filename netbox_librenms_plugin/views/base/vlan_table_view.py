@@ -77,7 +77,7 @@ class VLANRowsMixin(VlanAssignmentMixin):
         """Return the VLAN groups in the scope of *obj* that the user may view, and the visible VLANs by VID."""
         user = self.vlan_scope_user(request)
         groups = self.get_vlan_groups_for_device(obj, user=user)
-        return groups, self._build_vlan_lookup_maps(groups, user=user)["vid_to_vlans"]
+        return groups, self.vlans_by_vid(groups, user=user)
 
     def vlan_rows(self, request, obj, server_key, snapshot, choices, scope):
         """
@@ -322,7 +322,7 @@ class BaseVLANTableView(
         if cached_vlans is not None:
             draft = VLAN_DRAFT.open(request, obj, server_key, snapshot)
             entries = draft.entries()
-            scope = (vlan_groups, self._build_vlan_lookup_maps(vlan_groups, user=vlan_scope_user)["vid_to_vlans"])
+            scope = (vlan_groups, self.vlans_by_vid(vlan_groups, user=vlan_scope_user))
             rows = self.vlan_rows(request, obj, server_key, snapshot, chosen_scopes(entries), scope)
             VLAN_DRAFT.show_selection(request, obj, server_key, rows, entries)
             # The comparison ran over every row, so duplicate and invalid VIDs describe the whole device.

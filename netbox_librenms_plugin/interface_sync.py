@@ -507,7 +507,7 @@ def assign_interface_mac(interface, mac_address):
 
 
 @atomic_with_events()
-def update_interface_from_port(  # noqa: C901
+def update_interface_from_port(
     interface,
     librenms_interface,
     *,
@@ -517,8 +517,6 @@ def update_interface_from_port(  # noqa: C901
     interface_name_field,
     created,
     fresh_read_queryset,
-    exclude_columns=(),
-    speed_converter=convert_speed_to_kbps,
 ):
     """
     Update one Interface or VMInterface from its LibreNMS port through ``write_interface_row``.
@@ -542,12 +540,11 @@ def update_interface_from_port(  # noqa: C901
 
     """
     decision = rules.decide_interface_write(librenms_interface, platform_id=interface_owner_platform_id(interface))
-    if "name" not in exclude_columns:
-        rejection = interface_name_rejection_reason(
-            {interface_name_field: synced_name}, interface_name_field, type(interface)
-        )
-        if rejection is not None:
-            raise ValueError(f"The LibreNMS {rejection}.")
+    rejection = interface_name_rejection_reason(
+        {interface_name_field: synced_name}, interface_name_field, type(interface)
+    )
+    if rejection is not None:
+        raise ValueError(f"The LibreNMS {rejection}.")
     # Built from the shared schema the row diff reads, so the table cannot paint a field this
     # loop leaves alone, or miss one it writes.
     field_mapping = {
@@ -559,16 +556,14 @@ def update_interface_from_port(  # noqa: C901
     def apply_port(row):
         planned_type = None
         # Planned from the fresh row before any field changes, the same state the row diff reads.
-        if isinstance(row, Interface) and "type" not in exclude_columns:
+        if isinstance(row, Interface):
             planned_type = planned_interface_type(row, decision, created=created)
             if planned_type.kept is not None:
                 logger.warning("Interface %s (%s): %s", row.pk, row.name, planned_type.kept.log_note)
 
         for librenms_key, netbox_key in field_mapping.items():
-            if netbox_key in exclude_columns:
-                continue
             if librenms_key == "ifSpeed":
-                setattr(row, netbox_key, speed_converter(librenms_interface.get(librenms_key)))
+                setattr(row, netbox_key, convert_speed_to_kbps(librenms_interface.get(librenms_key)))
             elif librenms_key == "ifType":
                 if planned_type is not None:
                     row.type = planned_type.value
@@ -587,11 +582,7 @@ def update_interface_from_port(  # noqa: C901
 
         mapping_change = assign_port(row, server_key, port_id) if port_id is not None else None
 
-        if "enabled" not in exclude_columns:
-            row.enabled = interface_enabled_from_port(librenms_interface)
-
-        if "mac_address" in exclude_columns:
-            return ApplicationResult(False, mapping_change)
+        row.enabled = interface_enabled_from_port(librenms_interface)
         return ApplicationResult(assign_interface_mac(row, librenms_interface.get("ifPhysAddress")), mapping_change)
 
     return write_interface_row(interface, apply_port, fresh_read_queryset=fresh_read_queryset, created=created)
@@ -608,7 +599,6 @@ def resolve_or_create_interface_from_port(  # noqa: C901
     addable_queryset,
     changeable_queryset,
     viewable_queryset,
-    speed_converter=convert_speed_to_kbps,
 ):
     """
     Resolve or create one interface from an unambiguous LibreNMS port row.
@@ -696,7 +686,6 @@ def resolve_or_create_interface_from_port(  # noqa: C901
         interface_name_field=interface_name_field,
         created=created,
         fresh_read_queryset=changeable_queryset,
-        speed_converter=speed_converter,
     ).interface
     if created:
         require_interfaces_in_scope({interface.pk}, {interface.pk}, addable_queryset, changeable_queryset)

@@ -769,17 +769,60 @@ def make_required_interface_custom_field(name):
 _PORT_KEYS_UNSET = {"ifDescr": None, "ifType": None, "ifSpeed": None}
 
 
-def stamp_rule_decision(record, *, platform_id=None, rules=None):
+def plan_row(port, *, netbox_interface=None, rules=None, vlans=(), vlan_choices=None):
     """
-    Give a hand-built interface row the rule decision the interfaces tab view stamps on it.
+    Return the ``InterfaceState`` and the plan of a hand-built port row that stands for *netbox_interface*, or for none.
 
-    ``rules`` is an ``InterfaceRuleMatcher``; without it the stored rules are loaded, which needs
-    the database. Pass ``InterfaceRuleMatcher(())`` for a row that no rule matches.
+    ``rules`` is an ``InterfaceRuleMatcher``; without it the stored rules are loaded, which needs the
+    database. ``vlans`` are the NetBox VLANs in scope, and ``vlan_choices`` the scope by VID.
     """
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.assessment.interfaces import (
+        InterfaceChoices,
+        InterfaceState,
+        VLANScope,
+        plan_interface_rows,
+    )
     from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher
+    from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 
-    matcher = InterfaceRuleMatcher.load() if rules is None else rules
-    record["rule_decision"] = matcher.check_interface_write(record, platform_id=platform_id)
+    interface = netbox_interface
+    owner = Device(pk=1) if interface is None else interface.parent_object
+    model = Interface if interface is None else type(interface)
+    port_id = normalize_librenms_port_id(port["port_id"])
+    interfaces = () if interface is None else (interface,)
+    pks = frozenset(item.pk for item in interfaces)
+    groups = tuple({vlan.group.pk: vlan.group for vlan in vlans if vlan.group is not None}.values())
+    vlans_by_vid = {}
+    for vlan in vlans:
+        vlans_by_vid.setdefault(vlan.vid, []).append(vlan)
+    state = InterfaceState(
+        subject=owner,
+        model=model,
+        server_key="default",
+        members=(owner,),
+        visible_ids=frozenset({owner.pk}),
+        interfaces=interfaces,
+        viewable_ids=pks,
+        changeable_ids=pks,
+        port_holders={} if interface is None else {port_id: (model._meta.label_lower, interface.pk)},
+        rules=InterfaceRuleMatcher.load() if rules is None else rules,
+        vlan_scopes={owner.pk: VLANScope(groups=groups, ranks={group.pk: 0 for group in groups}, vlans=vlans_by_vid)},
+    )
+    choices = InterfaceChoices(members={port_id: (str(owner.pk),)}, vlans_for_all=vlan_choices or {})
+    assessment = {"ports": [port], "port_stack_relationships": {}, "oob_incomplete": False}
+    return state, plan_interface_rows(assessment, choices, state, name_field="ifName")[port_id]
+
+
+def stamp_row_plan(record, **kwargs):
+    """Plan a hand-built interface row (:func:`plan_row`) and project the plan on it; a key that it already has stays."""
+    from netbox_librenms_plugin.interface_diff import project_row
+
+    port = {"_source": "main", **record}
+    state, plan = plan_row(port, netbox_interface=record.get("netbox_interface"), **kwargs)
+    project_row(port, plan, state.subject, "ifName")
+    record.update({key: value for key, value in port.items() if key not in record})
     return record
 
 

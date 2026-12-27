@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 import pytest
 
+from netbox_librenms_plugin.assessment.vlans import VLANResolution, VLANState
 from netbox_librenms_plugin.interface_relationships import (
     build_interface_index,
     interface_owner_for_object,
@@ -373,8 +374,8 @@ def test_vlan_apply_all_skips_groups_unavailable_to_a_target_row():
         "// Persist overrides in server cache",
     )
 
-    assert "const matchedGroup = groups.find" in handler
-    assert "if (newGroupId && !matchedGroup) return;" in handler
+    assert "const chosen = groups.find" in handler
+    assert "if (!chosen) return;" in handler
 
 
 def test_cross_page_parent_does_not_copy_child_member_target():
@@ -568,15 +569,13 @@ class TestSyncInterfacesViewReadAssessment:
         assert result is None
         assert message_texts(request, "warning")
 
-    def test_cache_hit_returns_the_assessment_the_view_keeps(self):
+    def test_cache_hit_returns_the_assessment(self):
         view, request, device = self._case("hit")
         seed_interfaces_snapshot(device, [{"port_id": 1, "ifName": "Gi0/1"}])
 
         result = view.read_assessment(request, device, "default")
 
         assert [(row["port_id"], row["ifName"], row["_source"]) for row in result["ports"]] == [(1, "Gi0/1", "main")]
-        # The relationships and the snapshot state come from the same assessment as the rows.
-        assert view._assessment is result
         assert result["oob_incomplete"] is False
 
     def test_malformed_cached_ports_treated_as_miss(self):
@@ -795,7 +794,6 @@ class TestInterfaceContextOOBRows:
         context, rows = _render(_make_request(), device)
 
         row = _row(rows, 20)
-        assert row["exists_in_netbox"] is False
         assert row["netbox_interface"] is None
         assert "lag-sync-btn" not in str(context["table"].render_parent(None, row))
 
@@ -1165,47 +1163,6 @@ class TestInterfaceContextOOBRows:
 
         assert response.status_code == 404
 
-    def test_missing_port_id_disables_member_selection_and_verify_rejects_it(self):
-        import json
-
-        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-        from netbox_librenms_plugin.views.object_sync.devices import SingleInterfaceVerifyView
-
-        _virtual_chassis, (page_device, _member) = make_virtual_chassis_members("missing-row-port-id")
-        seed_mapping(page_device, "default", own=501)
-        seed_interfaces_snapshot(
-            page_device,
-            [
-                {"port_id": None, "ifName": "Gi0/1", "ifDescr": "Ethernet", "ifType": "ethernetCsmacd"},
-                {"port_id": None, "ifName": "Gi0/2", "ifDescr": "Ethernet", "ifType": "ethernetCsmacd"},
-            ],
-        )
-        user = make_superuser("missing-row-port-id")
-
-        context, rows = _render(_make_request(user=user), page_device, "ifDescr")
-
-        (second_row,) = [row for row in rows if row["ifName"] == "Gi0/2"]
-        assert second_row["sync_target_resolvable"] is False
-        assert "disabled" in str(context["table"].render_device_selection(None, second_row))
-
-        verify_request = make_request(
-            "post",
-            json.dumps(
-                {
-                    "device_id": page_device.pk,
-                    "interface_name": "Ethernet",
-                    "interface_name_field": "ifDescr",
-                    "port_id": None,
-                }
-            ),
-            user=user,
-            path="/verify/",
-            content_type="application/json",
-        )
-        response = make_view(SingleInterfaceVerifyView, verify_request).post(verify_request)
-
-        assert response.status_code == 404
-
     def test_duplicate_source_port_id_has_no_inline_action(self):
         from netbox_librenms_plugin.views.sync.interfaces import SyncInterfaceLagView
 
@@ -1484,7 +1441,7 @@ class TestInterfaceContextVirtualChassisOwner:
         )
 
         overrides_key = make_view(DeviceInterfaceTableView).get_vlan_overrides_key(member1, "default")
-        cache.set(overrides_key, {"100": str(group1.pk)})
+        cache.set(overrides_key, {100: f"group:{group1.pk}"})
         try:
             _context, rows = _render(_make_request(), member1)
         finally:
@@ -1492,14 +1449,13 @@ class TestInterfaceContextVirtualChassisOwner:
 
         port = _row(rows, 10)
         assert port["selected_object_id"] == member2.pk
-        assert port["vlan_group_map"][100]["group_id"] == str(group2.pk)
+        assert port["plan"].vlans.untagged.resolution.scope == f"group:{group2.pk}"
 
         VLAN.objects.filter(group=group2).delete()
         group2.delete()
         _context, rows = _render(_make_request(), member1)
         port = _row(rows, 10)
-        assert port["vlan_group_map"][100]["group_id"] == ""
-        assert port["missing_vlans"] == [100]
+        assert port["plan"].vlans.untagged.resolution == VLANResolution(VLANState.MISSING, "global")
 
     def test_verify_response_preserves_apply_to_all_vlan_group(self, client):
         """A row verify must apply the cached group before rendering its hidden input."""
@@ -1537,7 +1493,7 @@ class TestInterfaceContextVirtualChassisOwner:
         }
         seed_interfaces_snapshot(device, [port], server_key=server_key)
         overrides_key = SingleInterfaceVerifyView().get_vlan_overrides_key(device, server_key)
-        cache.set(overrides_key, {"100": str(override_group.pk)})
+        cache.set(overrides_key, {100: f"group:{override_group.pk}"})
         client.force_login(make_superuser("verify-vlan-group-override"))
 
         try:
@@ -1558,8 +1514,8 @@ class TestInterfaceContextVirtualChassisOwner:
 
         assert response.status_code == 200, response.content
         vlan_html = json.loads(response.content)["formatted_row"]["vlans"]
-        assert f'name="vlan_group_10_100" value="{override_group.pk}"' in vlan_html
-        assert f'value="{default_group.pk}"' not in vlan_html
+        assert f'name="vlan_group_10_100" value="group:{override_group.pk}"' in vlan_html
+        assert f'value="group:{default_group.pk}"' not in vlan_html
 
     def test_remote_vc_target_sync_uses_its_rack_vlan_lookup(self):
         from dcim.models import Device, Interface, Rack
@@ -1625,7 +1581,7 @@ class TestInterfaceContextVirtualChassisOwner:
             post_data={
                 "select": ["10"],
                 "device_selection_10": str(member2.pk),
-                "vlan_group_10_100": str(group2.pk),
+                "vlan_group_10_100": f"group:{group2.pk}",
                 "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
             },
             user=user,
@@ -1638,14 +1594,12 @@ class TestInterfaceContextVirtualChassisOwner:
         assert interface.untagged_vlan_id == expected_vlan.pk
         assert interface.untagged_vlan_id != wrong_vlan.pk
 
-        interface.mode = ""
-        interface.untagged_vlan = None
-        interface.save(update_fields=["mode", "untagged_vlan"])
+        # A group outside the scope of the member resolves to nothing: no VLAN of another scope takes its place.
         stale_request = _make_request(
             post_data={
                 "select": ["10"],
                 "device_selection_10": str(member2.pk),
-                "vlan_group_10_100": str(group1.pk),
+                "vlan_group_10_100": f"group:{group1.pk}",
                 "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
             },
             user=user,
@@ -1657,6 +1611,7 @@ class TestInterfaceContextVirtualChassisOwner:
         assert stale_response.status_code == 302
         interface.refresh_from_db()
         assert interface.untagged_vlan_id == expected_vlan.pk
+        assert Interface.objects.filter(untagged_vlan__isnull=False).count() == 1
 
         clear_request = _make_request(
             post_data={
@@ -1688,7 +1643,7 @@ class TestSyncInterfacesViewPost:
         from django.db import IntegrityError
 
         from netbox_librenms_plugin.tests.view_test_helpers import make_superuser, message_texts
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+        from netbox_librenms_plugin.views.sync import interfaces as interface_views
 
         device = seed_mapping(make_device("outer-commit-integrity"), "default", own=501)
         port = {
@@ -1712,128 +1667,11 @@ class TestSyncInterfacesViewPost:
         def raise_integrity_error(*args, **kwargs):
             raise IntegrityError("deferred FK violated at COMMIT")
 
-        monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", raise_integrity_error)
+        monkeypatch.setattr(interface_views, "apply_rows", raise_integrity_error)
         response = _post(view, request, object_type="device", object_id=device.pk)
 
         assert response.status_code == 302
         assert any("rolled back by a concurrent change" in text for text in message_texts(request, "error"))
-
-    @pytest.mark.parametrize("source", ["host", "oob"])
-    def test_vlan_maps_cover_only_selected_row_owners(self, source):
-        """One selected row must not build VLAN scope maps for unrelated chassis members."""
-        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
-
-        _virtual_chassis, (page_device, target_device, _unrelated_member) = make_virtual_chassis_members(
-            "selected-vlan-owner-scope",
-            count=3,
-        )
-        seed_mapping(page_device, "default", own=501)
-        port = {
-            "port_id": 10,
-            "ifName": "Ethernet2",
-            "ifDescr": "Ethernet2",
-            "ifAlias": "",
-            "ifType": "ethernetCsmacd",
-            "ifSpeed": 1_000_000_000,
-            "ifPhysAddress": "",
-            "ifMtu": 1500,
-            "ifAdminStatus": "up",
-        }
-        request = _make_request(
-            post_data={
-                "select": ["10"],
-                "device_selection_10": str(target_device.pk),
-                "exclude_columns": ["mac_address", "description", "mtu", "speed", "type"],
-            },
-            user=make_superuser("selected-vlan-owner-scope"),
-        )
-        view = _sync_view()
-        if source == "oob":
-            _link_oob(page_device)
-            seed_ports(page_device, [], oob_ports=[port])
-        else:
-            seed_ports(page_device, [port])
-
-        response = _post(view, request, object_type="device", object_id=page_device.pk)
-
-        assert response.status_code == 302
-        assert set(view._lookup_maps_by_owner) == {target_device.pk}
-
-    def test_auto_selected_owner_materializes_only_port_id_candidates(self, client, settings, monkeypatch):
-        """One inferred row must not hydrate every Interface in a large chassis."""
-        from dcim.models import Interface
-        from django.db.models.signals import post_init
-
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        _virtual_chassis, (page_device, target_device) = make_virtual_chassis_members("auto-owner-candidate-scope")
-        seed_mapping(page_device, "default", own=501)
-        target = make_interface(target_device, "Ethernet2")
-        seed_mapping(target, own=10, save=False)
-        target.save()
-        for index in range(40):
-            make_interface(page_device, f"unrelated-{index}")
-        materialized_interface_ids = []
-        inferred = []
-        real_inference = SyncInterfacesView._infer_snapshot_target_ids
-
-        def capture_interface(instance, **_kwargs):
-            materialized_interface_ids.append(instance.pk)
-
-        def observed_inference(self, *args, **kwargs):
-            # The real attempt calls the inference with its own selection; this only records what it reads.
-            post_init.connect(capture_interface, sender=Interface, weak=False)
-            try:
-                inferred.append(real_inference(self, *args, **kwargs))
-            finally:
-                post_init.disconnect(capture_interface, sender=Interface)
-            return inferred[-1]
-
-        monkeypatch.setattr(SyncInterfacesView, "_infer_snapshot_target_ids", observed_inference)
-        port = {**_PORT_KEYS_UNSET, "port_id": 10, "ifName": "Ethernet2", "ifType": "ethernetCsmacd"}
-        _post_sync(client, settings, page_device, [port], [10])
-
-        assert inferred == [{10: target_device.pk}]
-        assert len(materialized_interface_ids) <= 5
-
-    def test_auto_selected_owner_batches_large_candidate_lookup(self, client, settings, monkeypatch):
-        """Many inferred rows must not produce one unbounded stable-ID query."""
-        from django.db import connection
-
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        _virtual_chassis, (page_device, target_device) = make_virtual_chassis_members("auto-owner-batched-lookup")
-        seed_mapping(page_device, "default", own=501)
-        port_ids = set(range(1, 301))
-        ports = [
-            {
-                **_PORT_KEYS_UNSET,
-                "port_id": port_id,
-                "ifName": f"Ethernet2/{port_id}",
-                "ifType": "ethernetCsmacd",
-            }
-            for port_id in port_ids
-        ]
-        parameter_counts = []
-        inferred = []
-        real_inference = SyncInterfacesView._infer_snapshot_target_ids
-
-        def capture_parameters(execute, sql, params, many, context):
-            parameter_counts.append(len(params or ()))
-            return execute(sql, params, many, context)
-
-        def observed_inference(self, *args, **kwargs):
-            # The real attempt calls the inference with its own selection; this only records its SQL.
-            with connection.execute_wrapper(capture_parameters):
-                inferred.append(real_inference(self, *args, **kwargs))
-            return inferred[-1]
-
-        monkeypatch.setattr(SyncInterfacesView, "_infer_snapshot_target_ids", observed_inference)
-        # One selected row: the inference still reads every row of the snapshot.
-        _post_sync(client, settings, page_device, ports, [1])
-
-        assert inferred == [{port_id: target_device.pk for port_id in port_ids}]
-        assert max(parameter_counts) < 2_000
 
     def test_excluding_type_does_not_promote_or_link_a_non_lag_aggregate(self):
         """The relationship pass must honor the form's explicit Type exclusion."""
@@ -1994,7 +1832,7 @@ class TestSyncInterfacesViewPost:
 
         user = make_user_with_perms(
             "cross-page-parent-vlan",
-            [("view", Device), ("add", Interface), ("change", Interface)],
+            [("view", model) for model in (Device, VLAN, VLANGroup)] + [("add", Interface), ("change", Interface)],
         )
         request = _make_request(
             post_data={
@@ -2037,10 +1875,6 @@ class TestSyncInterfacesViewPost:
 
     def test_selected_lag_includes_member_from_another_page(self):
         from dcim.models import Device, Interface
-        from django.db import connection
-        from django.test.utils import CaptureQueriesContext
-
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
         _virtual_chassis, (page_device, member_device) = make_virtual_chassis_members("cross-page-lag-member")
         seed_mapping(page_device, "default", own=501)
@@ -2064,17 +1898,7 @@ class TestSyncInterfacesViewPost:
             user=user,
         )
 
-        class QueryCheckedSyncInterfacesView(SyncInterfacesView):
-            target_lookup_queries = None
-
-            def _sync_interface_relationships(self, obj, *args, **kwargs):
-                with CaptureQueriesContext(connection) as captured:
-                    for port_id in self._selected_port_ids:
-                        self._resolve_row_target_device(obj, port_id=port_id)
-                self.target_lookup_queries = len(captured)
-                return super()._sync_interface_relationships(obj, *args, **kwargs)
-
-        view = make_view(QueryCheckedSyncInterfacesView)
+        view = _sync_view()
         seed_ports(
             page_device,
             [
@@ -2104,7 +1928,6 @@ class TestSyncInterfacesViewPost:
         assert member.lag_id == aggregate.pk
         assert aggregate.device_id == page_device.pk
         assert member.device_id == member_device.pk
-        assert view.target_lookup_queries == 0
 
     @pytest.mark.parametrize("physical_ifname", ["ge-2/0/0", "2/1/1"])
     def test_off_page_physical_member_uses_ifname_owner_in_ifdescr_mode(self, physical_ifname):
@@ -2496,7 +2319,7 @@ class TestSyncInterfacesViewPost:
         seed_ports(
             device,
             [
-                {"port_id": 11, "ifName": "Ethernet2", "ifDescr": None, "ifType": "ipForward", "ifAdminStatus": "up"},
+                {**_PORT_KEYS_UNSET, "port_id": 11, "ifName": "Ethernet2", "ifType": "ipForward"},
                 {"port_id": 10, "ifName": "Ethernet1", "ifDescr": "Ethernet1", "ifAdminStatus": "up"},
             ],
             [port_pair(11, 10)],
@@ -2867,45 +2690,6 @@ class TestSyncInterfacesViewPost:
             if bound is not None:
                 assert interface.pk == bound.pk
             assert Interface.objects.filter(device__in=[page, member]).count() == 1
-
-    def test_a_synced_oob_interface_shows_as_matched(self):
-        """Once synced, the OOB row must stop reading as "not in NetBox".
-
-        Resolution is by the stable port_id, never by name, so it can only ever bind to the
-        interface that actually stores that port id.
-        """
-        from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
-        from netbox_librenms_plugin.interface_relationships import (
-            RelationshipResolutionContext,
-            build_interface_index,
-            resolve_relationship_row,
-        )
-
-        device = make_device("oob-matched-host")
-        iface = make_interface(device, "iDRAC-NIC")
-        seed_mapping(iface, own=9401, save=False)
-        iface.save()
-
-        # The real index the view builds, so resolution runs against real lookup structures.
-        index = build_interface_index(device, "default")
-        port = {"port_id": 9401, "ifName": "iDRAC-NIC", "_source": OOB_INVENTORY_SOURCE}
-        context = RelationshipResolutionContext(
-            obj=device,
-            server_key="default",
-            catalog_index=index,
-            display_index=index,
-            related_index=index,
-            source_index=index,
-            actionable_owner_ids={device.pk},
-            changeable_interface_ids={iface.pk},
-            viewable_interface_ids={iface.pk},
-            can_write=True,
-        )
-
-        resolved = resolve_relationship_row(context, port, device, "ifName", {9401}, set(), {})
-
-        assert resolved == iface, "the OOB row owns this interface by port_id"
-        assert port["exists_in_netbox"] is True
 
     @pytest.mark.parametrize("selected_port_id", ["98", "99"])
     def test_a_shared_lom_row_is_reported_only_when_selected(self, selected_port_id):
@@ -3388,19 +3172,6 @@ class TestSyncInterfacesViewSyncInterfaceDevice:
         assert iface.enabled is True
         assert iface.type  # a real NetBox type was resolved from ifType (non-empty)
 
-    def test_sync_interface_outside_the_attempt_fails_with_the_selection_rule(self):
-        """A caller outside the attempt has no row selection, so the row sync stops with the rule and writes nothing."""
-        from dcim.models import Interface
-
-        view = self._make_view()
-        dev = make_device("sync-no-attempt")
-        librenms_port = {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": None}
-
-        with pytest.raises(RuntimeError, match=r"only inside _sync_attempt, after _lock_sync_scope"):
-            view.sync_interface(dev, librenms_port, ["vlans"], "ifName", "Gi0/1")
-
-        assert not Interface.objects.filter(device=dev).exists()
-
     @pytest.mark.django_db
     def test_foreign_port_id_refuses_local_same_named_interface(self, client, settings):
         """A foreign port binding prevents every local field change, even when names match."""
@@ -3807,7 +3578,7 @@ class TestSyncLagAndParentRelationships:
         port_stack = [port_pair(port_id, 10_000 + port_id) for port_id in source_ids]
         parameter_counts = []
         locked_interface_ids = set()
-        real_pass = SyncInterfacesView._sync_interface_relationships
+        real_attempt = SyncInterfacesView._sync_attempt
 
         def capture_parameters(execute, sql, params, many, context):
             parameter_counts.append(len(params or ()))
@@ -3821,15 +3592,13 @@ class TestSyncLagAndParentRelationships:
                     locked_interface_ids.update(row[0] for row in cursor.fetchall())
             return result
 
-        def observed_pass(self, *args, **kwargs):
-            # The real attempt calls the pass with its own selection; this only records the SQL of the pass.
+        def observed_attempt(self, *args, **kwargs):
             with connection.execute_wrapper(capture_parameters):
-                return real_pass(self, *args, **kwargs)
+                return real_attempt(self, *args, **kwargs)
 
-        monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", observed_pass)
-        _post_sync(client, settings, device, ports_data, source_ids, port_stack=port_stack)
+        monkeypatch.setattr(SyncInterfacesView, "_sync_attempt", observed_attempt)
+        _post_sync(client, settings, device, ports_data, [row["port_id"] for row in ports_data], port_stack=port_stack)
 
-        assert parameter_counts, "the attempt did not run the relationship pass"
         assert max(parameter_counts) < 2_000
         assert locked_interface_ids
         assert unrelated.pk not in locked_interface_ids
@@ -3923,7 +3692,7 @@ class TestSyncLagAndParentRelationships:
         """A failed link must leave source_iface's FK unmutated — it is reused across rows via the shared index."""
         from django.core.exceptions import ValidationError
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         device = self._make_device()
         # A virtual interface cannot be assigned to a LAG, so the link fails full_clean.
@@ -3932,7 +3701,7 @@ class TestSyncLagAndParentRelationships:
         assert member.lag_id is None
 
         with pytest.raises(ValidationError):
-            _apply_interface_relationship(member, "lag", agg, prepare_related=None)
+            apply_interface_relationship(member, "lag", agg, prepare_related=None)
 
         # The attempted FK is rolled back in memory so a later edge reusing this instance doesn't
         # validate against — or persist — the failed link.
@@ -3950,7 +3719,7 @@ class TestSyncLagAndParentRelationships:
         from dcim.models import Interface
 
         from netbox_librenms_plugin import utils
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         _vc, (member1, member2) = make_virtual_chassis_members("relationship-vc-clean-bug")
         child = make_interface(member2, "Ethernet4.100", iface_type="virtual")
@@ -3964,7 +3733,7 @@ class TestSyncLagAndParentRelationships:
 
         monkeypatch.setattr(utils, "_get_netbox_version_tuple", lambda: (4, 4, 0))
         monkeypatch.setattr(Interface, "clean", netbox_44_clean)
-        _apply_interface_relationship(child, "parent", parent)
+        apply_interface_relationship(child, "parent", parent)
 
         child.refresh_from_db()
         assert child.parent_id == parent.pk
@@ -3974,7 +3743,7 @@ class TestSyncLagAndParentRelationships:
         from dcim.models import Interface
 
         from netbox_librenms_plugin import utils
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         _vc, (member1, member2) = make_virtual_chassis_members("relationship-vc-clean-fixed")
         child = make_interface(member2, "Ethernet7.100", iface_type="virtual")
@@ -3986,7 +3755,7 @@ class TestSyncLagAndParentRelationships:
         monkeypatch.setattr(utils, "_get_netbox_version_tuple", lambda: (4, 4, 1))
         monkeypatch.setattr(Interface, "clean", raise_core_bug)
         with pytest.raises(AttributeError):
-            _apply_interface_relationship(child, "parent", parent)
+            apply_interface_relationship(child, "parent", parent)
 
         child.refresh_from_db()
         assert child.parent_id is None
@@ -3995,7 +3764,7 @@ class TestSyncLagAndParentRelationships:
         """Only the cross-chassis edge is tolerated: NetBox never reaches that branch otherwise."""
         from dcim.models import Interface
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         device = make_device("relationship-clean-bug-standalone")
         child = make_interface(device, "Ethernet5.100", iface_type="virtual")
@@ -4006,7 +3775,7 @@ class TestSyncLagAndParentRelationships:
 
         monkeypatch.setattr(Interface, "clean", raise_core_bug)
         with pytest.raises(AttributeError):
-            _apply_interface_relationship(child, "parent", parent)
+            apply_interface_relationship(child, "parent", parent)
 
         child.refresh_from_db()
         assert child.parent_id is None
@@ -4015,7 +3784,7 @@ class TestSyncLagAndParentRelationships:
         """The tolerance is keyed on the failing attribute, not on the shape of the edge alone."""
         from dcim.models import Interface
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         _vc, (member1, member2) = make_virtual_chassis_members("relationship-vc-other-error")
         child = make_interface(member2, "Ethernet6.100", iface_type="virtual")
@@ -4026,7 +3795,7 @@ class TestSyncLagAndParentRelationships:
 
         monkeypatch.setattr(Interface, "clean", raise_unrelated_error)
         with pytest.raises(AttributeError):
-            _apply_interface_relationship(child, "parent", parent)
+            apply_interface_relationship(child, "parent", parent)
 
         child.refresh_from_db()
         assert child.parent_id is None
@@ -4035,7 +3804,7 @@ class TestSyncLagAndParentRelationships:
         """A VMInterface validation error must not be replaced by a missing device attribute."""
         from virtualization.models import VMInterface
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         vm = make_vm("relationship-vm-clean-error")
         child = VMInterface.objects.create(virtual_machine=vm, name="Ethernet1.100")
@@ -4047,7 +3816,7 @@ class TestSyncLagAndParentRelationships:
 
         monkeypatch.setattr(VMInterface, "clean", raise_original)
         with pytest.raises(AttributeError) as raised:
-            _apply_interface_relationship(child, "parent", parent)
+            apply_interface_relationship(child, "parent", parent)
 
         assert raised.value is original
         child.refresh_from_db()
@@ -4093,30 +3862,6 @@ class TestSyncLagAndParentRelationships:
         oob_iface.refresh_from_db()
         _assert_snapshot_read(response.wsgi_request)
         assert oob_iface.lag_id is None  # OOB row skipped → no link persisted on the controller iface
-
-    def test_relationship_selector_drops_a_selected_oob_port_with_its_own_edge(self, db):
-        """A selected OOB port with an edge reaches the OOB filters, and only the host rows remain in both outputs."""
-        from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
-        from netbox_librenms_plugin.utils import get_interface_port_identity_sets, normalize_relationship_maps
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        device = self._make_device()
-        ports_data = [
-            {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10},
-            {**_PORT_KEYS_UNSET, "ifName": "Po1", "port_id": 100, "ifType": "ieee8023adLag"},
-            {**_PORT_KEYS_UNSET, "ifName": "idrac0", "port_id": 999, "_source": OOB_INVENTORY_SOURCE},
-        ]
-        relationship_maps = normalize_relationship_maps({"lag_members": {"10": "100", "999": "100"}})
-        unique_port_ids, _names = get_interface_port_identity_sets(ports_data, "ifName")
-        view = make_view(SyncInterfacesView, librenms_api=False, _selected_port_ids={"10", "999"})
-
-        selected, port_by_id = view._relationship_source_rows(
-            device, ports_data, relationship_maps, unique_port_ids, "ifName"
-        )
-
-        assert 999 in unique_port_ids
-        assert selected == {"10"}
-        assert set(port_by_id) == {"10", "100"}
 
 
 # A POSTed valid non-default server_key must scope the sync to that server without 500ing on a
@@ -4323,14 +4068,10 @@ class TestBulkRelationshipRobustness:
     """Real-DB coverage for the bulk LAG/parent relationship pass robustness fixes."""
 
     def test_relationship_candidates_cost_one_regex_per_path_and_match_exactly(self, db):
-        """A full batch of port IDs builds one regex per JSON path, and each ID finds only its own row."""
+        """Many port IDs build one regex per JSON path, and each ID finds only its own row."""
         from dcim.models import Interface
 
-        from netbox_librenms_plugin.interface_relationships import (
-            RELATIONSHIP_CANDIDATE_BATCH_SIZE,
-            relationship_candidate_ids,
-            relationship_candidate_q,
-        )
+        from netbox_librenms_plugin.interface_relationships import relationship_candidate_q
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
         device = make_device("rel-candidates")
@@ -4338,40 +4079,12 @@ class TestBulkRelationshipRobustness:
         for name, value in (("Et1", {"default": 8101}), ("Et2", {"default": {"id": "008102"}}), ("Et3", "8103")):
             expected.add(seed_stored_mapping(make_interface(device, name), value, save=True).pk)
         seed_stored_mapping(make_interface(device, "Et4"), {"default": 81010}, save=True)
-        port_ids = [8101, "8102", 8103, 810, *range(9100, 9100 + RELATIONSHIP_CANDIDATE_BATCH_SIZE)]
+        port_ids = [8101, "8102", 8103, 810, *range(9100, 9160)]
 
-        batch = port_ids[:RELATIONSHIP_CANDIDATE_BATCH_SIZE]
-        sql = str(Interface.objects.filter(relationship_candidate_q(Interface, "default", batch, ())).query)
+        found = Interface.objects.filter(relationship_candidate_q(Interface, "default", port_ids, ()))
 
-        assert sql.count(" ~ ") == 4
-        assert relationship_candidate_ids(device, "default", port_ids, ()) == expected
-
-    def test_bulk_lag_persist_does_not_clobber_concurrent_edits(self, db):
-        """The bulk LAG persist writes only the changed FK/type columns, so a concurrent edit to other fields of the stale in-memory objects isn't lost (no full-row overwrite)."""
-        from dcim.models import Interface
-
-        from netbox_librenms_plugin.tests.conftest import make_device, make_interface
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-
-        device = make_device("toctou")
-        member = make_interface(device, "Et1", iface_type="1000base-t")
-        agg = make_interface(device, "Po1", iface_type="1000base-t")
-        # In-memory objects now hold stale descriptions; a concurrent writer commits fresh
-        # descriptions straight to the DB after these objects were loaded.
-        member.description = "member-stale"
-        agg.description = "agg-stale"
-        Interface.objects.filter(pk=member.pk).update(description="member-fresh")
-        Interface.objects.filter(pk=agg.pk).update(description="agg-fresh")
-
-        view = object.__new__(SyncInterfacesView)
-        view._apply_relationship_edge(member, "lag", agg, SyncInterfacesView._prepare_bulk_lag_aggregate, "LAG")
-
-        agg.refresh_from_db()
-        member.refresh_from_db()
-        assert agg.type == "lag"  # the intended mutation persisted
-        assert member.lag_id == agg.pk  # the link persisted
-        assert agg.description == "agg-fresh"  # concurrent edit NOT clobbered
-        assert member.description == "member-fresh"  # concurrent edit NOT clobbered
+        assert str(found.query).count(" ~ ") == 4
+        assert set(found.values_list("pk", flat=True)) == expected
 
     def test_locked_interface_index_preloads_relationship_validation_owners(self, django_assert_num_queries):
         from dcim.models import Location, Rack
@@ -4379,7 +4092,7 @@ class TestBulkRelationshipRobustness:
         from django.test.utils import CaptureQueriesContext
         from ipam.models import VLAN
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         _virtual_chassis, (member1, member2) = make_virtual_chassis_members("relationship-index")
         location = Location.objects.create(
@@ -4423,7 +4136,7 @@ class TestBulkRelationshipRobustness:
                 assert indexed_source.untagged_vlan.site_id == member2.site_id
             indexed_parent = index["by_name"][parent.name][0]
             with CaptureQueriesContext(connection) as queries:
-                _apply_interface_relationship(indexed_source, "parent", indexed_parent)
+                apply_interface_relationship(indexed_source, "parent", indexed_parent)
             assert not any('SELECT 1 AS "a" FROM "dcim_interface"' in query["sql"] for query in queries)
 
     def test_locked_vm_interface_index_preloads_full_clean_relationships(self, django_assert_num_queries):
@@ -4432,7 +4145,7 @@ class TestBulkRelationshipRobustness:
         from ipam.models import VLAN
         from virtualization.models import VMInterface
 
-        from netbox_librenms_plugin.views.sync.interfaces import _apply_interface_relationship
+        from netbox_librenms_plugin.interface_apply import apply_interface_relationship
 
         vm = make_vm("relationship-index-vm")
         site = make_device("relationship-index-vm-site").site
@@ -4460,7 +4173,7 @@ class TestBulkRelationshipRobustness:
                 assert indexed_source.untagged_vlan.site_id == site.pk
             indexed_parent = index["by_name"][parent.name][0]
             with CaptureQueriesContext(connection) as queries:
-                _apply_interface_relationship(indexed_source, "parent", indexed_parent)
+                apply_interface_relationship(indexed_source, "parent", indexed_parent)
             assert not any('SELECT 1 AS "a" FROM "virtualization_vminterface"' in query["sql"] for query in queries)
 
 
@@ -4698,11 +4411,11 @@ class TestPromoteLagAggregateShared:
     """The bulk and single-row LAG endpoints promote the aggregate through one shared helper."""
 
     def test_bulk_returns_persist_restore_and_restore_reverts_in_memory(self):
-        """_prepare_bulk_lag_aggregate returns (persist, restore); restore reverts the in-memory type."""
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+        """The bulk sync gets (persist, restore); restore reverts the in-memory type."""
+        from netbox_librenms_plugin.interface_apply import promote_lag_aggregate
 
         agg = make_interface(make_device("lag-bulk"), "ae0", iface_type="other")
-        result = SyncInterfacesView._prepare_bulk_lag_aggregate(agg)
+        result = promote_lag_aggregate(agg, with_restore=True)
 
         assert isinstance(result, tuple)
         persist, restore = result
@@ -4728,10 +4441,11 @@ class TestPromoteLagAggregateShared:
 
     def test_already_lag_returns_none(self):
         """An aggregate already type=lag needs no promotion (both entry points return None)."""
-        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfaceLagView, SyncInterfacesView
+        from netbox_librenms_plugin.interface_apply import promote_lag_aggregate
+        from netbox_librenms_plugin.views.sync.interfaces import SyncInterfaceLagView
 
         agg = make_interface(make_device("lag-noop"), "ae0", iface_type="lag")
-        assert SyncInterfacesView._prepare_bulk_lag_aggregate(agg) is None
+        assert promote_lag_aggregate(agg, with_restore=True) is None
         assert object.__new__(SyncInterfaceLagView)._prepare_related(agg) is None
 
 

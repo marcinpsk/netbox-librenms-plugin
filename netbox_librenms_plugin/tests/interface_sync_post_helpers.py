@@ -1,15 +1,25 @@
 """Seed the interface snapshot and post the interface sync as the browser does, for end-to-end sync tests."""
 
 import json
+import re
 from types import SimpleNamespace
 
+from core.models import ObjectChange
+from dcim.models import Interface
+from django.contrib.contenttypes.models import ContentType
 from django.urls import reverse
 
+from netbox_librenms_plugin.assessment.interfaces import InterfaceChoices, plan_interface_rows
+from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher
+from netbox_librenms_plugin.interface_state import load_interface_state
 from netbox_librenms_plugin.middleware import REQUEST_FAILED_EVENT
-from netbox_librenms_plugin.tests.conftest import make_interface
+from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.sync_view_scope import SyncViewScope
+from netbox_librenms_plugin.tests.conftest import make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+from netbox_librenms_plugin.tests.source_snapshot_helpers import interface_rows, seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
 SERVER_KEY = "default"
@@ -35,6 +45,32 @@ def sync_port(port_id, name, *, alias="", mac="", if_type="ethernetCsmacd", **ex
 def seed_ports(owner, ports, port_stack=(), **kwargs):
     """Store an interfaces snapshot of *owner* with *ports* and the *port_stack* pairs, as a refresh of the tab does."""
     return seed_interfaces_snapshot(owner, ports, port_stack, server_key=SERVER_KEY, **kwargs)
+
+
+def plan_device_rows(subject, ports, *, user=None, port_stack=(), oob_ports=None, **choices):
+    """
+    Plan *ports* as the tab does: the assessed snapshot against the state that *user* may see.
+
+    Returns:
+        tuple: The ``InterfaceState`` and the plans by port ID. *choices* are the fields of ``InterfaceChoices``.
+
+    """
+    user = user or make_superuser("row-plan-user")
+    seed_ports(subject, ports, port_stack, oob_ports=oob_ports)
+    assessment = interface_rows(subject)
+    chassis = SyncViewScope(user, subject).chassis
+    state = load_interface_state(
+        subject,
+        members=chassis.attribution_members,
+        visible_ids=chassis.visible_ids,
+        user=user,
+        server_key=SERVER_KEY,
+        ports=assessment["ports"],
+        rules=InterfaceRuleMatcher.load(),
+        vlan_scopes=VlanAssignmentMixin().interface_vlan_scopes(chassis.visible, user),
+        compared=True,
+    )
+    return state, plan_interface_rows(assessment, InterfaceChoices(**choices), state, name_field="ifName")
 
 
 def bound_interface(device, name, port_id, *, iface_type="other"):
@@ -70,6 +106,16 @@ def sync_page(owner):
         else "plugins:netbox_librenms_plugin:vm_librenms_sync"
     )
     return "http://testserver" + reverse(url_name, kwargs={"pk": owner.pk}) + "?tab=interfaces"
+
+
+def shown_vlan_choices(client, owner, *, interface_name_field="ifName"):
+    """Return the VLAN scope that the interfaces tab of *owner* submits for each VID, by form field."""
+    page = client.get(f"{sync_page(owner)}&server_key={SERVER_KEY}&interface_name_field={interface_name_field}")
+    fields = re.findall(
+        r'<input type="hidden" name="(vlan_group_[^"]+)" value="([^"]*)"([^>]*)>', page.content.decode()
+    )
+    # A disabled field submits nothing: the VID has no single scope and the user chose none.
+    return {name: value for name, value, attributes in fields if "disabled" not in attributes}
 
 
 def post_interface_sync(
@@ -122,6 +168,15 @@ def count_sync_attempts(monkeypatch):
 
     monkeypatch.setattr(SyncInterfacesView, "_lock_selected_device_targets", counting_lock)
     return state
+
+
+def written_port_ids(response):
+    """Return the LibreNMS port ID of every device interface that the request of *response* created or changed."""
+    changes = ObjectChange.objects.filter(
+        request_id=response.wsgi_request.id, changed_object_type=ContentType.objects.get_for_model(Interface)
+    )
+    written = Interface.objects.filter(pk__in=changes.values("changed_object_id"))
+    return {read_mapping(interface).own_id(SERVER_KEY) for interface in written}
 
 
 def assert_try_again_answer(response, device, htmx, message):

@@ -69,8 +69,8 @@ ALLOWED = [
         "Only the mapping storage of a Device, VM or interface; last_updated is added here.",
     ),
     (
-        "views/sync/interfaces.py",
-        "_apply_interface_relationship",
+        "interface_apply.py",
+        "apply_interface_relationship",
         "source_iface",
         NOT_A_LITERAL,
         "source_fields holds only the relationship columns and type; last_updated is added at the save.",
@@ -178,7 +178,7 @@ def test_the_scan_reads_the_production_partial_saves():
         if not violations
     ]
 
-    assert ("views/sync/interfaces.py", "_promote_lag_aggregate._persist") in saves
+    assert ("interface_apply.py", "promote_lag_aggregate._persist") in saves
 
 
 @pytest.mark.parametrize(

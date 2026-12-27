@@ -19,11 +19,9 @@ from netbox_librenms_plugin.identity_rule import (
     log_refusal,
 )
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.server_mappings import MappingRole, identity_owners, read_mapping
 from netbox_librenms_plugin.sync_view_scope import SyncViewScope, visible_to
-from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode
 
 logger = logging.getLogger(__name__)
 
@@ -1417,9 +1415,9 @@ class VlanAssignmentMixin:
             if group.scope_type_id is None or (group.scope_type_id, group.scope_id) in scope_keys
         ]
 
-    def _build_vlan_lookup_maps(self, vlan_groups, user=None):
+    def vlans_by_vid(self, vlan_groups, user=None):
         """
-        Build lookup dictionaries for VLAN matching.
+        Return the VLANs of *vlan_groups* and the global VLANs, by VID.
 
         Args:
             vlan_groups (list[VLANGroup]): The VLAN groups to include.
@@ -1427,205 +1425,17 @@ class VlanAssignmentMixin:
                 IPAM data into a response must pass the requesting user.
 
         Returns:
-            dict: A dictionary with these lookup maps:
-
-                - vid_to_groups: {vid: [vlan_group, ...]}, VID to groups containing that VID.
-                - vid_group_to_vlan: {(vid, group_id): vlan}, unique per-group lookup.
-                - vid_to_vlans: {vid: [vlan, ...]}, all VLANs with that VID.
-                - vid_name_to_vlan: {(vid, name): vlan}, VID and name lookup.
+            dict[int, list[VLAN]]: The VLANs by VID.
 
         """
+        from django.db.models import Q
         from ipam.models import VLAN
 
-        # Get all VLANs from relevant groups and global VLANs
-        group_pks = [g.pk for g in vlan_groups]
-        visible_vlans = self._vlan_visible_queryset(VLAN, user)
-        vlans = visible_vlans.filter(group__pk__in=group_pks).select_related("group")
-        # Also get global VLANs (no group)
-        global_vlans = visible_vlans.filter(group__isnull=True)
-        return self._index_vlans([*vlans, *global_vlans])
-
-    @staticmethod
-    def _index_vlans(vlans):
-        """Build VLAN lookup dictionaries from an already loaded VLAN iterable."""
-        vid_to_groups = {}
-        vid_group_to_vlan = {}
-        vid_to_vlans = {}
-        vid_name_to_vlan = {}
-
-        for vlan in vlans:
-            vid = vlan.vid
-            group = vlan.group
-            group_id = group.pk if group else None
-            name = vlan.name
-
-            # Build VID to groups lookup for ambiguity detection (group VLANs only)
-            if group:
-                if vid not in vid_to_groups:
-                    vid_to_groups[vid] = []
-                if group not in vid_to_groups[vid]:
-                    vid_to_groups[vid].append(group)
-
-            # Build (vid, group_id) to vlan lookup
-            vid_group_to_vlan[(vid, group_id)] = vlan
-
-            # Build VID to all VLANs list (for dropdown options)
-            if vid not in vid_to_vlans:
-                vid_to_vlans[vid] = []
-            vid_to_vlans[vid].append(vlan)
-
-            # Build (vid, name) to vlan lookup
-            vid_name_to_vlan[(vid, name)] = vlan
-
-        return {
-            "vid_to_groups": vid_to_groups,
-            "vid_group_to_vlan": vid_group_to_vlan,
-            "vid_to_vlans": vid_to_vlans,
-            "vid_name_to_vlan": vid_name_to_vlan,
-        }
-
-    def restrict_vlan_lookup_maps(self, lookup_maps, vlan_groups):
-        """Restrict union lookup maps to the supplied device-relevant groups and globals."""
-        group_ids = {group.pk for group in vlan_groups}
-        vlans = {
-            vlan.pk: vlan
-            for candidates in lookup_maps.get("vid_to_vlans", {}).values()
-            for vlan in candidates
-            if vlan.group_id is None or vlan.group_id in group_ids
-        }
-        return self._index_vlans(vlans.values())
-
-    def _add_vlan_group_selection(self, port, lookup_maps, device, vlan_group_overrides=None):
-        """
-        Add per-VLAN group auto-selection data to port record.
-
-        Sets:
-        - vlan_group_map: {vid: {"group_id": str, "group_name": str, "is_ambiguous": bool}}
-          Maps each VID to its auto-selected VLAN group based on scope hierarchy.
-          If vlan_group_overrides contains a user selection for a VID, that takes
-          precedence over auto-selection.
-
-        Args:
-            port (dict): The LibreNMS port record to update.
-            lookup_maps (dict): The VLAN lookup maps for the row's device.
-            device (Device): The device used for scope-specific group selection.
-            vlan_group_overrides (dict | None): Optional apply-to-all selections keyed by VID.
-
-        """
-        vid_to_groups = lookup_maps.get("vid_to_groups", {})
-        untagged_vid = port.get("untagged_vlan")
-        tagged_vids = port.get("tagged_vlans", [])
-
-        all_vids = []
-        if untagged_vid:
-            all_vids.append(untagged_vid)
-        all_vids.extend(tagged_vids)
-
-        vlan_group_map = {}
-        for vid in all_vids:
-            groups = vid_to_groups.get(vid, [])
-            if len(groups) == 1:
-                vlan_group_map[vid] = {
-                    "group_id": str(groups[0].pk),
-                    "group_name": groups[0].name,
-                    "is_ambiguous": False,
-                }
-            elif len(groups) > 1:
-                most_specific = self._select_most_specific_group(groups, device)
-                if most_specific:
-                    vlan_group_map[vid] = {
-                        "group_id": str(most_specific.pk),
-                        "group_name": most_specific.name,
-                        "is_ambiguous": False,
-                    }
-                else:
-                    vlan_group_map[vid] = {
-                        "group_id": "",
-                        "group_name": "Ambiguous",
-                        "is_ambiguous": True,
-                    }
-            else:
-                vlan_group_map[vid] = {
-                    "group_id": "",
-                    "group_name": "Global",
-                    "is_ambiguous": False,
-                }
-
-        # Apply user overrides from "apply to all" selections (persisted in cache)
-        if vlan_group_overrides:
-            from ipam.models import VLANGroup
-
-            # Batch-fetch all referenced override group IDs to avoid N+1 queries
-            override_group_ids = {
-                group_id
-                for vid in all_vids
-                if str(vid) in vlan_group_overrides
-                and (group_id := coerce_model_pk(vlan_group_overrides[str(vid)])) is not None
-            }
-            override_groups_by_id = {}
-            if override_group_ids:
-                override_groups_by_id = VLANGroup.objects.in_bulk(list(override_group_ids))
-            # Scope is fixed for this port, even when several VIDs carry overrides.
-            allowed_group_ids = {candidate.pk for candidate in port.get("vlan_groups", [])}
-
-            for vid in all_vids:
-                vid_str = str(vid)
-                if vid_str in vlan_group_overrides:
-                    raw_override_group_id = vlan_group_overrides[vid_str]
-                    override_group_id = coerce_model_pk(raw_override_group_id)
-                    if override_group_id is not None:
-                        group = override_groups_by_id.get(override_group_id)
-                        # The row's in-scope groups, not only groups that already carry the VID:
-                        # "apply to all" exists to put the VLAN into a group that lacks it.
-                        if group and group.pk in allowed_group_ids:
-                            vlan_group_map[vid] = {
-                                "group_id": str(group.pk),
-                                "group_name": group.name,
-                                "is_ambiguous": False,
-                            }
-                        # Keep auto-selection when the group was deleted or is out of the row's scope.
-                    elif raw_override_group_id == "" and (vid, None) in lookup_maps.get("vid_group_to_vlan", {}):
-                        # User explicitly chose "No Group (Global)"
-                        vlan_group_map[vid] = {
-                            "group_id": "",
-                            "group_name": "Global",
-                            "is_ambiguous": False,
-                        }
-
-        port["vlan_group_map"] = vlan_group_map
-
-    def _add_missing_vlans_info(self, port, lookup_maps):
-        """
-        Add missing VLANs info to port record for warning display.
-
-        Sets:
-        - missing_vlans: List of VIDs not found in any NetBox VLAN group
-
-        Args:
-            port (dict): The port record to update.
-            lookup_maps (dict): The VLAN lookup maps used to find missing VIDs.
-
-        """
-        vid_to_vlans = lookup_maps.get("vid_to_vlans", {})
-        missing_vlans = []
-
-        untagged_vid = port.get("untagged_vlan")
-        tagged_vids = port.get("tagged_vlans", [])
-
-        if untagged_vid and untagged_vid not in vid_to_vlans:
-            missing_vlans.append(untagged_vid)
-
-        for vid in tagged_vids:
-            if vid not in vid_to_vlans:
-                missing_vlans.append(vid)
-
-        port["missing_vlans"] = missing_vlans
-
-    def _select_most_specific_group(self, groups, device):
-        """Return the VLAN assessment's preferred group."""
-        from netbox_librenms_plugin.assessment.vlans import select_most_specific_group
-
-        return select_most_specific_group(groups, device)
+        in_scope = Q(group__in=[group.pk for group in vlan_groups]) | Q(group__isnull=True)
+        vlans = {}
+        for vlan in self._vlan_visible_queryset(VLAN, user).filter(in_scope).select_related("group"):
+            vlans.setdefault(vlan.vid, []).append(vlan)
+        return vlans
 
     def _get_ancestors(self, obj):
         """
@@ -1673,135 +1483,3 @@ class VlanAssignmentMixin:
             return VLANGroup.objects.none()
 
         return self._vlan_visible_queryset(VLANGroup, user).filter(scope_type=content_type, scope_id__in=object_ids)
-
-    def _find_vlan_in_group(self, vid, vlan_group_id, lookup_maps):
-        """
-        Find a VLAN by VID, preferring the specified group.
-
-        Args:
-            vid: VLAN ID (integer)
-            vlan_group_id: Optional VLAN group ID to prefer
-            lookup_maps: Dict from _build_vlan_lookup_maps()
-
-        Returns:
-            VLAN object or None
-
-        """
-        vid_group_to_vlan = lookup_maps.get("vid_group_to_vlan", {})
-        vid_to_vlans = lookup_maps.get("vid_to_vlans", {})
-
-        # Try specific group first
-        if vlan_group_id:
-            try:
-                vlan = vid_group_to_vlan.get((vid, int(vlan_group_id)))
-                if vlan:
-                    return vlan
-            except (ValueError, TypeError):
-                pass
-
-        # Try global (no group)
-        vlan = vid_group_to_vlan.get((vid, None))
-        if vlan:
-            return vlan
-
-        # Fallback: first matching VLAN
-        vlans = vid_to_vlans.get(vid, [])
-        return vlans[0] if vlans else None
-
-    def _update_interface_vlan_assignment(
-        self, interface, vlan_data, vlan_group_map, lookup_maps, *, fresh_read_queryset
-    ):
-        """
-        Update interface VLAN assignments in NetBox (mode, untagged_vlan, tagged_vlans).
-
-        The mode and the untagged VLAN are written through ``write_interface_row``, so they are
-        written to the current row, and only when no other operation changed it after the read.
-        The tagged VLANs follow on the written instance.
-
-        Args:
-            interface: NetBox Interface or VMInterface object
-            vlan_data: Dict with 'untagged_vlan' (int or None) and 'tagged_vlans' (list of ints)
-            vlan_group_map: Dict mapping VID (str) to VLAN group ID for per-VLAN group lookups.
-                           Can also be a single group ID string for backward compat.
-            lookup_maps: Dict from _build_vlan_lookup_maps()
-            fresh_read_queryset: The rows that the write's fresh read may find, as in ``write_interface_row``.
-
-        Returns:
-            Dict with sync results:
-                - interface: the instance that holds the row as written
-                - mode_set: str or None
-                - untagged_set: VLAN object or None
-                - tagged_set: list of VLAN objects
-                - missing_vlans: list of VIDs not found in NetBox
-                - changed: bool, True when the mode, the untagged VLAN or the tagged VLANs were written
-
-        Raises:
-            ConcurrentRowChange: The row left *fresh_read_queryset*, or another operation changed
-                it after the write read it.
-
-        """
-        # Support both dict (per-VLAN) and string/int/None (single group) for backward compat
-        if not isinstance(vlan_group_map, dict):
-            single_group_id = vlan_group_map
-            vlan_group_map = None
-        else:
-            single_group_id = None
-
-        untagged_vid = vlan_data.get("untagged_vlan")
-        tagged_vids = vlan_data.get("tagged_vlans", [])
-        missing_vlans = []
-        prior_tagged_vlan_ids = set(interface.tagged_vlans.values_list("pk", flat=True))
-
-        def _get_group_id_for_vid(vid):
-            """Resolve the VLAN group ID for a specific VID."""
-            if vlan_group_map is not None:
-                return vlan_group_map.get(str(vid), "")
-            return single_group_id or ""
-
-        mode = effective_vlan_mode(vlan_data)
-
-        untagged_set = None
-        if untagged_vid:
-            untagged_set = self._find_vlan_in_group(untagged_vid, _get_group_id_for_vid(untagged_vid), lookup_maps)
-            if untagged_set is None:
-                missing_vlans.append(untagged_vid)
-
-        def apply_vlans(row):
-            row.mode = mode
-            if not (untagged_vid and untagged_set is None):
-                row.untagged_vlan = untagged_set
-            return ApplicationResult(changed_elsewhere=False)
-
-        # Save mode + untagged_vlan before M2M operations.
-        # tagged_vlans.set() triggers a DB refresh that wipes unsaved
-        # in-memory attributes, so we must persist first.
-        interface, fields_changed = write_interface_row(interface, apply_vlans, fresh_read_queryset=fresh_read_queryset)
-
-        # Set tagged VLANs (M2M - requires the instance to be saved first)
-        tagged_set = []
-        if tagged_vids:
-            for vid in tagged_vids:
-                vlan = self._find_vlan_in_group(vid, _get_group_id_for_vid(vid), lookup_maps)
-                if vlan:
-                    tagged_set.append(vlan)
-                else:
-                    missing_vlans.append(vid)
-            tagged_vlan_ids = {vlan.pk for vlan in tagged_set}
-        else:
-            tagged_vlan_ids = set()
-        if tagged_vlan_ids != prior_tagged_vlan_ids:
-            # The change merges into the record of the row's save only inside a NetBox request.
-            interface.snapshot()
-            if tagged_vids:
-                interface.tagged_vlans.set(tagged_set)
-            else:
-                interface.tagged_vlans.clear()
-
-        return {
-            "interface": interface,
-            "mode_set": interface.mode,
-            "untagged_set": untagged_set,
-            "tagged_set": tagged_set,
-            "missing_vlans": missing_vlans,
-            "changed": fields_changed or tagged_vlan_ids != prior_tagged_vlan_ids,
-        }

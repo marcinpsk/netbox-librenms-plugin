@@ -388,11 +388,11 @@ class TestVlanTabIpamScoping:
 class TestSyncInterfacesIpamScoping:
     """SyncInterfacesView writes VLANs, so its lookup maps must be the caller's."""
 
-    def _sync(self, user, device, server_key):
+    def _sync(self, user, device, server_key, choices=()):
         from netbox_librenms_plugin.tests.view_test_helpers import post as call_post
         from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
-        request = make_request("post", {"select": ["99"], "server_key": server_key}, user=user)
+        request = make_request("post", {"select": ["99"], "server_key": server_key, **dict(choices)}, user=user)
         view = make_view(SyncInterfacesView, request)
         _seed_port(device, server_key)
         call_post(view, request, object_type="device", object_id=device.pk)
@@ -433,9 +433,10 @@ class TestSyncInterfacesIpamScoping:
 
         server_key = configure_default_librenms_server(settings)
         device = make_device("sync-ipam-allowed")
-        _group, vlan = _site_group_with_vlan(device, "sync-allowed")
+        group, vlan = _site_group_with_vlan(device, "sync-allowed")
 
-        request = self._sync(self._writer("sync-ipam", ipam=True), device, server_key)
+        choices = {"vlan_group_99_100": f"group:{group.pk}"}
+        request = self._sync(self._writer("sync-ipam", ipam=True), device, server_key, choices)
 
         interface = Interface.objects.get(device=device, name="Ethernet1")
         assert interface.untagged_vlan == vlan

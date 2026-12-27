@@ -79,8 +79,7 @@ class TestInterfaceViewSelectRelatedField:
         view = VMInterfaceTableView()
 
         assert view.get_select_related_field(vm) == "virtual_machine"
-        maps = view._build_interface_lookup_maps([vm])[vm.pk]
-        assert set(maps["by_name"]) == {"eth0"}
+        assert [interface.name for interface in view.get_interfaces(vm)] == ["eth0"]
 
 
 @pytest.mark.django_db

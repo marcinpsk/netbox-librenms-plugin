@@ -1,9 +1,12 @@
 """What one interface sync writes, refuses and reports: each test posts the form and reads the database and the messages."""
 
+import re
+
 import pytest
-from dcim.models import Interface
+from dcim.models import Device, Interface, Site
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
+from ipam.models import VLAN, VLANGroup
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -20,11 +23,13 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     bound_interface,
     post_interface_sync,
     seed_ports,
+    shown_vlan_choices,
     sync_port,
+    written_port_ids,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
-from netbox_librenms_plugin.tests.view_test_helpers import messages_on
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
+from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
 
 pytestmark = pytest.mark.django_db
 LAG_TYPE = "ieee8023adLag"
@@ -42,6 +47,11 @@ def _device(name):
 
 def _port_of(interface):
     return read_mapping(interface).own_id(SERVER_KEY)
+
+
+def _site_group(device, name):
+    """Return a VLAN group of the site of *device*."""
+    return VLANGroup.objects.create(name=name, slug=name, scope=device.site)
 
 
 def _warnings(response):
@@ -148,6 +158,8 @@ def test_a_member_whose_aggregate_does_not_exist_syncs_without_a_link(client):
     assert (member.description, member.lag_id) == ("uplink", None)
     assert device.interfaces.count() == 1
     assert ("success", SYNCED) in messages_on(response.wsgi_request)
+    [skipped] = _warnings(response)
+    assert "eth1" in skipped and "Po1" in skipped
 
 
 def test_rows_that_one_sync_creates_are_linked_and_typed(client):
@@ -237,3 +249,178 @@ def test_a_sync_claims_its_ports_after_the_owner_locks_and_before_it_writes(clie
     claim = first("pg_try_advisory_xact_lock")
     write = first('UPDATE "dcim_interface"')
     assert owner_lock < claim < write
+
+
+def test_each_state_of_a_vid_is_written_as_the_row_shows_it(client):
+    """
+    A Global choice, a group choice, an ambiguous, a missing and an unavailable VID each have their own result.
+
+    A tagged VLAN of the interface stays while its VID has no VLAN in the chosen scope, and no other scope is tried.
+    """
+    device = _device("writer-vlan-states")
+    interface = bound_interface(device, "eth1", 1)
+    site_a, site_b = (_site_group(device, name) for name in ("states-a", "states-b"))
+    elsewhere = VLANGroup.objects.create(
+        name="states-elsewhere", slug="states-elsewhere", scope=Site.objects.create(name="states-x", slug="states-x")
+    )
+    in_global = VLAN.objects.create(vid=100, name="states-100")
+    in_group = VLAN.objects.create(vid=200, name="states-200", group=site_a)
+    VLAN.objects.create(vid=300, name="states-300-a", group=site_a)
+    VLAN.objects.create(vid=300, name="states-300-b", group=site_b)
+    # VID 400 is only in the group, and its Global choice finds nothing.
+    VLAN.objects.create(vid=400, name="states-400", group=site_a)
+    VLAN.objects.create(vid=500, name="states-500")
+    kept = [VLAN.objects.create(vid=vid, name=f"states-kept-{vid}", group=elsewhere) for vid in (300, 400, 500)]
+    dropped = VLAN.objects.create(vid=600, name="states-600")
+    Interface.objects.filter(pk=interface.pk).update(mode="tagged", untagged_vlan=dropped)
+    interface.tagged_vlans.set([*kept, dropped])
+    seed_ports(device, [sync_port(1, "eth1", **port_vlans("tagged", 700, [100, 200, 300, 400, 500]))])
+
+    post_interface_sync(
+        client,
+        device,
+        [1],
+        htmx=False,
+        exclude_columns=("mac_address",),
+        extra={
+            "vlan_group_1_100": "global",
+            "vlan_group_1_200": f"group:{site_a.pk}",
+            "vlan_group_1_400": "global",
+            "vlan_group_1_500": f"group:{elsewhere.pk}",
+            "vlan_group_1_700": "global",
+        },
+    )
+
+    interface.refresh_from_db()
+    assert set(interface.tagged_vlans.all()) == {in_global, in_group, *kept}
+    assert interface.untagged_vlan == dropped, "NetBox has no VLAN 700, so the untagged VLAN stays"
+
+
+def test_a_vlan_of_a_group_that_the_user_may_not_view_is_not_replaced_by_the_global_one(client):
+    device = _device("writer-hidden-group")
+    interface = bound_interface(device, "eth1", 1)
+    hidden = VLAN.objects.create(vid=100, name="hidden-group-vlan", group=_site_group(device, "hidden-group"))
+    shown = VLAN.objects.create(vid=100, name="shown-global-vlan")
+    Interface.objects.filter(pk=interface.pk).update(mode="access", untagged_vlan=hidden)
+    seed_ports(device, [sync_port(1, "eth1", alias="uplink", **port_vlans("access", 100, []))])
+    user = make_user_with_perms(
+        "writer-hidden-group-user",
+        [*((action, Interface) for action in ("view", "add", "change")), ("view", Device), ("view", VLANGroup)],
+    )
+    client.force_login(grant(user, "view", VLAN, constraints={"pk": shown.pk}))
+
+    response = post_interface_sync(
+        client, device, [1], htmx=False, exclude_columns=("mac_address",), extra={"vlan_group_1_100": "global"}
+    )
+
+    interface.refresh_from_db()
+    assert (interface.description, interface.untagged_vlan) == ("uplink", hidden)
+    [warning] = _warnings(response)
+    assert warning.startswith("VLANs were not synced")
+
+
+def test_a_trunk_with_every_vid_is_offered_and_written(client):
+    device = _device("writer-full-trunk")
+    interface = bound_interface(device, "eth1", 1)
+    VLAN.objects.bulk_create(VLAN(vid=vid, name=f"full-trunk-{vid}", status="active") for vid in range(1, 4095))
+    seed_ports(device, [sync_port(1, "eth1", **port_vlans("tagged", None, range(1, 4095)))])
+
+    choices = shown_vlan_choices(client, device)
+    assert choices == {f"vlan_group_1_{vid}": "global" for vid in range(1, 4095)}
+    post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",), extra=choices)
+
+    assert set(interface.tagged_vlans.values_list("vid", flat=True)) == set(range(1, 4095))
+
+
+@pytest.mark.parametrize("value", ["", "7", "group:x"])
+def test_a_posted_value_that_names_no_vlan_scope_is_refused(client, value):
+    device = _device("writer-bad-scope")
+    interface = bound_interface(device, "eth1", 1)
+    seed_ports(device, [sync_port(1, "eth1", alias="uplink", **port_vlans("access", 100, []))])
+
+    response = post_interface_sync(client, device, [1], htmx=False, extra={"vlan_group_1_100": value})
+
+    interface.refresh_from_db()
+    assert interface.description == ""
+    assert [level for level, _text in messages_on(response.wsgi_request)] == ["error"]
+
+
+@pytest.mark.parametrize("auto_selected", [False, True], ids=["selected", "taken"])
+def test_a_create_does_not_take_a_name_that_another_row_of_the_submit_frees(client, auto_selected):
+    """Port 2 renames the interface that has the name of the parent, which has no interface yet."""
+    device = _device("writer-create-freed-name")
+    child, holder = bound_interface(device, "eth9.10", 1), bound_interface(device, "eth9", 2)
+    seed_ports(
+        device,
+        [
+            sync_port(1, "eth9.10", alias="one"),
+            sync_port(2, "eth2", alias="two"),
+            sync_port(100, "eth9"),
+        ],
+        [port_pair(1, 100)],
+    )
+
+    response = post_interface_sync(
+        client,
+        device,
+        [1, 2] if auto_selected else [1, 2, 100],
+        htmx=False,
+        extra={"auto_select_lag_members": "on"} if auto_selected else None,
+    )
+
+    child.refresh_from_db()
+    holder.refresh_from_db()
+    assert written_port_ids(response) == {1, 2}
+    assert (child.description, child.parent_id, holder.name) == ("one", None, "eth2")
+    assert not device.interfaces.filter(name="eth9").exists()
+    assert any("eth9 " in text for text in _warnings(response))
+
+
+def test_two_new_rows_with_one_name_create_one_interface(client):
+    """Each row alone can create the interface; together the second one is refused, and it does not bind the first."""
+    device = _device("writer-one-name")
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(2, "eth1", alias="second")])
+
+    response = post_interface_sync(client, device, [1, 2], htmx=False)
+
+    assert written_port_ids(response) == {1}
+    assert _port_of(device.interfaces.get()) == 1
+    assert _warnings(response) == ["1 interface(s) skipped: eth1 (another selected row takes its name)."]
+
+
+def test_a_sync_reads_netbox_with_the_same_queries_for_more_rows_and_vlans(client):
+    """The writer decides nothing, so one more row costs its own write and no lookup of a VLAN, group or mapping."""
+    device = _device("writer-query-count")
+    VLAN.objects.bulk_create(VLAN(vid=vid, name=f"count-{vid}", status="active") for vid in range(1, 21))
+
+    def reads(first, count, vids):
+        ports = [sync_port(first + n, f"eth{first + n}", **port_vlans("tagged", None, vids)) for n in range(count)]
+        for port in ports:
+            bound_interface(device, port["ifName"], port["port_id"])
+        seed_ports(device, ports)
+        extra = {f"vlan_group_{port['port_id']}_{vid}": "global" for port in ports for vid in vids}
+        port_ids = [port["port_id"] for port in ports]
+        with CaptureQueriesContext(connection) as captured:
+            response = post_interface_sync(
+                client, device, port_ids, htmx=False, exclude_columns=("mac_address",), extra=extra
+            )
+        assert written_port_ids(response) == set(port_ids)
+        return [query["sql"] for query in captured.captured_queries if re.match(r'SELECT.* FROM "ipam_', query["sql"])]
+
+    reads(1, 1, [1])
+    small, large = reads(10, 2, [1, 2]), reads(20, 2, range(1, 21))
+    assert len(small) == len(large)
+
+
+def test_a_rename_to_the_name_of_an_interface_that_the_same_sync_creates_is_refused(client):
+    """The renamed row is refused as a whole, so it is not written as something other than what it showed."""
+    device = _device("writer-rename-new-name")
+    interface = bound_interface(device, "eth-old", 2)
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(2, "eth1", alias="second")])
+
+    response = post_interface_sync(client, device, [1, 2], htmx=False)
+
+    interface.refresh_from_db()
+    assert written_port_ids(response) == {1}
+    assert (interface.name, interface.description) == ("eth-old", "")
+    assert _warnings(response) == ["1 interface(s) skipped: eth1 (another selected row takes its name)."]

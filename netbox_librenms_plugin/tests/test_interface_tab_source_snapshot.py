@@ -277,7 +277,7 @@ def test_the_sync_writes_the_rows_that_the_tab_assessed(client, live_librenms):
     from ipam.models import VLAN
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, shown_vlan_choices
 
     device = _device("iface-snap-sync")
     client.force_login(make_superuser("iface-snap-sync-user"))
@@ -285,7 +285,8 @@ def test_the_sync_writes_the_rows_that_the_tab_assessed(client, live_librenms):
     _serve(live_librenms.server, [_port(1, "eth1", vlans=[{"vlan": 10, "untagged": 1}], ifVlan="10")])
     _refresh(client, device)
 
-    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",))
+    choices = shown_vlan_choices(client, device)
+    response = post_interface_sync(client, device, [1], htmx=False, exclude_columns=("mac_address",), extra=choices)
 
     interface = Interface.objects.get(device=device, name="eth1")
     assert (interface.mode, interface.untagged_vlan_id) == ("access", vlan.pk)

@@ -135,8 +135,10 @@ def test_a_member_repaint_without_a_filter_marks_nothing(page):
 
 
 def _vlan_modal_page():
-    vlans = json.dumps([{"vid": 100, "type": "U", "group_id": "", "group_name": "Global", "css": "text-danger"}])
-    groups = json.dumps([{"id": "", "name": "Global"}, {"id": "7", "name": "campus"}])
+    vlans = json.dumps(
+        [{"vid": 100, "type": "U", "scope": "global", "group_name": "Global", "css": "text-danger", "state": "missing"}]
+    )
+    groups = json.dumps([{"id": "global", "name": "Global"}, {"id": "group:7", "name": "campus"}])
     return f"""<!doctype html><html><body>
         <table id="{TABLE}" data-filter-active="true"><tbody>
           <tr data-port-id="101"><td data-col="name">eth0</td><td data-col="vlans">
@@ -147,7 +149,7 @@ def _vlan_modal_page():
         </tbody></table>
         <div class="modal" id="vlanDetailModal" data-current-row-key="101">
           <table><tbody id="vlanDetailTableBody"><tr><td><select class="vlan-modal-group-select" data-vid="100">
-            <option value="">Global</option><option value="7" selected>campus</option></select></td></tr></tbody></table>
+            <option value="global">Global</option><option value="group:7" selected>campus</option></select></td></tr></tbody></table>
           <input type="checkbox" id="applyVlanGroupToAll">
           <button type="button" id="saveVlanGroups">Save</button>
         </div></body></html>"""
@@ -354,7 +356,7 @@ def test_apply_to_all_on_a_filtered_table_saves_the_groups_for_the_whole_device(
 
     # The option covers every page and filter: the server stores the groups for the device, not for the shown rows.
     page.wait_for_function("document.querySelectorAll('.filter-stale-badge').length === 1")
-    assert saved == [{"device_id": "1", "vid_group_map": {"100": "7"}, "server_key": None}]
+    assert saved == [{"device_id": "1", "choices": {"100": "group:7"}, "server_key": None}]
     expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"]')).to_have_count(1)
 
 

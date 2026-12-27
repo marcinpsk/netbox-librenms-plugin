@@ -1,6 +1,6 @@
 import copy
 
-from dcim.models import Device, Interface
+from dcim.models import Device
 from django.core.cache import cache
 from django.http import JsonResponse
 from django.views import View
@@ -10,18 +10,14 @@ from utilities.views import ViewTab, register_model_view
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
+from netbox_librenms_plugin.assessment.interfaces import InterfaceChoices, plan_interface_rows
+from netbox_librenms_plugin.assessment.vlans import choice_group, resolve_vlan
 from netbox_librenms_plugin.constants import PERM_VIEW_PLUGIN, is_supported_interface_name_field
 from netbox_librenms_plugin.inventory_tree import entity_index
-from netbox_librenms_plugin.interface_rules import interface_rules_for_request
-from netbox_librenms_plugin.interface_relationships import (
-    build_candidate_relationship_context,
-    build_relationship_maps,
-    resolve_relationship_row,
-)
+from netbox_librenms_plugin.interface_diff import vlan_css_class
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.module_grants import ACTION_VERIFY_MODULE, GrantRefusal, GrantRefused, read_module_grant
 from netbox_librenms_plugin.mapping_owner import mapping_owner
-from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.tables.cables import (
     LibreNMSCableTable,
@@ -37,14 +33,16 @@ from netbox_librenms_plugin.utils import (
     coerce_model_pk,
     get_interface_name_field,
     get_interface_port_identity_sets,
-    get_missing_vlan_warning,
-    get_tagged_vlan_css_class,
-    get_untagged_vlan_css_class,
-    resolve_interface_row_device,
+    normalize_vlan_vid,
 )
 
 from ..base.cables_view import BaseCableTableView
-from ..base.interfaces_view import BaseInterfaceTableView, read_interface_assessment
+from ..base.interfaces_view import (
+    BaseInterfaceTableView,
+    interface_state,
+    project_rows,
+    read_interface_assessment,
+)
 from ..base.ip_addresses_view import BaseIPAddressTableView
 from ..base.librenms_sync_view import BaseLibreNMSSyncView
 from ..base.modules_view import BaseModuleTableView
@@ -108,7 +106,7 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
         """Return all interfaces for the device."""
         return obj.interfaces.all()
 
-    def get_table(self, data, obj, interface_name_field, vlan_groups=None):
+    def get_table(self, data, obj, interface_name_field):
         """Return the appropriate interface table, selecting VC variant if needed."""
         server_key = self._render_server_key()
         if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
@@ -117,7 +115,6 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
                 device=obj,
                 chassis=self.sync_view_scope(obj).chassis,
                 interface_name_field=interface_name_field,
-                vlan_groups=vlan_groups,
                 server_key=server_key,
                 user=self.request.user,
             )
@@ -126,7 +123,6 @@ class DeviceInterfaceTableView(BaseInterfaceTableView):
                 data,
                 device=obj,
                 interface_name_field=interface_name_field,
-                vlan_groups=vlan_groups,
                 server_key=server_key,
                 user=self.request.user,
             )
@@ -222,9 +218,7 @@ class SingleInterfaceVerifyView(
         assessment = read_interface_assessment(primary_device, server_key, interface_name_field, user=request.user)
         if assessment is not None:
             ports = assessment["ports"]
-            unique_host_port_ids, unambiguous_name_port_ids = get_interface_port_identity_sets(
-                ports, interface_name_field
-            )
+            unique_port_ids, _names = get_interface_port_identity_sets(ports, interface_name_field)
             # Prefer the stable port_id the client posts (data-port-id on the row): display
             # names can collide (an OOB controller can reuse a host interface name), so a
             # name-only match can recompute and patch the wrong cached row. Exclude OOB rows
@@ -235,7 +229,7 @@ class SingleInterfaceVerifyView(
                     {"status": "error", "message": "A valid LibreNMS port ID is required."},
                     status=404,
                 )
-            if posted_port_id not in unique_host_port_ids:
+            if posted_port_id not in unique_port_ids:
                 return JsonResponse(
                     {"status": "error", "message": "Interface data is ambiguous. Refresh and retry."},
                     status=404,
@@ -248,20 +242,9 @@ class SingleInterfaceVerifyView(
             )
 
             if port_data:
-                # Scope the IPAM reads to the caller: the gate above only checked view_device, and
-                # the response serializes VLAN ids plus each group's id, name and scope.
-                vlan_groups = self.get_vlan_groups_for_device(selected_device, user=request.user)
-                vlan_lookup_maps = self._build_vlan_lookup_maps(vlan_groups, user=request.user)
-                vlan_group_overrides = cache.get(self.get_vlan_overrides_key(primary_device, server_key)) or {}
-                # Set before the selection call: it validates overrides against this row's groups.
-                port_data["vlan_groups"] = vlan_groups
-                self._add_vlan_group_selection(
-                    port_data,
-                    vlan_lookup_maps,
-                    selected_device,
-                    vlan_group_overrides,
+                self._project_row(
+                    origin_device, selected_device, assessment, port_data, interface_name_field, server_key
                 )
-                self._add_missing_vlans_info(port_data, vlan_lookup_maps)
                 # The caller keeps its existing VC member selector. The verify response only
                 # repaints comparison and relationship cells, so it does not need another
                 # member dropdown in the JSON payload.
@@ -269,7 +252,6 @@ class SingleInterfaceVerifyView(
                     [],
                     device=selected_device,
                     interface_name_field=interface_name_field,
-                    vlan_groups=vlan_groups,
                     server_key=server_key,
                     user=request.user,
                 )
@@ -279,118 +261,28 @@ class SingleInterfaceVerifyView(
                     build_migrated_context(origin_device, server_key).get("migrated_to_marker")
                 )
                 # The verify request carries the page query, so a repainted Rebind posts back to the same view.
-                table.sync_query = SyncQuery.from_request(request)
-                raw_port_id = port_data.get("port_id")
-                port_id = normalize_librenms_port_id(raw_port_id)
-                if port_id is not None:
-                    port_data["port_id"] = port_id
-                name_fallback_allowed = port_id in unambiguous_name_port_ids
-                relationship_maps = build_relationship_maps(assessment)
-                candidate_port_ids = [raw_port_id]
-                candidate_names = [port_data.get(interface_name_field)] if name_fallback_allowed else []
-                for related_port_id in (
-                    relationship_maps.lag_members.get(port_id),
-                    relationship_maps.sub_interfaces.get(port_id),
-                    relationship_maps.bridge_members.get(port_id),
-                ):
-                    related_port = relationship_maps.ports_by_id.get(related_port_id)
-                    if related_port is None:
-                        continue
-                    candidate_port_ids.append(related_port.get("port_id", related_port_id))
-                    if related_port_id in unambiguous_name_port_ids:
-                        candidate_names.append(related_port.get(interface_name_field))
-                relationship_context = build_candidate_relationship_context(
-                    selected_device,
-                    server_key,
-                    request.user,
-                    self.has_write_permission(),
-                    candidate_port_ids,
-                    candidate_names,
-                )
-                resolve_relationship_row(
-                    relationship_context,
-                    port_data,
-                    selected_device,
-                    interface_name_field,
-                    unique_host_port_ids,
-                    unambiguous_name_port_ids,
-                    relationship_maps,
-                )
-                self._enrich_interface_names(
-                    request,
-                    origin_device,
-                    selected_device,
-                    ports,
-                    posted_port_id,
-                    interface_name_field,
-                    server_key,
-                    snapshot_complete=not assessment["oob_incomplete"],
-                )
-                # The selected member owns the row now, so the rules read its platform.
-                port_data["rule_decision"] = interface_rules_for_request(request).check_interface_write(
-                    port_data, platform_id=selected_device.platform_id
-                )
-                formatted_row = table.format_interface_data(port_data, selected_device)
-                return JsonResponse({"status": "success", "formatted_row": formatted_row})
+                table.bind_request(request)
+                return JsonResponse({"status": "success", "formatted_row": table.format_interface_data(port_data)})
 
         return JsonResponse({"status": "error", "message": "Interface data not found"}, status=404)
 
-    def _enrich_interface_names(
-        self,
-        request,
-        origin_device,
-        selected_device,
-        ports,
-        posted_port_id,
-        interface_name_field,
-        server_key,
-        *,
-        snapshot_complete,
-    ):
-        """Use the table naming computation with this row's explicitly selected member."""
-        view = DeviceInterfaceTableView()
-        view.setup(request, pk=origin_device.pk)
-        view.rebind_api_for_server(server_key)
-        # The names are attributed to every member, as on the table; only a visible owner's interface is named.
-        chassis = view.sync_view_scope(origin_device).chassis
-        members = chassis.attribution_members
-        interfaces_by_device = view._build_interface_lookup_maps(members, metadata_only=True)
-        interfaces_by_port_id = {}
-        for interface_maps in interfaces_by_device.values():
-            for port_id, interface in interface_maps["by_librenms_id"].items():
-                interfaces_by_port_id.setdefault(port_id, []).append(interface)
-        members_by_position = {member.vc_position: member for member in members}
-        members_by_id = {member.pk: member for member in members}
-        target_device_ids = {}
-        for port in ports:
-            port_id = normalize_librenms_port_id(port.get("port_id"))
-            if port_id is None:
-                continue
-            target = (
-                resolve_interface_row_device(
-                    origin_device,
-                    port,
-                    interface_name_field,
-                    interfaces_by_port_id=interfaces_by_port_id,
-                    members_by_position=members_by_position,
-                    members_by_id=members_by_id,
-                )
-                if origin_device.virtual_chassis_id
-                else origin_device
-            )
-            target_device_ids[port_id] = target.pk
-        target_device_ids[posted_port_id] = selected_device.pk
-        interfaces = Interface.objects.filter(device_id__in=chassis.visible_ids)
-        view.enrich_interface_name_metadata(
-            ports,
-            interface_name_field,
-            Interface,
-            interfaces_by_device,
-            target_device_ids,
-            set(visible_to(interfaces, request.user).values_list("pk", flat=True)),
-            set(interfaces.restrict(request.user, "change").values_list("pk", flat=True)),
-            snapshot_complete=snapshot_complete,
+    def _project_row(self, origin_device, selected_device, assessment, port, name_field, server_key):
+        """Plan every row of the page as the tab does, with the selected member for this row, and project the row."""
+        chassis = self.sync_view_scope(origin_device).chassis
+        state = interface_state(
+            self,
+            origin_device,
+            members=chassis.attribution_members,
+            visible=chassis.visible,
+            ports=assessment["ports"],
+            server_key=server_key,
         )
+        choices = InterfaceChoices(
+            members={normalize_librenms_port_id(port["port_id"]): (str(selected_device.pk),)},
+            vlans_for_all=cache.get(self.get_vlan_overrides_key(mapping_owner(origin_device), server_key)) or {},
+        )
+        plans = plan_interface_rows(assessment, choices, state, name_field=name_field)
+        project_rows([port], assessment, state, plans, name_field=name_field, can_write=self.has_write_permission())
 
 
 class SingleModuleVerifyView(
@@ -563,13 +455,14 @@ class SingleModuleVerifyView(
         return next((c for c in candidates if c.get("depth", 0) == row_depth), None) or next(iter(candidates), None)
 
 
-class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, CacheMixin, View):
+class SingleVlanGroupVerifyView(
+    LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, VlanAssignmentMixin, CacheMixin, View
+):
     """
-    Verify VLAN assignments for an interface against a specific VLAN group.
+    Resolve one VID of an interface in the scope that the user chooses in the VLAN dialog.
 
-    When user changes the VLAN group dropdown, this endpoint re-computes
-    which VLANs are "missing" (don't exist in selected group) and returns
-    updated HTML for the VLANs cell with correct colors.
+    The answer names the state of the VID in this scope only (``VLANState``) and the colour of the
+    VLAN against the assignment of the interface.
     """
 
     # A fetch() caller reads the answer, so the middleware answers with a JSON error.
@@ -589,7 +482,6 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
             return error
         device_id = data.get("device_id")
         interface_name = data.get("interface_name")
-        vlan_group_id = data.get("vlan_group_id")
         vlan_type = data.get("vlan_type", "U")  # "U" or "T"
         vid_str = data.get("vid", "") or data.get("untagged_vlan", "")
 
@@ -606,115 +498,23 @@ class SingleVlanGroupVerifyView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         except (ValueError, TypeError):
             return JsonResponse({"status": "error", "message": "Invalid VID"}, status=400)
 
-        selected_gid = coerce_model_pk(vlan_group_id)
-        if vlan_group_id not in (None, "") and selected_gid is None:
-            return JsonResponse({"status": "error", "message": "Invalid VLAN group ID"}, status=400)
+        scope = self.interface_vlan_scopes([device], request.user)[device.pk]
+        choice = data.get("scope")
+        try:
+            choice_group(choice)
+        except ValueError:
+            return JsonResponse({"status": "error", "message": "Invalid VLAN scope"}, status=400)
 
-        # Build lookup for the selected group
-        visible_vlans = self.restricted_queryset(VLAN)
-        if selected_gid:
-            vlan_group = self.restrict_object_or_404(VLANGroup, pk=selected_gid)
-            # Get VLANs in selected group + global VLANs
-            group_vids = set(visible_vlans.filter(group=vlan_group).values_list("vid", flat=True))
-            global_vids = set(visible_vlans.filter(group__isnull=True).values_list("vid", flat=True))
-            available_vids = group_vids | global_vids
-        else:
-            # No group selected - use global VLANs only
-            available_vids = set(visible_vlans.filter(group__isnull=True).values_list("vid", flat=True))
-
-        # Compute whether VID is missing from selected group
-        is_missing = vid not in available_vids
-        missing_vlans = [vid] if is_missing else []
-
+        resolution = resolve_vlan(vid, choice, scope.ranks, scope.vlans)
         # Compare only an interface in the view scope: a hidden one reads as a missing one.
-        netbox_interface = visible_to(device.interfaces.all(), request.user).filter(name=interface_name).first()
-        exists_in_netbox = bool(netbox_interface)
-
-        # Get NetBox VLAN assignments (VID + group for group-aware comparison)
-        netbox_untagged_vid = None
-        netbox_untagged_group_id = None
-        netbox_tagged_vids = set()
-        netbox_tagged_group_ids = {}
-        if netbox_interface:
-            if netbox_interface.untagged_vlan:
-                netbox_untagged_vid = netbox_interface.untagged_vlan.vid
-                netbox_untagged_group_id = netbox_interface.untagged_vlan.group_id
-            for v in netbox_interface.tagged_vlans.all():
-                netbox_tagged_vids.add(v.vid)
-                netbox_tagged_group_ids[v.vid] = v.group_id
-
-        # Determine group match: selected group vs NetBox VLAN's actual group
-        # Determine CSS class based on actual VLAN type
-        if vlan_type == "U":
-            # Group matches only matters when VIDs match
-            group_matches = (netbox_untagged_group_id == selected_gid) if netbox_untagged_vid == vid else True
-            css_class = get_untagged_vlan_css_class(
-                vid, netbox_untagged_vid, exists_in_netbox, missing_vlans, group_matches
-            )
-        else:
-            netbox_gid = netbox_tagged_group_ids.get(vid)
-            group_matches = (netbox_gid == selected_gid) if vid in netbox_tagged_vids else True
-            css_class = get_tagged_vlan_css_class(
-                vid, netbox_tagged_vids, exists_in_netbox, missing_vlans, group_matches
-            )
-
-        # Also render formatted HTML for backward compatibility
-        formatted_vlans = self._render_vlans_cell(
-            vid if vlan_type == "U" else None,
-            [vid] if vlan_type == "T" else [],
-            missing_vlans,
-            exists_in_netbox,
-            netbox_untagged_vid,
-            netbox_tagged_vids,
-        )
-
+        interface = visible_to(device.interfaces.all(), request.user).filter(name=interface_name).first()
         return JsonResponse(
             {
                 "status": "success",
-                "formatted_vlans": formatted_vlans,
-                "css_class": css_class,
-                "is_missing": is_missing,
+                "css_class": vlan_css_class(vlan_type, resolution, interface),
+                "state": resolution.state,
             }
         )
-
-    def _render_vlans_cell(
-        self, untagged, tagged, missing_vlans, exists_in_netbox, netbox_untagged_vid, netbox_tagged_vids
-    ):
-        """
-        Render the VLANs cell HTML with correct color coding.
-
-        Reuses the same color logic as LibreNMSInterfaceTable.render_vlans().
-
-        Args:
-            untagged (int | None): The untagged VLAN ID.
-            tagged (list[int]): The tagged VLAN IDs.
-            missing_vlans (list[int]): The VLAN IDs that do not exist in NetBox.
-            exists_in_netbox (bool): Whether the interface exists in NetBox.
-            netbox_untagged_vid (int | None): The interface's NetBox untagged VLAN ID.
-            netbox_tagged_vids (set[int]): The interface's NetBox tagged VLAN IDs.
-
-        Returns:
-            str: The rendered VLAN cell HTML.
-
-        """
-        from django.utils.safestring import mark_safe
-
-        parts = []
-
-        if untagged:
-            css = get_untagged_vlan_css_class(untagged, netbox_untagged_vid, exists_in_netbox, missing_vlans)
-            warning = get_missing_vlan_warning(untagged, missing_vlans)
-            parts.append(f'<span class="{css}">{untagged}(U){warning}</span>')
-
-        for vid in sorted(tagged):
-            css = get_tagged_vlan_css_class(vid, netbox_tagged_vids, exists_in_netbox, missing_vlans)
-            warning = get_missing_vlan_warning(vid, missing_vlans)
-            parts.append(f'<span class="{css}">{vid}(T){warning}</span>')
-
-        if not parts:
-            return "—"
-
-        return mark_safe(", ".join(parts))
 
 
 class SaveVlanGroupOverridesView(
@@ -724,7 +524,7 @@ class SaveVlanGroupOverridesView(
     Persist user VLAN-group-override selections in cache.
 
     When the user edits VLAN group assignments in the modal and checks
-    "Apply to all interfaces", the JS posts the {vid: group_id} map here
+    "Apply to all interfaces", the JS posts the ``{vid: choice value}`` map here
     so that subsequent table pages render with the same choices.
     The overrides are stored with the same remaining TTL as the ports
     cache so they expire together.
@@ -742,10 +542,12 @@ class SaveVlanGroupOverridesView(
         if err:
             return err
         device_id = data.get("device_id")
-        vid_group_map = data.get("vid_group_map", {})
+        choices = self._parse_choices(data.get("choices"))
 
         if not device_id:
             return JsonResponse({"status": "error", "message": "No device ID provided"}, status=400)
+        if choices is None:
+            return JsonResponse({"status": "error", "message": "Invalid VLAN choices"}, status=400)
         # Configured-string-key-or-fallback, mirroring the verify views: this WRITES the
         # overrides into a server-scoped cache namespace, so a forged/non-string key must
         # neither address an arbitrary namespace nor TypeError-500 the cf lookups below.
@@ -772,11 +574,28 @@ class SaveVlanGroupOverridesView(
 
         # Merge with any existing overrides (user may save multiple times)
         existing = cache.get(self.get_vlan_overrides_key(sync_device, server_key)) or {}
-        existing.update(vid_group_map)
+        existing.update(choices)
 
         cache.set(self.get_vlan_overrides_key(sync_device, server_key), existing, timeout=ports_ttl)
 
         return JsonResponse({"status": "success"})
+
+    @staticmethod
+    def _parse_choices(raw_choices):
+        """Return the posted choice values by VID, or None when one of them names no VID or no scope."""
+        if not isinstance(raw_choices, dict):
+            return None
+        choices = {}
+        for raw_vid, choice in raw_choices.items():
+            vid = normalize_vlan_vid(raw_vid)
+            try:
+                choice_group(choice)
+            except ValueError:
+                return None
+            if vid is None:
+                return None
+            choices[vid] = choice
+        return choices
 
 
 class DeviceCableTableView(BaseCableTableView):

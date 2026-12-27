@@ -1190,7 +1190,7 @@ def test_the_interface_rows_follow_a_change_grant_that_a_related_object_moves(cl
     bound = make_interface(member, "Ethernet9", iface_type="1000base-t")
     seed_mapping(bound, "default", own=951, save=True)
     seed_interfaces_snapshot(page, [_interface_port(951, "Ethernet9")], server_key="default")
-    user = make_user_with_perms("iface-change-member-user", [("view", Interface)])
+    user = make_user_with_perms("iface-change-member-user", [("view", Interface), ("change", Interface)])
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     client.force_login(grant(user, "change", Device, constraints={"tenant__name": tenant.name}))
 
@@ -1264,30 +1264,24 @@ def test_the_relationship_context_keeps_a_member_that_the_user_may_only_change(d
     """A proposed LAG on a change-only member stays a relationship target, as the table shows it."""
     from dcim.models import Device, Interface
 
-    from netbox_librenms_plugin.interface_relationships import build_candidate_relationship_context
+    from netbox_librenms_plugin.interface_relationships import relationship_context
     from netbox_librenms_plugin.tests.conftest import make_interface
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import plan_device_rows
 
     page, member = _chassis("relationship-change-member")
+    seed_mapping(page, "default", own=14321)
     lag = make_interface(member, "Port-Channel5", iface_type="lag")
     seed_mapping(lag, "default", own=970, save=True)
     user = make_user_with_perms("relationship-change-member-user", [("view", Interface), ("change", Interface)])
     user = grant(user, "view", Device, constraints={"pk": page.pk})
     user = grant(user, "change", Device, constraints={"pk__in": [page.pk, member.pk]})
 
-    # An interface of the page already sits in the LAG, so the LAG is also an existing target.
-    source = make_interface(page, "Gi1/0/5", iface_type="1000base-t")
-    source.lag = lag
-    source.save()
-    seed_mapping(source, "default", own=971, save=True)
-
-    context = build_candidate_relationship_context(page, "default", user, True, {970}, {lag.name})
-    targets_only = build_candidate_relationship_context(page, "default", user, True, {971}, {source.name})
+    state, _plans = plan_device_rows(page, [], user=user)
+    context = relationship_context(state, can_write=True)
 
     assert member.pk in context.actionable_owner_ids
     assert lag.pk in context.viewable_interface_ids
     assert lag.pk in context.changeable_interface_ids
-    # The LAG is not a candidate here: only the existing-target read can show it.
-    assert lag.pk in targets_only.viewable_interface_ids
 
 
 def test_the_interface_delete_removes_an_interface_that_the_user_may_delete_and_change(client):
@@ -1472,10 +1466,16 @@ def test_an_action_of_a_member_row_accepts_a_member_that_the_user_may_only_chang
     )
 
     if action == "vlan-verify":
-        body = {"device_id": member.pk, "interface_name": "Ethernet2/1", "vlan_type": "U", "vid": "10"}
+        body = {
+            "device_id": member.pk,
+            "interface_name": "Ethernet2/1",
+            "vlan_type": "U",
+            "vid": "10",
+            "scope": "global",
+        }
         response = client.post(reverse(f"{base}:verify_vlan_group"), json.dumps(body), content_type="application/json")
     elif action == "vlan-overrides":
-        body = {"device_id": member.pk, "vid_group_map": {"10": ""}, "server_key": "default"}
+        body = {"device_id": member.pk, "choices": {"10": "global"}, "server_key": "default"}
         url = reverse(f"{base}:save_vlan_group_overrides")
         response = client.post(url, json.dumps(body), content_type="application/json")
     else:

@@ -247,7 +247,7 @@ class TestVLANVerifyEndpoints:
                 "device_id": device.pk,
                 "interface_name": interface.name,
                 "vid": 3203,
-                "vlan_group_id": group.pk,
+                "scope": f"group:{group.pk}",
                 "vlan_type": "U",
             },
         )
@@ -255,21 +255,8 @@ class TestVLANVerifyEndpoints:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "success"
-        assert data["is_missing"] is False
+        assert data["state"] == "resolved"
         assert data["css_class"] == "text-success"
-
-    def test_invalid_interface_vlan_group_id_returns_structured_400(self, client):
-        device = make_device("verify-interface-vlan-invalid-group")
-        _login(client, "verify-interface-vlan-invalid-group-user")
-
-        response = _json_post(
-            client,
-            "verify_vlan_group",
-            {"device_id": device.pk, "vid": 3204, "vlan_group_id": "not-an-id"},
-        )
-
-        assert response.status_code == 400
-        assert response.json() == {"status": "error", "message": "Invalid VLAN group ID"}
 
 
 @pytest.mark.django_db
@@ -285,12 +272,12 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"3205": "17"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3205": "group:17"}},
         )
 
         assert response.status_code == 200
         assert response.json() == {"status": "success"}
-        assert cache.get(overrides_key) == {"3205": "17"}
+        assert cache.get(overrides_key) == {3205: "group:17"}
         ports_ttl = cache.ttl(ports_key)
         overrides_ttl = cache.ttl(overrides_key)
         assert ports_ttl > 0
@@ -306,7 +293,7 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"3206": "18"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3206": "group:18"}},
         )
 
         assert response.status_code == 400
@@ -326,7 +313,7 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"3207": "19"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3207": "group:19"}},
         )
 
         assert response.status_code == 400
@@ -360,7 +347,7 @@ class TestSaveVLANGroupOverridesEndpoint:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"3207": "19"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"3207": "group:19"}},
         )
 
         assert response.status_code == 403

@@ -74,7 +74,7 @@ class TestSingleVlanGroupVerifyGate:
         device = make_device("vlan-verify-gate")
         client.force_login(make_user_with_perms("vlan-verify-gate-user", []))
 
-        response = _json_post(client, "verify_vlan_group", {"device_id": device.pk, "vid": "110"})
+        response = _json_post(client, "verify_vlan_group", {"device_id": device.pk, "vid": "110", "scope": "global"})
 
         assert response.status_code == 403
         assert response.json() == {
@@ -124,10 +124,10 @@ class TestSingleVlanGroupVerifyPayloadGuards:
 
 @pytest.mark.django_db
 class TestSingleVlanGroupVerifyGlobalScope:
-    """With no group selected only group-less VLANs count as available."""
+    """The Global scope holds only VLANs without a group."""
 
-    def test_a_grouped_vlan_is_missing_when_no_group_is_selected(self, client):
-        """Without a VLAN group only global VLANs resolve, so a grouped VID reads as missing."""
+    def test_a_grouped_vlan_is_missing_in_the_global_scope(self, client):
+        """Only global VLANs resolve in the Global scope, so a grouped VID reads as missing."""
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser
 
         device = make_device("vlan-verify-global-scope")
@@ -143,17 +143,17 @@ class TestSingleVlanGroupVerifyGlobalScope:
         grouped = _json_post(
             client,
             "verify_vlan_group",
-            {"device_id": device.pk, "interface_name": "Ethernet1", "vid": "940", "vlan_type": "U"},
+            {"device_id": device.pk, "interface_name": "Ethernet1", "vid": "940", "vlan_type": "U", "scope": "global"},
         )
         globally = _json_post(
             client,
             "verify_vlan_group",
-            {"device_id": device.pk, "interface_name": "Ethernet1", "vid": "950", "vlan_type": "U"},
+            {"device_id": device.pk, "interface_name": "Ethernet1", "vid": "950", "vlan_type": "U", "scope": "global"},
         )
 
-        assert grouped.json()["is_missing"] is True
+        assert grouped.json()["state"] == "missing"
         assert grouped.json()["css_class"] == "text-danger"
-        assert globally.json()["is_missing"] is False
+        assert globally.json()["state"] == "resolved"
         assert globally.json()["css_class"] == "text-success"
 
 
@@ -181,7 +181,7 @@ class TestSingleVlanGroupVerifyTaggedRows:
                 "interface_name": "Ethernet2",
                 "vid": "930",
                 "vlan_type": "T",
-                "vlan_group_id": own_group.pk,
+                "scope": f"group:{own_group.pk}",
             },
         )
         other = _json_post(
@@ -192,18 +192,17 @@ class TestSingleVlanGroupVerifyTaggedRows:
                 "interface_name": "Ethernet2",
                 "vid": "930",
                 "vlan_type": "T",
-                "vlan_group_id": other_group.pk,
+                "scope": f"group:{other_group.pk}",
             },
         )
 
-        assert same_group.json()["is_missing"] is False
+        assert same_group.json()["state"] == "resolved"
         assert same_group.json()["css_class"] == "text-success"
-        assert other.json()["is_missing"] is False
+        assert other.json()["state"] == "resolved"
         assert other.json()["css_class"] == "text-warning"
-        assert ">930(T)</span>" in same_group.json()["formatted_vlans"]
 
-    def test_a_tagged_vlan_outside_every_group_carries_the_missing_warning(self, client):
-        """A tagged VID that exists in no visible VLAN renders the missing-VLAN warning icon."""
+    def test_a_tagged_vlan_that_netbox_does_not_have_is_missing(self, client):
+        """A tagged VID that no visible VLAN has is missing, not resolved elsewhere."""
         from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 
         device = make_device("vlan-verify-tagged-missing")
@@ -213,30 +212,12 @@ class TestSingleVlanGroupVerifyTaggedRows:
         response = _json_post(
             client,
             "verify_vlan_group",
-            {"device_id": device.pk, "interface_name": "Ethernet3", "vid": "931", "vlan_type": "T"},
+            {"device_id": device.pk, "interface_name": "Ethernet3", "vid": "931", "vlan_type": "T", "scope": "global"},
         )
 
         body = response.json()
-        assert body["is_missing"] is True
+        assert body["state"] == "missing"
         assert body["css_class"] == "text-danger"
-        assert "931(T)" in body["formatted_vlans"]
-        assert "mdi-alert" in body["formatted_vlans"]
-
-    def test_a_row_that_renders_no_vlan_falls_back_to_a_dash(self, client):
-        """VID 0 renders nothing, so the cell degrades to the placeholder instead of an empty string."""
-        from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
-
-        device = make_device("vlan-verify-empty-cell")
-        client.force_login(make_superuser("vlan-verify-empty-cell-user"))
-
-        response = _json_post(
-            client,
-            "verify_vlan_group",
-            {"device_id": device.pk, "interface_name": "Ethernet1", "vid": "0", "vlan_type": "U"},
-        )
-
-        assert response.status_code == 200
-        assert response.json()["formatted_vlans"] == "\u2014"
 
 
 @pytest.mark.django_db
@@ -256,7 +237,7 @@ class TestSaveVlanGroupOverridesBranches:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"940": "21"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"940": "group:21"}},
         )
 
         assert response.status_code == 403
@@ -271,11 +252,32 @@ class TestSaveVlanGroupOverridesBranches:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"server_key": SERVER_KEY, "vid_group_map": {"941": "22"}},
+            {"server_key": SERVER_KEY, "choices": {"941": "group:22"}},
         )
 
         assert response.status_code == 400
         assert response.json() == {"status": "error", "message": "No device ID provided"}
+
+    @pytest.mark.parametrize(
+        "choices", [None, [], {"10": "7"}, {"10": ""}, {"10": None}, {"0": "global"}, {"x": "global"}]
+    )
+    def test_a_choice_without_a_vid_or_a_scope_is_rejected(self, client, configure_librenms, choices):
+        """Each choice names a VID and a scope; no other value becomes the Global scope."""
+        from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_interfaces_snapshot
+
+        device = seed_mapping(make_device("vlan-overrides-malformed"), SERVER_KEY, own=162)
+        seed_interfaces_snapshot(device, [], server_key=SERVER_KEY)
+        client.force_login(make_superuser("vlan-overrides-malformed-user"))
+
+        response = _json_post(
+            client,
+            "save_vlan_group_overrides",
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": choices},
+        )
+
+        assert response.status_code == 400
+        assert response.json() == {"status": "error", "message": "Invalid VLAN choices"}
 
     def test_a_member_user_cannot_store_overrides_on_the_snapshot_of_a_hidden_master(self, client, configure_librenms):
         """The tab hides a snapshot whose owner the user cannot view, so the overrides refuse it too."""
@@ -297,7 +299,7 @@ class TestSaveVlanGroupOverridesBranches:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": member.pk, "server_key": SERVER_KEY, "vid_group_map": {"943": "24"}},
+            {"device_id": member.pk, "server_key": SERVER_KEY, "choices": {"943": "group:24"}},
         )
 
         assert response.status_code == 400
@@ -323,7 +325,7 @@ class TestSaveVlanGroupOverridesBranches:
         response = _json_post(
             client,
             "save_vlan_group_overrides",
-            {"device_id": device.pk, "server_key": SERVER_KEY, "vid_group_map": {"942": "23"}},
+            {"device_id": device.pk, "server_key": SERVER_KEY, "choices": {"942": "group:23"}},
         )
 
         assert response.status_code == 409
@@ -350,7 +352,7 @@ def test_the_vlan_verify_reads_an_interface_the_user_cannot_view_as_absent(clien
         "interface_name": hidden.name,
         "vid": "932",
         "vlan_type": "T",
-        "vlan_group_id": group.pk,
+        "scope": f"group:{group.pk}",
     }
 
     hidden_response = _json_post(client, "verify_vlan_group", body)
@@ -360,10 +362,10 @@ def test_the_vlan_verify_reads_an_interface_the_user_cannot_view_as_absent(clien
     # Both answers come from the interface lookup, not from an error that a missing input gives.
     assert (hidden_response.status_code, absent_response.status_code) == (200, 200)
     absent_answer = absent_response.json()
-    assert (absent_answer["status"], absent_answer["css_class"], absent_answer["is_missing"]) == (
+    assert (absent_answer["status"], absent_answer["css_class"], absent_answer["state"]) == (
         "success",
         "text-danger",
-        False,
+        "resolved",
     )
     assert hidden_response.json() == absent_answer
 
@@ -392,7 +394,7 @@ def test_the_vlan_verify_compares_an_interface_that_the_user_may_only_change(cli
             "interface_name": interface.name,
             "vid": "933",
             "vlan_type": "T",
-            "vlan_group_id": group.pk,
+            "scope": f"group:{group.pk}",
         },
     )
 

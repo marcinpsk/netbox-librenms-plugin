@@ -9,7 +9,7 @@ import pytest
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from django.apps import apps
 
-from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin import interface_apply, source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -92,14 +92,14 @@ def test_selected_vc_target_is_locked_through_interface_sync(settings, monkeypat
         "port_id": 101,
     }
     seed_ports(page_device, [port])
-    real_resolve = SyncInterfacesView._resolve_device_interface
+    real_plan = SyncInterfacesView._plan_rows
 
-    def pause_after_validation(self, *args, **kwargs):
+    def pause_after_the_owner_lock(self, *args, **kwargs):
         validation_done.set()
         assert release_sync.wait(5), "test did not release the sync transaction"
-        return real_resolve(self, *args, **kwargs)
+        return real_plan(self, *args, **kwargs)
 
-    monkeypatch.setattr(SyncInterfacesView, "_resolve_device_interface", pause_after_validation)
+    monkeypatch.setattr(SyncInterfacesView, "_plan_rows", pause_after_the_owner_lock)
 
     def sync_interface():
         close_old_connections()
@@ -203,7 +203,7 @@ def _run_vlan_scope_sync(*, move_target, suffix, settings):
                     "select": ["10"],
                     "server_key": server_key,
                     "device_selection_10": str(target_device.pk),
-                    "vlan_group_10_100": str(vlan_group.pk),
+                    "vlan_group_10_100": f"group:{vlan_group.pk}",
                     "exclude_columns": ["mac_address", "mtu", "speed", "type"],
                 },
                 user=thread_user,
@@ -423,15 +423,16 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
     resolved = {10: Event(), 11: Event()}
     second_attempt_started = Event()
     release_first = Event()
-    real_resolve = SyncInterfacesView._resolve_vm_interface
+    real_plan = SyncInterfacesView._plan_rows
     real_attempt = SyncInterfacesView._sync_attempt
 
-    def pause_after_resolution(self, vm, interface_name, port_id, *args, **kwargs):
-        interface = real_resolve(self, vm, interface_name, port_id, *args, **kwargs)
+    def pause_after_the_plan(self, *args, **kwargs):
+        state, plans = real_plan(self, *args, **kwargs)
+        (port_id,) = plans
         resolved[port_id].set()
         if port_id == 10:
             assert release_first.wait(5), "test did not release the first VM sync"
-        return interface
+        return state, plans
 
     def observed_attempt(self, visible_port_ids, *args, **kwargs):
         # The second post read its snapshot before it starts the attempt.
@@ -439,7 +440,7 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
             second_attempt_started.set()
         return real_attempt(self, visible_port_ids, *args, **kwargs)
 
-    monkeypatch.setattr(SyncInterfacesView, "_resolve_vm_interface", pause_after_resolution)
+    monkeypatch.setattr(SyncInterfacesView, "_plan_rows", pause_after_the_plan)
     monkeypatch.setattr(SyncInterfacesView, "_sync_attempt", observed_attempt)
 
     def sync_port(port_id):
@@ -760,7 +761,6 @@ def test_bulk_relationship_pass_skips_scope_locks_without_selected_edges(client,
     from netbox_librenms_plugin.tests.conftest import make_device, make_interface
     from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-    from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
     server_key = configure_default_librenms_server(settings)
     device = seed_mapping(make_device("bulk-unrelated-edge"), "default", own=501)
@@ -778,19 +778,19 @@ def test_bulk_relationship_pass_skips_scope_locks_without_selected_edges(client,
     seed_ports(device, ports, [port_pair(20, 30)])
     client.force_login(make_superuser("bulk-unrelated-edge-user"))
     pass_locks = []
-    real_pass = SyncInterfacesView._sync_interface_relationships
+    real_pass = interface_apply._write_links
 
     def record_locked_select(execute, sql, params, many, context):
         if "FOR UPDATE" in sql.upper():
             pass_locks.append(sql)
         return execute(sql, params, many, context)
 
-    def observed_pass(self, *args, **kwargs):
+    def observed_pass(*args):
         # The real attempt calls the pass with its own selection; this only records the locks of the pass.
         with connection.execute_wrapper(record_locked_select):
-            return real_pass(self, *args, **kwargs)
+            return real_pass(*args)
 
-    monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", observed_pass)
+    monkeypatch.setattr(interface_apply, "_write_links", observed_pass)
 
     post_interface_sync(client, device, [10], htmx=False)
 
@@ -867,7 +867,7 @@ def test_relationship_scope_lock_blocks_new_virtual_chassis_members():
                 cursor.execute("SET statement_timeout = '5s'")
             with transaction.atomic():
                 page = Device.objects.get(pk=page_device.pk)
-                locked_page, _locked_ids = _lock_relationship_scope(page)
+                locked_page, _locked_ids = _lock_relationship_scope(page, Device.objects.all())
                 assert locked_page is not None
                 scope_locked.set()
                 assert release_scope.wait(5), "test did not release the relationship scope"

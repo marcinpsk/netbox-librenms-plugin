@@ -7,152 +7,80 @@ rule vendor-neutral (Juniper reports VLANs on the aggregate, other platforms on 
 """
 
 import pytest
+from ipam.models import VLAN
 
+from netbox_librenms_plugin.interface_apply import apply_rows
+from netbox_librenms_plugin.tests.conftest import (
+    configure_default_librenms_server,
+    make_device,
+    make_interface,
+    make_superuser,
+    plan_row,
+    stamp_row_plan,
+)
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    post_interface_sync,
+    seed_ports,
+    shown_vlan_choices,
+    sync_port,
+)
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from dcim.models import Interface
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
+from netbox_librenms_plugin.utils import apply_lag_vlan_fill
 
 
-def _fixture(tag, vlans=()):
-    """Return a mixin, a real interface and the lookup maps the production indexer builds."""
-    from ipam.models import VLAN
+@pytest.fixture
+def sync(client, settings):
+    """Return a function that syncs one row of a device, with the VLAN scopes that its tab shows."""
+    configure_default_librenms_server(settings)
+    client.force_login(make_superuser("vlan-mode-user"))
 
-    from netbox_librenms_plugin.tests.conftest import make_device, make_interface
-    from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
+    def post(interface, vlan_fields):
+        seed_ports(interface.device, [sync_port(10, interface.name, **vlan_fields)])
+        choices = shown_vlan_choices(client, interface.device)
+        post_interface_sync(client, interface.device, [10], htmx=False, exclude_columns=("mac_address",), extra=choices)
+        interface.refresh_from_db()
+        tagged = sorted(interface.tagged_vlans.values_list("vid", flat=True))
+        return interface.mode, interface.untagged_vlan and interface.untagged_vlan.vid, tagged
 
+    return post
+
+
+def _interface(tag, vids):
+    """Return an interface on a linked device, and a global VLAN for each VID."""
     interface = make_interface(seed_mapping(make_device(f"vlan-mode-{tag}"), "default", own=501), "eth0")
-    created = [VLAN.objects.create(vid=vid, name=f"VLAN-MODE-{tag}-{vid}") for vid in vlans]
-    return VlanAssignmentMixin(), interface, VlanAssignmentMixin._index_vlans(created), created
+    vlans = [VLAN.objects.create(vid=vid, name=f"VLAN-MODE-{tag}-{vid}") for vid in vids]
+    return interface, vlans
 
 
 @pytest.mark.django_db
-class TestReportedModeIsAuthoritative:
-    """LibreNMS states the mode in ifTrunk; the VLAN lists only refine it."""
+@pytest.mark.parametrize(
+    ("reported", "written"),
+    [
+        pytest.param(("tagged", 100, []), ("tagged", 100, []), id="a trunk with one untagged VLAN stays a trunk"),
+        pytest.param(("access", 100, []), ("access", 100, []), id="an access port stays access"),
+        pytest.param(("access", 100, [200]), ("tagged", 100, [200]), id="a tagged VLAN makes the port tagged"),
+        pytest.param(("tagged", None, [100, 200]), ("tagged", None, [100, 200]), id="tagged VLANs only"),
+        pytest.param((), (None, None, []), id="no VLAN clears the mode and the VLANs"),
+    ],
+)
+def test_a_sync_writes_the_mode_and_the_vlans_that_the_row_reports(sync, reported, written):
+    """NetBox stores "no mode" as NULL; an empty string would report a change at every sync."""
+    interface, vlans = _interface("reported", [100, 200])
+    interface.mode, interface.untagged_vlan = "access", vlans[1]
+    interface.save()
 
-    def test_a_trunk_carrying_one_untagged_vlan_is_written_as_tagged(self):
-        """The defect: ifTrunk said dot1Q, but the list-derived rule wrote ``access``."""
-        mixin, interface, maps, _ = _fixture("trunk-one-untagged", [100])
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": "tagged", "untagged_vlan": 100, "tagged_vlans": []},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode == "tagged"
-        assert interface.untagged_vlan.vid == 100
-
-    def test_a_reported_access_port_stays_access(self):
-        """Positive control: a real access port must not become a trunk."""
-        mixin, interface, maps, _ = _fixture("access", [100])
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": "access", "untagged_vlan": 100, "tagged_vlans": []},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode == "access"
-
-    def test_tagged_vlans_still_force_tagged_when_the_report_says_access(self):
-        """The lists refine the report: tagged VLANs cannot belong to an access port."""
-        mixin, interface, maps, _ = _fixture("refine", [100, 200])
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": "access", "untagged_vlan": 100, "tagged_vlans": [200]},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode == "tagged"
-
-    def test_an_unreported_mode_falls_back_to_the_vlan_lists(self):
-        """Older LibreNMS versions report no ifVlan, so the lists remain the only signal."""
-        mixin, interface, maps, _ = _fixture("unreported", [100])
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": None, "untagged_vlan": 100, "tagged_vlans": []},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode == "access"
-
-    def test_a_row_with_no_vlans_at_all_clears_the_mode(self):
-        """NetBox stores "no mode" as NULL; writing "" would report a change every sync."""
-        mixin, interface, maps, (vlan,) = _fixture("none", [100])
-        interface.mode = "access"
-        interface.untagged_vlan = vlan
-        interface.save()
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": None, "untagged_vlan": None, "tagged_vlans": []},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode is None
-        assert interface.untagged_vlan is None
-
-    def test_a_reported_trunk_with_no_vlans_at_all_is_not_given_a_mode(self):
-        """The report is only authoritative about a port it also gives VLAN data for."""
-        mixin, interface, maps, _ = _fixture("trunk-empty")
-
-        mixin._update_interface_vlan_assignment(
-            interface,
-            {"mode": "tagged", "untagged_vlan": None, "tagged_vlans": []},
-            None,
-            maps,
-            fresh_read_queryset=Interface.objects.all(),
-        )
-
-        interface.refresh_from_db()
-        assert interface.mode is None
+    assert sync(interface, port_vlans(*reported)) == written
 
 
 @pytest.mark.django_db
-class TestTheViewPassesTheReportedMode:
-    """The mode is on every enriched row; the sync view has to hand it to the writer."""
+def test_a_sync_clears_the_tagged_vlans_of_an_access_port_that_it_does_not_save(sync):
+    """NetBox clears tagged VLANs only in save(), and this row has no other change."""
+    interface, (untagged, stale) = _interface("stale-tagged", [100, 200])
+    sync(interface, port_vlans("access", 100, []))
+    interface.tagged_vlans.set([stale])
 
-    def test_the_row_mode_reaches_netbox(self, client, settings):
-        """A writer-only fix would pass while the view still dropped the reported mode."""
-        from ipam.models import VLAN
-
-        from netbox_librenms_plugin.tests.conftest import (
-            configure_default_librenms_server,
-            make_device,
-            make_interface,
-            make_superuser,
-        )
-        from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
-        from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
-
-        device = seed_mapping(make_device("vlan-mode-view"), "default", own=501)
-        interface = make_interface(device, "Ethernet1")
-        vlan = VLAN.objects.create(vid=100, name="VLAN-MODE-VIEW-100", status="active")
-        configure_default_librenms_server(settings)
-        client.force_login(make_superuser("vlan-mode-view-user"))
-        seed_ports(device, [sync_port(10, "Ethernet1", **port_vlans("tagged", 100, []))])
-
-        post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
-
-        interface.refresh_from_db()
-        assert interface.mode == "tagged"
-        assert interface.untagged_vlan == vlan
+    assert sync(interface, port_vlans("access", 100, [])) == ("access", untagged.vid, [])
 
 
 def _port(port_id, name, **overrides):
@@ -160,6 +88,8 @@ def _port(port_id, name, **overrides):
         "port_id": port_id,
         "ifName": name,
         "ifDescr": name,
+        "ifType": None,
+        "ifSpeed": None,
         "mode": None,
         "untagged_vlan": None,
         "tagged_vlans": [],
@@ -173,8 +103,6 @@ class TestFillOnlyLagVlanCascade:
 
     @staticmethod
     def _apply(ports, lag_members):
-        from netbox_librenms_plugin.utils import apply_lag_vlan_fill
-
         apply_lag_vlan_fill(ports, lag_members, interface_name_field="ifName")
         return {port["port_id"]: port for port in ports}
 
@@ -295,14 +223,16 @@ class TestInheritedVlansAreMarkedInTheTable:
         rendered = str(
             self._table().render_vlans(
                 None,
-                {
-                    "port_id": 2,
-                    "ifName": "ge-0/0/0",
-                    "untagged_vlan": 10,
-                    "tagged_vlans": [20],
-                    "vlan_inherited_from": "ae0",
-                    "sync_target_resolvable": False,
-                },
+                stamp_row_plan(
+                    {
+                        "port_id": 2,
+                        "ifName": "ge-0/0/0",
+                        "untagged_vlan": 10,
+                        "tagged_vlans": [20],
+                        "vlan_inherited_from": "ae0",
+                        "sync_target_resolvable": False,
+                    }
+                ),
             )
         )
 
@@ -312,13 +242,15 @@ class TestInheritedVlansAreMarkedInTheTable:
         rendered = str(
             self._table().render_vlans(
                 None,
-                {
-                    "port_id": 2,
-                    "ifName": "ge-0/0/0",
-                    "untagged_vlan": 10,
-                    "tagged_vlans": [20],
-                    "sync_target_resolvable": False,
-                },
+                stamp_row_plan(
+                    {
+                        "port_id": 2,
+                        "ifName": "ge-0/0/0",
+                        "untagged_vlan": 10,
+                        "tagged_vlans": [20],
+                        "sync_target_resolvable": False,
+                    }
+                ),
             )
         )
 
@@ -338,13 +270,11 @@ class TestInheritedVlansAreMarkedInTheTable:
     ],
 )
 def test_lag_vlan_rollup_agrees_with_the_database_writer(modes, tagged, expected_mode):
-    from netbox_librenms_plugin.tests.conftest import make_interface
-    from netbox_librenms_plugin.utils import apply_lag_vlan_fill
-
-    writer, aggregate, maps, vlans = _fixture("effective-rollup", [100, 200])
+    aggregate, vlans = _interface("effective-rollup", [100, 200])
     aggregate.type = "lag"
     aggregate.save()
-    members = [make_interface(aggregate.device, f"Ethernet{index}") for index in (1, 2)]
+    device = aggregate.device
+    members = [make_interface(device, f"Ethernet{index}") for index in (1, 2)]
     rows = [
         _port(1, aggregate.name),
         _port(2, members[0].name, mode=modes[0], untagged_vlan=100, tagged_vlans=tagged),
@@ -352,9 +282,8 @@ def test_lag_vlan_rollup_agrees_with_the_database_writer(modes, tagged, expected
     ]
     apply_lag_vlan_fill(rows, {2: 1, 3: 1})
     for interface, row in zip([aggregate, *members], rows, strict=True):
-        writer._update_interface_vlan_assignment(
-            interface, row, None, maps, fresh_read_queryset=Interface.objects.all()
-        )
+        state, plan = plan_row(row, netbox_interface=interface, vlans=vlans)
+        apply_rows([plan], state, excluded=())
         interface.refresh_from_db()
     assert aggregate.mode == expected_mode
     assert aggregate.untagged_vlan_id == (vlans[0].pk if expected_mode else None)
@@ -370,25 +299,12 @@ def test_lag_vlan_rollup_agrees_with_the_database_writer(modes, tagged, expected
 @pytest.mark.django_db
 @pytest.mark.parametrize("requested_vid, expected_vid", [(999, 100), (200, 200), (None, None)])
 def test_vlan_sync_preserves_an_existing_assignment_when_the_requested_vid_is_missing(
-    client, settings, requested_vid, expected_vid
+    sync, requested_vid, expected_vid
 ):
-    from ipam.models import VLAN
-
-    from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_superuser
-    from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
-
-    _mixin, interface, _maps, vlans = _fixture("unresolved-untagged", [100, 200])
-    interface.mode = "access"
-    interface.untagged_vlan = vlans[0]
+    interface, vlans = _interface("unresolved-untagged", [100, 200])
+    interface.mode, interface.untagged_vlan = "access", vlans[0]
     interface.save()
-    configure_default_librenms_server(settings)
-    client.force_login(make_superuser("unresolved-untagged-user"))
-    vlan_fields = port_vlans("access", requested_vid) if requested_vid is not None else port_vlans()
-    seed_ports(interface.device, [sync_port(10, interface.name, **vlan_fields)])
 
-    post_interface_sync(client, interface.device, [10], htmx=False, exclude_columns=("mac_address",))
+    fields = port_vlans("access", requested_vid) if requested_vid is not None else port_vlans()
 
-    interface.refresh_from_db()
-    expected = VLAN.objects.get(vid=expected_vid) if expected_vid is not None else None
-    assert interface.untagged_vlan == expected
+    assert sync(interface, fields)[1] == expected_vid

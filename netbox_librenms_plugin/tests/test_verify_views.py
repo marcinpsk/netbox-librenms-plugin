@@ -254,9 +254,9 @@ class TestSingleInterfaceVerifyView:
         # The group name and its pk reach the tooltip and the hidden group input only for a
         # caller who may view the group.
         assert group.name in visible
-        assert f'value="{group.pk}"' in visible
+        assert f'value="group:{group.pk}"' in visible
         assert group.name not in restricted
-        assert f'value="{group.pk}"' not in restricted
+        assert f'value="group:{group.pk}"' not in restricted
         assert "Not in NetBox" in restricted
 
     @pytest.mark.django_db
@@ -319,8 +319,8 @@ class TestSingleInterfaceVerifyView:
 
         assert response.status_code == 200
         vlan_cell = json.loads(response.content)["formatted_row"]["vlans"]
-        assert f'name="vlan_group_10_100" value="{group2.pk}"' in vlan_cell
-        assert f'name="vlan_group_10_100" value="{group1.pk}"' not in vlan_cell
+        assert f'name="vlan_group_10_100" value="group:{group2.pk}"' in vlan_cell
+        assert f'name="vlan_group_10_100" value="group:{group1.pk}"' not in vlan_cell
 
     @pytest.mark.django_db
     def test_verify_normalizes_relationship_port_ids(self):
@@ -751,43 +751,30 @@ class TestSingleInterfaceVerifyView:
         assert "Ethernet1" in json.loads(response.content)["formatted_row"]["name"]
 
     @pytest.mark.django_db
-    def test_verify_materializes_only_relationship_candidates(self):
-        from django.db.models.signals import post_init
-        from dcim.models import Interface
+    def test_verify_queries_do_not_grow_with_the_interfaces_of_the_device(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
 
         from netbox_librenms_plugin.tests.conftest import make_device, make_interface
 
-        device = make_device("verify-candidate-scope")
-        source = make_interface(device, "Ethernet1.100", iface_type="virtual")
-        parent = make_interface(device, "Ethernet1")
-        seed_mapping(source, own=10, save=False)
-        seed_mapping(parent, own=20, save=False)
-        source.save()
-        parent.save()
-        for index in range(40):
-            unrelated = make_interface(device, f"unrelated-{index}")
-            seed_mapping(unrelated, own=1000 + index, save=False)
-            unrelated.save()
+        device = make_device("verify-query-count")
+        source = seed_mapping(make_interface(device, "Ethernet1.100", iface_type="virtual"), own=10)
+        parent = seed_mapping(make_interface(device, "Ethernet1"), own=20)
         _seed_parent_and_child(device, source, parent)
-        view = _interface_verify_view()
-        request = _verify_request(
-            {"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10},
-            _verify_superuser("candidate-scope"),
-        )
-        materialized_interface_ids = []
+        user = _verify_superuser("query-count")
 
-        def capture_interface(instance, **_kwargs):
-            materialized_interface_ids.append(instance.pk)
+        def queries():
+            request = _verify_request({"device_id": device.pk, "interface_name_field": "ifName", "port_id": 10}, user)
+            with CaptureQueriesContext(connection) as captured:
+                assert _interface_verify_view().post(request).status_code == 200
+            return len(captured)
 
-        post_init.connect(capture_interface, sender=Interface, weak=False)
-        try:
-            response = view.post(request)
-        finally:
-            post_init.disconnect(capture_interface, sender=Interface)
+        queries()
+        before = queries()
+        for index in range(10):
+            seed_mapping(make_interface(device, f"unrelated-{index}"), own=1000 + index)
 
-        assert response.status_code == 200
-        assert len(materialized_interface_ids) <= 10
-        assert set(materialized_interface_ids) <= {source.pk, parent.pk}
+        assert queries() == before
 
 
 # ---------------------------------------------------------------------------
@@ -1009,7 +996,7 @@ class TestVerifyEndpointsServerKeyGuard:
         device = _make_vc_member_device(name="srvkey-vlan-dev")
         request = _json_post(
             "/plugins/librenms_plugin/vlan-group-overrides/",
-            {"device_id": device.pk, "vid_group_map": {"10": 1}, "server_key": ["a"]},
+            {"device_id": device.pk, "choices": {"10": "group:1"}, "server_key": ["a"]},
             _superuser("srvkey-vlan-su"),
         )
         view = SaveVlanGroupOverridesView()
@@ -1224,7 +1211,7 @@ class TestSaveVlanGroupOverridesObjectScope:
         view = SaveVlanGroupOverridesView()
         request = RequestFactory().post(
             "/plugins/librenms_plugin/save-vlan-overrides/",
-            data=json.dumps({"device_id": device_pk, "vid_group_map": {"10": 3}, "server_key": self.SERVER_KEY}),
+            data=json.dumps({"device_id": device_pk, "choices": {"10": "group:3"}, "server_key": self.SERVER_KEY}),
             content_type="application/json",
         )
         request.user = user

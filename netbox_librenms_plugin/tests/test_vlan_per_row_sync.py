@@ -140,7 +140,7 @@ def test_invalid_vlan_vid_rows_render_as_inert_escaped_diagnostics(source_vid, d
             }
         ],
         groups=[],
-        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
+        vlans=comparison_view.vlans_by_vid([]),
         subject=None,
     )
     table = LibreNMSVLANTable(compared_rows)
@@ -183,9 +183,7 @@ def test_duplicate_canonical_vlan_vid_rows_are_blocked_on_render_and_post(client
         {"vlan_vlan": "0501", "vlan_name": "Second duplicate"},
     ]
     comparison_view = DeviceVLANTableView()
-    compared_rows = compare_rows(
-        source_rows, groups=[], vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"], subject=None
-    )
+    compared_rows = compare_rows(source_rows, groups=[], vlans=comparison_view.vlans_by_vid([]), subject=None)
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
@@ -461,7 +459,7 @@ def test_vlan_table_row_without_usable_vid_has_no_action(vid):
     compared_row = compare_rows(
         [{"vlan_vlan": vid, "vlan_name": "Missing identity"}],
         groups=[],
-        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
+        vlans=comparison_view.vlans_by_vid([]),
         subject=None,
     )[0]
     table = LibreNMSVLANTable([compared_row])

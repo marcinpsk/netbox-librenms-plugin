@@ -154,7 +154,7 @@ class TestVlanTabDegradesOnUnbuildableClient:
         ("verify_interface", {"port_id": 4001}),
         ("verify_cable", {"row_id": "row-1"}),
         ("verify_module", {"ent_physical_index": 100, "depth": 0}),
-        ("save_vlan_group_overrides", {"vid_group_map": {"10": "1"}}),
+        ("save_vlan_group_overrides", {"choices": {"10": "group:1"}}),
     ],
 )
 def test_a_verify_or_override_post_without_a_usable_server_answers_unavailable(client, route_name, body):

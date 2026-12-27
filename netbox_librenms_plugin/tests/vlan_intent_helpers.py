@@ -94,7 +94,7 @@ def assessed_tokens(device, user, server_key="default", *, choices=None):
         source_cache.read(device, Resource.VLANS, server_key),
         subject=device,
         groups=groups,
-        vlans=view._build_vlan_lookup_maps(groups, user=user)["vid_to_vlans"],
+        vlans=view.vlans_by_vid(groups, user=user),
         context=confirmation_intent.context_for(user, device, server_key),
         choices={vid: scope_choice(group) for vid, group in (choices or {}).items()},
     ).rows

@@ -22,10 +22,7 @@ from netbox_librenms_plugin.server_mappings import (
     prefetch_mappings,
     read_mapping,
 )
-from netbox_librenms_plugin.sync_view_scope import visible_to
 from netbox_librenms_plugin.utils import invert_relationship_edges
-
-RELATIONSHIP_CANDIDATE_BATCH_SIZE = 64
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +61,6 @@ class RelationshipResolutionContext:
     obj: object
     server_key: str
     catalog_index: dict
-    display_index: dict
     related_index: dict
     source_index: dict
     actionable_owner_ids: set
@@ -134,30 +130,6 @@ def relationship_candidate_q(model, server_key, port_ids, names):
     return candidate_q
 
 
-def relationship_candidate_ids(obj, server_key, port_ids, names):
-    """Find relationship candidates in bounded batches."""
-    interface_queryset = interface_queryset_for_object(obj)
-    candidate_ids = set()
-    unique_port_ids = sorted(
-        {port_id for raw_port_id in port_ids if (port_id := normalize_librenms_port_id(raw_port_id)) is not None}
-    )
-    unique_names = sorted({name for name in names if isinstance(name, str) and name})
-
-    for start in range(0, len(unique_port_ids), RELATIONSHIP_CANDIDATE_BATCH_SIZE):
-        batch = unique_port_ids[start : start + RELATIONSHIP_CANDIDATE_BATCH_SIZE]
-        candidate_ids.update(
-            interface_queryset.filter(
-                relationship_candidate_q(interface_queryset.model, server_key, batch, ())
-            ).values_list("pk", flat=True)
-        )
-
-    for start in range(0, len(unique_names), RELATIONSHIP_CANDIDATE_BATCH_SIZE):
-        batch = unique_names[start : start + RELATIONSHIP_CANDIDATE_BATCH_SIZE]
-        candidate_ids.update(interface_queryset.filter(name__in=batch).values_list("pk", flat=True))
-
-    return candidate_ids
-
-
 def build_interface_index(obj, server_key, user=None, action="change", *, lock=False, allowed_ids=None):
     """Build an ambiguity-preserving interface index for repeated resolution."""
     interface_queryset = interface_queryset_for_object(obj)
@@ -195,9 +167,15 @@ def build_interface_index(obj, server_key, user=None, action="change", *, lock=F
     relations = ("lag", "parent", "bridge") if isinstance(obj, Device) else ("parent", "bridge")
     related = [related for interface in interfaces for name in relations if (related := getattr(interface, name))]
     prefetch_mappings([*interfaces, *related])
+    return index_interfaces(interfaces, server_key)
+
+
+def index_interfaces(interfaces, server_key):
+    """Return the ambiguity-preserving index of loaded *interfaces*, by LibreNMS port ID and by name."""
     by_librenms_id = {}
     by_name = {}
     for interface in interfaces:
+        # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # each caller prefetches them
         stored_id = normalize_librenms_port_id(read_mapping(interface).own_id(server_key))
         if stored_id is not None:
             by_librenms_id.setdefault(stored_id, []).append(interface)
@@ -855,56 +833,19 @@ def relationship_diagnostics_report(assessment, interface_name_field="ifName"):
     }
 
 
-# The relationship FK columns of each owner's interface model; a VMInterface has no LAG.
-_RELATION_ID_FIELDS = {Device: ("lag_id", "parent_id", "bridge_id"), VirtualMachine: ("parent_id", "bridge_id")}
-
-
-def build_candidate_relationship_context(obj, server_key, user, can_write, port_ids, names):
-    """Build one permission-aware relationship context for a bounded row set."""
-    interface_queryset = interface_queryset_for_object(obj)
-    candidate_queryset = interface_queryset.filter(
-        relationship_candidate_q(interface_queryset.model, server_key, port_ids, names)
-    )
-    catalog_ids = set(candidate_queryset.values_list("pk", flat=True))
-    catalog_index = build_interface_index(obj, server_key, allowed_ids=catalog_ids)
-
-    owner_model = Device if isinstance(obj, Device) else VirtualMachine
-    owner_field = "device_id" if isinstance(obj, Device) else "virtual_machine_id"
-    owner_ids = candidate_queryset.values_list(owner_field, flat=True)
-    actionable_owner_ids = set(
-        visible_to(owner_model.objects.all(), user).filter(pk__in=owner_ids).values_list("pk", flat=True)
-    )
-    permitted_queryset = candidate_queryset.filter(**{f"{owner_field}__in": actionable_owner_ids})
-    viewable_ids = set(visible_to(permitted_queryset, user).values_list("pk", flat=True))
-    changeable_ids = set(permitted_queryset.restrict(user, "change").values_list("pk", flat=True))
-    display_index = build_interface_index(obj, server_key, allowed_ids=viewable_ids)
-    source_index = filter_interface_index(display_index, changeable_ids)
-    # The current LAG, parent and bridge of each shown interface, so that the row can project them.
-    target_ids = {
-        target_id
-        for row in permitted_queryset.filter(pk__in=viewable_ids).values(*_RELATION_ID_FIELDS[owner_model])
-        for target_id in row.values()
-        if target_id is not None
-    }
-    # A target is shown when the user may see it and its owner, whatever owners the candidates have.
-    viewable_target_ids = set(
-        visible_to(
-            interface_queryset.filter(
-                pk__in=target_ids, **{f"{owner_field}__in": visible_to(owner_model.objects.all(), user).values("pk")}
-            ),
-            user,
-        ).values_list("pk", flat=True)
-    )
+def relationship_context(state, *, can_write):
+    """Return the relationship context of every interface of an ``InterfaceState``, for the links of its rows."""
+    catalog = index_interfaces(state.interfaces, state.server_key)
+    shown = filter_interface_index(catalog, state.viewable_ids)
     return RelationshipResolutionContext(
-        obj=obj,
-        server_key=server_key,
-        catalog_index=catalog_index,
-        display_index=display_index,
-        related_index=display_index,
-        source_index=source_index,
-        actionable_owner_ids=actionable_owner_ids,
-        changeable_interface_ids=changeable_ids,
-        viewable_interface_ids=viewable_ids | viewable_target_ids,
+        obj=state.subject,
+        server_key=state.server_key,
+        catalog_index=catalog,
+        related_index=shown,
+        source_index=filter_interface_index(shown, state.changeable_ids),
+        actionable_owner_ids=state.visible_ids,
+        changeable_interface_ids=state.changeable_ids,
+        viewable_interface_ids=state.viewable_ids,
         can_write=can_write,
     )
 
@@ -1055,61 +996,30 @@ def resolve_relationship_row(
     unambiguous_name_port_ids,
     relationship_maps,
 ):
-    """Resolve and enrich one relationship row using the shared table and verify rules."""
-    port_id = normalize_librenms_port_id(port.get("port_id"))
-    if port_id is not None:
-        port["port_id"] = port_id
+    """Set the links of one row whose ``netbox_interface`` is known, by the shared table and verify rules."""
+    port_id = port["port_id"]
     if port.get("_source") == OOB_INVENTORY_SOURCE:
-        # An OOB port syncs onto this device, so it can own an interface here: resolve that by
-        # the stable port_id. Never pass a name hint — an OOB "eth0" would otherwise bind to the
-        # host's unrelated "eth0". Relationship topology stays host-only: LAG/parent/bridge edges
-        # describe the host's LibreNMS device, not the controller's.
-        oob_interface = None
-        if port_id is not None:
-            oob_interface, _ = resolve_interface_by_port_id(
-                context.obj,
-                str(port_id),
-                context.server_key,
-                name_hint="",
-                expected_owner=interface_owner_for_object(owner),
-                index=context.display_index,
-            )
-        port["netbox_interface"] = oob_interface
-        port["exists_in_netbox"] = oob_interface is not None
+        # Relationship topology stays host-only: LAG/parent/bridge edges describe the host's
+        # LibreNMS device, not the controller's.
         port["relationship_source_resolvable"] = False
         port["lag_target_resolvable"] = False
         port["parent_target_resolvable"] = False
         port["bridge_target_resolvable"] = False
-        return oob_interface
+        return
 
     # A port that an interface holds resolves only through that binding, never to a visible namesake.
     name_fallback_allowed = port_id in unambiguous_name_port_ids and not context.catalog_index["by_lnms_id"].get(
         port_id
     )
-    name_hint = (port.get(interface_name_field) or "") if name_fallback_allowed else ""
-    expected_owner = interface_owner_for_object(owner)
-    resolved_interface = None
-    if port_id is not None:
-        resolved_interface, _ = resolve_interface_by_port_id(
-            context.obj,
-            str(port_id),
-            context.server_key,
-            name_hint=name_hint,
-            expected_owner=expected_owner,
-            index=context.display_index,
-        )
-    port["netbox_interface"] = resolved_interface
-    port["exists_in_netbox"] = resolved_interface is not None
-
     port["relationship_source_resolvable"] = _row_relationship_source_is_actionable(
         context,
         owner,
         port_id,
-        resolved_interface,
+        port["netbox_interface"],
         unique_host_port_ids=unique_host_port_ids,
         name_fallback_allowed=name_fallback_allowed,
-        name_hint=name_hint,
-        expected_owner=expected_owner,
+        name_hint=(port.get(interface_name_field) or "") if name_fallback_allowed else "",
+        expected_owner=interface_owner_for_object(owner),
     )
 
     enrich_port_relationships(
@@ -1156,4 +1066,3 @@ def resolve_relationship_row(
             ):
                 related_interface = None
         port[f"{relation}_target_resolvable"] = related_interface is not None
-    return resolved_interface

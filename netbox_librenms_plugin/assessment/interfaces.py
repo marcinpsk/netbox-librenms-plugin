@@ -6,6 +6,7 @@ compares the assessed rows with one NetBox state. Neither needs a request, a cac
 neither writes, so the tab, the verify, the sync and the rebind read one result.
 """
 
+import copy
 import hashlib
 import json
 from collections import Counter
@@ -25,6 +26,7 @@ from netbox_librenms_plugin.assessment.vlans import (
     resolve_vlan,
 )
 from netbox_librenms_plugin.constants import (
+    DUPLICATE_PORT_ID_REASON,
     HOST_NAME_COLLISION_REASON,
     MAIN_INVENTORY_SOURCE,
     OOB_INVENTORY_SOURCE,
@@ -222,6 +224,16 @@ def assess_interfaces(snapshot, interface_name_field):
     }
 
 
+def snapshot_port_ids(snapshot):
+    """Return the LibreNMS port ID of every host and OOB row of an interfaces snapshot, without a copy of the rows."""
+    resource = Resource.INTERFACES
+    roles = [MappingRole.OWN]
+    if snapshot.resources[resource].oob is not None:
+        roles.append(MappingRole.OOB)
+    records = [snapshot.record(resource, "ports", role) for role in roles]
+    return [port.get("port_id") for record in records if record.obtained for port in record.value]
+
+
 # ---------------------------------------------------------------------------
 # The row plan
 # ---------------------------------------------------------------------------
@@ -231,7 +243,6 @@ HIDDEN_INTERFACE = "an interface you cannot view"
 
 TARGET_UNAVAILABLE_REASON = "selected target unavailable"
 SHARED_LOM_REASON = "shared LOM already synced from the host side"
-DUPLICATE_PORT_ID_REASON = "LibreNMS port ID is duplicated in the cached data"
 BOUND_ELSEWHERE_REASON = "LibreNMS port ID is already assigned to another NetBox interface"
 UNSAFE_MATCH_REASON = "port already mapped elsewhere or ambiguous"
 HOST_INTERFACE_NAME_REASON = "host interface already uses this name"
@@ -254,6 +265,10 @@ class VLANScope:
     incomplete: bool = False
 
 
+# The scope of an owner that the user may not view: the VIDs of the row resolve to nothing.
+HIDDEN_VLAN_SCOPE = VLANScope(incomplete=True)
+
+
 @dataclass(frozen=True)
 class InterfaceState:
     """
@@ -273,17 +288,13 @@ class InterfaceState:
     changeable_ids: frozenset
     port_holders: dict
     rules: InterfaceRuleMatcher
-    # The VLAN scope by owner pk. An owner without an entry gets no VLAN outcome.
+    # The VLAN scope by owner pk. An owner without an entry has HIDDEN_VLAN_SCOPE.
     vlan_scopes: dict = field(default_factory=dict)
 
     @property
     def owner_field(self):
         """Return the column of the model that names an interface's owner."""
         return "virtual_machine_id" if self.model is VMInterface else "device_id"
-
-    def shown(self, interface):
-        """Return the name of *interface* for a text, or :data:`HIDDEN_INTERFACE`."""
-        return interface.name if interface.pk in self.viewable_ids else HIDDEN_INTERFACE
 
 
 @dataclass(frozen=True)
@@ -350,10 +361,12 @@ class RelationOutcome:
     """The link that a sync sets for one relation. The empty outcome leaves the present link."""
 
     target: int | None = None
-    # The LibreNMS port whose interface does not exist yet: the link is set only when the same sync creates it.
-    when_created: int | None = None
+    # The LibreNMS port that no interface is known to have: the link is set only when the same sync writes its row.
+    when_synced: int | None = None
     # The type that the link gives to the aggregate (``lag``) or to the child (``virtual``).
     promotes: str | None = None
+    # The link needs a type that the interface does not have, so a sync that writes no type cannot set it.
+    needs_type: bool = False
 
 
 NO_RELATION = RelationOutcome()
@@ -443,6 +456,8 @@ class InterfaceRowPlan:
     operation: InterfaceRowSync | None
     # Why no sync writes the row.
     refusal: str | None = None
+    # The refusal comes from an interface that the user may not view: the row reads as one without an interface.
+    refusal_hidden: bool = False
     # Why a sync refuses a bound row while the name column is not excluded: NetBox cannot store its name.
     name_refusal: str | None = None
     # The owner, or None when the row has none. An owner that the user may not view is withheld.
@@ -450,7 +465,7 @@ class InterfaceRowPlan:
     owner_withheld: bool = False
     is_oob: bool = False
     decision: RuleDecision | None = None
-    # The existing interface that stands for the port. The user may be unable to view it.
+    # The existing interface that stands for the port, which the user may view.
     interface: object = None
     # The values that a sync gives to the row's interface; also set for a refused row with an interface.
     effects: InterfaceRowEffects | None = None
@@ -461,11 +476,36 @@ class InterfaceRowPlan:
     # The LibreNMS port that holds the reported name, and its interface, for a rejected name.
     name_owner: ReportedNameOwner | None = None
     name_holder: object = None
+    name_holder_shown: bool = False
+    name_holder_changeable: bool = False
+    # The VLAN groups in the scope of the row, as the user may view them.
+    vlan_groups: tuple = ()
     # The outcome of each VID, also when the owner's scope is not fully viewable and no VLAN is written.
     vlans: InterfaceVLANs | None = None
     vlan_scope_incomplete: bool = False
+    # What a text calls the target of each reported link, by relation.
+    relation_names: Mapping = field(default_factory=dict)
     # Why a reported link is not offered, by relation.
     refused_relations: Mapping = field(default_factory=dict)
+
+    @property
+    def shown_refusal(self):
+        """Return why no sync writes the row, or None for a row that the page offers."""
+        return None if self.refusal_hidden else self.refusal
+
+    @property
+    def is_ignored(self):
+        """Return whether an interface rule ignores the port."""
+        return self.decision is not None and self.decision.kind is RuleDecisionKind.IGNORE
+
+    @property
+    def is_blocked(self):
+        """Return whether no choice on the page makes the row syncable: a rule refuses it, or its owner is not usable."""
+        return self.decision is None or self.owner_withheld or decision_reason(self.decision) is not None
+
+    def link_refusal(self, relation, reason):
+        """Return the text that says why the link of one *relation* is not set."""
+        return f"{RELATION_LABELS[relation]} link to {self.relation_names[relation]} not synced; {reason}"
 
     def refusal_for(self, excluded):
         """Return why a form that excludes the columns *excluded* cannot sync the row, or None."""
@@ -496,8 +536,8 @@ def row_write(plan, excluded):
     """
     Return the effects of *plan* that a form with the columns *excluded* writes: the one rule for the writer and the table.
 
-    An excluded type also removes each link that needs a type change. An excluded name removes a
-    rename, never the name of a created interface.
+    An excluded type also removes each link that needs a new type, and every other link then gives no
+    type. An excluded name removes a rename, never the name of a created interface.
     """
     effects = plan.effects
     creates = effects.name.kind == "create"
@@ -516,10 +556,12 @@ def row_write(plan, excluded):
         outcome = getattr(effects, relation)
         if outcome == NO_RELATION:
             continue
-        if outcome.promotes is not None and "type" in excluded:
+        if "type" not in excluded:
+            relations[relation] = outcome
+        elif outcome.needs_type:
             withheld[relation] = f"{'aggregate' if relation == 'lag' else 'child'} type is excluded"
         else:
-            relations[relation] = outcome
+            relations[relation] = replace(outcome, promotes=None)
     return RowWrite(
         columns=written,
         mac_address=None if "mac_address" in excluded else effects.mac_address,
@@ -545,6 +587,7 @@ class _Row:
     label: str | None = None
     interface: object = None
     refusal: str | None = None
+    refusal_hidden: bool = False
     name_refusal: str | None = None
     name: NameOutcome | None = None
     kept_name: KeptName | None = None
@@ -552,9 +595,9 @@ class _Row:
     kept_type: KeptType | None = None
 
     @property
-    def is_created(self):
-        """Return whether a sync of the row creates its interface."""
-        return self.refusal is None and self.interface is None
+    def is_offered(self):
+        """Return whether the page offers a sync of the row."""
+        return self.refusal is None or self.refusal_hidden
 
 
 class _RowPlanner:
@@ -581,6 +624,7 @@ class _RowPlanner:
             owner_id = getattr(interface, state.owner_field)
             self.by_name.setdefault(interface.name, []).append(interface)
             self.names_by_owner[(owner_id, interface.name)] = interface
+            # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # load_interface_state prefetches them
             port_id = normalize_librenms_port_id(read_mapping(interface).own_id(state.server_key))
             if port_id is not None:
                 bound_by_owner.setdefault((owner_id, port_id), []).append(interface)
@@ -692,11 +736,13 @@ class _RowPlanner:
         source_refusal = self._source_refusal(row, rejection)
         reported = row.port.get(self.name_field)
         row.label = reported if source_refusal else self._reported_name(row) or reported
-        unmatched = None
+        unmatched, known = None, True
         if row.matched_owner is not None:
-            row.interface, unmatched = self._match(row)
-        row.refusal = source_refusal or row.owner_refusal or self._rule_refusal(row) or unmatched
-        if row.refusal is not None and row.interface is None:
+            row.interface, unmatched, known = self._match(row)
+        row.refusal = source_refusal or row.owner_refusal or self._rule_refusal(row)
+        if row.refusal is None:
+            row.refusal, row.refusal_hidden = unmatched, not known
+        if row.interface is None and not row.is_offered:
             return
         self._name_outcome(row, rejection)
         if row.decision is not None and self._rule_refusal(row) is None:
@@ -719,36 +765,42 @@ class _RowPlanner:
         return DUPLICATE_PORT_ID_REASON if row.port_id not in self.unique_port_ids else None
 
     def _match(self, row):
-        """Return the interface that stands for the port, and why a sync may not write it or create one."""
+        """
+        Return the interface that stands for the port, why a sync may not write one, and whether the user may know why.
+
+        An interface that the user may not view is not returned.
+        """
         owner = row.matched_owner
+        name = self._reported_name(row)
         holders = self.state.port_holders
         if row.port_id in holders:
             holder = holders[row.port_id]
             interface = (
                 self.by_pk.get(holder[1]) if holder and holder[0] == self.state.model._meta.label_lower else None
             )
-            if holder is None:
-                return None, self._unsafe_match_reason(row)
-            if interface is None or getattr(interface, self.state.owner_field) != owner.pk:
-                return None, BOUND_ELSEWHERE_REASON
+            viewable = self._is_viewable(interface)
+            if holder is None or interface is None or getattr(interface, self.state.owner_field) != owner.pk:
+                if not viewable and name is None:
+                    return None, self.rejected_names[row.port_id], True
+                return None, self._unsafe_match_reason(row) if holder is None else BOUND_ELSEWHERE_REASON, viewable
         else:
-            name = self._reported_name(row)
             if name is None:
-                return None, self.rejected_names[row.port_id]
+                return None, self.rejected_names[row.port_id], True
             interface = self.names_by_owner.get((owner.pk, name))
             if interface is None:
-                return None, None
+                return None, None, True
+            viewable = self._is_viewable(interface)
             if row.is_oob:
                 # A controller row has no claim on a host interface by its name.
-                visible = interface.pk in self.state.viewable_ids
-                return None, HOST_INTERFACE_NAME_REASON if visible else self._unsafe_match_reason(row)
+                return None, HOST_INTERFACE_NAME_REASON if viewable else self._unsafe_match_reason(row), viewable
             # A name that two host rows report does not say which port the interface is.
             if self.host_name_rows[(owner.pk, name)] > 1 or not name_match_may_be_port(
                 interface, server=self.state.server_key, port_id=row.port_id
             ):
-                return None, self._unsafe_match_reason(row)
-        changeable = interface.pk in self.state.changeable_ids
-        return interface, None if changeable else self._unsafe_match_reason(row)
+                return None, self._unsafe_match_reason(row), viewable
+        if interface.pk in self.state.changeable_ids:
+            return interface, None, True
+        return interface if viewable else None, self._unsafe_match_reason(row), viewable
 
     def _reported_name(self, row):
         """Return the name that the row wants: also one that another port holds."""
@@ -762,10 +814,11 @@ class _RowPlanner:
         """Return why no interface stands for the port, with the port that holds the name when the user may view it."""
         if self.rejected_names.get(row.port_id) != REPORTED_NAME_PORT_COLLISION_REASON:
             return UNSAFE_MATCH_REASON
-        holder = self._name_holder(row)
-        shown = holder is not None and holder.pk in self.state.viewable_ids
-        port = f" {self.name_owners[row.port_id].port_id}" if shown else ""
+        port = f" {self.name_owners[row.port_id].port_id}" if self._is_viewable(self._name_holder(row)) else ""
         return f"{REPORTED_NAME_PORT_COLLISION_REASON}{port}"
+
+    def _is_viewable(self, interface):
+        return interface is not None and interface.pk in self.state.viewable_ids
 
     def _name_holder(self, row):
         """Return the interface that holds the rejected name of a row, or None."""
@@ -791,11 +844,11 @@ class _RowPlanner:
 
     # Relations
 
-    def _relation_outcomes(self, row):
-        """Return the outcome of each relation of a row, and why a reported link is not offered."""
-        outcomes, refused = {}, {}
+    def _relations(self, row):
+        """Return the outcome, the shown target name and the refusal of each link that LibreNMS reports for a row."""
+        outcomes, names, refused = {}, {}, {}
         if row.is_oob or row.port_id not in self.unique_port_ids or self._syncable_name(row) is None:
-            return outcomes, refused
+            return outcomes, names, refused
         for relation, edges in self.relations.items():
             related = self.rows.get(edges.get(row.port_id))
             if (
@@ -805,66 +858,76 @@ class _RowPlanner:
                 or (relation == "lag" and self.state.model is not Interface)
             ):
                 continue
-            outcome, reason = self._relation_outcome(relation, row, related)
-            if reason is not None:
-                refused[relation] = reason
-            elif outcome is not None:
+            target = self._relation_target(related)
+            if target is None and not related.is_offered:
+                continue
+            names[relation] = self._reported_name(related) if target is None else target.name
+            outcome, reason = self._relation_outcome(relation, row, related, target, names[relation])
+            if reason is None:
                 outcomes[relation] = outcome
-        return outcomes, refused
+            else:
+                refused[relation] = reason
+        return outcomes, names, refused
 
-    def _relation_outcome(self, relation, row, related):
-        """Return the outcome of one reported link, or why it is not offered; both None when the target is not known."""
-        target = self._relation_target(related)
-        if target is None and not related.is_created:
-            return None, None
+    def _relation_outcome(self, relation, row, related, target, related_name):
+        """Return the outcome of one reported link and None, or None and why it is not offered."""
         # The aggregate gets the type of a LAG link, the child gets the type of a parent link.
         promoted, promoted_type = (related, "lag") if relation == "lag" else (row, "virtual")
-        needs_promotion = relation != "bridge" and self._needs_promotion(relation, promoted, target)
-        if target is not None and getattr(row.interface, f"{relation}_id", None) == target.pk and not needs_promotion:
+        current = (target or related.interface) if relation == "lag" else row.interface
+        needs_type, promotes = self._promotion(relation, promoted, current)
+        if target is not None and getattr(row.interface, f"{relation}_id", None) == target.pk and not promotes:
             return RelationOutcome(target=target.pk), None
-        related_shown = self.state.shown(target) if target is not None else self._reported_name(related)
-        reason = self._relation_refusal(relation, related, target, related_shown, promoted if needs_promotion else None)
+        reason = self._relation_refusal(relation, related, target, related_name, promoted if promotes else None)
         if reason is not None:
-            return None, f"{RELATION_LABELS[relation]} link to {related_shown} not synced; {reason}"
-        promotes = promoted_type if needs_promotion else None
+            return None, reason
+        outcome = RelationOutcome(promotes=promoted_type if promotes else None, needs_type=needs_type)
         if target is None:
-            return RelationOutcome(when_created=related.port_id, promotes=promotes), None
-        return RelationOutcome(target=target.pk, promotes=promotes), None
+            return replace(outcome, when_synced=related.port_id), None
+        return replace(outcome, target=target.pk), None
 
-    def _relation_refusal(self, relation, related, target, related_shown, promoted):
+    def _relation_refusal(self, relation, related, target, related_name, promoted):
         """Return why the rules or the permissions of the user rule out one link, or None."""
         owner = self._interface_owner(target) if target is not None else related.owner
         decision = self.state.rules.check_interface_write(related.port, platform_id=owner.platform_id)
         if (reason := decision_reason(decision)) is not None:
-            return f"{related_shown}: {reason}"
+            return f"{related_name}: {reason}"
         if promoted is None:
             return None
         if relation == "parent":
             return promotion_conflict(promoted.decision, "virtual")
         if (conflict := promotion_conflict(decision, "lag")) is not None:
-            return f"{related_shown}: {conflict}"
+            return f"{related_name}: {conflict}"
         if target is not None and target.pk not in self.state.changeable_ids:
-            return f"{related_shown}: you cannot change its type to lag"
+            return f"{related_name}: you cannot change its type to lag"
         return None
 
     def _interface_owner(self, interface):
         return self.members[getattr(interface, self.state.owner_field)]
 
-    @staticmethod
-    def _needs_promotion(relation, promoted, target):
-        """Return whether a link changes the type of the *promoted* row's interface, as it is or as a sync creates it."""
-        interface = target if relation == "lag" else promoted.interface
-        if interface is None:
-            interface = Interface(type=promoted.type) if promoted.type is not None else None
-        check = lag_aggregate_needs_promotion if relation == "lag" else parent_child_needs_promotion
-        return check(interface)
+    def _promotion(self, relation, promoted, current):
+        """
+        Return whether a link needs another type than the *current* interface has, and whether it gives one.
+
+        The sync writes the attributes first, so the type that the *promoted* row gets counts too.
+        """
+        if relation == "bridge" or self.state.model is not Interface:
+            return False, False
+        needs = lag_aggregate_needs_promotion if relation == "lag" else parent_child_needs_promotion
+        needs_type = needs(current if current is not None else Interface(type=""))
+        written = copy.copy(current) if current is not None else Interface()
+        if promoted.is_offered and promoted.type is not None:
+            written.type = promoted.type
+        return needs_type, needs(written) or (needs_type and current is not None)
 
     def _relation_target(self, related):
         """Return the existing interface that stands for the related port, when the user may view it."""
         interface = related.interface
         if related.owner is None and related.matched_owner is not None:
             interface = self._chassis_namesake(related)
-        return interface if interface is not None and interface.pk in self.state.viewable_ids else None
+        elif related.port_id not in self.state.port_holders and related.port_id not in self.unambiguous_name_port_ids:
+            # Another row reports the same name, so only a sync of the related row says which port the interface is.
+            return None
+        return interface if self._is_viewable(interface) else None
 
     def _chassis_namesake(self, row):
         """Return the one interface of the chassis with the name of a row whose member is not known, or None."""
@@ -912,16 +975,19 @@ class _RowPlanner:
         """Return the finished plan of one row."""
         # A row without a member shows its VLANs in the scope of the page object.
         scope = self.state.vlan_scopes.get(row.matched_owner.pk) if row.matched_owner is not None else None
-        vlans = self._vlans(row, scope) if scope is not None else None
-        effects, refused_relations = None, {}
+        scope = scope or HIDDEN_VLAN_SCOPE
+        vlans = self._vlans(row, scope)
+        effects, relation_names, refused_relations = None, {}, {}
         if row.name is not None and row.decision is not None and self._rule_refusal(row) is None:
-            outcomes, refused_relations = self._relation_outcomes(row)
-            effects = self._effects(row, None if scope is None or scope.incomplete else vlans, outcomes)
+            outcomes, relation_names, refused_relations = self._relations(row)
+            effects = self._effects(row, None if scope.incomplete else vlans, outcomes)
+        holder = self._name_holder(row)
         return InterfaceRowPlan(
             port_id=row.port_id,
             label=row.label,
             operation=self._operation(row, effects) if row.refusal is None else None,
             refusal=row.refusal,
+            refusal_hidden=row.refusal_hidden,
             name_refusal=row.name_refusal,
             owner=row.owner,
             owner_withheld=row.owner is not None and row.owner.pk not in self.state.visible_ids,
@@ -934,9 +1000,13 @@ class _RowPlanner:
             kept_type=row.kept_type,
             name_rejection=self.rejected_names.get(row.port_id),
             name_owner=self.name_owners.get(row.port_id),
-            name_holder=self._name_holder(row),
+            name_holder=holder,
+            name_holder_shown=self._is_viewable(holder),
+            name_holder_changeable=holder is not None and holder.pk in self.state.changeable_ids,
+            vlan_groups=scope.groups,
             vlans=vlans,
-            vlan_scope_incomplete=scope is not None and scope.incomplete,
+            vlan_scope_incomplete=scope.incomplete,
+            relation_names=relation_names,
             refused_relations=refused_relations,
         )
 

@@ -103,8 +103,12 @@ def _interfaces(owner):
     return {interface.name: interface for interface in VMInterface.objects.filter(virtual_machine=owner)}
 
 
-def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx=False):
-    """Post the interface sync of *owner* for *port_ids*; every column is synced unless excluded."""
+def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx=False, vlans=()):
+    """
+    Post the interface sync of *owner* for *port_ids*; every column is synced unless excluded.
+
+    *vlans* names each ``<port ID>_<VID>`` that the form submits with the Global scope.
+    """
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_interfaces",
         kwargs={"object_type": object_type, "object_id": owner.pk},
@@ -114,6 +118,7 @@ def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx
         "interface_name_field": "ifName",
         "select": [str(port_id) for port_id in port_ids],
         "exclude_columns": list(exclude_columns),
+        **{f"vlan_group_{key}": "global" for key in vlans},
     }
     headers = {"HTTP_HX_REQUEST": "true"} if htmx else {}
     return client.post(url, data, **headers)
@@ -140,13 +145,13 @@ def test_an_owner_that_leaves_the_view_scope_before_its_lock_gives_the_skip_not_
     )
     user = grant(user, "change", interface_model)
     user = grant(user, "view", owner_model, constraints={"description": ""})
-    real_lock = SyncInterfacesView._lock_sync_scope
+    real_lock = SyncInterfacesView._lock_owners
 
-    def owner_leaves_the_view_scope(self, obj, *args, **kwargs):
+    def owner_leaves_the_view_scope(self, obj):
         owner_model.objects.filter(pk=obj.pk).update(description="moved out of the view scope")
-        return real_lock(self, obj, *args, **kwargs)
+        return real_lock(self, obj)
 
-    monkeypatch.setattr(SyncInterfacesView, "_lock_sync_scope", owner_leaves_the_view_scope)
+    monkeypatch.setattr(SyncInterfacesView, "_lock_owners", owner_leaves_the_view_scope)
     client.force_login(user)
 
     response = _post_sync(client, owner, object_type, [1], exclude_columns=("vlans",))
@@ -294,30 +299,6 @@ def test_the_relationship_pass_takes_the_owner_visibility_from_the_selection(cli
     assert (member.description, member.lag_id) == ("new", aggregate.pk)
 
 
-@pytest.mark.django_db
-def test_a_relationship_pass_that_cannot_lock_its_owner_is_not_a_silent_success(client, monkeypatch):
-    """Error injection: the owner lock of the relationship pass finds no owner."""
-    from netbox_librenms_plugin.views.sync import interfaces as interfaces_view
-
-    device = seed_mapping(make_device("written-scope-no-relationship-owner"), "default", own=501)
-    synced_interface(device, "eth1", 1)
-    bound_interface(device, "Po1", 100, iface_type="lag")
-    seed_ports(
-        device,
-        [sync_port(1, "eth1", alias="new"), sync_port(100, "Po1", if_type="ieee8023adLag")],
-        [port_pair(1, 100)],
-    )
-    client.force_login(_user("written-scope-no-relationship-owner-user", Device, Interface))
-    monkeypatch.setattr(interfaces_view, "_lock_relationship_scope", lambda obj, owner_queryset=None: (None, set()))
-
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
-
-    assert messages_on(response.wsgi_request) == [
-        ("warning", interfaces_view.RELATIONSHIPS_NOT_SYNCED),
-        ("success", SYNCED),
-    ]
-
-
 # ---------------------------------------------------------------------------
 # A port bound to another owner is refused without disclosure
 # ---------------------------------------------------------------------------
@@ -400,7 +381,7 @@ def test_a_sync_whose_rows_are_all_in_scope_syncs_every_row(client, attempts, fl
     )
     client.force_login(_user("written-scope-inside-user", Device, Interface, add=IN_SCOPE, change=IN_SCOPE))
 
-    response = _post_sync(client, device, "device", [10, 11])
+    response = _post_sync(client, device, "device", [10, 11], vlans=["10_100"])
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     assert len(attempts) == 1
@@ -474,7 +455,7 @@ def test_a_change_of_only_the_tagged_vlans_is_checked(client):
     seed_ports(device, [sync_port(10, "eth0", **port_vlans(None, None, [100]))])
     client.force_login(_user("written-scope-tagged-user", Device, Interface, change={"tagged_vlans__isnull": True}))
 
-    response = _post_sync(client, device, "device", [10], exclude_columns=("mac_address",))
+    response = _post_sync(client, device, "device", [10], exclude_columns=("mac_address",), vlans=["10_100"])
 
     assert messages_on(response.wsgi_request) == [_refused("eth0 (change)")]
     assert not interface.tagged_vlans.exists()
@@ -506,7 +487,7 @@ def test_a_final_state_in_the_change_scope_is_saved_through_an_intermediate_stat
     change = [{"description": "old", "mode": "access"}, {"description": "new", "mode": "tagged"}]
     client.force_login(_user("written-scope-final-state-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1])
+    response = _post_sync(client, device, "device", [1], vlans=["1_100"])
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     interface.refresh_from_db()

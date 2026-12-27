@@ -2000,7 +2000,8 @@ function writeStoredSelection(table, selection) {
 function _rowCompanionInputs(row) {
     const values = {};
     row.querySelectorAll('select[name], input[type="hidden"][name]').forEach(function (input) {
-        if (_isSelectionCompanionName(input.name)) {
+        // A disabled field submits nothing: the VLAN of the row has no choice yet.
+        if (_isSelectionCompanionName(input.name) && !input.disabled) {
             values[input.name] = input.value;
         }
     });
@@ -2120,6 +2121,8 @@ function restoreTableSelection(table) {
             } else {
                 input.value = companionInputs[input.name];
             }
+            // A stored choice is submitted again, also when the rendered row has none.
+            if (input.name.startsWith('vlan_group_')) input.disabled = false;
         });
         checkbox.checked = true;
         _applySelectionMarker(checkbox, entry.auto);
@@ -2712,11 +2715,33 @@ function initializeVlanGroupSelects() {
     });
 }
 
-// The warning icons carry their text only in the title, so the same text is their accessible name.
-const VLAN_MISSING_ICON = ' <i class="mdi mdi-alert text-danger" role="img" title="VLAN not in NetBox" aria-label="VLAN not in NetBox"></i>';
-const VLAN_MISSING_IN_GROUP_ICON = ' <i class="mdi mdi-alert text-danger" role="img"'
-    + ' title="VLAN not in selected group—use VLAN Sync first to create it"'
-    + ' aria-label="VLAN not in selected group—use VLAN Sync first to create it"></i>';
+/**
+ * Return the icon that says why a VLAN of the dialog has no NetBox VLAN, or an empty string.
+ *
+ * @param {string} state - The state of the VLAN in its scope, as the server resolves it.
+ * @returns {string} The icon markup. Its text is only in the title, so the accessible name repeats it.
+ */
+function vlanStateIcon(state) {
+    if (state === 'resolved') return '';
+    const ambiguous = state === 'ambiguous';
+    const text = ambiguous
+        ? 'Several NetBox VLANs match this VID—choose a VLAN group'
+        : 'VLAN not in the selected scope—use VLAN Sync first to create it';
+    const color = ambiguous ? 'text-warning' : 'text-danger';
+    return ` <i class="mdi mdi-alert ${color}" role="img" title="${text}" aria-label="${text}"></i>`;
+}
+
+/**
+ * Return the scope name that the tooltip of a VLAN shows.
+ *
+ * @param {string} state - The state of the VLAN in its scope.
+ * @param {string} scopeName - The name of the chosen scope.
+ * @returns {string}
+ */
+function vlanScopeText(state, scopeName) {
+    if (state === 'resolved') return scopeName;
+    return state === 'ambiguous' ? '\u26A0 Ambiguous' : '\u26A0 Not in NetBox';
+}
 
 /**
  * Open the VLAN detail modal for a specific interface.
@@ -2756,9 +2781,7 @@ function openVlanDetailModal(btn) {
         const vidSpan = document.createElement('span');
         vidSpan.className = vlan.css;
         vidSpan.textContent = vlan.vid;
-        if (vlan.missing) {
-            vidSpan.innerHTML += VLAN_MISSING_ICON;
-        }
+        vidSpan.innerHTML += vlanStateIcon(vlan.state);
         tdVid.appendChild(vidSpan);
         tr.appendChild(tdVid);
 
@@ -2777,11 +2800,17 @@ function openVlanDetailModal(btn) {
             select.dataset.interface = interfaceName;
             select.dataset.rowKey = rowKey;
 
+            if (!vlan.scope) {
+                // No scope is chosen: the user must pick one before the row submits a choice.
+                const placeholder = new Option('-- Choose a VLAN group --', '', true, true);
+                placeholder.disabled = true;
+                select.appendChild(placeholder);
+            }
             vlanGroups.forEach(group => {
                 const option = document.createElement('option');
                 option.value = group.id;
                 option.textContent = group.scope ? `${group.name} (${group.scope})` : group.name;
-                if (String(group.id) === String(vlan.group_id)) {
+                if (group.id === vlan.scope) {
                     option.selected = true;
                 }
                 select.appendChild(option);
@@ -2812,31 +2841,32 @@ function openVlanDetailModal(btn) {
 }
 
 /**
- * Update the hidden input for a specific VLAN group assignment.
+ * Update the hidden input that submits the scope of one VLAN.
  *
  * @param {string} rowKey - Stable LibreNMS port ID
  * @param {number} vid - VLAN ID
- * @param {string} groupId - Selected group ID
+ * @param {string} scope - Selected scope: "global" or "group:<id>"
  */
-function updateHiddenVlanGroupInput(rowKey, vid, groupId) {
+function updateHiddenVlanGroupInput(rowKey, vid, scope) {
     const input = document.querySelector(
         `input.vlan-group-hidden[name="vlan_group_${rowKey}_${vid}"]`
     );
     if (input) {
-        input.value = groupId;
+        input.value = scope;
+        input.disabled = false;
     }
 }
 
 /**
- * Verify if a VLAN exists in the selected group and update the modal row status.
- * Also updates the css property in the edit button's data-vlans so that when
+ * Resolve a VLAN in the selected scope and update the modal row status.
+ * Also updates the edit button's data-vlans so that when
  * the modal is saved, the inline summary can be re-rendered with correct colors.
  *
  * @param {HTMLSelectElement} select - The group dropdown in the modal
  * @param {string} deviceId - Device ID for API call
  * @param {number} vid - VLAN ID to verify
  * @param {string} vlanType - "U" for untagged, "T" for tagged
- * @param {string} groupId - Selected group ID
+ * @param {string} scope - Selected scope: "global" or "group:<id>"
  */
 let pendingVlanVerifications = 0;
 
@@ -2850,7 +2880,7 @@ function _vlanVerifyEnd(saveBtn) {
     if (saveBtn && pendingVlanVerifications === 0) saveBtn.disabled = false;
 }
 
-function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
+function verifyVlanInGroup(select, deviceId, vid, vlanType, scope) {
 
     const saveBtn = document.getElementById('saveVlanGroups');
     _vlanVerifyStart(saveBtn);
@@ -2875,7 +2905,7 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
         body: JSON.stringify({
             device_id: deviceId,
             interface_name: select.dataset.interface,
-            vlan_group_id: groupId,
+            scope: scope,
             vid: String(vid),
             vlan_type: vlanType
         })
@@ -2887,10 +2917,9 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
             return response.json();
         })
         .then(data => {
-            if (select.value !== groupId) return;
+            if (select.value !== scope) return;
             if (data.status === 'success') {
-                const newCss = data.css_class || 'text-danger';
-                const isMissing = data.is_missing;
+                const newCss = data.css_class;
 
                 // Update the VID color and warning icon in the modal row
                 const row = select.closest('tr');
@@ -2898,20 +2927,14 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
                     const vidSpan = row.querySelector('td:first-child span');
                     if (vidSpan) {
                         vidSpan.className = newCss;
-                        // Update warning icon
-                        const existingIcon = vidSpan.querySelector('.mdi-alert');
-                        if (isMissing && !existingIcon) {
-                            vidSpan.innerHTML = vid + VLAN_MISSING_IN_GROUP_ICON;
-                        } else if (!isMissing && existingIcon) {
-                            vidSpan.textContent = String(vid);
-                        }
+                        vidSpan.innerHTML = vid + vlanStateIcon(data.state);
                     }
                 }
 
                 // Store the updated CSS on the modal row for the save handler to read
                 if (row) {
                     row.dataset.resolvedCss = newCss;
-                    row.dataset.resolvedMissing = isMissing ? 'true' : 'false';
+                    row.dataset.resolvedState = data.state;
                 }
 
                 // Update the css in the source edit button's data-vlans
@@ -2923,7 +2946,7 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
                             const entry = btnVlans.find(v => String(v.vid) === String(vid));
                             if (entry) {
                                 entry.css = newCss;
-                                entry.missing = isMissing;
+                                entry.state = data.state;
                             }
                             btn.dataset.vlans = JSON.stringify(btnVlans);
                         } catch (e) { /* skip */ }
@@ -2957,16 +2980,18 @@ function initializeVlanModalSave() {
 
         // Collect all group selections and resolved CSS from the modal
         const modalSelects = document.querySelectorAll('#vlanDetailTableBody .vlan-modal-group-select');
-        const vidGroupMap = {};
+        const choices = {};
         const vidCssMap = {};
-        const vidMissingMap = {};
+        const vidStateMap = {};
         modalSelects.forEach(select => {
-            vidGroupMap[select.dataset.vid] = select.value;
+            // A VLAN without a chosen scope stays ambiguous.
+            if (!select.value) return;
+            choices[select.dataset.vid] = select.value;
             // Pick up resolved CSS from the verify endpoint (stored on the row)
             const row = select.closest('tr');
             if (row && row.dataset.resolvedCss) {
                 vidCssMap[select.dataset.vid] = row.dataset.resolvedCss;
-                vidMissingMap[select.dataset.vid] = row.dataset.resolvedMissing === 'true';
+                vidStateMap[select.dataset.vid] = row.dataset.resolvedState;
             }
         });
 
@@ -2986,36 +3011,20 @@ function initializeVlanModalSave() {
                     let changed = false;
 
                     btnVlans.forEach(v => {
-                        if (vidGroupMap.hasOwnProperty(String(v.vid))) {
-                            const newGroupId = vidGroupMap[String(v.vid)];
-                            const matchedGroup = groups.find(g => String(g.id) === String(newGroupId));
+                        if (Object.hasOwn(choices, String(v.vid))) {
+                            const scope = choices[String(v.vid)];
+                            const chosen = groups.find(g => g.id === scope);
                             // A VC member can expose a different scoped group for the same VID.
                             // Do not copy a source row's scoped group into a row that cannot select it.
-                            if (newGroupId && !matchedGroup) return;
-                            v.group_id = newGroupId;
-
-                            // Apply resolved missing/css state BEFORE computing group_name
-                            // so group_name reflects the verified state from the server.
-                            if (vidCssMap.hasOwnProperty(String(v.vid))) {
+                            if (!chosen) return;
+                            v.scope = scope;
+                            v.group_name = chosen.name;
+                            if (Object.hasOwn(vidCssMap, String(v.vid))) {
                                 v.css = vidCssMap[String(v.vid)];
-                                v.missing = vidMissingMap[String(v.vid)] || false;
+                                v.state = vidStateMap[String(v.vid)];
                             }
-
-                            if (v.missing) {
-                                v.group_name = 'Not in NetBox';
-                            } else {
-                                v.group_name = matchedGroup ? matchedGroup.name : '-- No Group (Global) --';
-                            }
-
                             changed = true;
-
-                            // Update the hidden input for this VID on this interface
-                            const input = document.querySelector(
-                                `input.vlan-group-hidden[name="vlan_group_${btnRowKey}_${v.vid}"]`
-                            );
-                            if (input) {
-                                input.value = newGroupId;
-                            }
+                            updateHiddenVlanGroupInput(btnRowKey, v.vid, scope);
                         }
                     });
 
@@ -3026,20 +3035,15 @@ function initializeVlanModalSave() {
                         const summarySpan = btn.previousElementSibling;
                         if (summarySpan && summarySpan.tagName === 'SPAN') {
                             const tooltipLines = btnVlans.map(v =>
-                                v.missing
-                                    ? `VLAN ${v.vid}(${v.type}) \u2192 \u26A0 Not in NetBox`
-                                    : `VLAN ${v.vid}(${v.type}) \u2192 ${v.group_name}`
+                                `VLAN ${v.vid}(${v.type}) \u2192 ${vlanScopeText(v.state, v.group_name)}`
                             );
                             summarySpan.title = tooltipLines.join('\n');
 
                             // Re-render inline VLAN summary with correct colors
                             const MAX_INLINE = 3;
-                            const inlineParts = btnVlans.slice(0, MAX_INLINE).map(v => {
-                                const warning = v.missing
-                                    ? VLAN_MISSING_IN_GROUP_ICON
-                                    : '';
-                                return `<span class="${v.css}">${v.vid}(${v.type})${warning}</span>`;
-                            });
+                            const inlineParts = btnVlans.slice(0, MAX_INLINE).map(v =>
+                                `<span class="${v.css}">${v.vid}(${v.type})${vlanStateIcon(v.state)}</span>`
+                            );
                             let html = inlineParts.join(', ');
                             if (btnVlans.length > MAX_INLINE) {
                                 const extra = btnVlans.length - MAX_INLINE;
@@ -3055,7 +3059,7 @@ function initializeVlanModalSave() {
         }
 
         // Persist overrides in server cache so other table pages pick them up
-        if (applyToAll && Object.keys(vidGroupMap).length > 0) {
+        if (applyToAll && Object.keys(choices).length > 0) {
             const deviceId = modalEl.dataset.currentDeviceId;
             const csrfToken = getCsrfToken();
             if (!csrfToken) {
@@ -3079,7 +3083,7 @@ function initializeVlanModalSave() {
                 },
                 body: JSON.stringify({
                     device_id: deviceId,
-                    vid_group_map: vidGroupMap,
+                    choices: choices,
                     server_key: syncServerKey() || null
                 })
             }).then(response => {

@@ -1,38 +1,37 @@
 """The interface row plan: one assessed snapshot, one NetBox state read from the database, and what a sync does with each row."""
 
+from dataclasses import replace
+
 import pytest
 from dcim.models import Device, Interface
 from ipam.models import VLAN, VLANGroup
 
 from netbox_librenms_plugin.assessment.interfaces import (
     BOUND_ELSEWHERE_REASON,
-    HIDDEN_INTERFACE,
     HOST_INTERFACE_NAME_REASON,
     NO_RELATION,
     TARGET_UNAVAILABLE_REASON,
     UNSAFE_MATCH_REASON,
-    InterfaceChoices,
     NameOutcome,
     RelationOutcome,
-    plan_interface_rows,
     row_write,
 )
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, VLANState, scope_choice
-from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher
-from netbox_librenms_plugin.interface_state import load_interface_state
 from netbox_librenms_plugin.models import InterfaceTypeMapping
-from netbox_librenms_plugin.sync_view_scope import SyncViewScope
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_interface,
-    make_superuser,
     make_virtual_chassis_members,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, bound_interface, seed_ports, sync_port
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    SERVER_KEY,
+    bound_interface,
+    plan_device_rows,
+    sync_port,
+)
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.source_snapshot_helpers import interface_rows, port_pair, port_vlans
+from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, port_vlans
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
-from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 
 pytestmark = pytest.mark.django_db
 LAG_TYPE = "ieee8023adLag"
@@ -49,24 +48,9 @@ def _user(username, view=None, change=None):
     return grant(user, "change", Interface, constraints=change)
 
 
-def _plan(subject, ports, *, user=None, port_stack=(), oob_ports=None, **choices):
-    """Plan the rows as the tab does: the assessed snapshot against the state that the user may see."""
-    user = user or make_superuser("row-plan-user")
-    seed_ports(subject, ports, port_stack, oob_ports=oob_ports)
-    assessment = interface_rows(subject)
-    chassis = SyncViewScope(user, subject).chassis
-    state = load_interface_state(
-        subject,
-        members=chassis.attribution_members,
-        visible_ids=chassis.visible_ids,
-        user=user,
-        server_key=SERVER_KEY,
-        ports=assessment["ports"],
-        rules=InterfaceRuleMatcher.load(),
-        vlan_scopes=VlanAssignmentMixin().interface_vlan_scopes(chassis.visible, user),
-        compared=True,
-    )
-    return plan_interface_rows(assessment, InterfaceChoices(**choices), state, name_field="ifName")
+def _plan(subject, ports, **kwargs):
+    """Return only the plans of :func:`plan_device_rows`."""
+    return plan_device_rows(subject, ports, **kwargs)[1]
 
 
 class TestTheInterfaceOfARow:
@@ -195,14 +179,14 @@ class TestRelations:
     def test_a_link_to_an_interface_that_does_not_exist_names_the_port_that_creates_it(self):
         plans = self._lag(_device("plan-lag-create"))
 
-        assert plans[1].effects.lag == RelationOutcome(when_created=100)
+        assert plans[1].effects.lag == RelationOutcome(when_synced=100, needs_type=True)
         assert plans[100].effects.lag == NO_RELATION
 
     def test_a_link_to_an_existing_interface_names_the_type_change_that_it_needs(self):
         device = _device("plan-lag-promote")
         aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
 
-        assert self._lag(device)[1].effects.lag == RelationOutcome(target=aggregate.pk, promotes="lag")
+        assert self._lag(device)[1].effects.lag == RelationOutcome(target=aggregate.pk, promotes="lag", needs_type=True)
 
         Interface.objects.filter(pk=aggregate.pk).update(type="lag")
         assert self._lag(device)[1].effects.lag == RelationOutcome(target=aggregate.pk)
@@ -214,7 +198,7 @@ class TestRelations:
         plan = self._lag(device, user=user)[1]
 
         assert plan.effects.lag == NO_RELATION
-        assert "Po1" in plan.refused_relations["lag"]
+        assert "Po1" in plan.link_refusal("lag", plan.refused_relations["lag"])
 
     def test_no_link_is_offered_when_a_rule_gives_the_aggregate_another_type(self):
         device = _device("plan-lag-rule")
@@ -297,15 +281,23 @@ class TestVLANs:
         assert plan.vlans.tagged_vlan_ids({7: 10, 8: 30}) == {7}
 
 
-def test_a_text_never_names_an_interface_that_the_user_may_not_view():
-    device = _device("plan-hidden-text")
-    bound_interface(device, "private", 100, iface_type="1000base-t")
-    scope = {"name__startswith": "eth"}
-    user = _user("plan-hidden-text-user", view=scope, change=scope)
-    ports = [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)]
-    plans = _plan(device, ports, port_stack=[port_pair(1, 100)], user=user)
+def test_an_interface_that_the_user_may_not_view_reads_as_absent():
+    """Only the sync itself says that the port has an interface, and it does not name it."""
+    device = _device("plan-hidden")
+    hidden = [bound_interface(device, "private", 100, iface_type="1000base-t"), bound_interface(device, "eth2", 2)]
+    scope = {"name": "eth1"}
+    user = _user("plan-hidden-user", view=scope, change=scope)
+    ports = [sync_port(1, "eth1"), sync_port(2, "eth2"), sync_port(100, "Po1", if_type=LAG_TYPE)]
+    stack = [port_pair(1, 100), port_pair(2, 100)]
+    hidden_plans = _plan(device, ports, port_stack=stack, user=user)
+    for interface in hidden:
+        interface.delete()
+    absent_plans = _plan(device, ports, port_stack=stack, user=user)
 
-    texts = [plan.refusal for plan in plans.values()] + list(plans[1].refused_relations.values())
-    assert not any("private" in text for text in texts if text)
-    assert plans[1].effects.lag == NO_RELATION
-    assert HIDDEN_INTERFACE not in str(plans[1].effects)
+    assert [hidden_plans[port].refusal for port in (1, 2, 100)] == [None, UNSAFE_MATCH_REASON, UNSAFE_MATCH_REASON]
+    assert hidden_plans[1] == absent_plans[1]
+    for port in (2, 100):
+        operation = absent_plans[port].operation
+        assert (
+            replace(hidden_plans[port], operation=operation, refusal=None, refusal_hidden=False) == absent_plans[port]
+        )
