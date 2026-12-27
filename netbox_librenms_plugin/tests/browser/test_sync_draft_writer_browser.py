@@ -1357,6 +1357,19 @@ def _focus(page):
     )
 
 
+def test_an_error_page_in_place_of_a_dialog_shows_no_html_source(page):
+    server = _DraftServer(page)
+    server.open()
+    body = "<!doctype html><html><body><h1>Page Not Found</h1></body></html>"
+    page.route(HELP_URL, lambda route: route.fulfill(status=404, content_type="text/html", body=body))
+
+    page.click("#help")
+
+    alert = page.locator("#htmx-modal .alert")
+    expect(alert).to_contain_text("404")
+    assert "<" not in alert.inner_text()
+
+
 def test_back_closes_the_dialog_before_it_shows_the_page_and_the_focus_returns_to_the_row(page):
     server = _DraftServer(page)
     server.conflicts.add(ROWS[1])

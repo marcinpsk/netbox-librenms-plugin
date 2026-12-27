@@ -187,15 +187,25 @@ function getCookie(name) {
  * @returns {Promise<string>}
  */
 function fetchErrorMessage(response) {
-    return response.text().then(t => {
-        const ct = (response.headers.get('Content-Type') || '').toLowerCase();
-        let msg = t || `HTTP ${response.status}`;
-        if (ct.includes('application/json')) {
-            try { const d = JSON.parse(t); msg = d.error || d.message || d.detail || msg; } catch (_) {}
-        }
-        if (msg.length > 300) msg = msg.slice(0, 300) + '...';
-        return msg;
-    });
+    return response.text().then(text => answerErrorMessage(text, response.headers.get('Content-Type'), response.status));
+}
+
+/**
+ * Return the text that tells the user why a request failed.
+ *
+ * @param {string} text - The body of the answer: a message, a JSON object with one, or a page of NetBox or a proxy
+ * @param {?string} contentType - Its Content-Type
+ * @param {number} status - Its HTTP status
+ * @returns {string}
+ */
+function answerErrorMessage(text, contentType, status) {
+    let msg = text;
+    if ((contentType || '').toLowerCase().includes('application/json')) {
+        try { const d = JSON.parse(text); msg = d.error || d.message || d.detail || msg; } catch (_) {}
+    }
+    // The source of an HTML page tells the user nothing.
+    if (!msg || /^\s*</.test(msg)) return `The request failed (HTTP ${status}).`;
+    return msg.length > 300 ? msg.slice(0, 300) + '...' : msg;
 }
 
 /**
@@ -5047,13 +5057,7 @@ document.addEventListener('htmx:afterSettle', function (event) {
  * @returns {string}
  */
 function xhrErrorMessage(xhr) {
-    const ct = (xhr.getResponseHeader('Content-Type') || '').toLowerCase();
-    let msg = xhr.responseText || `HTTP ${xhr.status}`;
-    if (ct.includes('application/json')) {
-        try { const d = JSON.parse(xhr.responseText); msg = d.error || d.message || d.detail || msg; } catch (_) {}
-    }
-    if (msg.length > 300) msg = msg.slice(0, 300) + '...';
-    return msg;
+    return answerErrorMessage(xhr.responseText, xhr.getResponseHeader('Content-Type'), xhr.status);
 }
 
 // HTMX never swaps a 4xx/5xx answer, so a failed modal fetch would leave the modal closed and silent.
