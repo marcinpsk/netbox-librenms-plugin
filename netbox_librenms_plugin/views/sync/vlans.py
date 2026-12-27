@@ -194,7 +194,7 @@ class SyncVLANsView(
 
         Expected POST data:
         - action: 'create_vlans'
-        - A bulk submit: draft_id and expected_revision, with what the page shows (shown, checked and hidden)
+        - A bulk submit: draft_id and expected_revision, with what the page shows (shown, checked and hidden_rows)
         - A row action: sync_one with the row's VID, its token (evidence), draft_id and expected_revision
         - The dialog of a disclosure or a review: confirmation_intent, the token of each checked change, and
           confirm_conflicts: '1' to apply the renames that it showed

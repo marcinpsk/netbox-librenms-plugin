@@ -47,6 +47,7 @@
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
     const HIDDEN_HEADER = 'X-Draft-Hidden';
+    const HIDDEN_ROWS_HEADER = 'X-Draft-Hidden-Rows';
     const ROW_READ_EVENT = 'librenms:row-read';
     const ROW_STALE_EVENT = 'lnms-row-stale';
     const RESULTS_STALE_EVENT = 'lnms-results-stale';
@@ -100,6 +101,8 @@
         revision: null,
         // The number of selected rows that the page does not show, as the last answer of the draft gave it.
         hidden: 0,
+        // The digest of these rows, as the server gave it: it differs when the rows are other ones.
+        hiddenRows: '',
         urls: {},
         // The operations that wait, in admission order; see admit().
         queue: [],
@@ -429,7 +432,7 @@
         return {
             shown: shownKeys(),
             checked: rowKeys(selectableBoxes(draftTable()).filter((box) => box.checked)),
-            hidden: writer.hidden,
+            hiddenRows: writer.hiddenRows,
         };
     }
 
@@ -468,6 +471,7 @@
         writer.draftId = table.dataset.draftId;
         writer.revision = older ? writer.revision : revision;
         writer.hidden = Number(table.dataset.draftHidden);
+        writer.hiddenRows = table.dataset.draftHiddenRows;
         writer.urls = {
             selection: table.dataset.selectionUrl,
             choice: table.dataset.choiceUrl,
@@ -609,6 +613,7 @@
 
     function acknowledge(response, revision, hidden) {
         writer.revision = revision;
+        writer.hiddenRows = response.headers.get(HIDDEN_ROWS_HEADER);
         showHidden(hidden);
         let events = {};
         try {
@@ -978,10 +983,10 @@
                     done(op);
                     return;
                 }
-                if (op.claims && writer.hidden > op.disclosure.hidden) {
-                    // The input before the submit selected rows that the page does not show: the user sees the number first.
+                if (op.claims && writer.hidden && writer.hiddenRows !== op.disclosure.hiddenRows) {
+                    // The input before the submit changed which selected rows the page does not show.
                     refuse();
-                    showMessage('More selected rows are not shown on this page. Check their number and submit again.');
+                    showMessage('The selected rows that this page does not show changed. Check them and submit again.');
                     done(op);
                     return;
                 }
@@ -1169,7 +1174,7 @@
             if (op.disclosure) {
                 parameters.set('shown', JSON.stringify(op.disclosure.shown));
                 parameters.set('checked', JSON.stringify(op.disclosure.checked));
-                parameters.set('hidden', String(op.disclosure.hidden));
+                parameters.set('hidden_rows', op.disclosure.hiddenRows);
             }
         }
         if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {

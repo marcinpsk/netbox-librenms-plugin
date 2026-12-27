@@ -283,7 +283,9 @@ class TestTheHiddenSelection:
         select_rows(client, device, "vlans", ["300", "310"])
         shown = _tab(client, device, vlans_q="Voice")
 
-        response = _post(client, device, draft_state(shown, hidden=0))
+        response = _post(
+            client, device, draft_state(shown, hidden_rows=draft_state(_tab(client, device))["hidden_rows"])
+        )
 
         assert response.status_code == 409
         assert not VLAN.objects.filter(vid=310).exists()

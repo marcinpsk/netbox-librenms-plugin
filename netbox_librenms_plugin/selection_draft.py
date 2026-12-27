@@ -299,7 +299,7 @@ class SelectionDraft:
         return {row_key: _entry(self._record, row_key) for row_key in self._record["entries"]}
 
     def hidden(self, shown):
-        """Return the number of selected rows whose key is not in *shown*, whether a submit would take them or not."""
+        """Return the keys of the selected rows that are not in *shown*, whether a submit would take them or not."""
         return hidden_selection(self.entries(), shown)
 
     def assign(self, draft_id, expected_revision, assignments):
@@ -523,8 +523,8 @@ def _assign(assignments, entries):
 
 
 def hidden_selection(entries, shown):
-    """Return the number of selected rows of *entries* whose key is not in *shown*."""
-    return sum(entry.is_selected and row_key not in shown for row_key, entry in entries.items())
+    """Return the keys of the selected rows of *entries* that are not in *shown*."""
+    return {row_key for row_key, entry in entries.items() if entry.is_selected and row_key not in shown}
 
 
 def _empty():

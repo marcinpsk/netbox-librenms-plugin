@@ -4,8 +4,8 @@ The draft endpoints that every sync tab on the server selection draft shares.
 A draft view resolves the subject, the server and the stored snapshot of one request. A draft command
 is a compare-and-set on the draft ID and the revision that the client acknowledged: it answers 204 with
 the new revision in ``X-Draft-Revision`` and the count of selected rows that the page does not show in
-``X-Draft-Hidden``, or 409 when the draft is not the one the client names (another
-window changed it, or a data refresh replaced it); then nothing changed.
+``X-Draft-Hidden``, with the digest of these rows in ``X-Draft-Hidden-Rows``, or 409 when the draft is not
+the one the client names (another window changed it, or a data refresh replaced it); then nothing changed.
 """
 
 import json
@@ -23,7 +23,14 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
-from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, RESULTS_STALE_EVENT, REVISION_HEADER, ROW_UNAVAILABLE
+from netbox_librenms_plugin.sync_rows import (
+    HIDDEN_HEADER,
+    HIDDEN_ROWS_HEADER,
+    RESULTS_STALE_EVENT,
+    REVISION_HEADER,
+    ROW_UNAVAILABLE,
+    hidden_digest,
+)
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 
 # The page of the submit did not show each row that the submit would write.
@@ -132,7 +139,9 @@ class DraftCommandView(DraftView):
         """Return the answer of an applied command: the state that it left in *draft*, for a page that shows *shown*."""
         response = HttpResponse(status=204) if body is None else JsonResponse(body)
         response[REVISION_HEADER] = str(draft.revision)
-        response[HIDDEN_HEADER] = str(draft.hidden(shown))
+        hidden = draft.hidden(shown)
+        response[HIDDEN_HEADER] = str(len(hidden))
+        response[HIDDEN_ROWS_HEADER] = hidden_digest(hidden)
         if trigger is not None:
             response["HX-Trigger"] = json.dumps(trigger)
         return response

@@ -499,14 +499,14 @@ def test_clear_takes_the_selection_of_the_rows_that_are_not_shown():
     draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
     rows = {f"ip-{index}": Assignment(Intent.ON, EVIDENCE) for index in (1, 2, 3)}
     revision = draft.assign(draft.draft_id, 1, rows)
-    assert draft.hidden({"ip-3"}) == 2
+    assert draft.hidden({"ip-3"}) == {"ip-1", "ip-2"}
 
     assert draft.clear(draft.draft_id, revision, {"ip-3"}) == revision + 1
 
     stored = _open(user, device)
     assert _intents(stored) == {"ip-1": Intent.NONE, "ip-3": Intent.ON}
     assert stored.entries()["ip-1"].evidence is None
-    assert stored.hidden({"ip-3"}) == 0
+    assert stored.hidden({"ip-3"}) == set()
     with pytest.raises(DraftConflict):
         draft.clear(draft.draft_id, revision, set())
 
@@ -538,7 +538,7 @@ def test_a_taken_row_counts_as_selected_until_it_is_written_or_cleared():
     draft = _open(user, device)
     taken = Entry(Intent.NONE, MappingProxyType({"member": "7"}), EVIDENCE, 0, taken=True)
     draft.write(draft.draft_id, 0, {"1": taken, "2": taken, "3": taken})
-    assert draft.hidden({"1"}) == 2
+    assert draft.hidden({"1"}) == {"2", "3"}
 
     draft.release(1, ["1"])
     draft.clear(draft.draft_id, 2, {"2"})
