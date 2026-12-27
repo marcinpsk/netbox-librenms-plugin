@@ -123,7 +123,7 @@ def project_rows(ports, assessment, state, plans, *, name_field, can_write):
     unique_port_ids, unambiguous_name_port_ids = get_interface_port_identity_sets(assessment["ports"], name_field)
     for port in ports:
         plan = plans[normalize_librenms_port_id(port["port_id"])]
-        project_row(port, plan, state.subject, name_field)
+        project_row(port, plan, state.subject)
         port["enabled"] = interface_enabled_from_port(port)
         if port.get("ifAlias") in (port.get("ifDescr"), port.get("ifName")):
             port["ifAlias"] = ""

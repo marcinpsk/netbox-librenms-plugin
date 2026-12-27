@@ -31,7 +31,6 @@ def _port(port_id=42, *, vlans=(), **overrides):
         "tagged_vlans": [],
     }
     record.update(overrides)
-    record.setdefault("synced_name", record["ifName"])
     return stamp_row_plan(record, vlans=vlans)
 
 

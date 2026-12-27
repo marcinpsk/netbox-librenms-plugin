@@ -2111,6 +2111,11 @@ class ReportedNameOwner:
     owner_row_is_oob: bool = False
     owner_synced_name: str | None = None
 
+    @property
+    def refusal(self):
+        """Return why the row that reports the name cannot sync."""
+        return f"{REPORTED_NAME_PORT_COLLISION_REASON} {self.port_id}"
+
     def explanation(self):
         """Return the operator-facing text for this owner."""
         if self.status == NAME_OWNER_LIVE:

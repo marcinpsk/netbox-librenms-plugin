@@ -9,9 +9,9 @@ from django.utils.safestring import mark_safe
 from netbox.tables.columns import BooleanColumn, ToggleColumn
 from utilities.templatetags.helpers import humanize_speed
 
-from netbox_librenms_plugin.assessment.interfaces import link_writes
+from netbox_librenms_plugin.assessment.interfaces import row_notes
 from netbox_librenms_plugin.assessment.vlans import VLANState, choice_group, scope_choice
-from netbox_librenms_plugin.constants import NAME_OWNER_STALE, OOB_INVENTORY_SOURCE
+from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import (
     ABSENT,
     BLOCKED_ROW_STATES,
@@ -656,41 +656,31 @@ class LibreNMSInterfaceTable(tables.Table):
                 self._info_pill("warning", "mdi-content-duplicate", "Shared LOM", "Same MAC seen on both main and OOB")
             )
         plan = record["plan"]
-        name_owner = record["reported_name_owner"]
-        refusal = plan.shown_refusal(self.excluded_columns)
-        if name_owner is not None:
-            pills.append(
-                self._info_pill(
-                    "danger", "mdi-alert-circle", f"Name held by port {name_owner.port_id}", name_owner.explanation()
-                )
-            )
-        elif refusal is not None:
+        notes = row_notes(plan, self.excluded_columns)
+        if notes.name_owner is not None:
+            label = f"Name held by port {notes.name_owner.port_id}"
+            pills.append(self._info_pill("danger", "mdi-alert-circle", label, notes.name_owner.explanation()))
+        elif notes.refusal is not None:
             # The rule pill or the Shared LOM marker already says why, and a row in sync needs no sync.
             told = self._row_rule_state(record) or record.get("_dedup_conflict")
             if not told and self.row_sync_state(record).state != ROW_IN_SYNC:
-                label = "Name conflict" if record["synced_name_contested"] else "Cannot sync"
+                label = "Name conflict" if notes.is_name_refusal else "Cannot sync"
                 pills.append(
-                    self._info_pill("danger", "mdi-alert-circle", label, f"The interface is not synced: {refusal}")
+                    self._info_pill(
+                        "danger", "mdi-alert-circle", label, f"The interface is not synced: {notes.refusal}"
+                    )
                 )
-        elif record.get("synced_name_is_derived"):
-            synced_name = record.get("synced_name")
-            pills.append(
-                self._info_pill(
-                    "info", "mdi-form-textbox", f"Will sync as {synced_name}", f"Will sync as {synced_name}"
-                )
-            )
-
-        kept_name = plan.kept_name if refusal is None and "name" not in self.excluded_columns else None
-        if kept_name is not None and kept_name.holder_shown:
-            name = plan.interface.name
-            note = f"A sync leaves the name {name}, because another NetBox interface has the name {kept_name.reported}"
+        elif notes.new_name is not None:
+            label = f"Will sync as {notes.new_name}"
+            pills.append(self._info_pill("info", "mdi-form-textbox", label, label))
+        elif notes.kept_name is not None:
+            name, reported = plan.interface.name, notes.kept_name.reported
+            note = f"A sync leaves the name {name}, because another NetBox interface has the name {reported}"
             pills.append(self._info_pill("warning", "mdi-form-textbox", f"Keeps name {name}", note))
 
         # LAG membership is device-only: VMInterface has no `lag` field and SyncInterfaceLagView
         # 404s virtualmachine, so never render a LAG line/button on a VM table (it could only
         # error). Parent/sub-interface sync is still supported for VMs.
-        # What a sync of only this row does.
-        links = link_writes(plan, self.excluded_columns, {plan.port_id: True}) if plan.effects is not None else {}
         for relation, type_label in (("lag", "LAG"), ("parent", "Parent"), ("bridge", "Bridge")):
             sync_status = record.get(f"{relation}_sync_status")
             if sync_status is None or (relation == "lag" and self.sync_object_type == "virtualmachine"):
@@ -705,7 +695,7 @@ class LibreNMSInterfaceTable(tables.Table):
                     btn_class=f"{relation}-sync-btn",
                     data_related_key=f"data-{relation}-port-id",
                     target_resolvable=record.get(f"{relation}_target_resolvable", True),
-                    note=self._link_note(plan, links.get(relation), relation) if sync_status in _REPORTED_LINK else "",
+                    note=notes.links.get(relation, "") if sync_status in _REPORTED_LINK else "",
                 )
             )
 
@@ -718,20 +708,6 @@ class LibreNMSInterfaceTable(tables.Table):
             if member_names:
                 pills.append(self._member_count_pill(member_names, icon, singular, plural, tooltip_prefix))
         return pills
-
-    def _link_note(self, plan, link, relation):
-        """Return what a sync does with a link that it does not simply set, or an empty string."""
-        if link is None:
-            return ""
-        if link.refusal is not None:
-            return plan.link_refusal(relation, link.refusal)
-        name = plan.relation_names[relation]
-        if link.target is None:
-            return f"A sync sets this link only when it also writes {name}"
-        outcome = getattr(plan.effects, relation)
-        if outcome.promotes_as_synced and outcome.promotion_refusal and "type" not in self.excluded_columns:
-            return f"A sync that also writes {name} does not set this link; {outcome.promotion_refusal}"
-        return ""
 
     def _rule_pill(self, record):
         """Return the pill that says why the interface rules block this row, or None."""
@@ -1020,18 +996,12 @@ class LibreNMSInterfaceTable(tables.Table):
         if self.migrated_to_marker or not record.get("sync_target_resolvable", True):
             return None
         plan = record["plan"]
+        notes = row_notes(plan, self.excluded_columns)
         # A Sync cannot claim a name that a stale port holds, so the row offers Rebind instead.
-        name_owner = record.get("reported_name_owner")
-        if (
-            name_owner is not None
-            and name_owner.status == NAME_OWNER_STALE
-            and record.get("reported_name_owner_changeable")
-            and record.get("netbox_interface") is None
-            and self.device is not None
-        ):
-            return _Pill("Rebind", lambda: self._render_rebind_button(plan.port_id, name_owner))
+        if notes.can_rebind and self.device is not None:
+            return _Pill("Rebind", lambda: self._render_rebind_button(plan.port_id, notes.name_owner))
         # A refused row says why in its relationship cell.
-        if plan.shown_refusal(self.excluded_columns) is not None or self.row_sync_state(record).state == ROW_IN_SYNC:
+        if notes.refusal is not None or self.row_sync_state(record).state == ROW_IN_SYNC:
             return None
         return _Pill(
             "Sync",

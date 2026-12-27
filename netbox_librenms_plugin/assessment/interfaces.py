@@ -26,6 +26,7 @@ from netbox_librenms_plugin.assessment.vlans import (
     resolve_vlan,
 )
 from netbox_librenms_plugin.constants import (
+    NAME_OWNER_STALE,
     DUPLICATE_PORT_ID_REASON,
     HOST_NAME_COLLISION_REASON,
     MAIN_INVENTORY_SOURCE,
@@ -482,13 +483,14 @@ class InterfaceRowPlan:
     interface: object = None
     # The values that a sync gives to the row's interface; also set for a refused row with an interface.
     effects: InterfaceRowEffects | None = None
+    # The name that LibreNMS reports, and the one that a sync gives the row.
+    reported_name: str | None = None
     synced_name: str | None = None
     kept_name: KeptName | None = None
     kept_type: KeptType | None = None
     name_rejection: str | None = None
     # The LibreNMS port that holds the reported name, and its interface, for a rejected name.
     name_owner: ReportedNameOwner | None = None
-    name_holder_shown: bool = False
     name_holder_changeable: bool = False
     # The VLAN groups in the scope of the row, as the user may view them.
     vlan_groups: tuple = ()
@@ -616,6 +618,63 @@ def _link_write(relation, outcome, type_excluded, rows):
         promotes="lag" if is_lag else "virtual",
         refusal=outcome.promotion_refusal,
     )
+
+
+@dataclass(frozen=True)
+class RowNotes:
+    """What the page says of one row, and offers for it, beside its values."""
+
+    # Why the row cannot sync, or None.
+    refusal: str | None
+    # The refusal is about the name of the row.
+    is_name_refusal: bool
+    # The LibreNMS port that holds the reported name, when that is the refusal.
+    name_owner: ReportedNameOwner | None
+    # The user may move the binding of that port to the row.
+    can_rebind: bool
+    # The name that a sync writes, when LibreNMS reports another one.
+    new_name: str | None
+    kept_name: KeptName | None
+    # What a sync does with each link that it does not simply set, by relation.
+    links: Mapping
+
+
+def row_notes(plan, excluded):
+    """Return the ``RowNotes`` of *plan* for a form that excludes the columns *excluded*: the one rule for the page."""
+    refusal = plan.shown_refusal(excluded)
+    name_owner = plan.name_owner if plan.name_owner is not None and refusal == plan.name_owner.refusal else None
+    new_name = kept_name = None
+    links = {}
+    if plan.effects is not None:
+        links = {
+            relation: _link_note(plan, relation, link, excluded)
+            for relation, link in link_writes(plan, excluded, {plan.port_id: True}).items()
+        }
+        if refusal is None:
+            new_name = row_write(plan, excluded).columns.get("name")
+            kept_name = plan.kept_name
+    return RowNotes(
+        refusal=refusal,
+        is_name_refusal=refusal in (HOST_NAME_COLLISION_REASON, REPORTED_NAME_PORT_COLLISION_REASON),
+        name_owner=name_owner,
+        can_rebind=name_owner is not None and name_owner.status == NAME_OWNER_STALE and plan.name_holder_changeable,
+        new_name=new_name if new_name != plan.reported_name else None,
+        # The note names the other interface, so the user must be able to view it.
+        kept_name=kept_name if kept_name is not None and kept_name.holder_shown and "name" not in excluded else None,
+        links=links,
+    )
+
+
+def _link_note(plan, relation, link, excluded):
+    """Return what a sync does with a link that it does not simply set, or an empty string."""
+    if link.refusal is not None:
+        return plan.link_refusal(relation, link.refusal)
+    name, outcome = plan.relation_names[relation], getattr(plan.effects, relation)
+    if link.target is None:
+        return f"A sync sets this link only when it also writes {name}"
+    if outcome.promotes_as_synced and outcome.promotion_refusal and "type" not in excluded:
+        return f"A sync that also writes {name} does not set this link; {outcome.promotion_refusal}"
+    return ""
 
 
 @dataclass
@@ -841,7 +900,7 @@ class _RowPlanner:
             if holder is None or interface is None or getattr(interface, self.state.owner_field) != owner.pk:
                 if not viewable and name is None:
                     return None, self.rejected_names[row.port_id], True
-                return None, self._unsafe_match_reason(row) if holder is None else BOUND_ELSEWHERE_REASON, viewable
+                return None, UNSAFE_MATCH_REASON if holder is None else BOUND_ELSEWHERE_REASON, viewable
         else:
             if name is None:
                 return None, self.rejected_names[row.port_id], True
@@ -870,11 +929,10 @@ class _RowPlanner:
         )
 
     def _unsafe_match_reason(self, row):
-        """Return why no interface stands for the port, with the port that holds the name when the user may view it."""
-        if self.rejected_names.get(row.port_id) != REPORTED_NAME_PORT_COLLISION_REASON:
-            return UNSAFE_MATCH_REASON
-        port = f" {self.name_owners[row.port_id].port_id}" if self._is_viewable(self._name_holder(row)) else ""
-        return f"{REPORTED_NAME_PORT_COLLISION_REASON}{port}"
+        """Return why the interface with the reported name does not stand for the port."""
+        if self._is_viewable(self._name_holder(row)):
+            return self.name_owners[row.port_id].refusal
+        return self.rejected_names.get(row.port_id, UNSAFE_MATCH_REASON)
 
     def _is_viewable(self, interface):
         return interface is not None and interface.pk in self.state.viewable_ids
@@ -1053,12 +1111,12 @@ class _RowPlanner:
             decision=row.decision,
             interface=row.interface,
             effects=effects,
+            reported_name=row.port.get(self.name_field),
             synced_name=self.names.get(row.port_id),
             kept_name=row.kept_name,
             kept_type=row.kept_type,
             name_rejection=self.rejected_names.get(row.port_id),
             name_owner=self.name_owners.get(row.port_id),
-            name_holder_shown=self._is_viewable(holder),
             name_holder_changeable=holder is not None and holder.pk in self.state.changeable_ids,
             vlan_groups=scope.groups,
             vlans=vlans,

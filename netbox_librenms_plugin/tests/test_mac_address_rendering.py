@@ -23,7 +23,6 @@ def _record(mac, *, netbox_interface=None):
             "ifDescr": None,
             "ifType": None,
             "ifSpeed": None,
-            "synced_name": "Ethernet1",
             "ifPhysAddress": mac,
             "exists_in_netbox": netbox_interface is not None,
             "netbox_interface": netbox_interface,

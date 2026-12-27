@@ -822,7 +822,7 @@ def stamp_row_plan(record, **kwargs):
 
     port = {"_source": "main", **record}
     state, plan = plan_row(port, netbox_interface=record.get("netbox_interface"), **kwargs)
-    project_row(port, plan, state.subject, "ifName")
+    project_row(port, plan, state.subject)
     record.update(port)
     return record
 

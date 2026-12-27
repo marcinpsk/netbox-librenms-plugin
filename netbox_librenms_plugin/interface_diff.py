@@ -17,10 +17,8 @@ from django.core.exceptions import ValidationError
 
 from netbox_librenms_plugin.assessment.vlans import VLANState
 from netbox_librenms_plugin.constants import (
-    HOST_NAME_COLLISION_REASON,
     INTERFACE_SYNC_EXTRA_FIELDS,
     INTERFACE_SYNC_FIELD_PAIRS,
-    REPORTED_NAME_PORT_COLLISION_REASON,
 )
 from netbox_librenms_plugin.interface_rules import RuleDecisionKind, rule_names
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -424,30 +422,21 @@ def vlan_css_class(vlan_type, resolution, interface):
     return "text-warning" if any(vlan.vid == resolution.vlan.vid for vlan in tagged) else "text-danger"
 
 
-def project_row(port, plan, page_object, interface_name_field):
+def project_row(port, plan, page_object):
     """
     Set the keys that the table reads of one row from its *plan*.
 
-    Only what the user may view is set: a hidden interface, name holder or owner is not named.
+    Only what the user may view is set: a hidden interface or owner is not named.
 
     Args:
         port (dict): The port row, changed in place.
         plan (InterfaceRowPlan): The plan of the row.
         page_object (Device | VirtualMachine): The object of the page. A row without an owner acts on it.
-        interface_name_field (str): The port field that names an interface.
 
     """
     port["port_id"] = plan.port_id
     port["plan"] = plan
     port["netbox_interface"] = plan.interface
-    port["synced_name"] = plan.synced_name
-    port["synced_name_is_derived"] = plan.synced_name is not None and plan.synced_name != port.get(interface_name_field)
-    port["synced_name_contested"] = plan.name_rejection in (
-        HOST_NAME_COLLISION_REASON,
-        REPORTED_NAME_PORT_COLLISION_REASON,
-    )
-    port["reported_name_owner"] = plan.name_owner if plan.name_holder_shown else None
-    port["reported_name_owner_changeable"] = plan.name_holder_shown and plan.name_holder_changeable
     port["member_withheld"] = plan.owner_withheld
     port["selected_object_id"] = None if plan.owner_withheld else (plan.owner or page_object).pk
     port["sync_target_resolvable"] = not plan.owner_withheld and not plan.port_id_shared

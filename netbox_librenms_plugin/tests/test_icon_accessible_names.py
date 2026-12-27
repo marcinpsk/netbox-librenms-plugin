@@ -67,7 +67,6 @@ def test_the_interface_type_note_is_named():
             "port_id": 42,
             "ifName": "Ethernet1",
             "ifDescr": "Ethernet1",
-            "synced_name": "Ethernet1",
             "ifType": MARKUP,
             "ifSpeed": 1_000_000_000,
             "exists_in_netbox": False,

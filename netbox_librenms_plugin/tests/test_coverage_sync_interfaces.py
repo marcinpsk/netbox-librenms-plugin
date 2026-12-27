@@ -664,16 +664,12 @@ class TestInterfaceContextOOBRows:
         host_row, collided_oob_row, free_oob_row, contested_oob_row = (
             _row(rows, port_id) for port_id in (9401, 9402, 9403, 9406)
         )
-        assert host_row["synced_name"] == "eth0"
-        assert host_row["synced_name_is_derived"] is False
-        assert collided_oob_row["synced_name"] == "eth0-oob"
-        assert collided_oob_row["synced_name_is_derived"] is True
-        assert collided_oob_row["synced_name_contested"] is False
-        assert free_oob_row["synced_name"] == "bmc0"
-        assert free_oob_row["synced_name_is_derived"] is False
-        assert contested_oob_row["synced_name"] == "eth1-oob"
-        assert contested_oob_row["synced_name_is_derived"] is True
-        assert contested_oob_row["synced_name_contested"] is True
+        assert [row["plan"].synced_name for row in (host_row, collided_oob_row, free_oob_row, contested_oob_row)] == [
+            "eth0",
+            "eth0-oob",
+            "bmc0",
+            "eth1-oob",
+        ]
 
         table = context["table"]
         assert "Will sync as eth0-oob" in str(table.render_parent(None, collided_oob_row))
@@ -705,9 +701,7 @@ class TestInterfaceContextOOBRows:
         _context, rows = _render(_make_request(), master)
 
         oob_row = _row(rows, 9402)
-        assert oob_row["synced_name"] == "eth0"
-        assert oob_row["synced_name_is_derived"] is False
-        assert oob_row["synced_name_contested"] is False
+        assert oob_row["plan"].synced_name == "eth0"
         assert oob_row["selected_object_id"] == master.pk
 
     def test_switching_the_name_field_re_evaluates_the_collision(self):
@@ -720,12 +714,10 @@ class TestInterfaceContextOOBRows:
         )
 
         _context, rows = _render(_make_request(), device, "ifName")
-        assert _row(rows, 9502)["synced_name"] == "eth0-oob"
-        assert _row(rows, 9502)["synced_name_is_derived"] is True
+        assert _row(rows, 9502)["plan"].synced_name == "eth0-oob"
 
         _context, rows = _render(_make_request(), device, "ifDescr")
-        assert _row(rows, 9502)["synced_name"] == "bmc-nic"
-        assert _row(rows, 9502)["synced_name_is_derived"] is False
+        assert _row(rows, 9502)["plan"].synced_name == "bmc-nic"
 
     def test_rejected_derived_name_shows_why_the_row_cannot_sync(self):
         from dcim.models import Interface

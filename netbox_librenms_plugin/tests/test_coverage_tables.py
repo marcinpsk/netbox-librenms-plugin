@@ -1135,7 +1135,7 @@ class TestInterfaceTableFields:
 
         def _row(iface):
             # port_id is the column accessor, so the rendered value and the row carry the same id.
-            return _port(port_id=42, exists_in_netbox=True, netbox_interface=iface, synced_name="Ethernet1")
+            return _port(port_id=42, exists_in_netbox=True, netbox_interface=iface)
 
         missing = str(table.render_librenms_id(42, _row(interface)))
         seed_mapping(interface, own=99, save=False)

@@ -176,6 +176,44 @@ def test_the_note_of_a_kept_name_does_not_tell_that_a_hidden_interface_has_the_n
     assert "Keeps name" not in _row(client, device, 1)
 
 
+@pytest.mark.parametrize("case", ["view only", "view only and hidden holder", "name excluded"])
+def test_a_bound_row_tells_about_the_holder_of_its_reported_name_only_when_that_counts(client, user, case):
+    """The held name never refuses a bound row, so the row shows its own refusal, or no note when the name is excluded."""
+    device = _device("page-bound-held-name")
+    bound_interface(device, "eth-a", 1)
+    bound_interface(device, "eth-b", 2)
+    seed_ports(device, [sync_port(1, "eth-b", alias="uplink"), sync_port(2, "eth-c")])
+    if case == "name excluded":
+        _exclude(user, "name")
+    else:
+        view = {"name": "eth-a"} if "hidden" in case else {"device": device.pk}
+        client.force_login(_limited_user("page-bound-held-name-user", view=view, change={"name": "none"}))
+
+    row = _row(client, device, 1)
+
+    assert "Name held by" not in row and "Name conflict" not in row and "Keeps name" not in row
+    assert ("Cannot sync" in row, _offers_sync(row)) == ((False, True) if case == "name excluded" else (True, False))
+
+
+def test_a_port_with_two_holders_does_not_tell_that_a_hidden_interface_has_its_name(client):
+    """The two holders refuse the row, not the interface that has the reported name."""
+    device = _device("page-twins-held-name")
+    for name in ("held-a", "held-b"):
+        bound_interface(device, name, 1)
+    bound_interface(device, "eth1", 99)
+    seed_ports(device, [sync_port(1, "eth1")])
+    client.force_login(
+        _limited_user("page-twins-user", view={"name__startswith": "held"}, change={"device": device.pk})
+    )
+    refused = _row(client, device, 1)
+    client.force_login(_limited_user("page-twins-hidden", view={"name__startswith": "held"}, change={"name": "none"}))
+    hidden = _row(client, device, 1)
+
+    for row in (refused, hidden):
+        assert "Cannot sync" in row and "Name conflict" not in row and "rebind_one" not in row
+        assert "belongs to a different LibreNMS port" not in row
+
+
 @pytest.mark.parametrize("holders", ["twins", "elsewhere"])
 @pytest.mark.parametrize("hidden", [False, True], ids=["viewable", "one hidden"])
 def test_a_port_that_other_interfaces_hold_is_refused_and_hidden_only_with_a_hidden_holder(client, holders, hidden):
@@ -291,6 +329,26 @@ def test_a_controller_row_with_a_host_name_shows_the_name_that_its_sync_creates(
     created = set(Interface.objects.filter(device=device).values_list("name", flat=True))
     assert created == (set() if contested else {f"{name}-oob"})
     assert written_port_ids(response) == (set() if contested else {9})
+
+
+def test_a_bound_controller_row_shows_the_new_name_only_while_its_sync_writes_it(client, user):
+    device = _device("page-derived-bound", oob=502, oob_type="idrac")
+    interface = bound_interface(device, "bmc-old", 9)
+    seed_ports(device, [sync_port(1, "eth0")], oob_ports=[sync_port(9, "eth0", alias="management")])
+
+    renames = _row(client, device, 9)
+    _exclude(user, "name")
+    keeps = _row(client, device, 9)
+    post_interface_sync(client, device, [9], htmx=False, exclude_columns=("vlans", "name"))
+    interface.refresh_from_db()
+
+    assert "Will sync as eth0-oob" in renames and _offers_sync(renames)
+    assert "Will sync as" not in keeps and _offers_sync(keeps)
+    assert (interface.name, interface.description) == ("bmc-old", "management")
+
+    post_interface_sync(client, device, [9], htmx=False)
+    interface.refresh_from_db()
+    assert interface.name == "eth0-oob"
 
 
 # ---------------------------------------------------------------------------
