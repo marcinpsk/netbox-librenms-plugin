@@ -769,26 +769,33 @@ def test_the_tab_reads_the_same_queries_for_more_linked_interfaces(client, setti
     configure_default_librenms_server(settings)
     client.force_login(make_superuser("tab-linked-queries-user"))
 
-    def page_queries(count):
+    def page_queries(count, first_port):
         """Return the queries of the tab with *count* members of a LAG, sub-interfaces and bridge members."""
-        device = seed_mapping(make_device(f"tab-linked-queries-{count}"), "default", own=501)
-        aggregate, bridge = bound_interface(device, "Po1", 1, iface_type="lag"), bound_interface(device, "vmbr0", 2)
+        device = seed_mapping(make_device(f"tab-linked-queries-{count}"), "default", own=first_port)
+        # A port ID that two samples share has two holders, so no link would have a target.
+        lag_port, bridge_port, member, child = (first_port + offset for offset in (1, 2, 100, 200))
+        aggregate = bound_interface(device, "Po1", lag_port, iface_type="lag")
+        bridge = bound_interface(device, "vmbr0", bridge_port)
         Interface.objects.filter(pk=bridge.pk).update(type="bridge")
-        ports = [sync_port(1, "Po1", if_type="ieee8023adLag"), sync_port(2, "vmbr0", if_type="bridge")]
+        ports = [sync_port(lag_port, "Po1", if_type="ieee8023adLag"), sync_port(bridge_port, "vmbr0", if_type="bridge")]
         stack = []
         for index in range(count):
-            member, child = 100 + index, 200 + index
-            interface = bound_interface(device, f"eth{index}", member, iface_type="1000base-t")
-            sub = bound_interface(device, f"eth{index}.10", child, iface_type="virtual")
+            interface = bound_interface(device, f"eth{index}", member + index, iface_type="1000base-t")
+            sub = bound_interface(device, f"eth{index}.10", child + index, iface_type="virtual")
             Interface.objects.filter(pk=interface.pk).update(lag=aggregate)
             Interface.objects.filter(pk=sub.pk).update(parent=interface, bridge=bridge)
-            ports += [sync_port(member, f"eth{index}"), sync_port(child, f"eth{index}.10", if_type="l2vlan")]
-            stack += [port_pair(member, 1), port_pair(child, 2)]
-        seed_ports(device, ports, stack)
+            ports.append(sync_port(member + index, f"eth{index}"))
+            ports.append(sync_port(child + index, f"eth{index}.10", if_type="l2vlan"))
+            stack += [port_pair(member + index, lag_port), port_pair(child + index, bridge_port)]
+        # Only the name rules of the OS say that vmbr0 is a bridge.
+        seed_ports(device, ports, stack, device={"os": "linux"})
         with CaptureQueriesContext(connection) as queries:
-            assert client.get(sync_page(device)).status_code == 200
+            response = client.get(f"{sync_page(device)}&per_page=100")
+        assert response.status_code == 200
+        page = response.content.decode()
+        assert [page.count(f'title="{label}: Match"') for label in ("LAG", "Parent", "Bridge")] == [count] * 3
         return [query["sql"] for query in queries.captured_queries if "core_configrevision" not in query["sql"]]
 
-    page_queries(1)
-    small, large = page_queries(2), page_queries(20)
+    page_queries(1, 1000)
+    small, large = page_queries(2, 2000), page_queries(20, 3000)
     assert len(small) == len(large)
