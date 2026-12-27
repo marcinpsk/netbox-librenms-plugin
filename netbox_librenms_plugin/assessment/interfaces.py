@@ -361,16 +361,6 @@ class NameOutcome:
 
 
 @dataclass(frozen=True)
-class LinkType:
-    """What one link does to the type of the interface that needs one: the aggregate (``lag``) or the child (``virtual``)."""
-
-    # The type that the link gives, or None when the interface has a type that the link accepts.
-    gives: str | None = None
-    # Why the link may not give the type.
-    refusal: str | None = None
-
-
-@dataclass(frozen=True)
 class RelationOutcome:
     """The link that a sync can set for one relation (:func:`link_writes`). The empty outcome leaves the present link."""
 
@@ -380,10 +370,12 @@ class RelationOutcome:
     target: int | None = None
     # The target is the only interface of the chassis with the name: a sync that selects the row does not use it.
     is_namesake: bool = False
-    # The link for a sync that keeps the type of the interface that needs one.
-    as_is: LinkType = LinkType()
-    # The link for a sync that writes that type first.
-    as_synced: LinkType = LinkType()
+    # Whether the link must change the type of the aggregate or of the child, when the sync keeps that type.
+    promotes_as_is: bool = False
+    # The same, when the sync writes that type first.
+    promotes_as_synced: bool = False
+    # Why the link may not change the type.
+    promotion_refusal: str | None = None
 
 
 NO_RELATION = RelationOutcome()
@@ -612,10 +604,18 @@ def _link_write(relation, outcome, type_excluded, rows):
     is_lag = relation == "lag"
     # Without a target, the link exists only when the sync writes the aggregate.
     writes_type = not type_excluded and (not is_lag or target is None or rows.get(outcome.port_id, False))
-    link = outcome.as_synced if writes_type else outcome.as_is
-    if type_excluded and (link.gives is not None or (is_lag and target is None)):
+    promotes = outcome.promotes_as_synced if writes_type else outcome.promotes_as_is
+    # Instead of the namesake, the sync creates an aggregate, which gets no type.
+    if type_excluded and (promotes or (is_lag and target != outcome.target)):
         return LinkWrite(refusal=f"{'aggregate' if is_lag else 'child'} type is excluded")
-    return LinkWrite(port_id=outcome.port_id, target=target, promotes=link.gives, refusal=link.refusal)
+    if not promotes:
+        return LinkWrite(port_id=outcome.port_id, target=target)
+    return LinkWrite(
+        port_id=outcome.port_id,
+        target=target,
+        promotes="lag" if is_lag else "virtual",
+        refusal=outcome.promotion_refusal,
+    )
 
 
 @dataclass
@@ -647,17 +647,16 @@ class _Row:
         return self.refusal is None or self.refusal_hidden
 
 
-def _link_type(needed, interface, planned_type, refusal):
+def _needs_promotion(needs, interface, planned_type):
     """
-    Return the ``LinkType`` of the end that must have the type *needed*, with *refusal* when the link must give it.
+    Return whether the link must change the type of one end, by the rule *needs*.
 
     *interface* is None for an interface that does not exist yet, and *planned_type* is None when the
     sync writes no type to it.
     """
     end = copy.copy(interface) if interface is not None else Interface()
     end.type = planned_type or end.type
-    needs = lag_aggregate_needs_promotion if needed == "lag" else parent_child_needs_promotion
-    return LinkType(needed, refusal) if needs(end) else LinkType()
+    return needs(end)
 
 
 class _RowPlanner:
@@ -919,7 +918,8 @@ class _RowPlanner:
                 or (relation == "lag" and self.state.model is not Interface)
             ):
                 continue
-            target, is_namesake = self._relation_target(related)
+            linked = getattr(row.interface, f"{relation}_id", None)
+            target, is_namesake = self._relation_target(related, linked)
             if target is None and not related.is_offered:
                 continue
             names[relation] = related_name = self._reported_name(related) if target is None else target.name
@@ -927,10 +927,10 @@ class _RowPlanner:
                 port_id=related.port_id,
                 target=target.pk if target is not None else None,
                 is_namesake=is_namesake,
-                **self._link_types(relation, row, related, target, related_name),
+                **self._promotions(relation, row, related, target, related_name),
             )
-            is_set = target is not None and getattr(row.interface, f"{relation}_id", None) == target.pk
-            if is_set and link.as_is.gives is None and link.as_synced.gives is None:
+            is_set = target is not None and linked == target.pk
+            if is_set and not link.promotes_as_is and not link.promotes_as_synced:
                 outcomes[relation] = link
             elif (reason := decision_reason(self._write_decision(related, target))) is not None:
                 refused[relation] = f"{related_name}: {reason}"
@@ -943,27 +943,36 @@ class _RowPlanner:
         owner = self.members[getattr(target, self.state.owner_field)] if target is not None else related.owner
         return self.state.rules.check_interface_write(related.port, platform_id=owner.platform_id)
 
-    def _link_types(self, relation, row, related, target, related_name):
-        """Return the ``as_is`` and ``as_synced`` link types of one link."""
+    def _is_refused_on(self, related, interface):
+        """Return whether a rule refuses the related port on the owner of *interface*."""
+        return decision_reason(self._write_decision(related, interface)) is not None
+
+    def _promotions(self, relation, row, related, target, related_name):
+        """Return the promotion fields of one link."""
         if relation == "bridge" or self.state.model is not Interface:
             return {}
         if relation == "parent":
-            conflict = promotion_conflict(row.decision, "virtual")
             return {
-                "as_is": _link_type("virtual", row.interface, None, conflict),
-                "as_synced": _link_type("virtual", row.interface, row.type, conflict),
+                "promotes_as_is": _needs_promotion(parent_child_needs_promotion, row.interface, None),
+                "promotes_as_synced": _needs_promotion(parent_child_needs_promotion, row.interface, row.type),
+                "promotion_refusal": promotion_conflict(row.decision, "virtual"),
             }
         reason = promotion_conflict(self._write_decision(related, target), "lag")
         if reason is None and target is not None and target.pk not in self.state.changeable_ids:
             reason = "you cannot change its type to lag"
-        refusal = f"{related_name}: {reason}" if reason is not None else None
+        planned_type = related.type if related.is_offered else None
         return {
-            "as_is": _link_type("lag", target, None, refusal),
-            "as_synced": _link_type("lag", related.interface, related.type if related.is_offered else None, refusal),
+            "promotes_as_is": _needs_promotion(lag_aggregate_needs_promotion, target or related.interface, None),
+            "promotes_as_synced": _needs_promotion(lag_aggregate_needs_promotion, related.interface, planned_type),
+            "promotion_refusal": f"{related_name}: {reason}" if reason is not None else None,
         }
 
-    def _relation_target(self, related):
-        """Return the interface that stands for the related port, when the user may view it, and whether it is a namesake."""
+    def _relation_target(self, related, linked):
+        """
+        Return the interface that stands for the related port, when the user may view it, and whether it is a namesake.
+
+        *linked* is the primary key of the interface that the present link names, or None.
+        """
         interface, is_namesake = related.interface, False
         if related.owner is None and related.matched_owner is not None:
             interface = self._chassis_namesake(related)
@@ -973,6 +982,8 @@ class _RowPlanner:
                 return None, False
             if interface is None and related.port_id not in self.choices.members:
                 interface, is_namesake = self._chassis_namesake(related), True
+                if interface is not None and interface.pk != linked and self._is_refused_on(related, interface):
+                    interface = None
         return (interface, is_namesake) if self._is_viewable(interface) else (None, False)
 
     def _chassis_namesake(self, row):

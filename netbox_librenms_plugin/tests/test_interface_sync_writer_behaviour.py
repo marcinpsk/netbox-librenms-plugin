@@ -3,7 +3,7 @@
 import re
 
 import pytest
-from dcim.models import Device, Interface, Site
+from dcim.models import Device, Interface, Platform, Site
 from django.db import connection
 from django.test.utils import CaptureQueriesContext
 from ipam.models import VLAN, VLANGroup
@@ -518,7 +518,7 @@ def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(
 
 
 def test_the_type_that_a_member_link_gives_keeps_a_concurrent_edit_of_the_aggregate(client, monkeypatch):
-    """Another user edits both interfaces after the attributes are written: the link step writes only its own columns."""
+    """Another user edits both interfaces after the attributes are written: the edit survives the link and the type."""
     device = _device("writer-lag-concurrent")
     member = bound_interface(device, "eth1", 1)
     aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
@@ -536,3 +536,38 @@ def test_the_type_that_a_member_link_gives_keeps_a_concurrent_edit_of_the_aggreg
     aggregate.refresh_from_db()
     assert (member.lag_id, aggregate.type) == (aggregate.pk, "lag")
     assert (member.description, aggregate.description) == ("edited", "edited")
+
+
+def test_a_stored_lag_gets_its_member_when_a_controller_row_has_its_name(client):
+    """The second row makes the name ambiguous, so the link waits for the row of the LAG, which keeps its type."""
+    device = seed_mapping(make_device("writer-lag-shared-name"), SERVER_KEY, own=501, oob=502, oob_type="idrac")
+    aggregate = make_interface(device, "bond0", iface_type="lag")
+    member = bound_interface(device, "eth1", 1)
+    seed_ports(
+        device,
+        [sync_port(1, "eth1"), sync_port(100, "bond0", if_type=LAG_TYPE)],
+        [port_pair(1, 100)],
+        oob_ports=[sync_port(9001, "bond0")],
+    )
+
+    post_interface_sync(client, device, [1, 100], htmx=False, exclude_columns=("vlans", "type"))
+
+    member.refresh_from_db()
+    assert member.lag_id == aggregate.pk
+
+
+def test_a_parent_row_is_created_when_a_rule_ignores_the_port_on_the_member_of_its_namesake(client):
+    """The unbound interface of the other member may not stand for the port, so the child gets the new parent."""
+    _chassis, (page, member) = make_virtual_chassis_members("writer-namesake-ignored")
+    page.platform = Platform.objects.create(name="writer-namesake-ignored", slug="writer-namesake-ignored")
+    seed_mapping(page, SERVER_KEY, own=501)
+    InterfaceTypeMapping.objects.create(name_pattern="^Ethernet2/1$", platform=page.platform, action="ignore")
+    make_interface(page, "Ethernet2/1")
+    child = bound_interface(member, "Ethernet2/1.10", 3, iface_type="virtual")
+    seed_ports(page, [sync_port(2, "Ethernet2/1"), sync_port(3, "Ethernet2/1.10", if_type="l2vlan")])
+    extra = {"device_selection_3": str(member.pk), "auto_select_lag_members": "on"}
+
+    post_interface_sync(client, page, [3], htmx=False, extra=extra)
+
+    child.refresh_from_db()
+    assert child.parent == Interface.objects.get(device=member, name="Ethernet2/1")

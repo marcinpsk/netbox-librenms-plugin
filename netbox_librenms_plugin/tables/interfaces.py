@@ -728,9 +728,9 @@ class LibreNMSInterfaceTable(tables.Table):
         name = plan.relation_names[relation]
         if link.target is None:
             return f"A sync sets this link only when it also writes {name}"
-        when_written = getattr(plan.effects, relation).as_synced.refusal
-        if when_written is not None and "type" not in self.excluded_columns:
-            return f"A sync that also writes {name} does not set this link; {when_written}"
+        outcome = getattr(plan.effects, relation)
+        if outcome.promotes_as_synced and outcome.promotion_refusal and "type" not in self.excluded_columns:
+            return f"A sync that also writes {name} does not set this link; {outcome.promotion_refusal}"
         return ""
 
     def _rule_pill(self, record):

@@ -14,7 +14,6 @@ from netbox_librenms_plugin.assessment.interfaces import (
     TARGET_UNAVAILABLE_REASON,
     UNSAFE_MATCH_REASON,
     NameOutcome,
-    LinkType,
     RelationOutcome,
     link_writes,
     row_write,
@@ -182,7 +181,7 @@ class TestRelations:
     def test_a_link_to_an_interface_that_does_not_exist_names_the_port_that_creates_it(self):
         plans = self._lag(_device("plan-lag-create"))
 
-        assert plans[1].effects.lag == RelationOutcome(port_id=100, as_is=LinkType("lag"))
+        assert plans[1].effects.lag == RelationOutcome(port_id=100, promotes_as_is=True)
         assert plans[100].effects.lag == NO_RELATION
 
     def test_a_link_to_an_existing_interface_names_the_type_change_that_it_needs(self):
@@ -190,7 +189,7 @@ class TestRelations:
         aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
 
         assert self._lag(device)[1].effects.lag == RelationOutcome(
-            port_id=100, target=aggregate.pk, as_is=LinkType("lag")
+            port_id=100, target=aggregate.pk, promotes_as_is=True
         )
 
         Interface.objects.filter(pk=aggregate.pk).update(type="lag")
