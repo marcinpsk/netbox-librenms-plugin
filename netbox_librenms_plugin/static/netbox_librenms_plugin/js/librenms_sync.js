@@ -2933,7 +2933,7 @@ function _restoreVlanScopes(btn, scopes) {
 /**
  * Give one row the scopes *choices*: its hidden inputs, the data of its dialog, and its VLAN cell.
  *
- * The state and the colour of a choice belong to its scope.
+ * The state and the colour of a choice belong to its scope and to the interface of this row.
  *
  * @param {HTMLElement|null} btn - The edit button of the row.
  * @param {Object<string, {scope: string, css: string, state: string, chosen: boolean}>} choices - By VID.
@@ -2950,9 +2950,8 @@ function _applyVlanScopes(btn, choices) {
         // Another member can offer other groups, so a row takes only a scope that it offers.
         const group = groups.find((offered) => offered.id === choice.scope);
         if (!group) return;
-        // A scope that stays keeps its own colour, and its state unless a check gave another one.
-        const keepsState = vlan.scope === choice.scope && ['unchecked', vlan.state].includes(choice.state);
-        if (!keepsState) {
+        // Without a check of this row, a scope that stays keeps its state and its colour.
+        if (vlan.scope !== choice.scope || choice.state !== UNCHECKED_VLAN.state) {
             vlan.css = choice.css;
             vlan.state = choice.state;
         }
@@ -3120,8 +3119,12 @@ function initializeVlanModalSave() {
         // Called only after a successful server response when persisting, or immediately otherwise.
         function applyButtonUpdates() {
             const tables = new Set();
+            // The check compared the VLAN with the interface of the dialog, so it says nothing about the other rows.
+            const unchecked = Object.fromEntries(
+                Object.entries(choices).map(([vid, choice]) => [vid, {...choice, ...UNCHECKED_VLAN}])
+            );
             buttonsToUpdate.forEach(btn => {
-                if (!_applyVlanScopes(btn, choices)) return;
+                if (!_applyVlanScopes(btn, btn.dataset.rowKey === currentRowKey ? choices : unchecked)) return;
                 markFilterStaleRow(btn.closest('tr'));
                 tables.add(btn.closest('table'));
             });

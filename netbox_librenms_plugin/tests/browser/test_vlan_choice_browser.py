@@ -320,3 +320,31 @@ def test_a_saved_scope_that_is_applied_to_all_rows_later_gives_its_state_too(pag
         assert "Group A" in _tooltip(page, port_id) and "Ambiguous" not in _tooltip(page, port_id)
     assert _colour(page, "12") == "text-success", "row 12 had the scope before, so its own state stays"
     assert _submitted(page) == {f"vlan_group_{port_id}_501": "group:1" for port_id in ("10", "11", "12")}
+
+
+def test_a_new_check_of_the_scope_that_the_row_has_gives_its_colour(page):
+    """Another operation changed the interface after the page was rendered, and the user checks the same scope again."""
+    _open(page, ("10", "group:7"))
+    _answer(page, "verify-vlan-group", {"status": "success", "css_class": "text-danger", "state": "resolved"})
+    _choose(page, "10", "group:1", save=False)
+    with page.expect_response("**/verify-vlan-group/"):
+        page.locator("#vlanDetailTableBody select").select_option("group:7")
+    expect(page.locator("#saveVlanGroups")).to_be_enabled()
+    page.locator("#saveVlanGroups").click()
+
+    assert _colour(page, "10") == "text-danger"
+    assert "Group G" in _tooltip(page, "10")
+
+
+@pytest.mark.parametrize(("chosen", "own_colour"), [(None, "text-success"), ("group:1", "text-danger")])
+def test_a_scope_applied_to_all_rows_gives_no_other_row_the_colour_of_the_row_of_the_dialog(page, chosen, own_colour):
+    """The colour compares the VLAN with one interface, and no check compares it with the others."""
+    scope = chosen or "global"
+    _open(page, ("10", "global"), ("11", "group:7"), ("12", scope))
+    _answer(page, "verify-vlan-group", {"status": "success", "css_class": "text-danger", "state": "resolved"})
+    _choose(page, "10", chosen, apply_to_all=True)
+    expect(page.locator("[name=vlan_group_11_501]")).to_have_value(scope)
+
+    assert _colour(page, "10") == own_colour
+    assert _colour(page, "11") == "text-muted" and "not checked" in _tooltip(page, "11")
+    assert _colour(page, "12") == "text-success", "row 12 had the scope before, so its own colour stays"
