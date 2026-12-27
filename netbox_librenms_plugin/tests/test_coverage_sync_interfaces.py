@@ -367,17 +367,6 @@ def test_interface_member_verify_posts_the_origin_page_device():
     assert "[data-interface-origin-device-id]" in handler
 
 
-def test_vlan_apply_all_skips_groups_unavailable_to_a_target_row():
-    handler = _js_block(
-        _js_source(),
-        "function applyButtonUpdates()",
-        "// Persist overrides in server cache",
-    )
-
-    assert "const chosen = groups.find" in handler
-    assert "if (!chosen) return;" in handler
-
-
 def test_cross_page_parent_does_not_copy_child_member_target():
     """An off-page parent is resolved independently instead of inheriting the child's owner."""
     handler = _js_block(

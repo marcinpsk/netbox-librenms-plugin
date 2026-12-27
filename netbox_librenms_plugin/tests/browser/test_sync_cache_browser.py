@@ -2957,7 +2957,7 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
     assert select.input_value() == "group:2"
     assert row.get_attribute("data-resolved-css") == "text-warning"
     assert row.locator("td:first-child span").get_attribute("class") == "text-warning"
-    assert button_vlans == [{"vid": 501, "css": "text-warning", "state": "missing"}]
+    assert button_vlans == [{"vid": 501, "css": "text-danger", "state": "missing"}], "only Save changes the row"
     assert not page.locator("#saveVlanGroups").is_disabled()
 
 
