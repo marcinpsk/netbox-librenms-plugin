@@ -78,7 +78,7 @@ In the [filter](#filters), **Sync state** shows the synced addresses, the addres
 
 ## VLANs
 
-Available for Devices. This tab creates VLANs reported by LibreNMS. Each VLAN can use a suitable VLAN group based on NetBox scope, or remain global when no group is selected. When NetBox has the VLAN in more than one suitable group, the row offers no change until you select a group or **No Group (Global)**.
+Available for Devices. This tab creates VLANs reported by LibreNMS. Without a choice, a row uses the VLAN group with the most specific scope for the device among the groups that have the VID, or the global scope when no group has it. When several of these groups have an equally specific scope, the row offers no change until you select a group or **No Group (Global)**. When a row uses the global scope and several global VLANs have the VID, the row offers no change until you select a group.
 
 Interface VLAN assignments are handled by the Interfaces tab rather than this tab.
 
