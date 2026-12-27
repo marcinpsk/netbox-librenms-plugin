@@ -88,9 +88,10 @@ def _shapes(statements):
 
 
 def _growth(small, large):
-    """Return the counts of each read that *large* has more often than *small*."""
+    """Return the source and both counts of each read that *large* has more often than *small*."""
     small, large = _shapes(small), _shapes(large)
-    return {shape[shape.find(" FROM ") :]: (small[shape], n) for shape, n in large.items() if n > small[shape]}
+    # A list, because two reads with other columns can have the same source.
+    return [(shape[shape.find(" FROM ") :], small[shape], n) for shape, n in large.items() if n > small[shape]]
 
 
 def test_the_tab_reads_the_same_for_more_rows_with_a_type_change(client):
@@ -106,7 +107,7 @@ def test_the_tab_reads_the_same_for_more_rows_with_a_type_change(client):
 
     reads(1)
     more_rows = Counter()
-    for read, (few, many) in _growth(reads(2), reads(20)).items():
+    for read, few, many in _growth(reads(2), reads(20)):
         more_rows[re.search(r'"\w+"', read)[0]] += many - few
     # NetBox 4.4 has no query cache, so its clean() looks up the custom fields of the interface model for each row.
     uncached = {} if hasattr(context, "query_cache") else {'"core_objecttype"': 18, '"extras_customfield"': 18}
@@ -143,11 +144,13 @@ def test_a_sync_looks_up_no_vlan_for_a_row_and_checks_its_port_once(client):
     more_rows = _growth(few, reads(20, [1, 2]))
 
     # The write reads and sets the tagged VLANs of its interface through their own table.
-    vlan_lookups = [read for read in more_rows if '"ipam_vlan' in read and '"dcim_interface_tagged_vlans"' not in read]
-    holder_lookups = {re.search(r'"\w+"', read)[0]: n for read, n in more_rows.items() if "custom_field_data" in read}
+    vlan_lookups = [
+        read for read, *_ in more_rows if '"ipam_vlan' in read and '"dcim_interface_tagged_vlans"' not in read
+    ]
+    holder_lookups = [(re.search(r'"\w+"', read)[0], *n) for read, *n in more_rows if "custom_field_data" in read]
     assert vlan_lookups == []
-    assert holder_lookups == {'"dcim_interface"': (2, 20), '"virtualization_vminterface"': (2, 20)}
-    assert _growth(few, reads(2, list(range(1, 21)))) == {}
+    assert sorted(holder_lookups) == [('"dcim_interface"', 2, 20), ('"virtualization_vminterface"', 2, 20)]
+    assert _growth(few, reads(2, list(range(1, 21)))) == []
 
 
 def test_a_link_of_a_sync_reads_no_related_object(client):
@@ -167,4 +170,4 @@ def test_a_link_of_a_sync_reads_no_related_object(client):
         return [sql for sql in statements[lock + 1 :] if re.search(r'WHERE "\w+"."id" = \d+ LIMIT', sql)]
 
     reads(1)
-    assert _growth(reads(2), reads(20)) == {}
+    assert _growth(reads(2), reads(20)) == []
