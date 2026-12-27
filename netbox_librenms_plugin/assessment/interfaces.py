@@ -820,13 +820,8 @@ class _RowPlanner:
     def _name_rows(self, rows):
         """Decide the names of all rows together, because one row can hold the name that another reports."""
         owner_ids = {row.port_id: row.matched_owner.pk for row in rows.values() if row.matched_owner is not None}
-        names, rejected = synced_interface_names(
-            self.ports,
-            self.name_field,
-            self.state.model,
-            target_device_ids=owner_ids,
-            reserved_name_port_ids_by_device=self.bound_ports,
-        )
+        names, rejected = self._synced_names(owner_ids, self.bound_ports)
+        self.hidden_name_port_ids = self._admit_hidden_name_conflicts(owner_ids, names, rejected)
         self.names, self.rejected_names = names, rejected
         self.name_owners = reported_name_owners(
             self.ports,
@@ -841,6 +836,40 @@ class _RowPlanner:
         self.host_name_rows = Counter(
             (owner_ids.get(row.port_id), self._syncable_name(row)) for row in rows.values() if not row.is_oob
         )
+
+    def _synced_names(self, owner_ids, bound_ports):
+        """Return the name of each row, and why a row has none, against the names that *bound_ports* reserves."""
+        return synced_interface_names(
+            self.ports,
+            self.name_field,
+            self.state.model,
+            target_device_ids=owner_ids,
+            reserved_name_port_ids_by_device=bound_ports,
+        )
+
+    def _admit_hidden_name_conflicts(self, owner_ids, names, rejected):
+        """
+        Give a name to each controller row that only a hidden interface refuses one, and return the port IDs.
+
+        *names* and *rejected* change in place, so no text tells about the interface.
+        """
+        contested = {port_id for port_id, reason in rejected.items() if reason == HOST_NAME_COLLISION_REASON}
+        if not contested:
+            return frozenset()
+        shown_ports = {
+            owner_id: {
+                name: port_ids
+                for name, port_ids in bound.items()
+                if self._is_viewable(self.names_by_owner[(owner_id, name)])
+            }
+            for owner_id, bound in self.bound_ports.items()
+        }
+        shown_names, shown_rejected = self._synced_names(owner_ids, shown_ports)
+        hidden = frozenset(contested - shown_rejected.keys())
+        for port_id in hidden:
+            names[port_id] = shown_names[port_id]
+            del rejected[port_id]
+        return hidden
 
     def _syncable_name(self, row):
         """Return the name that LibreNMS reports for the row, or None when NetBox cannot store it."""
@@ -860,6 +889,8 @@ class _RowPlanner:
         row.refusal = source_refusal or row.owner_refusal or self._rule_refusal(row)
         if row.refusal is None:
             row.refusal, row.refusal_hidden = unmatched, not known
+        if row.refusal is None and row.port_id in self.hidden_name_port_ids:
+            row.refusal, row.refusal_hidden = UNSAFE_MATCH_REASON, True
         if row.interface is None and not row.is_offered:
             return
         self._name_outcome(row, rejection)

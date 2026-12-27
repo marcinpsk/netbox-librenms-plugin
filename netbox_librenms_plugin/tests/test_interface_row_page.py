@@ -331,6 +331,30 @@ def test_a_controller_row_with_a_host_name_shows_the_name_that_its_sync_creates(
     assert written_port_ids(response) == (set() if contested else {9})
 
 
+@pytest.mark.parametrize("bound", [False, True], ids=["new row", "bound row"])
+@pytest.mark.parametrize("hidden", [False, True], ids=["viewable", "hidden"])
+def test_a_derived_name_that_a_hidden_interface_has_is_no_name_conflict(client, bound, hidden):
+    """The row reads as if the hidden interface was not there, and the sync refuses it without the reason."""
+    device = _device("page-derived-hidden", oob=502, oob_type="idrac")
+    holder = bound_interface(device, "eth0-oob", 77)
+    if bound:
+        bound_interface(device, "bmc-old", 9)
+    seed_ports(device, [sync_port(1, "eth0")], oob_ports=[sync_port(9, "eth0", alias="management")])
+    if hidden:
+        scope = {"name": "bmc-old"}
+        client.force_login(_limited_user("page-derived-hidden-user", view=scope, change=scope))
+
+    row = _row(client, device, 9)
+    response = post_interface_sync(client, device, [9], htmx=False)
+
+    holder.refresh_from_db()
+    reason = "derived interface name is already used"
+    [skipped] = _warnings(response)
+    assert ("Name conflict" in row, reason in row, reason in skipped) == (not hidden,) * 3
+    assert _offers_sync(row) is hidden
+    assert written_port_ids(response) == set() and holder.description == ""
+
+
 def test_a_bound_controller_row_shows_the_new_name_only_while_its_sync_writes_it(client, user):
     device = _device("page-derived-bound", oob=502, oob_type="idrac")
     interface = bound_interface(device, "bmc-old", 9)
