@@ -13,9 +13,11 @@ from netbox_librenms_plugin.assessment.interfaces import (
     NO_RELATION,
     TARGET_UNAVAILABLE_REASON,
     UNSAFE_MATCH_REASON,
+    LinkWrite,
     NameOutcome,
     RelationOutcome,
     link_writes,
+    row_notes,
     row_write,
 )
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, VLANState, scope_choice
@@ -206,6 +208,22 @@ class TestRelations:
 
         Interface.objects.filter(pk=aggregate.pk).update(type="lag")
         assert self._lag(device)[1].effects.lag == RelationOutcome(port_id=100, target=aggregate.pk)
+
+    def test_a_link_changes_no_aggregate_whose_row_the_sync_does_not_write(self):
+        """The page and the writer read the same rule: the page says it before the sync."""
+        device = _device("plan-lag-alone")
+        aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
+        plan = self._lag(device)[1]
+
+        for rows in ({1: True}, {1: True, 100: False}):
+            assert link_writes(plan, (), rows)["lag"].refusal is not None
+        assert link_writes(plan, (), {1: True, 100: True})["lag"] == LinkWrite(port_id=100, target=aggregate.pk)
+        assert "Po1" in row_notes(plan, ()).links["lag"]
+
+        Interface.objects.filter(pk=aggregate.pk).update(type="lag")
+        plan = self._lag(device)[1]
+        assert link_writes(plan, (), {1: True})["lag"] == LinkWrite(port_id=100, target=aggregate.pk)
+        assert row_notes(plan, ()).links["lag"] == ""
 
     def test_no_link_is_offered_when_the_user_may_not_change_the_type_of_the_aggregate(self):
         device = _device("plan-lag-permission")

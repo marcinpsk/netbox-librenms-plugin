@@ -1715,7 +1715,7 @@ class TestSyncInterfacesViewPost:
         )
         request = _make_request(
             post_data={
-                "select": ["10"],
+                "select": ["10", "20"],
                 "exclude_columns": ["vlans", "mac_address", "description", "mtu", "speed"],
             },
             user=user,
@@ -3651,7 +3651,12 @@ class TestSyncLagAndParentRelationships:
         ]
 
         _post_sync(
-            client, settings, device, ports_data, ["10", "11"], port_stack=[port_pair(10, 100), port_pair(11, 100)]
+            client,
+            settings,
+            device,
+            ports_data,
+            ["10", "11", "100"],
+            port_stack=[port_pair(10, 100), port_pair(11, 100)],
         )
 
         member1.refresh_from_db()

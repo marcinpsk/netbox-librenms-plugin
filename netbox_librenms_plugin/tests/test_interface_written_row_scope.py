@@ -228,8 +228,9 @@ def test_the_relationship_pass_cannot_move_a_row_out_of_the_scope(client, attemp
 
 
 @pytest.mark.django_db
-def test_a_row_that_only_the_relationship_pass_wrote_is_checked_and_named(client):
-    """The pass promotes the aggregate ``Po1``, which the user did not select, to ``type=lag``."""
+def test_a_row_that_the_relationship_pass_takes_out_of_the_scope_is_named(client):
+    """The pass promotes the aggregate ``Po1`` to ``type=lag`` after its own columns, which stay in the scope."""
+    InterfaceTypeMapping.objects.all().delete()
     device = seed_mapping(make_device("written-scope-aggregate"), "default", own=501)
     bound_interface(device, "Po1", 100)
     seed_ports(
@@ -240,7 +241,7 @@ def test_a_row_that_only_the_relationship_pass_wrote_is_checked_and_named(client
     change = [IN_SCOPE, {"name": "Po1", "type": "other"}]
     client.force_login(_user("written-scope-aggregate-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("Po1 (change)")]
     assert Interface.objects.get(device=device, name="Po1").type == "other"
@@ -517,18 +518,19 @@ def test_the_attribute_pass_names_a_refused_row_that_the_user_may_only_change(cl
 
 @pytest.mark.django_db
 def test_the_relationship_pass_names_a_refused_row_that_the_user_may_only_change(client):
-    """The pass finds the aggregate through its port, and the user may change it but not view it."""
+    """The pass promotes an aggregate that the user may change but not view."""
+    InterfaceTypeMapping.objects.all().delete()
     device = seed_mapping(make_device("written-scope-hidden-aggregate"), "default", own=501)
     aggregate = bound_interface(device, "private-current", 100)
     seed_ports(
         device,
-        [sync_port(1, "eth1"), sync_port(100, "Po1", if_type="ieee8023adLag")],
+        [sync_port(1, "eth1"), sync_port(100, "private-current", if_type="ieee8023adLag")],
         [port_pair(1, 100)],
     )
     change = [IN_SCOPE, {"type": "other"}]
     client.force_login(_user("written-scope-hidden-aggregate-user", Device, Interface, view=IN_SCOPE, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("private-current (change)")]
     assert Interface.objects.get(pk=aggregate.pk).type == "other"

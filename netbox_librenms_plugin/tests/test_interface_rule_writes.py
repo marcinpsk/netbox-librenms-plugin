@@ -588,8 +588,7 @@ class TestPromotionFollowsTheSetType:
         if single_row:
             assert _relink(superuser_client, device, relation, 10, 20).status_code == 200
         else:
-            # Only the source row is synced, so the promoted end is not written by an attribute pass.
-            _sync(superuser_client, device, select=[10], extra={"exclude_columns": ["vlans"]})
+            _sync(superuser_client, device, select=[10, 20], extra={"exclude_columns": ["vlans"]})
 
         source.refresh_from_db()
         target.refresh_from_db()

@@ -535,6 +535,47 @@ def test_a_type_rule_of_the_aggregate_counts_only_when_the_sync_writes_it(
     assert len(_warnings(response)) == (0 if linked else 1)
 
 
+@pytest.mark.parametrize("linked", [False, True], ids=["new link", "present link"])
+@pytest.mark.parametrize("submit", ["row action", "selection"])
+def test_a_sync_without_the_row_of_the_aggregate_leaves_the_aggregate_as_it_is(client, submit, linked):
+    """The link needs the type LAG, which only a sync of the row of the aggregate gives to it."""
+    device = _device("writer-lag-alone")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
+    if linked:
+        Interface.objects.filter(pk=member.pk).update(lag=aggregate)
+    seed_ports(
+        device,
+        [sync_port(1, "eth1", alias="uplink"), sync_port(100, "Po1", if_type=LAG_TYPE)],
+        [port_pair(1, 100)],
+    )
+    before = Interface.objects.filter(pk=aggregate.pk).values().get()
+
+    extra = {"sync_one": "1"} if submit == "row action" else None
+    response = post_interface_sync(client, device, [1] if extra is None else [], htmx=False, extra=extra)
+
+    member.refresh_from_db()
+    assert Interface.objects.filter(pk=aggregate.pk).values().get() == before
+    assert (member.description, member.lag_id) == ("uplink", aggregate.pk if linked else None)
+    # A link that is set needs nothing, so only a missing one names the row that must sync too.
+    assert [("eth1" in text, "Po1" in text) for text in _warnings(response)] == ([] if linked else [(True, True)])
+
+
+def test_a_sync_of_both_rows_gives_the_aggregate_the_type_that_the_link_needs(client):
+    """No type mapping gives the type, so it comes with the link."""
+    InterfaceTypeMapping.objects.all().delete()
+    device = _device("writer-lag-both")
+    member = bound_interface(device, "eth1", 1)
+    aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
+    seed_ports(device, [sync_port(1, "eth1"), sync_port(100, "Po1", if_type=LAG_TYPE)], [port_pair(1, 100)])
+
+    response = post_interface_sync(client, device, [1, 100], htmx=False)
+
+    member.refresh_from_db()
+    aggregate.refresh_from_db()
+    assert (member.lag_id, aggregate.type, _warnings(response)) == (aggregate.pk, "lag", [])
+
+
 def test_an_aggregate_that_the_sync_refuses_keeps_its_type_for_the_member_link(client):
     """The selected aggregate is not written, so its rule gives it no type and the stored LAG gets the member."""
     device = _device("writer-lag-refused")
@@ -576,6 +617,8 @@ def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(
 
 def test_the_type_that_a_member_link_gives_keeps_a_concurrent_edit_of_the_aggregate(client, monkeypatch):
     """Another user edits both interfaces after the attributes are written: the edit survives the link and the type."""
+    # No type mapping gives the type, so it comes with the link.
+    InterfaceTypeMapping.objects.all().delete()
     device = _device("writer-lag-concurrent")
     member = bound_interface(device, "eth1", 1)
     aggregate = bound_interface(device, "Po1", 100, iface_type="1000base-t")
@@ -587,7 +630,7 @@ def test_the_type_that_a_member_link_gives_keeps_a_concurrent_edit_of_the_aggreg
         return real_link_pass(*args)
 
     monkeypatch.setattr(interface_apply, "_write_links", edit_first)
-    post_interface_sync(client, device, [1], htmx=False)
+    post_interface_sync(client, device, [1, 100], htmx=False)
 
     member.refresh_from_db()
     aggregate.refresh_from_db()

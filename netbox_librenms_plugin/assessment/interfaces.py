@@ -582,6 +582,10 @@ class LinkWrite:
     refusal: str | None = None
 
 
+# Why a sync does not set a LAG link: it gives an aggregate its type only when it also writes the row of the aggregate.
+AGGREGATE_TYPE_REASON = "its type is not lag, so sync both interfaces together"
+
+
 def link_writes(plan, excluded, rows):
     """
     Return the ``LinkWrite`` of each link of a written row: the one rule for the writer and the table.
@@ -599,16 +603,19 @@ def link_writes(plan, excluded, rows):
     for relation in RELATION_LABELS:
         outcome = getattr(plan.effects, relation)
         if outcome != NO_RELATION and (not outcome.keeps_match or rows.get(outcome.port_id)):
-            writes[relation] = _link_write(relation, outcome, "type" in excluded, rows)
+            writes[relation] = _link_write(plan, relation, outcome, "type" in excluded, rows)
     return writes
 
 
-def _link_write(relation, outcome, type_excluded, rows):
-    """Return the ``LinkWrite`` of one planned link."""
+def _link_write(plan, relation, outcome, type_excluded, rows):
+    """Return the ``LinkWrite`` of one planned link of *plan*."""
     target = None if outcome.is_namesake and outcome.port_id in rows else outcome.target
     is_lag = relation == "lag"
     # Without a target, the link exists only when the sync writes the aggregate.
-    writes_type = not type_excluded and (not is_lag or target is None or rows.get(outcome.port_id, False))
+    keeps_aggregate = is_lag and target is not None and not rows.get(outcome.port_id, False)
+    if keeps_aggregate and plan.interface is not None and plan.interface.lag_id == target:
+        return LinkWrite(port_id=outcome.port_id, target=target)
+    writes_type = not type_excluded and not keeps_aggregate
     promotes = outcome.promotes_as_synced if writes_type else outcome.promotes_as_is
     # Instead of the namesake, the sync creates an aggregate, which gets no type.
     if type_excluded and (promotes or (is_lag and target != outcome.target)):
@@ -619,7 +626,7 @@ def _link_write(relation, outcome, type_excluded, rows):
         port_id=outcome.port_id,
         target=target,
         promotes="lag" if is_lag else "virtual",
-        refusal=outcome.promotion_refusal,
+        refusal=outcome.promotion_refusal or (AGGREGATE_TYPE_REASON if keeps_aggregate else None),
     )
 
 
@@ -670,10 +677,10 @@ def row_notes(plan, excluded):
 
 def _link_note(plan, relation, link, excluded):
     """Return what a sync does with a link that it does not simply set, or an empty string."""
-    if link.refusal is not None:
+    if link.refusal not in (None, AGGREGATE_TYPE_REASON):
         return plan.link_refusal(relation, link.refusal)
     name, outcome = plan.relation_names[relation], getattr(plan.effects, relation)
-    if link.target is None:
+    if link.target is None or link.refusal is not None:
         return f"A sync sets this link only when it also writes {name}"
     if outcome.promotes_as_synced and outcome.promotion_refusal and "type" not in excluded:
         return f"A sync that also writes {name} does not set this link; {outcome.promotion_refusal}"

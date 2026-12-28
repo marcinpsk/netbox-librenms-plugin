@@ -2,7 +2,7 @@
 The relationship pass of the interface sync records each row it writes in the change log, as NetBox does.
 
 Each write has one change record with the row's state before and after the write, and it moves the
-row's ``last_updated``. The tests post the interface sync end to end; each posts one selected row
+row's ``last_updated``. The tests post the interface sync end to end; each posts rows
 whose attributes are already in sync, so only the relationship pass writes.
 """
 
@@ -11,6 +11,7 @@ from core.models import ObjectChange
 from dcim.models import Interface
 from django.contrib.contenttypes.models import ContentType
 
+from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_superuser
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     SERVER_KEY,
@@ -38,7 +39,8 @@ def _synced_interface(device, name, port_id, *, iface_type="other"):
 
 
 def _lag_link_and_aggregate_type(device):
-    """The member gets its LAG; the aggregate is promoted to type ``lag``."""
+    """The member gets its LAG; the aggregate, which has no mapped type, is promoted to type ``lag``."""
+    InterfaceTypeMapping.objects.all().delete()
     member = _synced_interface(device, "eth1", 1)
     aggregate = _synced_interface(device, "Po1", 2)
     ports = [sync_port(1, "eth1"), sync_port(2, "Po1", if_type="ieee8023adLag")]
@@ -81,7 +83,7 @@ def test_a_relationship_write_records_the_row_before_and_after_and_moves_last_up
     last_updated = dict(Interface.objects.filter(pk__in=changes).values_list("pk", "last_updated"))
     client.force_login(make_superuser("relationship-change-log-user"))
 
-    response = post_interface_sync(client, device, [ports[0]["port_id"]], htmx=False)
+    response = post_interface_sync(client, device, [port["port_id"] for port in ports], htmx=False)
 
     assert [text for level, text in messages_on(response.wsgi_request) if level == "success"] == [SYNCED]
     records = ObjectChange.objects.filter(changed_object_type=ContentType.objects.get_for_model(Interface))
