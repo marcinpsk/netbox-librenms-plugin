@@ -191,6 +191,14 @@ class _TabServer:
             self.page.wait_for_timeout(50)
         raise AssertionError(f"no request {count} of {kind}: {[sent for sent, _fields in self.requests]}")
 
+    def wait_until(self, condition):
+        """Wait until *condition* holds."""
+        for _attempt in range(100):
+            if condition():
+                return
+            self.page.wait_for_timeout(50)
+        raise AssertionError("the condition did not come")
+
     def release(self):
         """Answer the oldest waiting request."""
         _kind, route, answer = self.held.pop(0)
@@ -462,6 +470,9 @@ def test_a_check_of_a_scope_that_a_save_overtakes_changes_nothing_in_the_dialog(
     dialog = _open_vlans(page)
     server.hold.add("vlans")
     server.preview |= {"status": preview}
+    ended = []
+    for event in ("requestfinished", "requestfailed"):
+        page.on(event, lambda request: ended.append(request) if "vid=" in request.url else None)
     _choose_scope(dialog)
     server.wait_for("vlans", 2)
     server.refusal = {"status": status, "content_type": "text/plain", "body": "VLAN 100 has no scope."}
@@ -470,8 +481,10 @@ def test_a_check_of_a_scope_that_a_save_overtakes_changes_nothing_in_the_dialog(
     expect(alert).to_be_visible()
     before = dialog.locator("#htmx-modal-content").inner_html()
 
+    # The save ends the check, or the page gets its answer here.
     server.release()
-    page.wait_for_timeout(200)
+    server.wait_until(lambda: ended)
+    page.evaluate("() => new Promise((done) => requestAnimationFrame(() => setTimeout(done)))")
 
     assert dialog.locator("#htmx-modal-content").inner_html() == before
 
@@ -492,11 +505,12 @@ def test_the_page_says_that_a_save_was_refused_when_the_user_closed_the_dialog(p
 
     notice = page.locator("#librenms-draft-notice")
     expect(notice).to_be_visible()
-    if status == 409:
-        # The tick after it went to the draft that the other window changed.
+    if status != 409:
+        expect(notice).to_contain_text("VLAN 100 has no scope.")
+    if status in (409, 500):
+        # The draft can have changed, so the tick after the save went to a draft that the page did not know.
         expect(_box(page, "30")).not_to_be_checked()
     else:
-        expect(notice).to_contain_text("VLAN 100 has no scope.")
         assert json.loads(server.wait_for("selection")["assignments"])["30"]["state"] == "on"
 
 
@@ -539,7 +553,33 @@ def test_a_scope_that_could_not_be_checked_shows_no_state_and_the_dialog_says_so
     expect(dialog.locator("#interface-vlan-100 span")).to_have_class("text-success")
 
 
-@pytest.mark.parametrize(("status", "can_save_again"), [(400, True), (409, False), (500, True)])
+@pytest.mark.parametrize("closed", [False, True])
+def test_a_dialog_save_without_an_answer_reads_the_draft_and_does_not_say_that_nothing_was_stored(page, server, closed):
+    server.open()
+    server.hold.add("save")
+    dialog = _open_vlans(page)
+    dialog.locator("button[type=submit]").click()
+    server.wait_for("save")
+    if closed:
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+
+    # The server stored the choice, and its answer is lost.
+    server.held.pop(0)[1].abort()
+
+    server.wait_for("page")
+    said = page.locator("#librenms-draft-notice" if closed else "#htmx-modal [data-dialog-refusal]")
+    expect(said).to_be_visible()
+    expect(said).not_to_contain_text("Not stored")
+    if not closed:
+        expect(dialog.locator("button[type=submit]")).to_be_disabled()
+    # The page takes new input again on the draft that it read.
+    page.evaluate("hideModal(document.getElementById('htmx-modal'))")
+    _box(page, "30").check()
+    assert server.wait_for("selection")["expected_revision"] == "6"
+
+
+@pytest.mark.parametrize(("status", "can_save_again"), [(400, True), (409, False), (500, False)])
 def test_a_refused_dialog_save_keeps_the_dialog_open_and_says_why(page, server, status, can_save_again):
     server.open()
     dialog = _open_vlans(page)
@@ -553,7 +593,7 @@ def test_a_refused_dialog_save_keeps_the_dialog_open_and_says_why(page, server, 
         expect(alert).to_contain_text("VLAN 100 has no scope.")
     # The dialog says it, and a notice of the page would cover the dialog.
     expect(page.locator("#librenms-draft-notice")).to_have_count(0)
-    # After a conflict the dialog shows choices from before the change of the other window.
+    # After a conflict or a server error the dialog can show choices from before a change of the draft.
     assert dialog.locator("button[type=submit]").is_enabled() is can_save_again
     expect(dialog).to_be_visible()
 

@@ -1218,13 +1218,16 @@
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
             dropDraft();
         }
-        // After a conflict the dialog shows the choices from before the change, so it must not store them.
-        if (xhr?.status !== 409) op.unlock?.();
+        // A stale dialog shows the choices from before the change, so it must not store them.
+        if (!op.staleDialog) op.unlock?.();
         done(op);
     }
 
     /**
      * Show why a dialog did not store its choices: in the dialog, or on the page when the user closed or left it.
+     *
+     * Only an answer 4xx says that nothing was stored. After a conflict, a lost answer or a server error the
+     * draft can differ from the page, so the page reads it and the dialog stores nothing more.
      *
      * @param {Object} op - The command of the dialog.
      * @param {XMLHttpRequest} xhr - Its answer, or a request without one.
@@ -1232,17 +1235,19 @@
      */
     function refuseDialog(op, xhr) {
         const conflicts = xhr.status === 409;
-        if (conflicts) dropDraft();
+        const refused = xhr.status >= 400 && xhr.status < 500;
+        op.staleDialog = conflicts || !refused;
+        if (op.staleDialog) dropDraft();
         const reason = conflicts
-            ? 'The selection changed in another window.'
-            : xhr.status
-              ? xhrErrorMessage(xhr)
-              : 'The server did not answer.';
+            ? 'Not stored. The selection changed in another window.'
+            : refused
+              ? `Not stored. ${xhrErrorMessage(xhr)}`
+              : `The save was not confirmed. ${xhr.status ? xhrErrorMessage(xhr) : 'The server did not answer.'}`;
         if (op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show')) {
             // The page shows no notice, which would cover the dialog.
-            showDialogRefusal(op.elt, `Not stored. ${reason}${conflicts ? ' Close this dialog and open it again.' : ''}`);
+            showDialogRefusal(op.elt, `${reason}${op.staleDialog ? ' Close this dialog and open it again.' : ''}`);
         } else {
-            showMessage(`Not stored. ${reason}${conflicts ? ' The tab now shows it; select again.' : ''}`);
+            showMessage(`${reason}${op.staleDialog ? ' The tab now shows the saved selection.' : ''}`);
         }
     }
 
