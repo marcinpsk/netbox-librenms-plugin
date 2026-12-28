@@ -149,7 +149,7 @@
         return { draftId: writer.draftId, revision: writer.revision };
     }
 
-    // Whether the page still shows the draft of a command: a dialog can outlive the tab that it was opened on.
+    // Whether the page still shows the draft of a command or a dialog: a dialog can outlive the tab that it was opened on.
     function showsDraftOf(op) {
         return op.version.draftId === writer.draftId;
     }
@@ -418,7 +418,8 @@
         // The browser takes the focus out of a closed dialog only at its next rendering.
         const dropped = !focused || focused === document.body || Boolean(focused.closest(`${DIALOG}:not(.show)`));
         if (!dropped) return;
-        const row = openedDialog.row && rowByKey(openedDialog.row);
+        // Another tab can have a row with the same key.
+        const row = showsDraftOf(openedDialog) ? rowByKey(openedDialog.row) : null;
         const control = row?.querySelector('button[name="sync_one"]:not(:disabled)')
             || row?.querySelector(`${ROW_CHECKBOX}:not(:disabled)`)
             || document.querySelector('#librenms-sync-tabs .nav-link.active');
@@ -518,8 +519,7 @@
         writer.outdated = false;
         writer.choices.clear();
         if (!table) {
-            writer.hidden = 0;
-            writer.hiddenRows = '';
+            Object.assign(writer, { draftId: null, revision: null, hidden: 0, hiddenRows: '', urls: {} });
             return;
         }
         const revision = Number(table.dataset.draftRevision);
@@ -1331,7 +1331,12 @@
         if (read && !read.rowKey && !read.region) endNavigation(read.navEpoch);
     });
 
-    document.addEventListener(RESULTS_STALE_EVENT, readResults);
+    document.addEventListener(RESULTS_STALE_EVENT, function (event) {
+        const op = writer.running;
+        // The choices of a dialog change no other tab, and a read would discard what the user changed there.
+        if (op?.command === 'choice' && event.target === op.elt && !showsDraftOf(op)) return;
+        readResults();
+    });
 
     // ============================================
     // NAVIGATION AND THE READ GATE

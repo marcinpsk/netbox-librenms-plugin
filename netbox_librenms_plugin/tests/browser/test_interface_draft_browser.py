@@ -453,6 +453,23 @@ def test_the_focus_returns_to_the_row_after_a_dialog_save(page, server):
     page.wait_for_function("document.activeElement.closest('tr')?.dataset.rowKey === '21'")
 
 
+def test_the_focus_goes_to_no_row_of_another_tab_that_has_the_key_of_the_row_of_the_dialog(page, server):
+    server.open()
+    server.hold.add("page")
+    page.click("#page-2")
+    server.wait_for("page")
+    dialog = _open_vlans(page)
+    server.draft = "draft-ip"
+    server.held[0][2].update(server._page())
+    server.release()
+    expect(page.locator('[data-draft-id="draft-ip"]')).to_have_count(1)
+
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    page.wait_for_timeout(200)
+    assert page.evaluate("document.activeElement.closest('tr') === null")
+
+
 def test_a_second_press_of_save_stores_once_and_says_nothing(page, server):
     server.open()
     server.hold.add("save")
@@ -722,9 +739,10 @@ def test_a_dialog_save_after_the_draft_table_went_away_reaches_the_server(page, 
     assert json.loads(server.wait_for("members_save")["checked"]) == ["20"]
     expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
     page.evaluate("hideModal(document.getElementById('htmx-modal'))")
-    expect(page.locator("#move")).not_to_have_attribute("data-rendered", rendered)
     page.click("#move")
     server.wait_for("move")
+    # The page shows no draft that the conflict could have changed.
+    expect(page.locator("#move")).to_have_attribute("data-rendered", rendered)
 
 
 @pytest.mark.parametrize("version", [("draft-1", 6), ("draft-2", 5)], ids=["another choice", "a new draft"])
@@ -763,18 +781,19 @@ def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, s
     assert server.revision == version[1] + 1
 
 
+@pytest.mark.parametrize("has_draft", [True, False])
 @pytest.mark.parametrize("status", [204, 400, 409, 500])
-def test_a_dialog_save_after_another_tab_came_changes_nothing_in_the_draft_of_that_tab(page, server, status):
+def test_a_dialog_save_after_another_tab_came_changes_nothing_on_that_tab(page, server, status, has_draft):
     server.open()
     server.hold |= {"page", "save"}
     page.click("#page-2")
     server.wait_for("page")
-    # The link shows another tab with a draft of its own; the user opens a dialog before the tab comes.
+    # The link shows another tab, with a draft of its own or with none; the user opens a dialog before it comes.
     dialog = _open_vlans(page)
-    server.draft, server.revision = "draft-ip", 1
+    server.draft, server.revision, server.table = "draft-ip", 1, has_draft
     server.held[0][2].update(server._page())
     server.release()
-    expect(page.locator("#librenms-interface-table")).to_have_attribute("data-draft-id", "draft-ip")
+    expect(page.locator('[data-draft-id="draft-ip"]' if has_draft else "#move")).to_have_count(1)
     server.hold.remove("page")
     server.requests.clear()
     dialog.locator("button[type=submit]").click()
@@ -791,8 +810,12 @@ def test_a_dialog_save_after_another_tab_came_changes_nothing_in_the_draft_of_th
     page.evaluate("hideModal(document.getElementById('htmx-modal'))")
     page.wait_for_timeout(500)
 
-    # Only a stored choice asks for the results, and once.
-    assert [kind for kind, _fields in server.requests].count("page") == (1 if status == 204 else 0)
+    # A read would discard what the user changed on that tab meanwhile.
+    assert "page" not in [kind for kind, _fields in server.requests]
+    if not has_draft:
+        # A draft table that comes later gives the writer its draft.
+        server.table = True
+        page.evaluate("document.dispatchEvent(new CustomEvent('lnms-results-stale'))")
     _box(page, "20").check()
     sent = server.wait_for("selection")
     assert (sent["draft_id"], sent["expected_revision"]) == ("draft-ip", "1")
