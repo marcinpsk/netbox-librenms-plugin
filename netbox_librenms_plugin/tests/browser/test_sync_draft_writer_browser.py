@@ -301,7 +301,16 @@ class _DraftServer:
             MANAGEMENT_ROW: "token-from-the-table",
             OFF_PAGE_MANAGEMENT_ROW: f"token-{OFF_PAGE_MANAGEMENT_ROW}-",
         }
-        return f"""<output id="shown-query">{escape(self.shown_query)}</output>
+        # As in the real tab, a refresh replaces the filter form, and a filter answer replaces only the results.
+        search = parse_qs(self.shown_query).get("ipaddresses_q", ["198.18"])[0]
+        return f"""<form id="ipaddresses_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}"
+                    hx-trigger="submit, input delay:500ms from:#filter-q" hx-target="#ipaddress-sync-content-results"
+                    hx-select="#ipaddress-sync-content-results > *" hx-swap="innerHTML"
+                    hx-sync="#librenms-sync-nav:queue last">
+                <input id="filter-q" class="sync-filter-search" name="ipaddresses_q" value="{escape(search)}">
+              </form>
+              <div id="ipaddress-sync-content-results">
+              <output id="shown-query">{escape(self.shown_query)}</output>
               <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
                 data-draft-command="refresh">
                 Refresh</button>
@@ -321,7 +330,7 @@ class _DraftServer:
                   <tbody>{rows}</tbody>
                 </table>
                 <button id="sync-selected" type="submit"><span class="spinner spinner-border d-none"></span>Sync</button>
-              </form>"""
+              </form></div>"""
 
     def body(self, tab="ipaddresses"):
         if self.panes and tab == "cables":
@@ -342,10 +351,6 @@ class _DraftServer:
               <input type="checkbox" id="set-primary-ip-toggle-cb"{" checked" if self.primary else ""}>
               <input type="checkbox" id="create-missing-interfaces-toggle-cb" form="ipaddress-sync-form"
                      name="create-missing-interfaces-toggle" value="on">
-              <form id="ipaddresses_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}"
-                    hx-trigger="submit, input delay:500ms from:#filter-q" hx-target="#ipaddress-sync-content" hx-swap="innerHTML" hx-sync="#librenms-sync-nav:queue last">
-                <input id="filter-q" class="sync-filter-search" name="ipaddresses_q" value="198.18">
-              </form>
               <span id="fragment-loader" class="d-none" data-fragment-loader hx-get="{FRAGMENT_URL}"
                     hx-trigger="librenms:load-fragment" hx-target="#ipaddress-sync-content" hx-swap="innerHTML"></span>
               <div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div>
@@ -2266,7 +2271,8 @@ def test_a_filter_during_a_refresh_keeps_the_answer_of_the_refresh(page, start):
     expect(page.locator("#revision")).to_have_text("0")
     page.wait_for_timeout(700)
     assert server.reads == []
-    expect(page.locator("#filter-q")).to_have_value("198.18.0.2")
+    # The answer brings its own search field, which shows the applied search.
+    expect(page.locator("#filter-q")).to_have_value("198.18")
 
 
 def test_a_move_reads_the_merge_banner_again_with_the_tab(page):

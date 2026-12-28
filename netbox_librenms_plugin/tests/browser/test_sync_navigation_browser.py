@@ -443,6 +443,26 @@ def test_a_fragment_answer_that_comes_while_a_search_waits_for_its_delay_does_no
     expect(search).to_have_value("eth")
 
 
+def test_a_fragment_that_started_during_a_filter_does_not_bring_the_old_rows_back(page):
+    held = _serve_filter_tab(page, extra=FRAGMENT_LOADER)
+    fragments = []
+    page.route(f"{FRAGMENT_URL}**", lambda route: fragments.append(route))
+    page.fill("#id_interfaces_q", "eth")
+    search = _next_request(page, held, 1)
+    # The cache check loads the tab again for the page URL from before the filter.
+    page.evaluate("document.getElementById('fragment-loader').dispatchEvent(new CustomEvent('librenms:load-fragment'))")
+    fragment = _next_request(page, fragments, 1)
+    _answer(search)
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+
+    with page.expect_request(f"{PAGE_URL}?*interfaces_q=eth*"):
+        fragment.fulfill(status=200, content_type="text/html", body=_filter_tab({}))
+    page.wait_for_timeout(300)
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    assert parse_qs(urlsplit(page.url).query)["interfaces_q"] == ["eth"]
+
+
 def test_a_navigation_after_an_ime_commit_wins_over_the_search_that_waits_for_its_delay(page):
     held = _serve_filter_tab(page)
     reads = _hold_page_two(page)

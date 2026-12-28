@@ -993,10 +993,10 @@
             // A tab fragment or a data refresh replaces the draft table too. A fragment is sent outside the
             // queue; a refresh is a command, which runs when nothing else does.
             const command = isCommandAnswer(event.detail);
-            reads.set(xhr, { navEpoch, inputEpoch, region: true, draft: true, sentIdle: command || !writesPending() });
+            reads.set(xhr, { navEpoch, inputEpoch, shown: page.shown, region: true, draft: true, sentIdle: command || !writesPending() });
         } else if (event.detail.requestConfig.verb === 'get' && event.detail.target?.closest?.('#librenms-sync-tabs')) {
             // Any other READ of a tab region, such as a tab fragment that the cache check reloads.
-            reads.set(xhr, { navEpoch, inputEpoch, region: true, draft: false });
+            reads.set(xhr, { navEpoch, inputEpoch, shown: page.shown, region: true, draft: false });
         }
     });
 
@@ -1031,7 +1031,8 @@
             // A navigation or a search that started after the READ was sent replaces it; a draft region also
             // waits for the writes. The page then reads the page of the browser URL (a navigation that waits is that READ).
             const draftChanged = read.draft && (read.inputEpoch !== inputEpoch || !read.sentIdle);
-            if (read.navEpoch !== navEpoch || draftChanged) {
+            // A filter that ran when the READ was sent has the same epoch, and its answer shows another page.
+            if (read.navEpoch !== navEpoch || read.shown !== page.shown || draftChanged) {
                 event.detail.shouldSwap = false;
                 readResults();
             }
