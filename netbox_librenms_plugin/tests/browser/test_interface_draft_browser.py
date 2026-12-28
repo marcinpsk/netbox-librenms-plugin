@@ -43,6 +43,7 @@ class _TabServer:
         self.revision = 5
         self.checked = set()
         self.hidden = 0
+        self.hidden_rows = ""
         self.auto_select = True
         self.renders = 0
         # The requests as (kind, fields), the kinds whose answer waits, and the waiting answers.
@@ -68,7 +69,8 @@ class _TabServer:
 
     def _take(self, kind, route):
         request = route.request
-        kind = "save" if kind == "vlans" and request.method == "POST" else kind
+        if request.method == "POST":
+            kind = {"vlans": "save", "members": "members_save"}.get(kind, kind)
         self.page_url = request.url
         self.requests.append((kind, _form_fields(request) if request.method == "POST" else {}))
         answer = getattr(self, f"_{kind}")()
@@ -121,6 +123,13 @@ class _TabServer:
         body = _dialog("interface_vlans.html", label="eth21", lines=lines, scopes=scopes, save_url=f"{API}vlans/")
         return {"status": 200, "content_type": "text/html", "body": body}
 
+    def _members(self):
+        body = _dialog("interface_members.html", members=[{"pk": 2, "name": "member-2"}], save_url=f"{API}members/")
+        return {"status": 200, "content_type": "text/html", "body": body}
+
+    def _members_save(self):
+        return self._save()
+
     def _save(self):
         if self.refusal:
             return self.refusal
@@ -159,7 +168,8 @@ class _TabServer:
               <div id="interfaces" data-sync-filter-tab="interfaces">
                 <button type="submit" form="interface-sync-form" id="sync-selected">
                   <span class="spinner spinner-border d-none"></span>Sync Selected Interfaces</button>
-                <button type="button" id="bulk-vc-member-button" disabled>Bulk Edit VC Member</button>
+                <button type="button" id="bulk-vc-member-button" data-draft-dialog hx-get="{API}members/"
+                        hx-target="#htmx-modal-content" hx-sync="#htmx-modal-content:replace" disabled>Bulk Edit VC Member</button>
                 <div class="{"" if self.hidden else "d-none"}" data-hidden-selection>
                   <span data-hidden-one>1</span><span data-hidden-many><b data-hidden-count>{self.hidden}</b></span>
                   <span data-hidden-refused class="d-none"><b data-hidden-refused-names></b></span>
@@ -167,7 +177,7 @@ class _TabServer:
                 <form method="post" id="interface-sync-form" data-draft-command="draft" hx-post="{API}sync/" hx-target="#htmx-modal-content">
                 <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
                 <table id="librenms-interface-table" data-draft-id="draft-1" data-draft-revision="{self.revision}"
-                       data-draft-hidden="{self.hidden}" data-draft-hidden-rows="" data-draft-requires="true"
+                       data-draft-hidden="{self.hidden}" data-draft-hidden-rows="{self.hidden_rows}" data-draft-requires="true"
                        data-selection-url="{escape(API)}selection/" data-option-url="{escape(API)}option/"
                        data-choice-url="{escape(API)}choice/">
                   <tbody>{"".join(self.row(key) for key in REQUIRES)}</tbody>
@@ -437,6 +447,15 @@ def test_a_second_press_of_save_stores_once_and_says_nothing(page, server):
     expect(page.locator("#librenms-draft-notice")).to_have_count(0)
 
 
+def _refused_save(status):
+    """Return the answer of a refused save; a conflict (409) has no body."""
+    return {
+        "status": status,
+        "content_type": "text/plain",
+        "body": "" if status == 409 else "VLAN 100 has no scope.",
+    }
+
+
 def _choose_scope(dialog, value="group:7"):
     dialog.locator('select[name="vlan_100"]').select_option(value)
 
@@ -475,7 +494,7 @@ def test_a_check_of_a_scope_that_a_save_overtakes_changes_nothing_in_the_dialog(
         page.on(event, lambda request: ended.append(request) if "vid=" in request.url else None)
     _choose_scope(dialog)
     server.wait_for("vlans", 2)
-    server.refusal = {"status": status, "content_type": "text/plain", "body": "VLAN 100 has no scope."}
+    server.refusal = _refused_save(status)
     dialog.locator("button[type=submit]").click()
     alert = dialog.locator("[data-dialog-refusal]")
     expect(alert).to_be_visible()
@@ -493,7 +512,7 @@ def test_a_check_of_a_scope_that_a_save_overtakes_changes_nothing_in_the_dialog(
 def test_the_page_says_that_a_save_was_refused_when_the_user_closed_the_dialog(page, server, status):
     server.open()
     server.hold.add("save")
-    server.refusal = {"status": status, "content_type": "text/plain", "body": "VLAN 100 has no scope."}
+    server.refusal = _refused_save(status)
     dialog = _open_vlans(page)
     dialog.locator("button[type=submit]").click()
     server.wait_for("save")
@@ -566,8 +585,10 @@ def test_a_dialog_save_without_an_answer_reads_the_draft_and_does_not_say_that_n
 
     # The server stored the choice, and its answer is lost.
     server.held.pop(0)[1].abort()
+    assert server.revision == 6
 
     server.wait_for("page")
+    expect(page.locator("#librenms-interface-table")).to_have_attribute("data-draft-revision", "6")
     said = page.locator("#librenms-draft-notice" if closed else "#htmx-modal [data-dialog-refusal]")
     expect(said).to_be_visible()
     expect(said).not_to_contain_text("Not stored")
@@ -579,17 +600,106 @@ def test_a_dialog_save_without_an_answer_reads_the_draft_and_does_not_say_that_n
     assert server.wait_for("selection")["expected_revision"] == "6"
 
 
-@pytest.mark.parametrize(("status", "can_save_again"), [(400, True), (409, False), (500, False)])
-def test_a_refused_dialog_save_keeps_the_dialog_open_and_says_why(page, server, status, can_save_again):
+def _reopened_after_a_failed_save(page, server):
+    """Show A as selected, select B instead during a save that fails, and open the members dialog on that page."""
+    server.checked = {"20"}
+    server.open()
+    server.hold.add("save")
+    server.refusal = {"status": 500, "content_type": "text/plain", "body": "Failed."}
+    dialog = _open_vlans(page)
+    dialog.locator("button[type=submit]").click()
+    server.wait_for("save")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    _box(page, "20").uncheck()
+    _box(page, "30").check()
+    page.click("#bulk-vc-member-button")
+    server.hidden_rows = "rows-after-the-read"
+    server.hold.add("page")
+    server.release()
+    server.wait_for("page")
+    server.refusal = None
+    expect(dialog.locator("#interface-members-form")).to_be_visible()
+    return dialog
+
+
+def test_no_dialog_save_goes_while_the_page_reads_the_draft_again(page, server):
+    dialog = _reopened_after_a_failed_save(page, server)
+
+    dialog.locator("button[type=submit]").click()
+
+    # The user can try again after the refusal.
+    expect(dialog.locator("button[type=submit]")).to_be_enabled()
+    page.wait_for_timeout(200)
+    assert "members_save" not in [sent for sent, _fields in server.requests]
+
+
+def test_the_members_dialog_names_the_selection_that_the_page_showed_when_it_opened(page, server):
+    server.hidden_rows = "rows-at-the-open"
+    dialog = _reopened_after_a_failed_save(page, server)
+    server.release()
+    expect(_box(page, "20")).to_be_checked()
+
+    dialog.locator("button[type=submit]").click()
+
+    sent = server.wait_for("members_save")
+    assert (json.loads(sent["checked"]), sent["hidden_rows"]) == (["30"], "rows-at-the-open")
+    assert json.loads(sent["shown"]) == list(REQUIRES)
+
+
+def test_a_save_without_an_answer_also_says_that_the_input_after_it_was_lost(page, server):
+    """The page says more when it dropped input than when it dropped nothing."""
+    notice = page.locator("#librenms-draft-notice")
+    said = []
+    for ticks in (False, True):
+        server.open()
+        server.hold.add("save")
+        dialog = _open_vlans(page)
+        dialog.locator("button[type=submit]").click()
+        server.wait_for("save")
+        page.keyboard.press("Escape")
+        expect(dialog).to_be_hidden()
+        if ticks:
+            _box(page, "30").check()
+        server.held.pop(0)[1].abort()
+        expect(notice).to_be_visible()
+        said.append(notice.inner_text())
+
+    assert said[0] in said[1] and len(said[1]) > len(said[0])
+
+
+def test_a_write_that_the_server_refuses_with_a_reason_shows_the_reason(page, server):
+    server.open()
+    page.route(f"{API}selection/", lambda route: route.fulfill(status=409, json={"error": "Rule 7 is not valid."}))
+
+    _box(page, "30").check()
+
+    expect(page.locator("#librenms-draft-notice")).to_contain_text("Rule 7 is not valid.")
+    server.wait_for("page")
+
+
+@pytest.mark.parametrize(
+    ("status", "content_type", "body", "can_save_again"),
+    [
+        (400, "text/plain", "VLAN 100 has no scope.", True),
+        # A rule that became invalid gives a reason; another window's change gives an answer without a body.
+        (409, "application/json", '{"error": "VLAN 100 has no scope."}', True),
+        (409, "text/html", "", False),
+        (500, "text/plain", "VLAN 100 has no scope.", False),
+    ],
+)
+def test_a_refused_dialog_save_keeps_the_dialog_open_and_says_why(
+    page, server, status, content_type, body, can_save_again
+):
     server.open()
     dialog = _open_vlans(page)
-    server.refusal = {"status": status, "content_type": "text/plain", "body": "VLAN 100 has no scope."}
+    server.refusal = {"status": status, "content_type": content_type, "body": body}
 
     dialog.locator("button[type=submit]").click()
 
     alert = dialog.locator("[data-dialog-refusal]")
     expect(alert).to_be_visible()
-    if status != 409:
+    if body:
         expect(alert).to_contain_text("VLAN 100 has no scope.")
     # The dialog says it, and a notice of the page would cover the dialog.
     expect(page.locator("#librenms-draft-notice")).to_have_count(0)

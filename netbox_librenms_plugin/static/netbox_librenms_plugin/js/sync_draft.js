@@ -60,7 +60,8 @@
     const MERGE_BANNER_ID = 'librenms-merge-banner';
     const BATCH_DELAY_MS = 100;
     const CONFLICT_NOTICE_MS = 10000;
-    const INPUT_LOST = 'This change was not saved. The tab now shows the saved selection; select again.';
+    const INPUT_LOST = 'The last input was not saved. Select again when the tab is loaded.';
+    const CONFLICT = 'The selection changed in another window.';
     // The operations that write the draft with a fetch: a batch of row states, and a choice or Set Primary IP.
     const WRITES = new Set(['batch', 'write']);
     // The READs that a newer navigation replaces while they wait in the queue.
@@ -115,7 +116,8 @@
         timer: null,
         // A write failed: it waits at the head of the queue for a retry, and nothing else runs.
         failed: false,
-        // Another window changed the draft: input waits for the fresh presentation, which this page reads.
+        // The draft can differ from the page (another window changed it, or an answer was lost): the page takes no
+        // input and sends no command until the fresh presentation, which it reads.
         stale: false,
         // The page shows a state that the server does not have (it refused a write, or a dialog changed the
         // draft), so no command goes until a fresh presentation comes; row input still goes.
@@ -125,8 +127,8 @@
         // The row that the user clicked last: its draft ID and row key, or null.
         anchor: null,
     };
-    // The key of the row whose control opened the last dialog, or null.
-    let dialogOpener = null;
+    // The last dialog as the page opened it: the key of the row of its control, or null, and what the page showed.
+    let openedDialog = { row: null, disclosure: null };
     // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
     let returnsFocus = false;
     // The number of times that the user left the shown page: a link click, or Back and Forward.
@@ -157,7 +159,7 @@
      * only the batch at the tail of the queue (tailBatch()); a choice replaces only a choice of its row at the
      * tail (enqueue()); a failed write drops every queued operation that is not a write (failure()); a
      * refused write drops the queued commands but a refresh, and refuses new ones until a fresh presentation
-     * (refusal()); a conflict drops the queued writes (conflict()).
+     * (refusal()); a conflict or a lost answer also drops the queued writes and refuses new input (dropDraft()).
      *
      * @param {Object} op - The operation: its kind, run(op) that calls done(op) when it ends, and drop(error).
      * @returns {void}
@@ -404,7 +406,7 @@
         // The browser takes the focus out of a closed dialog only at its next rendering.
         const dropped = !focused || focused === document.body || Boolean(focused.closest(`${DIALOG}:not(.show)`));
         if (!dropped) return;
-        const row = dialogOpener && rowByKey(dialogOpener);
+        const row = openedDialog.row && rowByKey(openedDialog.row);
         const control = row?.querySelector('button[name="sync_one"]:not(:disabled)')
             || row?.querySelector(`${ROW_CHECKBOX}:not(:disabled)`)
             || document.querySelector('#librenms-sync-tabs .nav-link.active');
@@ -431,7 +433,7 @@
         return Array.from(rows).map((row) => row.dataset.rowKey).filter(Boolean);
     }
 
-    // What the page shows now, as a bulk submit states it.
+    // What the page shows now, as a bulk submit and the save of a dialog state it.
     function disclosure() {
         return {
             shown: shownKeys(),
@@ -606,7 +608,7 @@
     /**
      * Run a write: post it with the draft and the revision of the last acknowledgement, and end at its answer.
      *
-     * The answer decides once: a success with a revision acknowledges the write; 409 means another window
+     * The answer decides once: a success with a revision acknowledges the write; a conflict means another window
      * changed the draft; any other 4xx is the server's final refusal of this write (never sent again); a
      * network error, a 5xx or a success without a revision is a failure that the page tries again.
      *
@@ -638,10 +640,14 @@
                 if (response.ok) {
                     // A success without these numbers is no answer of the draft, for example a login page.
                     failure(op);
-                } else if (response.status === 409) {
-                    conflict();
                 } else if (response.status < 500) {
-                    refusal(op);
+                    return response.text().then((text) => {
+                        if (isConflict(response.status, text)) {
+                            dropDraft(CONFLICT);
+                        } else {
+                            refusal(op, answerErrorMessage(text, response.headers.get('Content-Type'), response.status));
+                        }
+                    }, () => failure(op));
                 } else {
                     failure(op);
                 }
@@ -699,25 +705,32 @@
         }
     }
 
+    // The draft commands answer a conflict with 409 and no body; every other 409 gives its reason.
+    function isConflict(status, body) {
+        return status === 409 && !body;
+    }
+
+    // An action that acts on what the page shows; a refresh does not.
+    function isAction(op) {
+        return op.kind === 'command' && op.command !== 'refresh';
+    }
+
     /**
-     * Another window changed the draft: drop this page's unsent input and show the draft again.
+     * The draft can differ from the page: drop the unsent input and the waiting actions, and read the draft again.
      *
      * The operations that wait run after the write in flight ends, so a navigation that waits is the READ.
      *
+     * @param {?string} reason - What the page says, or null when it says it elsewhere.
      * @returns {void}
      */
-    function dropDraft() {
-        if (writer.queue.some((op) => WRITES.has(op.kind))) showMessage(INPUT_LOST);
+    function dropDraft(reason) {
+        const lost = writer.queue.some((op) => WRITES.has(op.kind)) ? INPUT_LOST : null;
         writer.stale = true;
-        dropQueued((op) => WRITES.has(op.kind), null);
+        dropQueued((op) => WRITES.has(op.kind) || isAction(op), null);
         clearTimeout(writer.timer);
         writer.timer = null;
+        if (reason || lost) showMessage([reason, lost].filter(Boolean).join(' '));
         readResults();
-    }
-
-    function conflict() {
-        dropDraft();
-        showMessage('The selection changed in another window. The tab now shows it; select again.');
     }
 
     /**
@@ -725,15 +738,16 @@
      * drop it, keep every other operation, say so, and read the tab so that it shows what the server has.
      *
      * @param {Object} op - The refused batch or write.
+     * @param {string} reason - The reason that the server gave.
      * @returns {void}
      */
-    function refusal(op) {
+    function refusal(op, reason) {
         // The row shows the choice of the server again when the tab is read; a later choice stays.
         if (op.row && writer.choices.get(op.row) === op.fields.value) writer.choices.delete(op.row);
         writer.outdated = true;
-        showMessage('The server refused this change. The tab now shows the saved selection.');
         // A queued action would act on what the page shows; the user acts again on the fresh presentation.
-        dropQueued((other) => other.kind === 'command' && other.command !== 'refresh', null);
+        dropQueued(isAction, null);
+        showMessage(`The server refused this change. ${reason}`);
         readResults();
     }
 
@@ -856,7 +870,7 @@
      * Return whether the writer can take input on *table*; else the page says so and reads the tab again.
      *
      * Input has no draft to go to on a table whose draft the writer did not take, or while the page waits
-     * for the draft that another window changed. The page never drops such input without a notice.
+     * for a fresh presentation. The page never drops such input without a notice.
      *
      * @param {?HTMLTableElement} table - The draft table of the input.
      * @returns {boolean} True when the input can go to the writer's draft.
@@ -1080,7 +1094,8 @@
             elt,
             unlock,
             claims,
-            disclosure: claims ? disclosure() : null,
+            // The user chose in a dialog for the selection that the page showed when it opened.
+            disclosure: claims ? disclosure() : command === 'choice' ? openedDialog.disclosure : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values,
@@ -1092,14 +1107,8 @@
             run: (op) => {
                 // An operation before it replaced its element (a refresh), or the page shows an old state and
                 // the fresh presentation has not come: it never goes with what the page shows now.
-                if (!elt.isConnected || (writer.outdated && command !== 'refresh')) {
+                if (!elt.isConnected || (isAction(op) && (writer.outdated || writer.stale))) {
                     notSent();
-                    done(op);
-                    return;
-                }
-                if (command === 'draft' && writer.stale) {
-                    // The page waits for the draft that another window changed, so it writes nothing.
-                    refuse();
                     done(op);
                     return;
                 }
@@ -1216,38 +1225,38 @@
         } else if (op.claims && op.xhr) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
-            dropDraft();
+            dropDraft(null);
         }
-        // A stale dialog shows the choices from before the change, so it must not store them.
-        if (!op.staleDialog) op.unlock?.();
+        // A dialog of a stale page shows the choices from before the change, so it must not store them.
+        if (!writer.stale) op.unlock?.();
         done(op);
     }
 
     /**
      * Show why a dialog did not store its choices: in the dialog, or on the page when the user closed or left it.
      *
-     * Only an answer 4xx says that nothing was stored. After a conflict, a lost answer or a server error the
-     * draft can differ from the page, so the page reads it and the dialog stores nothing more.
+     * Only a refusal says that nothing was stored. After a conflict, a lost answer or a server error the draft
+     * can differ from the page, so the page reads it and the dialog stores nothing more.
      *
      * @param {Object} op - The command of the dialog.
      * @param {XMLHttpRequest} xhr - Its answer, or a request without one.
      * @returns {void}
      */
     function refuseDialog(op, xhr) {
-        const conflicts = xhr.status === 409;
-        const refused = xhr.status >= 400 && xhr.status < 500;
-        op.staleDialog = conflicts || !refused;
-        if (op.staleDialog) dropDraft();
+        const open = op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show');
+        const conflicts = isConflict(xhr.status, xhr.responseText);
+        const refused = !conflicts && xhr.status >= 400 && xhr.status < 500;
         const reason = conflicts
-            ? 'Not stored. The selection changed in another window.'
+            ? `Not stored. ${CONFLICT}`
             : refused
               ? `Not stored. ${xhrErrorMessage(xhr)}`
               : `The save was not confirmed. ${xhr.status ? xhrErrorMessage(xhr) : 'The server did not answer.'}`;
-        if (op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show')) {
-            // The page shows no notice, which would cover the dialog.
-            showDialogRefusal(op.elt, `${reason}${op.staleDialog ? ' Close this dialog and open it again.' : ''}`);
-        } else {
-            showMessage(`${reason}${op.staleDialog ? ' The tab now shows the saved selection.' : ''}`);
+        // A notice of the page would cover the open dialog, so the dialog says it.
+        if (open) showDialogRefusal(op.elt, refused ? reason : `${reason} Close this dialog and open it again.`);
+        if (!refused) {
+            dropDraft(open ? null : reason);
+        } else if (!open) {
+            showMessage(reason);
         }
     }
 
@@ -1332,8 +1341,7 @@
             parameters.set('expected_revision', String(writer.revision));
         }
         if (elt.dataset?.draftCommand === 'choice') {
-            parameters.set('shown', JSON.stringify(shownKeys()));
-            parameters.set('tokens', JSON.stringify(shownTokens(shownKeys())));
+            parameters.set('tokens', JSON.stringify(shownTokens(op.disclosure.shown)));
         }
     });
 
@@ -1406,9 +1414,12 @@
                     showMessage('An action needs your confirmation, but you left its page. Go back and start it again.');
                 }
             } else if (!sender.closest(DIALOG)) {
-                dialogOpener = isCommandAnswer(event.detail)
-                    ? writer.running.row
-                    : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+                openedDialog = {
+                    row: isCommandAnswer(event.detail)
+                        ? writer.running.row
+                        : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+                    disclosure: draftTable() ? disclosure() : null,
+                };
             }
         }
         if (read?.region) {

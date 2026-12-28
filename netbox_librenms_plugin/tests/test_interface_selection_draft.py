@@ -663,6 +663,22 @@ class TestTheMemberChoice:
         assert (response.status_code, response["Content-Type"]) == (400, "text/plain")
         assert "No selected interface" in response.content.decode()
 
+    def test_the_dialog_sets_no_member_of_a_selection_that_its_page_did_not_show(self, client, chassis):
+        """A failed save leaves the revision as it is, so the revision does not say what the page showed."""
+        first, second = chassis
+        tab = select_interfaces(client, first, [2001])
+        url = dialog_url(first, "interface_members")
+        hidden = interface_tab(client, first, interfaces_filter_name="mgmt")
+
+        answers = [
+            post_draft_command(client, tab, url, state=draft_state(tab, checked=["2002"]), member=str(second.pk)),
+            post_draft_command(client, hidden, url, state=draft_state(hidden, hidden_rows=""), member=str(second.pk)),
+        ]
+
+        assert [response.status_code for response in answers] == [400, 400]
+        assert interface_tab(client, first).table["data-draft-revision"] == tab.table["data-draft-revision"]
+        assert post_draft_command(client, hidden, url, member=str(second.pk)).status_code == 204
+
     def test_a_request_that_the_page_cannot_send_gets_no_exception_text(self, client, chassis):
         first, second = chassis
         tab = select_interfaces(client, first, [2001])
