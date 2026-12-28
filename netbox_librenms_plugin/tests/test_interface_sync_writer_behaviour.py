@@ -611,7 +611,10 @@ def test_a_related_row_takes_the_chassis_namesake_only_while_it_is_not_selected(
     if related_row == "selected":
         selected, members = [2, 3], {2: member.pk, 3: page.pk}
 
-    post_interface_sync(client, page, selected, htmx=False, members=members, auto_select=related_row == "auto-selected")
+    auto_select = related_row == "auto-selected"
+    post_interface_sync(
+        client, page, selected, htmx=False, members=members, auto_select=auto_select, taken=[2] if auto_select else []
+    )
 
     child.refresh_from_db()
     assert _port_of(child) == 3
@@ -692,7 +695,7 @@ def test_a_parent_row_is_created_when_a_rule_ignores_the_port_on_the_member_of_i
     child = bound_interface(member, "Ethernet2/1.10", 3, iface_type="virtual")
     seed_ports(page, [sync_port(2, "Ethernet2/1"), sync_port(3, "Ethernet2/1.10", if_type="l2vlan")])
 
-    post_interface_sync(client, page, [3], htmx=False, members={3: member.pk}, auto_select=True)
+    post_interface_sync(client, page, [3], htmx=False, members={3: member.pk}, auto_select=True, taken=[2])
 
     child.refresh_from_db()
     assert child.parent == Interface.objects.get(device=member, name="Ethernet2/1")

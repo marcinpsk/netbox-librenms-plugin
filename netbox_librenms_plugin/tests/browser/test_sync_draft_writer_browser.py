@@ -1543,7 +1543,7 @@ def _interface_dialog_openers():
     buttons = {}
     for tag in re.findall(r'<button[^>]*hx-target="#htmx-modal-content"[^>]*>', template.read_text()):
         tag = re.sub(r'hx-get="{%.*?%}"', f'hx-get="{DIALOGS_URL}{len(buttons)}/"', tag)
-        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"', "", tag))
+        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"| disabled', "", tag))
         buttons[str(len(buttons))] = tag.replace("<button", f'<button id="opener-{len(buttons)}"') + "Open</button>"
     return buttons
 

@@ -418,7 +418,8 @@ def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_
     client.force_login(make_superuser("iface-hidden-master-admin"))
     assert _refreshed(_refresh(client, member))
     choose_member(client, interface_tab(client, member), 1, member.pk)
-    token = interface_tab(client, member).rows["1"]["data-evidence"]
+    tab = interface_tab(client, member)
+    token = tab.rows["1"]["data-evidence"]
 
     user = make_user_with_perms(
         "iface-hidden-master", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
@@ -427,7 +428,7 @@ def test_an_interface_sync_on_a_member_refuses_the_snapshot_of_a_hidden_chassis_
         user = grant(user, action, Interface)
     client.force_login(user)
 
-    response = client.post(interface_sync_url(member), {"server_key": SERVER_KEY, "sync_one": "1", "evidence": token})
+    response = client.post(interface_sync_url(tab), {"server_key": SERVER_KEY, "sync_one": "1", "evidence": token})
 
     assert not Interface.objects.filter(device__in=(master, member)).exists()
     assert _messages(response, messages.SUCCESS) == []

@@ -534,8 +534,8 @@ def _filter_tab(query):
         </form></div></div>"""
 
 
-def _filter_page(query, extra=""):
-    tab = f'<div id="librenms-sync-tabs"><div id="interface-sync-content">{_filter_tab(query)}</div></div>'
+def _filter_page(query, extra="", controls=""):
+    tab = f'<div id="librenms-sync-tabs">{controls}<div id="interface-sync-content">{_filter_tab(query)}</div></div>'
     return _sync_document(f"{_navigation_loader()}{tab}{extra}")
 
 
@@ -543,14 +543,18 @@ def _route_query(route):
     return {key: values[0] for key, values in parse_qs(urlsplit(route.request.url).query).items()}
 
 
-def _serve_filter_tab(page, extra=""):
-    """Serve the sync page for its query, and hold each filter request until the test answers it."""
+def _serve_filter_tab(page, extra="", controls=""):
+    """
+    Serve the sync page for its query, and hold each filter request until the test answers it.
+
+    A READ replaces *controls*, which are in the tabs; *extra* stays on the page.
+    """
     held = []
     _serve_page_scripts(page)
     page.route(
         f"{PAGE_URL}**",
         lambda route: route.fulfill(
-            status=200, content_type="text/html", body=_filter_page(_route_query(route), extra)
+            status=200, content_type="text/html", body=_filter_page(_route_query(route), extra, controls)
         ),
     )
     page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
@@ -974,13 +978,16 @@ def test_back_and_forward_load_the_filter_controls_with_the_results(page):
 def test_back_loads_the_tabs_again_and_binds_each_control_once(page):
     saves = []
     page.route(SAVE_PREF_URL, lambda route: saves.append(route.request))
-    held = _serve_filter_tab(page, extra=_name_field_controls())
+    held = _serve_filter_tab(page, controls=_name_field_controls())
     page.fill("#id_interfaces_q", "eth")
     _answer(_next_request(page, held, 1))
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
 
+    first_controls = page.query_selector("#if-descr")
+
     page.go_back()
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+    assert first_controls.evaluate("control => !control.isConnected")
     page.check("#if-descr")
     page.wait_for_timeout(300)
 

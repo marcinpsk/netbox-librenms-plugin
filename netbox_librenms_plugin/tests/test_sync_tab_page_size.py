@@ -178,6 +178,7 @@ def test_a_sync_post_that_carries_the_rendered_size_saves_nothing(client):
     response = submit_interfaces(client, device, interface_tab(client, device, **page))
 
     assert response.status_code == 200
+    assert response.wsgi_request.GET["interfaces_per_page"] == "10"
     assert device.interfaces.get().name == "eth012"
     assert _stored(user, INTERFACES_PREFERENCE) is None
 

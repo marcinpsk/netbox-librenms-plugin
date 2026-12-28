@@ -2,6 +2,7 @@
 
 import json
 import re
+from html import unescape
 from types import SimpleNamespace
 
 from core.models import ObjectChange
@@ -19,6 +20,7 @@ from netbox_librenms_plugin.middleware import REQUEST_FAILED_EVENT
 from netbox_librenms_plugin.selection_draft import Assignment, Intent
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.sync_view_scope import SyncViewScope
+from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import interface_rows, seed_interfaces_snapshot
@@ -266,13 +268,10 @@ def _select_earlier(client, owner, row_keys, interface_name_field, server_key):
     draft.assign(draft.draft_id, draft.revision, {key: Assignment(Intent.ON, None) for key in row_keys})
 
 
-def interface_sync_url(owner, *, interface_name_field="ifName"):
-    """Return the URL that the interface sync form of *owner* posts to."""
-    path = reverse(
-        "plugins:netbox_librenms_plugin:sync_selected_interfaces",
-        kwargs={"object_type": _object_type(owner), "object_id": owner.pk},
-    )
-    return f"{path}?interface_name_field={interface_name_field}"
+def interface_sync_url(tab):
+    """Return the URL that the interface sync form of *tab* posts to: it carries the query of the page."""
+    (form,) = (attrs for attrs in open_tags(tab.html, "form") if attrs.get("id") == "interface-sync-form")
+    return unescape(form["hx-post"])
 
 
 def submit_interfaces(
@@ -283,7 +282,6 @@ def submit_interfaces(
     htmx=True,
     page=None,
     exclude_columns=("vlans", "mac_address"),
-    interface_name_field="ifName",
     server_key=SERVER_KEY,
     port_ids=None,
     **fields,
@@ -303,7 +301,7 @@ def submit_interfaces(
     headers = {"HTTP_REFERER": sync_page(owner), **({"HTTP_HX_REQUEST": "true"} if htmx else {})}
     if port_ids is None:
         port_ids = [fields["sync_one"]] if "sync_one" in fields else json.loads(data["checked"])
-    response = client.post(interface_sync_url(owner, interface_name_field=interface_name_field), data, **headers)
+    response = client.post(interface_sync_url(tab), data, **headers)
     _assert_writes_only(response, owner, {str(port_id) for port_id in port_ids}, server_key)
     return response
 
@@ -318,7 +316,7 @@ def stored_draft(client, owner, server_key=SERVER_KEY, interface_name_field="ifN
 
 
 def _assert_writes_only(response, owner, row_keys, server_key):
-    """Assert that the request wrote only the interfaces of *row_keys*, and the type of an interface that one links to."""
+    """Assert that the request wrote only the interfaces of *row_keys*."""
     from virtualization.models import VMInterface
 
     model = VMInterface if _object_type(owner) == "virtualmachine" else Interface
@@ -327,17 +325,9 @@ def _assert_writes_only(response, owner, row_keys, server_key):
     )
     written = model.objects.filter(pk__in=changes.values("changed_object_id"))
     other = {interface.pk for interface in written if str(read_mapping(interface).own_id(server_key)) not in row_keys}
-    # A link of a named row can give its aggregate, parent or bridge the type that the link needs.
-    relations = [field.name for field in model._meta.fields if field.name in ("lag", "parent", "bridge")]
-    linked = {
-        getattr(source, f"{relation}_id")
-        for relation in relations
-        for source in model.objects.filter(**{f"{relation}__in": other})
-        if str(read_mapping(source).own_id(server_key)) in row_keys
-    }
     # NetBox renames the channel children of an interface that the sync renamed.
     channels = {interface.pk for interface in written if getattr(interface, "channel_id", None) is not None}
-    assert other <= linked | channels
+    assert other <= channels
 
 
 def sync_interface_row(client, owner, port_id, *, htmx=True, exclude_columns=("vlans", "mac_address"), **query):
@@ -350,7 +340,6 @@ def sync_interface_row(client, owner, port_id, *, htmx=True, exclude_columns=("v
         htmx=htmx,
         page=row_action_fields(tab, str(port_id)),
         exclude_columns=exclude_columns,
-        interface_name_field=query.get("interface_name_field", "ifName"),
         sync_one=str(port_id),
     )
 
@@ -392,7 +381,6 @@ def post_interface_sync(
         tab,
         htmx=htmx,
         exclude_columns=exclude_columns,
-        interface_name_field=interface_name_field,
         server_key=server_key,
         port_ids=[*port_ids, *taken],
         **fields,
