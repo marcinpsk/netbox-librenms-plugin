@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 
 from django.core.exceptions import BadRequest
-from django.http import Http404, HttpResponseBadRequest
+from django.http import Http404, HttpResponse
 from django.shortcuts import render
 
 from netbox_librenms_plugin import confirmation_intent as intent
@@ -34,6 +34,15 @@ from netbox_librenms_plugin.views.base.interfaces_view import (
 )
 from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
 from netbox_librenms_plugin.views.object_sync.vms import VMInterfaceTableView
+
+
+class _CommandRefusal(Exception):
+    """A refusal whose *text* is for the user: the answer shows it. The text of no other exception is shown."""
+
+    def __init__(self, text, status=400):
+        super().__init__(text)
+        self.text = text
+        self.status = status
 
 
 def _with_choice(entry, name, value):
@@ -128,6 +137,13 @@ class _InterfaceCommandView(_InterfaceDraftView, DraftCommandView):
 
     # Whether the page states the token of every shown row that offers an operation.
     states_every_row = True
+
+    def dispatch(self, request, *args, **kwargs):
+        """Answer a refusal for the user as text, which the page or its open dialog shows."""
+        try:
+            return super().dispatch(request, *args, **kwargs)
+        except _CommandRefusal as refusal:
+            return HttpResponse(refusal.text, status=refusal.status, content_type="text/plain")
 
     def change(self, request, entries, shown):
         """Return the :class:`_Change` of the draft *entries*, a dict of its own; *shown* holds the shown row keys."""
@@ -270,14 +286,14 @@ class _MemberChoiceMixin:
         """Return the members that the user can choose for a row of this tab."""
         _request, obj, _server_key, _snapshot = self.bound
         if getattr(obj, "virtual_chassis", None) is None:
-            raise Http404("This object is in no Virtual Chassis.")
+            raise _CommandRefusal("This device is in no Virtual Chassis.", status=404)
         return self.tab.sync_view_scope(obj).chassis.visible
 
     def member(self, value):
         """Return the choice value of a posted member. A hidden and a missing member give the same answer."""
         pk = coerce_model_pk(value)
         if pk is None or pk not in {member.pk for member in self.members()}:
-            raise Http404("No Virtual Chassis member that you can view has this ID.")
+            raise _CommandRefusal("The Virtual Chassis member is not available. Refresh the page.", status=404)
         return str(pk)
 
 
@@ -296,13 +312,6 @@ class InterfaceChoiceView(_MemberChoiceMixin, _InterfaceCommandView):
 
 class _DialogCommandView(_InterfaceCommandView):
     """A command that a dialog saves: its answer closes the dialog, and the page reads the tab again."""
-
-    def dispatch(self, request, *args, **kwargs):
-        """Answer the reason of a refused read or command as text, which the open dialog shows."""
-        try:
-            return super().dispatch(request, *args, **kwargs)
-        except BadRequest as error:
-            return HttpResponseBadRequest(str(error), content_type="text/plain")
 
     def answer(self, draft, rows, shown, changed):
         """Return the revision that the command left."""
@@ -332,7 +341,7 @@ class InterfaceMembersView(_MemberChoiceMixin, _DialogCommandView):
         member = self.member(request.POST.get("member"))
         picked = self.rows(entries).picked(entries)
         if not picked:
-            raise BadRequest("No selected interface can take the member. Select the interfaces again.")
+            raise _CommandRefusal("No selected interface can take the member. Select the interfaces again.")
         for key in picked:
             entries[key] = _with_choice(entries[key], MEMBER_CHOICE, member)
         return _Change(entries, kept=picked)
@@ -372,7 +381,7 @@ class InterfaceVLANsView(_DialogCommandView):
         Return the scope choice of each VID of *row* that the dialog posts, by VID.
 
         Raises:
-            BadRequest: A value names no VLAN scope that the row offers.
+            _CommandRefusal: A value names no VLAN scope that the row offers.
 
         """
         plan, chosen = row["plan"], {}
@@ -381,7 +390,7 @@ class InterfaceVLANsView(_DialogCommandView):
             # An empty value is a VID with several matching groups that the user left as it is.
             if value := data.get(f"vlan_{vid}"):
                 if value not in offered:
-                    raise BadRequest(
+                    raise _CommandRefusal(
                         f"The VLAN group of VLAN {vid} is not available. Close the dialog and open it again."
                     )
                 chosen[vid] = value

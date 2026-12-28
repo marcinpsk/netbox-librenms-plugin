@@ -643,6 +643,37 @@ class TestTheMemberChoice:
         assert choose_member(other, tab, 2002, second.pk).status_code == 404
         assert "data-evidence" not in tab.rows["2001"]
 
+    def test_the_dialog_says_why_it_cannot_set_the_member(self, client, chassis):
+        first, second = chassis
+        tab = select_interfaces(client, first, [2001])
+        url = dialog_url(first, "interface_members")
+        hidden = make_device("iface-draft-no-member")
+
+        answers = [post_draft_command(client, tab, url, member=str(pk)) for pk in (hidden.pk, 10**9)]
+        answers += [post_draft_command(client, interface_tab(client, first), url, member=str(second.pk))]
+
+        # A member that is hidden, gone or of another chassis gives one answer.
+        assert [response.status_code for response in answers] == [404, 404, 204]
+        assert answers[0].content == answers[1].content
+        assert answers[0]["Content-Type"] == "text/plain"
+        assert "member" in answers[0].content.decode()
+        nothing_selected = interface_tab(client, first)
+        answered(check_rows(client, nothing_selected, [2001], state="off"))
+        response = post_draft_command(client, interface_tab(client, first), url, member=str(second.pk))
+        assert (response.status_code, response["Content-Type"]) == (400, "text/plain")
+        assert "No selected interface" in response.content.decode()
+
+    def test_a_request_that_the_page_cannot_send_gets_no_exception_text(self, client, chassis):
+        first, second = chassis
+        tab = select_interfaces(client, first, [2001])
+
+        response = post_draft_command(
+            client, tab, dialog_url(first, "interface_members"), tokens="[]", member=str(second.pk)
+        )
+
+        assert response.status_code == 400
+        assert "tokens" not in response.content.decode()
+
     def test_the_submit_writes_the_row_to_its_chosen_member(self, client, chassis):
         first, second = chassis
 
@@ -1202,7 +1233,7 @@ class TestTheSubmit:
         tab = interface_tab(client, owner, interfaces_filter_name="eth0.100")
         assert (list(tab.rows), tab.table["data-draft-hidden"]) == (["2"], "1")
 
-        response = submit_interfaces(client, owner, tab, exclude_columns=())
+        response = submit_interfaces(client, owner, tab, exclude_columns=(), port_ids=[1, 2])
 
         assert written_port_ids(response) == {1, 2}
         parent.refresh_from_db()
