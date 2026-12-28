@@ -770,6 +770,22 @@ class TestRemotePickerEndpoint:
             [port_row(10, member_interface.name, device_id=42, if_descr=None)],
             server_key=server_key,
         )
+
+        def verify():
+            return client.post(
+                reverse("plugins:netbox_librenms_plugin:verify_cable"),
+                data=json.dumps(
+                    {
+                        "device_id": member.pk,
+                        "origin_device_id": donor.pk,
+                        "row_id": "10",
+                        "server_key": server_key,
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert verify().json()["formatted_row"]["expected_local_device_id"] == member.pk
         apply_mapping_change(donor, mark_migrated(donor, winner.pk, server_key))
         donor.save()
 
@@ -780,22 +796,12 @@ class TestRemotePickerEndpoint:
         assert rendered.status_code == 200
         assert rendered.context["cable_sync"]["table"] is None
 
-        verified = client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_cable"),
-            data=json.dumps(
-                {
-                    "device_id": member.pk,
-                    "origin_device_id": donor.pk,
-                    "row_id": "10",
-                    "server_key": server_key,
-                }
-            ),
-            content_type="application/json",
-        )
+        verified = verify()
 
         assert verified.status_code == 200
         formatted = verified.json()["formatted_row"]
-        assert formatted["expected_local_device_id"] == member.pk
+        # The migrated owner has no source snapshot, so the answer is the empty row.
+        assert formatted["expected_local_device_id"] is None
         assert formatted["can_create_cable"] is False
         assert "<form" not in formatted["actions"]
 
@@ -954,25 +960,31 @@ class TestRemotePickerEndpoint:
             [port_row(10, "Ethernet1", device_id=42, if_descr=None)],
             server_key=server_key,
         )
+
+        def verify():
+            return client.post(
+                reverse("plugins:netbox_librenms_plugin:verify_cable"),
+                data=json.dumps(
+                    {
+                        "device_id": member.pk,
+                        "origin_device_id": origin.pk,
+                        "row_id": "10",
+                        "server_key": server_key,
+                    }
+                ),
+                content_type="application/json",
+            )
+
+        assert verify().json()["formatted_row"]["expected_local_device_id"] == member.pk
         apply_mapping_change(cache_owner, mark_migrated(cache_owner, winner.pk, server_key))
         cache_owner.save()
 
-        verified = client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_cable"),
-            data=json.dumps(
-                {
-                    "device_id": member.pk,
-                    "origin_device_id": origin.pk,
-                    "row_id": "10",
-                    "server_key": server_key,
-                }
-            ),
-            content_type="application/json",
-        )
+        verified = verify()
 
         assert verified.status_code == 200
         formatted = verified.json()["formatted_row"]
-        assert formatted["expected_local_device_id"] == member.pk
+        # The migrated owner has no source snapshot, so the answer is the empty row.
+        assert formatted["expected_local_device_id"] is None
         assert formatted["can_create_cable"] is False
         assert "<form" not in formatted["actions"]
 
