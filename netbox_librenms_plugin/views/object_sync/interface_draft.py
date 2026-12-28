@@ -36,6 +36,10 @@ from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTabl
 from netbox_librenms_plugin.views.object_sync.vms import VMInterfaceTableView
 
 
+# The most interfaces that a refusal names.
+_MAX_NAMES = 3
+
+
 class _CommandRefusal(Exception):
     """A refusal whose *text* is for the user: the answer shows it. The text of no other exception is shown."""
 
@@ -342,10 +346,12 @@ class InterfaceMembersView(_MemberChoiceMixin, _DialogCommandView):
         picked = rows.picked(entries)
         # The digest of the page counts these rows also after a read, so only the user can end this.
         if unapproved := hidden_selection(entries, shown) - picked:
-            names = ", ".join(row_labels(rows.computed, unapproved))
+            names = row_labels(rows.computed, unapproved)
+            # The page cuts a long text, so the names go last.
             raise _CommandRefusal(
-                f"{names}: changed after the selection, on a page that you do not see. Clear the hidden selection or "
-                "select these interfaces again, then open the dialog again."
+                f"Selected interfaces that this page does not show changed after the selection ({len(names)}). Clear the "
+                "hidden selection or select them again, then open the dialog again. "
+                f"Changed: {', '.join(names[:_MAX_NAMES])}{', ...' if len(names) > _MAX_NAMES else '.'}"
             )
         # The page can show another selection at the same revision: lost input, or a row that changed since.
         if not self.draft_tab.disclosure(request.POST).names(entries, picked):

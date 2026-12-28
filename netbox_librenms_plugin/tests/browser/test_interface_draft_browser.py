@@ -40,6 +40,7 @@ class _TabServer:
 
     def __init__(self, page):
         self.page = page
+        self.draft = "draft-1"
         self.revision = 5
         self.checked = set()
         self.hidden = 0
@@ -142,6 +143,9 @@ class _TabServer:
     def _save(self):
         if self.refusal:
             return self.refusal
+        sent = self.requests[-1][1]
+        if (sent["draft_id"], sent["expected_revision"]) != (self.draft, str(self.revision)):
+            return _refused_save(409)
         self.revision += 1
         headers = {
             "X-Draft-Revision": str(self.revision),
@@ -187,7 +191,7 @@ class _TabServer:
                   <button type="button" data-clear-hidden>Clear</button></div>
                 <form method="post" id="interface-sync-form" data-draft-command="draft" hx-post="{API}sync/" hx-target="#htmx-modal-content">
                 <input type="hidden" name="csrfmiddlewaretoken" value="csrf-test">
-                <table id="librenms-interface-table" data-draft-id="draft-1" data-draft-revision="{self.revision}"
+                <table id="librenms-interface-table" data-draft-id="{self.draft}" data-draft-revision="{self.revision}"
                        data-draft-hidden="{self.hidden}" data-draft-hidden-rows="{self.hidden_rows}" data-draft-requires="true"
                        data-selection-url="{escape(API)}selection/" data-option-url="{escape(API)}option/"
                        data-choice-url="{escape(API)}choice/">
@@ -721,6 +725,59 @@ def test_a_dialog_save_after_the_draft_table_went_away_reaches_the_server(page, 
     expect(page.locator("#move")).not_to_have_attribute("data-rendered", rendered)
     page.click("#move")
     server.wait_for("move")
+
+
+@pytest.mark.parametrize("version", [("draft-1", 6), ("draft-2", 5)], ids=["another choice", "a new draft"])
+@pytest.mark.parametrize(
+    ("opener", "save"), [('tr[data-row-key="21"] .vlan-edit', "save"), ("#bulk-vc-member-button", "members_save")]
+)
+def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, server, opener, save, version):
+    server.checked = {"20"}
+    server.open()
+    page.click(opener)
+    dialog = page.locator("#htmx-modal")
+    expect(dialog).to_be_visible()
+    # Another window changed a choice or refreshed the data, and the same rows stay selected.
+    server.draft, server.revision = version
+    _read_tab(page)
+    rendered = page.locator('tr[data-row-key="21"]').get_attribute("data-rendered")
+
+    dialog.locator("button[type=submit]").click()
+
+    sent = server.wait_for(save)
+    assert (sent["draft_id"], sent["expected_revision"]) == ("draft-1", "5")
+    expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
+    assert (server.draft, server.revision) == version
+    expect(page.locator('tr[data-row-key="21"]')).not_to_have_attribute("data-rendered", rendered)
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    # The next dialog opens on the draft that the page read.
+    page.click(opener)
+    dialog.locator("button[type=submit]:enabled").click()
+    expect(dialog).to_be_hidden()
+    assert server.revision == version[1] + 1
+
+
+def test_a_dialog_that_the_user_opens_during_the_save_of_another_one_can_save(page, server):
+    server.open()
+    server.hold.add("save")
+    dialog = _open_vlans(page)
+    dialog.locator("button[type=submit]").click()
+    server.wait_for("save")
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    page.click('tr[data-row-key="30"] .vlan-edit')
+    server.hold.clear()
+    server.release()
+    server.wait_for("vlans", 2)
+    server.wait_for("page")
+    page.evaluate("librenmsSyncDraft.flush()")
+
+    dialog.locator("button[type=submit]:enabled").click()
+
+    assert server.wait_for("save", 2)["expected_revision"] == "6"
+    expect(dialog).to_be_hidden()
+    assert server.revision == 7
 
 
 def test_after_a_conflict_of_the_members_dialog_the_page_reads_the_tab_and_the_next_save_is_stored(page, server):

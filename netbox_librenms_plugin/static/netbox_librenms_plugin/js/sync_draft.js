@@ -127,8 +127,9 @@
         // The row that the user clicked last: its draft ID and row key, or null.
         anchor: null,
     };
-    // The shown dialog: the key of the row that opened it, or null, and the disclosure of the click that opened it.
-    let openedDialog = { row: null, disclosure: null };
+    // The shown dialog: the key of the row that opened it, or null, the disclosure of the click that opened it, and
+    // the draft and revision that it was requested on.
+    let openedDialog = { row: null, disclosure: null, version: null };
     // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
     let returnsFocus = false;
     // The number of times that the user left the shown page: a link click, or Back and Forward.
@@ -1105,6 +1106,8 @@
             claims,
             // The user chose in a dialog for the selection that the page showed at the click that opened it.
             disclosure: claims ? disclosure() : command === 'choice' ? openedDialog.disclosure : null,
+            // The choices of a dialog replace the ones that it showed, so they go only to that revision.
+            version: command === 'choice' ? openedDialog.version : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values,
@@ -1152,6 +1155,8 @@
                 row: elt.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
                 disclosure: disclosure(),
                 run: (op) => {
+                    // The writes before the dialog have ended, so this is the revision that they left.
+                    op.version = { draftId: writer.draftId, revision: writer.revision };
                     if (op.departures === departures) {
                         if (elt.isConnected) event.detail.issueRequest(true);
                         else notOpened();
@@ -1355,9 +1360,10 @@
                 parameters.set('hidden_rows', op.disclosure.hiddenRows);
             }
         }
-        if (['draft', 'confirm', 'choice'].includes(elt.dataset?.draftCommand) && writer.draftId) {
-            parameters.set('draft_id', writer.draftId);
-            parameters.set('expected_revision', String(writer.revision));
+        const { draftId, revision } = op?.version ?? writer;
+        if (['draft', 'confirm', 'choice'].includes(elt.dataset?.draftCommand) && draftId) {
+            parameters.set('draft_id', draftId);
+            parameters.set('expected_revision', String(revision));
         }
         if (elt.dataset?.draftCommand === 'choice') {
             parameters.set('tokens', JSON.stringify(op.disclosure.tokens));
@@ -1439,6 +1445,7 @@
                         ? writer.running.row
                         : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
                     disclosure: null,
+                    version: null,
                 };
             }
         }

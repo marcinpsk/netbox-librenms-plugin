@@ -751,6 +751,27 @@ class TestTheMemberChoice:
         tab = interface_tab(client, first, interfaces_filter_name="Ethernet2/1")
         assert post_draft_command(client, tab, url, member=str(second.pk)).status_code == 204
 
+    def test_a_long_list_of_hidden_rows_leaves_the_instruction_in_the_part_that_the_page_shows(self, client, chassis):
+        first, second = chassis
+        ports = [sync_port(2100 + number, f"TenGigabitEthernet2/0/{number}") for number in range(1, 31)]
+        for port in ports:
+            bound_interface(second, port["ifName"], port["port_id"])
+        _seed(first, [sync_port(2001, "Ethernet2/1"), *ports])
+        select_interfaces(client, first, [port["port_id"] for port in ports])
+        for interface in Interface.objects.filter(name__startswith="TenGigabitEthernet"):
+            interface.name = f"old-{interface.name}"
+            interface.save()
+        tab = interface_tab(client, first, interfaces_filter_name="Ethernet2/1", interfaces_per_page="1")
+        assert tab.table["data-draft-hidden"] == "30"
+
+        response = post_draft_command(client, tab, dialog_url(first, "interface_members"), member=str(second.pk))
+
+        assert response.status_code == 400
+        text = response.content.decode()
+        # The page shows the first 300 characters.
+        assert len(text) <= 300 and "30" in text
+        assert 0 < text.count("TenGigabitEthernet") < 30
+
     def test_a_request_that_the_page_cannot_send_gets_no_exception_text(self, client, chassis):
         first, second = chassis
         tab = select_interfaces(client, first, [2001])
