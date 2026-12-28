@@ -30,6 +30,7 @@ from netbox_librenms_plugin.sync_rows import (
     management_assignments,
     offpage_selection,
     open_ip_draft,
+    peek_ip_draft,
     read_ip_assessment,
     seed_management_rows,
 )
@@ -474,10 +475,9 @@ class IPRowView(_IPDraftView):
             return error
         if snapshot is None:
             raise Http404("The IP snapshot is not available.")
-        # A row read is a presentation: like the tab render, it opens the draft of the published snapshot.
-        html = ip_row_html(
-            request, obj, server_key, snapshot, open_ip_draft(request, obj, server_key, snapshot), row_key
-        )
+        # Only a load of the tab starts a draft: the user can have one of another scope in another window.
+        draft = peek_ip_draft(request, obj, server_key, snapshot)
+        html = ip_row_html(request, obj, server_key, snapshot, draft, row_key)
         if html is None:
             raise Http404("No current IP row has this key.")
         response = HttpResponse(html)

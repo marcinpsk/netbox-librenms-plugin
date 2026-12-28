@@ -110,6 +110,12 @@ def open_ip_draft(request, obj, server_key, snapshot):
     )
 
 
+def peek_ip_draft(request, obj, server_key, snapshot):
+    """Return the request user's IP draft for a read of a part of the tab, or an empty one that is never stored."""
+    # No published generation: `open` starts no draft then.
+    return SelectionDraft.open(*_draft_identity(request, obj, server_key, snapshot), published=lambda: None)
+
+
 def find_ip_draft(request, obj, server_key, snapshot):
     """Return the request user's stored IP draft of the snapshot that a command read, or None."""
     return SelectionDraft.find(*_draft_identity(request, obj, server_key, snapshot))

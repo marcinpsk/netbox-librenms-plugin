@@ -550,6 +550,22 @@ def test_a_filter_keeps_the_draft_and_another_name_field_has_its_own(client, tab
     assert ip_tab(client, tab, interface_name_field="ifDescr").table["data-draft-id"] != draft
 
 
+def test_a_row_read_keeps_the_draft_of_another_name_field(client, tab):
+    """Another window changed the name field, so the row of this one has no draft."""
+    row_url = ip_tab(client, tab, interface_name_field="ifName").rows[CREATE_ROW]["hx-get"]
+    select_ip_rows(client, tab, [CREATE_ROW], interface_name_field="ifDescr")
+    before = ip_tab(client, tab, interface_name_field="ifDescr")
+
+    response = _row_read(client, row_url)
+
+    assert response.status_code == 200
+    after = ip_tab(client, tab, interface_name_field="ifDescr")
+    assert [after.table[name] for name in ("data-draft-id", "data-draft-revision")] == [
+        before.table[name] for name in ("data-draft-id", "data-draft-revision")
+    ]
+    assert _checked(after, CREATE_ROW)
+
+
 def test_a_return_to_an_earlier_name_field_does_not_bring_back_its_selection(client, tab):
     select_ip_rows(client, tab, [CREATE_ROW], interface_name_field="ifName")
     first = ip_tab(client, tab, interface_name_field="ifName")
