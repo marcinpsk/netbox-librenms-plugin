@@ -18,11 +18,14 @@ from django.urls import reverse
 from ipam.models import VLAN, VLANGroup
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.assessment.interfaces import TARGET_UNAVAILABLE_REASON
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, scope_choice
 from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab, SyncTabState
 from netbox_librenms_plugin.sync_rows import hidden_digest, signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
@@ -1489,6 +1492,25 @@ def test_each_dialog_of_the_tab_renders_on_demand(client, chassis, dialog):
     assert response.status_code == 200
     assert "modal-title" in response.content.decode()
     assert "modal-title" not in interface_tab(client, first).html
+
+
+@pytest.mark.parametrize("state", [SyncTabState.INVALIDATED, SyncTabState.REFRESH_FAILED])
+@pytest.mark.parametrize("dialog", ["interface_relationships", "netbox_only_interfaces"])
+def test_a_withheld_snapshot_gives_no_dialog(client, device, dialog, state, django_capture_on_commit_callbacks):
+    """The payload can outlive its state, for example when the cleanup after a sync of another tab fails."""
+    coordinator = SyncCacheConsistency(device)
+    snapshot = source_cache.read(device, Resource.INTERFACES, SERVER_KEY)
+    assert client.get(dialog_url(device, dialog)).status_code == 200
+    if state is SyncTabState.INVALIDATED:
+        with django_capture_on_commit_callbacks(execute=True):
+            coordinator.schedule_mutation(SyncTab.VLANS, SERVER_KEY, actor_id=1)
+    else:
+        coordinator.mark_refresh_failure(SyncTab.INTERFACES, SERVER_KEY, actor_id=1)
+    assert source_cache.store(device, Resource.INTERFACES, snapshot)
+    assert coordinator.status(SERVER_KEY)[SyncTab.INTERFACES.value]["state"] == state.value
+    assert source_cache.read(device, Resource.INTERFACES, SERVER_KEY) is not None
+
+    assert client.get(dialog_url(device, dialog)).status_code == 404
 
 
 @pytest.mark.parametrize(

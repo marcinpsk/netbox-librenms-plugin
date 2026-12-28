@@ -21,6 +21,7 @@ from netbox_librenms_plugin.assessment.interfaces import port_vlans
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, choice_group, scope_choice
 from netbox_librenms_plugin.required_rows import with_required_rows
 from netbox_librenms_plugin.selection_draft import NO_ENTRY, DraftConflict, Intent, hidden_selection
+from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.tables.interfaces import vlan_lines
 from netbox_librenms_plugin.tables.vlans import scope_options
 from netbox_librenms_plugin.utils import coerce_model_pk
@@ -32,6 +33,7 @@ from netbox_librenms_plugin.views.base.interfaces_view import (
     interface_choices,
     row_labels,
 )
+from netbox_librenms_plugin.views.object_sync.cache_status import require_available_snapshot
 from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
 from netbox_librenms_plugin.views.object_sync.vms import VMInterfaceTableView
 
@@ -464,7 +466,9 @@ class _InterfaceDialogView(_InterfaceDraftView, DraftView):
         obj, server_key, snapshot, error = self.subject(request, object_type, pk)
         if error:
             return error
+        require_available_snapshot(request, obj, server_key, SyncTab.INTERFACES)
         if snapshot is None:
+            # The snapshot belongs to a chassis master that the user may not view.
             raise Http404("The snapshot is not available.")
         rows = self.tab.draft_rows(*self.bound, self.draft_tab.peek(*self.bound).entries())
         self.tab.partial_template_name = self.template_name

@@ -30,6 +30,13 @@ FILTER_TABS = frozenset(
 )
 
 
+def require_available_snapshot(request, obj, server_key, tab):
+    """Raise Http404 when *tab* has no snapshot to show; a payload in the cache can belong to a withheld state."""
+    status = SyncCacheConsistency(obj).status(server_key, actor_id=request_actor_id(request)).get(tab.value)
+    if not status or not status["snapshot_available"]:
+        raise Http404("The sync snapshot is not available.")
+
+
 class SyncCacheStatusView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
     """Return current cache state without contacting LibreNMS."""
 
@@ -130,14 +137,11 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         if not server_key or server_key not in mapped_device_servers(obj, active_server=server_key):
             raise Http404("LibreNMS server is not mapped to this object.")
 
-        coordinator = SyncCacheConsistency(obj)
         view_class = self._tab_view(object_type, sync_tab)
         if view_class is None:
             raise Http404("This sync tab is not available for the object type.")
         if require_snapshot:
-            tab_status = coordinator.status(server_key, actor_id=request_actor_id(request)).get(sync_tab.value)
-            if not tab_status or not tab_status.get("snapshot_available"):
-                raise Http404("The sync snapshot is not available.")
+            require_available_snapshot(request, obj, server_key, sync_tab)
         tab_view = view_class()
         tab_view.request = copy.copy(request)
         tab_view.cache_only = True
