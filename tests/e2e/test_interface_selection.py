@@ -26,37 +26,38 @@ PORTS = {
 
 
 @pytest.fixture(scope="module")
-def interface_devices(netbox_api: NetBoxAPI, placement: dict):
+def interface_devices(request: pytest.FixtureRequest, netbox_api: NetBoxAPI, placement: dict):
     """Create a device linked to the IOS XE recording, as the master of a chassis with one more member."""
+
+    def create(endpoint, data):
+        """Create one object that the end of the module deletes, before the objects that it depends on."""
+        created = netbox_api.create(endpoint, data)
+        request.addfinalizer(lambda: netbox_api.delete(f"{endpoint}/{created['id']}"))
+        return created
+
     run = uuid4().hex[:12]
-    manufacturer = netbox_api.create("dcim/manufacturers", {"name": f"E2E Iface {run}", "slug": f"e2e-iface-{run}"})
-    device_type = netbox_api.create(
+    manufacturer = create("dcim/manufacturers", {"name": f"E2E Iface {run}", "slug": f"e2e-iface-{run}"})
+    device_type = create(
         "dcim/device-types",
         {"manufacturer": manufacturer["id"], "model": f"E2E-IFACE-{run}", "slug": f"e2e-iface-{run}"},
     )
-    chassis = netbox_api.create("dcim/virtual-chassis", {"name": f"e2e-iface-{run}"})
     devices = [
-        netbox_api.create(
+        create(
             "dcim/devices",
             {
                 "name": f"e2e-iface-{run}-{position}",
                 "device_type": device_type["id"],
                 "role": placement["role"]["id"],
                 "site": placement["site"]["id"],
-                "virtual_chassis": chassis["id"],
-                "vc_position": position,
                 "custom_fields": {"librenms_id": {SERVER_KEY: LIBRENMS_ID} if position == 1 else None},
             },
         )
         for position in (1, 2)
     ]
-    netbox_api.update(f"dcim/virtual-chassis/{chassis['id']}", {"master": devices[0]["id"]})
-    yield devices
-    netbox_api.delete(f"dcim/virtual-chassis/{chassis['id']}")
-    for device in devices:
-        netbox_api.delete(f"dcim/devices/{device['id']}")
-    netbox_api.delete(f"dcim/device-types/{device_type['id']}")
-    netbox_api.delete(f"dcim/manufacturers/{manufacturer['id']}")
+    # NetBox does not delete the master of a chassis, so the chassis comes last and goes first.
+    chassis = create("dcim/virtual-chassis", {"name": f"e2e-iface-{run}", "master": devices[0]["id"]})
+    netbox_api.update(f"dcim/devices/{devices[1]['id']}", {"virtual_chassis": chassis["id"], "vc_position": 2})
+    return devices
 
 
 @pytest.fixture
