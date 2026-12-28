@@ -4371,8 +4371,8 @@ document.addEventListener('htmx:beforeSend', function (event) {
         runningFilter = { xhr, sentAt: performance.now() };
         return;
     }
-    // A row READ shows one row of the same page. The scheduler of sync_draft.js orders the page loader and the filters.
-    if (elt.matches('tr[data-row-key], #librenms-sync-nav')) return;
+    // sync_draft.js orders the READs of a row, a page and a tab fragment against the filters.
+    if (elt.matches('tr[data-row-key], #librenms-sync-nav, [data-fragment-loader]')) return;
     if (tabs?.contains(elt) || tabs?.contains(target) || target?.id === 'htmx-modal-content') {
         // The request itself reports its end, also when its element left the page.
         xhr.addEventListener('loadend', startSyncTabWork(), { once: true });

@@ -405,7 +405,8 @@
 
     // A navigation that waits shows the draft with its own history entry, so it is the fresh READ.
     function readResults() {
-        if (pendingForm && !pendingForm.isConnected) endNavigation(pendingNav);
+        // A filter from before the last work of the tabs never goes, so it is no READ to wait for.
+        if (pendingForm && !(pendingForm.isConnected && filterMayStart(pendingForm))) endNavigation(pendingNav);
         if (pendingNav !== null) {
             // The waiting READ is the fresh one; when it shows no answer (it fails or is cancelled), the READ is owed.
             oweRead();
@@ -849,6 +850,13 @@
         }
         if (!elt.matches?.('.sync-filter-form')) return;
         let epoch = filterEpochs.get(event.detail.triggeringEvent);
+        if (!filterMayStart(elt)) {
+            // The refused filter replaces no READ and leaves the queue free.
+            event.preventDefault();
+            endFilter(elt, event.detail.target);
+            endNavigation(epoch);
+            return;
+        }
         if (epoch === undefined) {
             // The identity is taken before htmx queues the request behind a running READ.
             epoch = reserveNavigation(elt);
@@ -877,7 +885,7 @@
     function reserveSearch(event) {
         const field = event.target;
         if (!(field instanceof HTMLInputElement) || !field.matches('.sync-filter-search')) return;
-        if (!field.form?.matches('.sync-filter-form')) return;
+        if (!field.form?.matches('.sync-filter-form') || !filterMayStart(field.form)) return;
         filterEpochs.set(event, reserveNavigation(field.form));
     }
     // The search triggers of _sync_filter_form.html that wait for the search delay.

@@ -655,6 +655,7 @@ def test_a_filter_answer_without_a_snapshot_shows_only_its_own_errors(page, tab,
     page.set_content(f"""<style>{CSS}</style><div id="librenms-sync-cache-state"></div>
         <script id="librenms-sync-cache-initial" type="application/json">{json.dumps({tab_id: _state("ready")})}</script>
         <script id="librenms-sync-cache-contract" type="application/json">{json.dumps(contract)}</script>
+        {_navigation_loader()}
         <div id="librenms-sync-tabs" data-active-tab="{tab_id}"><div class="tab-pane" data-tab-id="{tab_id}">
         {render_tab(tab, key, filter_errors=() if invalid else ["Old error."])}</div></div>""")
     _add_page_scripts(page)

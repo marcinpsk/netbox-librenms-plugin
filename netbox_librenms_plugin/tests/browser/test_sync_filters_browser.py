@@ -1353,9 +1353,8 @@ def _serve_write_page(page):
     for url in (SYNC_ROUTE, *WRITE_ROUTES.values()):
         page.route(url, lambda route: writes.append(route))
     page.on("dialog", lambda dialog: dialog.accept())
+    _serve_page_scripts(page)
     page.goto(f"{PAGE_URL}?tab=interfaces&server_key=primary")
-    _add_page_scripts(page)
-    page.evaluate("initializeScripts()")
     return held, writes
 
 

@@ -2170,6 +2170,105 @@ def test_a_row_read_does_not_cancel_a_search_that_waits_for_its_delay(page):
     expect(page.locator("#shown-query")).to_have_text("ipaddresses_q=198.18.0.2")
 
 
+def test_a_row_read_does_not_stop_a_running_filter(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("filter")
+    page.fill("#filter-q", "198.18.0.2")
+    server.wait_until(lambda: len(server.held) == 1)
+    page.locator(f'tr[data-row-key="{ROWS[1]}"]').evaluate(
+        "row => row.dispatchEvent(new CustomEvent('librenms:row-read'))"
+    )
+    server.wait_until(lambda: any(url.startswith(ROW_URL) for url in server.reads))
+    page.wait_for_timeout(200)
+
+    server.release("filter")
+    expect(page.locator("#shown-query")).to_have_text("ipaddresses_q=198.18.0.2")
+
+
+@pytest.mark.parametrize("order", ["filter runs", "filter waits"])
+def test_a_background_save_of_a_row_does_not_cancel_a_filter(page, order):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.update({"filter", "selection"})
+    if order == "filter runs":
+        page.fill("#filter-q", "198.18.0.2")
+        server.wait_until(lambda: len(server.held) == 1)
+        _box(page, ROWS[0]).click()
+        server.wait_for_commands(1)
+        server.release("filter")
+    else:
+        _box(page, ROWS[0]).click()
+        server.wait_for_commands(1)
+        page.fill("#filter-q", "198.18.0.2")
+        page.wait_for_timeout(700)
+    server.hold.clear()
+    server.release("selection")
+
+    expect(page.locator("#shown-query")).to_have_text("ipaddresses_q=198.18.0.2")
+    expect(_box(page, ROWS[0])).to_be_checked()
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+@pytest.mark.parametrize("pending", ["queued", "delayed"])
+def test_a_filter_that_waits_when_a_sync_starts_is_not_sent_and_the_results_are_read(page, pending):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.update({"selection", "submit"})
+    _box(page, ROWS[0]).click()
+    page.click("#sync-selected")
+    server.wait_for_commands(1)
+    page.fill("#filter-q", "198.18.0.2")
+    if pending == "queued":
+        # The search joins the queue behind the sync, which waits for the save of the row.
+        page.wait_for_timeout(700)
+    server.hold.discard("selection")
+    server.release("selection")
+    server.wait_until(lambda: len(server.submits) == 1)
+    server.release("submit")
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text(str(server.revision))
+    page.wait_for_timeout(700)
+    assert not any(url.startswith(FILTER_URL) for url in server.reads)
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+def test_a_search_typed_during_a_sync_does_not_hold_back_the_read_of_the_results(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("submit")
+    _box(page, ROWS[0]).click()
+    page.click("#sync-selected")
+    server.wait_until(lambda: len(server.submits) == 1)
+    page.fill("#filter-q", "198.18.0.2")
+    server.release("submit")
+
+    server.wait_until(lambda: any(url.startswith(PAGE_URL) for url in server.reads))
+    expect(page.locator("#revision")).to_have_text(str(server.revision))
+    page.wait_for_timeout(700)
+    assert not any(url.startswith(FILTER_URL) for url in server.reads)
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+
+
+@pytest.mark.parametrize("start", ["typed", "submitted"])
+def test_a_filter_during_a_refresh_keeps_the_answer_of_the_refresh(page, start):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("refresh")
+    page.click("#refresh")
+    server.wait_until(lambda: len(server.held) == 1)
+    page.fill("#filter-q", "198.18.0.2")
+    if start == "submitted":
+        page.press("#filter-q", "Enter")
+    server.release("refresh")
+
+    expect(page.locator("#revision")).to_have_text("0")
+    page.wait_for_timeout(700)
+    assert server.reads == []
+    expect(page.locator("#filter-q")).to_have_value("198.18.0.2")
+
+
 def test_a_move_reads_the_merge_banner_again_with_the_tab(page):
     server = _DraftServer(page)
     server.open()
