@@ -663,6 +663,20 @@ class TestTheMemberChoice:
         assert (response.status_code, response["Content-Type"]) == (400, "text/plain")
         assert "No selected interface" in response.content.decode()
 
+    def test_the_dialog_of_a_device_that_left_its_chassis_says_why_it_does_not_open(self, client, chassis):
+        first, second = chassis
+        tab = select_interfaces(client, first, [2001])
+        url = dialog_url(first, "interface_members")
+        chassis = first.virtual_chassis
+        chassis.master = None
+        chassis.save()
+        Device.objects.filter(pk=first.pk).update(virtual_chassis=None, vc_position=None)
+
+        answers = [client.get(url), post_draft_command(client, tab, url, member=str(second.pk))]
+
+        assert [(answer.status_code, answer["Content-Type"]) for answer in answers] == [(404, "text/plain")] * 2
+        assert all("Virtual Chassis" in answer.content.decode() for answer in answers)
+
     def test_the_dialog_sets_no_member_of_a_selection_that_its_page_did_not_show(self, client, chassis):
         """A failed save leaves the revision as it is, so the revision does not say what the page showed."""
         first, second = chassis
@@ -675,7 +689,8 @@ class TestTheMemberChoice:
             post_draft_command(client, hidden, url, state=draft_state(hidden, hidden_rows=""), member=str(second.pk)),
         ]
 
-        assert [response.status_code for response in answers] == [400, 400]
+        # The page takes a conflict without a body as the order to read the tab again.
+        assert [(response.status_code, response.content) for response in answers] == [(409, b""), (409, b"")]
         assert interface_tab(client, first).table["data-draft-revision"] == tab.table["data-draft-revision"]
         assert post_draft_command(client, hidden, url, member=str(second.pk)).status_code == 204
 
@@ -696,8 +711,28 @@ class TestTheMemberChoice:
             member=str(second.pk),
         )
 
-        assert response.status_code == 400
+        assert (response.status_code, response.content) == (409, b"")
         assert interface_tab(client, first).table["data-draft-revision"] == tab.table["data-draft-revision"]
+
+    def test_an_interface_that_was_renamed_after_the_read_asks_for_a_read_and_the_next_save_works(
+        self, client, chassis
+    ):
+        """The rename takes the approval of the row and leaves the revision of the draft as it is."""
+        first, second = chassis
+        select_interfaces(client, first, [2001, 2002], members={2002: first.pk})
+        tab = interface_tab(client, first)
+        assert tab.checked == ["2001", "2002"]
+        renamed = Interface.objects.get(name="Ethernet2/1")
+        renamed.name = "renamed"
+        renamed.save()
+        url = dialog_url(first, "interface_members")
+
+        response = post_draft_command(client, tab, url, member=str(second.pk))
+
+        assert (response.status_code, response.content) == (409, b"")
+        tab = interface_tab(client, first)
+        assert tab.checked == ["2002"]
+        assert post_draft_command(client, tab, url, member=str(second.pk)).status_code == 204
 
     def test_the_dialog_sets_no_member_while_a_hidden_row_needs_a_new_approval(self, client, chassis):
         """The page counts the row as selected, and the member cannot go to it."""
@@ -708,7 +743,9 @@ class TestTheMemberChoice:
         assert (tab.checked, tab.table["data-draft-hidden"]) == (["2001"], "1")
         url = dialog_url(first, "interface_members")
 
-        assert post_draft_command(client, tab, url, member=str(second.pk)).status_code == 400
+        # A read of the tab changes nothing here, so the answer names the row.
+        response = post_draft_command(client, tab, url, member=str(second.pk))
+        assert response.status_code == 400 and "mgmt" in response.content.decode()
 
         answered(check_rows(client, interface_tab(client, first), [2002]))
         tab = interface_tab(client, first, interfaces_filter_name="Ethernet2/1")

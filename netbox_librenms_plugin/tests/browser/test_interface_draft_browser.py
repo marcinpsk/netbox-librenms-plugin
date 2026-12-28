@@ -723,6 +723,30 @@ def test_a_dialog_save_after_the_draft_table_went_away_reaches_the_server(page, 
     server.wait_for("move")
 
 
+def test_after_a_conflict_of_the_members_dialog_the_page_reads_the_tab_and_the_next_save_is_stored(page, server):
+    server.checked = {"20", "30"}
+    server.open()
+    page.click("#bulk-vc-member-button")
+    dialog = page.locator("#htmx-modal")
+    expect(dialog).to_be_visible()
+    # Row 20 changed after the page showed it, so it lost its approval at the same revision.
+    server.checked = {"30"}
+    server.refusal = _refused_save(409)
+    dialog.locator("button[type=submit]").click()
+    expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
+    expect(_box(page, "20")).not_to_be_checked()
+    page.keyboard.press("Escape")
+    expect(dialog).to_be_hidden()
+    server.refusal = None
+
+    page.click("#bulk-vc-member-button")
+    server.wait_for("members", 2)
+    dialog.locator("button[type=submit]:enabled").click()
+
+    assert json.loads(server.wait_for("members_save", 2)["checked"]) == ["30"]
+    expect(dialog).to_be_hidden()
+
+
 def test_no_dialog_save_goes_while_the_page_reads_the_draft_again(page, server):
     server.checked = {"20"}
     server.open()

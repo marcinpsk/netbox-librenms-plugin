@@ -20,7 +20,7 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.assessment.interfaces import port_vlans
 from netbox_librenms_plugin.assessment.vlans import GLOBAL, choice_group, scope_choice
 from netbox_librenms_plugin.required_rows import with_required_rows
-from netbox_librenms_plugin.selection_draft import NO_ENTRY, DraftConflict, Intent
+from netbox_librenms_plugin.selection_draft import NO_ENTRY, DraftConflict, Intent, hidden_selection
 from netbox_librenms_plugin.tables.interfaces import vlan_lines
 from netbox_librenms_plugin.tables.vlans import scope_options
 from netbox_librenms_plugin.utils import coerce_model_pk
@@ -139,9 +139,11 @@ class _InterfaceCommandView(_InterfaceDraftView, DraftCommandView):
     states_every_row = True
 
     def dispatch(self, request, *args, **kwargs):
-        """Answer a refusal for the user as text, which the page or its open dialog shows."""
+        """Answer a refusal for the user as text, which the page shows, and a conflict so that the page reads the tab."""
         try:
             return super().dispatch(request, *args, **kwargs)
+        except DraftConflict:
+            return self.conflict()
         except _CommandRefusal as refusal:
             return HttpResponse(refusal.text, status=refusal.status, content_type="text/plain")
 
@@ -179,10 +181,7 @@ class _InterfaceCommandView(_InterfaceDraftView, DraftCommandView):
             evidence=evidence,
             picked=change.picked,
         )
-        try:
-            draft.write(*version, entries, auto_select=auto_select)
-        except DraftConflict:
-            return self.conflict()
+        draft.write(*version, entries, auto_select=auto_select)
         return self.answer(draft, rows, shown, self._changed_rows(rows, shown, tokens) | set(change.rows))
 
     def answer(self, draft, rows, shown, changed):
@@ -339,13 +338,18 @@ class InterfaceMembersView(_MemberChoiceMixin, _DialogCommandView):
     def change(self, request, entries, shown):
         """Store the member for the selection that the dialog was opened for; a submit writes these rows after it."""
         member = self.member(request.POST.get("member"))
-        picked = self.rows(entries).picked(entries)
-        # The page can show another selection at the same revision: input that it could not save.
-        if not self.draft_tab.disclosure(request.POST).names(entries, picked):
+        rows = self.rows(entries)
+        picked = rows.picked(entries)
+        # The digest of the page counts these rows also after a read, so only the user can end this.
+        if unapproved := hidden_selection(entries, shown) - picked:
+            names = ", ".join(row_labels(rows.computed, unapproved))
             raise _CommandRefusal(
-                "The selection is not the one that the dialog was opened for, or a selected interface that the page "
-                "does not show must be selected again. Check the selection, then open the dialog again."
+                f"{names}: changed after the selection, on a page that you do not see. Clear the hidden selection or "
+                "select these interfaces again, then open the dialog again."
             )
+        # The page can show another selection at the same revision: lost input, or a row that changed since.
+        if not self.draft_tab.disclosure(request.POST).names(entries, picked):
+            raise DraftConflict("The dialog was opened for another selection.")
         if not picked:
             raise _CommandRefusal("No selected interface can take the member. Select the interfaces again.")
         for key in picked:

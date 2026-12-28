@@ -61,7 +61,7 @@
     const BATCH_DELAY_MS = 100;
     const CONFLICT_NOTICE_MS = 10000;
     const INPUT_LOST = 'The last input was not saved. Select again when the tab is loaded.';
-    const CONFLICT = 'The selection changed in another window.';
+    const CONFLICT = 'The selection or a selected row changed after the page showed it.';
     // The operations that write the draft with a fetch: a batch of row states, and a choice or Set Primary IP.
     const WRITES = new Set(['batch', 'write']);
     // The READs that a newer navigation replaces while they wait in the queue.
@@ -617,8 +617,8 @@
     /**
      * Run a write: post it with the draft and the revision of the last acknowledgement, and end at its answer.
      *
-     * The answer decides once: a success with a revision acknowledges the write; a conflict means another window
-     * changed the draft; any other 4xx is the server's final refusal of this write (never sent again); a
+     * The answer decides once: a success with a revision acknowledges the write; a conflict means that the
+     * page is out of date; any other 4xx is the server's final refusal of this write (never sent again); a
      * network error, a 5xx or a success without a revision is a failure that the page tries again.
      *
      * @param {Object} op - The batch or the write.
