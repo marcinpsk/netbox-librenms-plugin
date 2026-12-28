@@ -8,6 +8,7 @@ it decides the order in which the answers arrive.
 """
 
 import json
+import re
 from email.parser import BytesParser
 from email.policy import HTTP
 from html import escape
@@ -15,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import Error, expect
 
 from test_sync_cache_browser import _navigation_loader, _serve_page_scripts, _sync_document
 
@@ -116,6 +117,8 @@ class _DraftServer:
         self.abort_rows = False
         # The markup of the table rows, or None to render the rows of the draft.
         self.rows_html = None
+        # More controls of the tab content, for example the openers of other dialogs.
+        self.controls = ""
         self.errors = []
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         _serve_page_scripts(page)
@@ -344,8 +347,10 @@ class _DraftServer:
               <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
                 data-draft-command="refresh">
                 Refresh</button>
-              <button id="help" type="button" data-draft-dialog hx-get="{HELP_URL}" hx-target="#htmx-modal-content">
+              <button id="help" type="button" data-draft-dialog hx-get="{HELP_URL}" hx-target="#htmx-modal-content"
+                hx-sync="#htmx-modal-content:replace">
                 Help</button>
+              {self.controls}
               <output id="revision">{self.revision}</output>
               {notice}
               <output id="moved">{"moved" if self.moved else "here"}</output>
@@ -1526,6 +1531,127 @@ def test_a_dialog_opens_after_the_writes_before_it_also_when_its_button_was_repl
 
     expect(page.locator("#htmx-modal")).to_contain_text("Help")
     expect(page.locator("#htmx-modal.show")).to_be_visible()
+    assert server.errors == []
+
+
+DIALOGS_URL = "https://plugin.example.com/plugins/librenms_plugin/dialogs/"
+
+
+def _interface_dialog_openers():
+    """Return the production buttons that open the dialogs of the Interfaces tab, by the name of their dialog."""
+    template = Path(__file__).parents[2] / "templates" / "netbox_librenms_plugin" / "_interface_sync_content.html"
+    buttons = {}
+    for tag in re.findall(r'<button[^>]*hx-target="#htmx-modal-content"[^>]*>', template.read_text()):
+        tag = re.sub(r'hx-get="{%.*?%}"', f'hx-get="{DIALOGS_URL}{len(buttons)}/"', tag)
+        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"', "", tag))
+        buttons[str(len(buttons))] = tag.replace("<button", f'<button id="opener-{len(buttons)}"') + "Open</button>"
+    return buttons
+
+
+@pytest.mark.parametrize("order", ["the first answers last", "the first answers first"])
+def test_the_last_of_two_opened_dialogs_shows(page, order):
+    server = _DraftServer(page)
+    openers = _interface_dialog_openers()
+    server.controls = "".join(openers.values())
+    held = {}
+    page.route(f"{DIALOGS_URL}**", lambda route: held.setdefault(route.request.url.rsplit("/", 2)[1], route))
+    server.open()
+
+    def answer(name):
+        try:
+            held.pop(name).fulfill(content_type="text/html", body=f'<div class="modal-body">Dialog {name}</div>')
+        except Error:
+            # The page ended this request.
+            pass
+
+    assert len(openers) >= 3
+    names = list(openers)
+    for first, last in zip(names, names[1:] + names[:1], strict=True):
+        page.click(f"#opener-{first}")
+        server.wait_until(lambda name=first: name in held)
+        page.click(f"#opener-{last}")
+        server.wait_until(lambda name=last: name in held)
+        for name in (last, first) if order == "the first answers last" else (first, last):
+            answer(name)
+        page.wait_for_timeout(200)
+
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text(f"Dialog {last}")
+        page.evaluate("closeHtmxModal()")
+        expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+@pytest.mark.parametrize("opens_another", [True, False])
+def test_the_answer_of_a_delete_closes_only_its_own_dialog(page, opens_another):
+    server = _DraftServer(page)
+    server.controls = _interface_dialog_openers()["0"]
+    page.route(
+        f"{DIALOGS_URL}**",
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body="""<input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
+                <button id="cancel-delete" type="button" data-bs-dismiss="modal">Cancel</button>
+                <button id="confirm-delete-interfaces" type="button">Delete</button>""",
+        ),
+    )
+    held = []
+    page.route("**/delete-netbox-interfaces/", lambda route: held.append(route))
+    server.open()
+    page.click("#opener-0")
+    page.click("#confirm-delete-interfaces")
+    server.wait_until(lambda: held)
+    if opens_another:
+        page.click("#cancel-delete")
+        page.click("#help")
+        expect(page.locator("#htmx-modal.show")).to_contain_text("Help")
+
+    held[0].fulfill(json={"status": "success"})
+    if opens_another:
+        page.wait_for_timeout(300)
+        expect(page.locator("#htmx-modal.show")).to_contain_text("Help")
+    else:
+        expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+@pytest.mark.parametrize("last", ["report", "help"])
+def test_a_late_report_or_dialog_does_not_replace_the_one_that_the_user_opened_last(page, last):
+    server = _DraftServer(page)
+    server.controls = """<button id="report" type="button" class="vc-report-btn" data-report-url="/report/"
+        data-module-id="3" data-selected-device-id="1">Report</button>"""
+    reports = []
+    page.route("**/report/**", lambda route: reports.append(route))
+    server.open()
+    server.hold.add("help")
+
+    def open_report():
+        page.click("#report")
+        server.wait_until(lambda: reports)
+
+    def open_help():
+        page.click("#help")
+        server.wait_until(lambda: server.held)
+
+    if last == "help":
+        open_report()
+        page.evaluate("hideModal(document.getElementById('htmx-modal'))")
+        open_help()
+        server.release("help")
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text("Help")
+        reports[0].fulfill(content_type="text/html", body='<div class="modal-body">Report</div>')
+    else:
+        open_help()
+        open_report()
+        reports[0].fulfill(content_type="text/html", body='<div class="modal-body">Report</div>')
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text("Report")
+        try:
+            server.release("help")
+        except Error:
+            # The page ended this request.
+            pass
+    page.wait_for_timeout(300)
+
+    expect(page.locator("#htmx-modal .modal-body")).to_have_text("Report" if last == "report" else "Help")
     assert server.errors == []
 
 

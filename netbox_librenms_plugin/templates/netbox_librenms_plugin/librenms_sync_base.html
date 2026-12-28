@@ -176,7 +176,7 @@
             <button type="button" class="btn btn-sm btn-outline-secondary"
                 hx-get="{% url 'plugins:netbox_librenms_plugin:capture_data_shape' device_id=object.pk %}"
                 hx-vals="js:{server_key: new URLSearchParams(window.location.search).get('server_key') || '{{ librenms_server_info.server_key|default:''|escapejs }}'}"
-                hx-target="#htmx-modal-content" hx-swap="innerHTML"
+                hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace"
                 title="Capture an anonymized LibreNMS data shape to contribute as a test">
                 <i class="mdi mdi-camera-outline"></i> Capture data shape
             </button>
@@ -926,7 +926,7 @@ Render the tabs in migrated mode too, or those interface/IP move controls are un
         <span class="d-none" data-cable-picker-loader
             hx-get="{% url 'plugins:netbox_librenms_plugin:cable_remote_picker' object.pk %}"
             hx-trigger="librenms:open-cable-picker" hx-target="#htmx-modal-content"
-            hx-swap="innerHTML"></span>
+            hx-sync="#htmx-modal-content:replace" hx-swap="innerHTML"></span>
         {% include 'netbox_librenms_plugin/_cable_sync.html' %}
     </div>
     {% endif %}

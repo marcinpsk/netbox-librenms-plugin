@@ -12,7 +12,8 @@
             {% include 'netbox_librenms_plugin/inc/_interface_sync_options.html' with sync_options=interface_sync.sync_options sync_form_id="interface-sync-form" %}
             {% endif %}
             <button type="button" class="btn btn-link p-0 ms-1" id="interface-type-help-open" data-draft-dialog
-                hx-get="{% url 'plugins:netbox_librenms_plugin:interface_type_help' %}" hx-target="#htmx-modal-content">
+                hx-get="{% url 'plugins:netbox_librenms_plugin:interface_type_help' %}" hx-target="#htmx-modal-content"
+                hx-sync="#htmx-modal-content:replace">
                 <i class="mdi mdi-help-circle me-1"></i>info
             </button>
         {% endif %}
@@ -81,7 +82,7 @@
                     {% url 'plugins:netbox_librenms_plugin:interface_relationships' object_type=model_name pk=interface_sync.object.pk as relationships_path %}
                     <div class="noprint sync-tab-lead-row">
                         <button type="button" class="btn btn-link btn-sm p-0 text-muted text-decoration-none" id="relationship-diagnostics-open"
-                            data-draft-dialog hx-sync="this" hx-get="{% sync_tab_url relationships_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content">
+                            data-draft-dialog hx-sync="#htmx-modal-content:replace" hx-get="{% sync_tab_url relationships_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content">
                             <i class="mdi mdi-information-outline me-1"></i>{% with diagnostics=interface_sync.relationship_diagnostics %}Relationship data: {{ diagnostics.pairs_usable }} of {{ diagnostics.pairs_seen }} stack row{{ diagnostics.pairs_seen|pluralize }} usable{% if diagnostics.pairs_unclassified %}, {{ diagnostics.pairs_unclassified }} unclassified{% endif %}{% endwith %}
                         </button>
                     </div>
@@ -104,7 +105,7 @@
                     {% if interface_sync.netbox_only_interfaces %}
                     {% url 'plugins:netbox_librenms_plugin:netbox_only_interfaces' object_type=model_name pk=interface_sync.object.pk as netbox_only_path %}
                     <button type="button" class="btn btn-link p-0 ms-2 text-warning text-decoration-none netbox-only-link"
-                        data-draft-dialog hx-sync="this" hx-get="{% sync_tab_url netbox_only_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content"
+                        data-draft-dialog hx-sync="#htmx-modal-content:replace" hx-get="{% sync_tab_url netbox_only_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content"
                         title="{% if migrated_to_marker %}Click to view and move NetBox-only interfaces{% else %}Click to view and delete NetBox-only interfaces{% endif %}">
                         <i class="mdi mdi-alert-circle-outline me-1"></i>
                         {{interface_sync.netbox_only_interfaces|length}} NetBox only interfaces

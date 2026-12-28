@@ -4583,7 +4583,8 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
         })
         .then(data => {
             if (data.status === 'success') {
-                closeHtmxModal();
+                // A dialog that opened meanwhile replaced this button, and it stays open.
+                if (deleteButton.isConnected) closeHtmxModal();
             } else {
                 const message = data.error || 'Unknown error occurred';
                 console.error('Error deleting interfaces:', message);
@@ -4826,6 +4827,8 @@ function initializeVCReportButtons() {
 
             const modalContent = document.getElementById('htmx-modal-content');
             if (modalContent) {
+                // This dialog replaces one that still loads.
+                modalContent.dispatchEvent(new CustomEvent('htmx:abort', { bubbles: true, detail: { elt: modalContent } }));
                 modalContent.innerHTML =
                     '<div class="modal-header">' +
                     '<h5 id="htmx-modal-label" class="modal-title"><i class="mdi mdi-bug-outline me-1"></i>Report VC normalization issue</h5>' +
@@ -4837,6 +4840,7 @@ function initializeVCReportButtons() {
                     '</div>';
             }
 
+            const loading = document.getElementById('htmx-modal-body');
             showModal(document.getElementById('htmx-modal'));
 
             const csrfToken = document.querySelector('[name=csrfmiddlewaretoken]')?.value;
@@ -4850,7 +4854,8 @@ function initializeVCReportButtons() {
                     return response.text();
                 })
                 .then(html => {
-                    if (modalContent) {
+                    // A dialog that opened meanwhile replaced the loading text, and it stays.
+                    if (loading?.isConnected) {
                         modalContent.innerHTML = html;
                         updateHtmxModalLabel();
                         initializeVCReportCopyButton();
@@ -4858,16 +4863,15 @@ function initializeVCReportButtons() {
                 })
                 .catch(err => {
                     if (err.name === 'AbortError') return; // Superseded by a newer click — ignore
-                    const modalBody = document.getElementById('htmx-modal-body');
-                    if (modalBody) {
+                    if (loading?.isConnected) {
                         const alert = document.createElement('div');
                         alert.className = 'alert alert-danger';
                         const icon = document.createElement('i');
                         icon.className = 'mdi mdi-alert me-1';
                         alert.appendChild(icon);
                         alert.appendChild(document.createTextNode(err.message || 'Failed to load report.'));
-                        modalBody.textContent = '';
-                        modalBody.appendChild(alert);
+                        loading.textContent = '';
+                        loading.appendChild(alert);
                     }
                 });
         });

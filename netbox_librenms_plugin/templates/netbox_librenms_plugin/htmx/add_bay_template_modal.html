@@ -319,7 +319,8 @@
         {% if mapping_only and mapping_step == "kind" %}
         <button type="button" class="btn btn-outline-secondary"
                 hx-get="{{ bay_modal_url }}?mode=map_existing&amp;librenms_name={{ librenms_name|urlencode }}&amp;librenms_class={{ librenms_class|urlencode }}&amp;server_key={{ server_key|urlencode }}"
-                hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-disabled-elt="this">
+                hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-disabled-elt="this"
+                hx-sync="#htmx-modal-content:replace">
             <i class="mdi mdi-arrow-left me-1"></i>Back
         </button>
         <button type="submit" class="btn btn-primary">
@@ -329,7 +330,7 @@
         <button type="button" class="btn btn-primary" id="add-bay-next" disabled
                 hx-get="{{ bay_modal_url }}?mode=map_existing&amp;step=kind&amp;librenms_name={{ librenms_name|urlencode }}&amp;librenms_class={{ librenms_class|urlencode }}&amp;server_key={{ server_key|urlencode }}"
                 hx-include="#add-bay-name" hx-target="#htmx-modal-content" hx-swap="innerHTML"
-                hx-disabled-elt="this">
+                hx-disabled-elt="this" hx-sync="#htmx-modal-content:replace">
             Next<i class="mdi mdi-arrow-right ms-1"></i>
         </button>
         {% else %}
