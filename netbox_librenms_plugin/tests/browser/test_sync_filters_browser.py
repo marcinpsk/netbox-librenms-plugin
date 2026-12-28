@@ -1271,9 +1271,10 @@ def _write_page():
           data-sync-url="{PAGE_URL}lag/">LAG</button>
         <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
         <button type="button" id="confirm-delete-interfaces">Delete</button>
-        <button type="button" class="vlan-edit-btn" data-row-key="101" data-device-id="1" data-interface-name="eth0"
-          data-vlans='[{{"vid": 100, "type": "T", "group_id": "7", "css": "", "missing": false}}]'
-          data-vlan-groups='[{{"id": 7, "name": "campus", "scope": ""}}]'>Edit VLANs</button>
+        <button type="button" class="vlan-edit-btn" data-row-key="101" data-object-type="device" data-device-id="1"
+          data-interface="eth0"
+          data-vlans='[{{"vid": 100, "type": "T", "scope": "group:7", "group_name": "campus", "css": "", "state": "resolved"}}]'
+          data-vlan-groups='[{{"id": "group:7", "name": "campus", "scope": ""}}]'>Edit VLANs</button>
         <div class="modal" id="vlanDetailModal" style="display: none">
           <div class="modal-dialog"><div class="modal-body"><strong id="vlanModalInterfaceName"></strong>
             <table><tbody id="vlanDetailTableBody"></tbody></table>
