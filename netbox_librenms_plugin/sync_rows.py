@@ -160,7 +160,11 @@ class DraftTab:
     def peek(self, request, obj, server_key, snapshot):
         """Return the request user's draft for a read of a part of the tab, or an empty one that is never stored."""
         # No published generation: `open` starts no draft then.
-        return SelectionDraft.open(*self._identity(request, obj, server_key, snapshot), published=lambda: None)
+        return SelectionDraft.open(
+            *self._identity(request, obj, server_key, snapshot),
+            published=lambda: None,
+            auto_select=self.auto_select is not None and self.auto_select(request),
+        )
 
     def find(self, request, obj, server_key, snapshot):
         """Return the request user's stored draft of the snapshot that a command read, or None."""

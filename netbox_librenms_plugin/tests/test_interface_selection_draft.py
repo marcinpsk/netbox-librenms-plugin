@@ -911,24 +911,6 @@ class TestTheVlanDialog:
         assert "mdi-alert" not in shown and "mdi-alert" in missing
         assert self._shown(client, owner, 41) == {"vlan_100": ""}
 
-    @pytest.mark.parametrize("query", ["", "&vid=100&vlan_100="], ids=["the dialog", "a preview"])
-    def test_a_read_of_a_dialog_keeps_the_draft_of_another_window(self, client, vlan_device, query):
-        """The other window changed the name field, so its draft has another scope than the dialog of this one."""
-        owner, (first, second) = vlan_device
-        interface_tab(client, owner)
-        tab = interface_tab(client, owner, interface_name_field="ifDescr")
-        answered(choose_vlans(client, tab, owner, 42, {100: scope_choice(second.pk)}, interface_name_field="ifDescr"))
-        tab = interface_tab(client, owner, interface_name_field="ifDescr")
-        value = scope_choice(first.pk) if query else ""
-
-        response = client.get(f"{dialog_url(owner, 'interface_vlans', row_key='41')}{query}{value}")
-
-        assert response.status_code == 200
-        kept = interface_tab(client, owner, interface_name_field="ifDescr")
-        assert [kept.table[name] for name in ("data-draft-id", "data-draft-revision")] == [
-            tab.table[name] for name in ("data-draft-id", "data-draft-revision")
-        ]
-
     def test_a_save_changes_this_row_only_and_takes_its_approval(self, client, vlan_device):
         owner, (_first, second) = vlan_device
         tab = select_interfaces(client, owner, [41, 42])
@@ -1507,3 +1489,32 @@ def test_each_dialog_of_the_tab_renders_on_demand(client, chassis, dialog):
     assert response.status_code == 200
     assert "modal-title" in response.content.decode()
     assert "modal-title" not in interface_tab(client, first).html
+
+
+@pytest.mark.parametrize(
+    ("dialog", "kwargs", "query"),
+    [
+        ("interface_vlans", {"row_key": "2001"}, ""),
+        ("interface_vlans", {"row_key": "2001"}, "&vid=100&vlan_100=global"),
+        ("interface_members", {}, ""),
+        ("interface_relationships", {}, ""),
+        ("netbox_only_interfaces", {}, ""),
+        ("interface_row", {"row_key": "2001"}, ""),
+    ],
+    ids=["VLANs", "a VLAN preview", "members", "relationships", "NetBox only", "one row"],
+)
+def test_a_read_of_a_dialog_or_a_row_keeps_the_draft_of_another_window(client, chassis, dialog, kwargs, query):
+    """The other window changed the name field, so its draft has another scope than this read."""
+    owner, _second = chassis
+    interface_tab(client, owner)
+    tab = interface_tab(client, owner, interface_name_field="ifDescr")
+    answered(choose_member(client, tab, 2001, owner.pk))
+    tab = interface_tab(client, owner, interface_name_field="ifDescr")
+
+    response = client.get(f"{dialog_url(owner, dialog, **kwargs)}{query}")
+
+    assert response.status_code == 200
+    kept = interface_tab(client, owner, interface_name_field="ifDescr")
+    assert [kept.table[name] for name in ("data-draft-id", "data-draft-revision")] == [
+        tab.table[name] for name in ("data-draft-id", "data-draft-revision")
+    ]

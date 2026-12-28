@@ -24,7 +24,7 @@ from netbox_librenms_plugin.selection_draft import NO_ENTRY, DraftConflict, Inte
 from netbox_librenms_plugin.tables.interfaces import vlan_lines
 from netbox_librenms_plugin.tables.vlans import scope_options
 from netbox_librenms_plugin.utils import coerce_model_pk
-from netbox_librenms_plugin.views.base.draft_views import DraftCommandView, DraftRowView, results_stale
+from netbox_librenms_plugin.views.base.draft_views import DraftCommandView, DraftRowView, DraftView, results_stale
 from netbox_librenms_plugin.views.base.interfaces_view import (
     INTERFACE_DRAFT,
     MEMBER_CHOICE,
@@ -452,3 +452,40 @@ class InterfaceRowView(_InterfaceDraftView, DraftRowView):
     def row_html(self, request, obj, server_key, snapshot, draft, row_key):
         """Return the ``<tr>`` of the row, also when a filter or the page leaves it out, or None."""
         return self.tab.row_html(request, obj, server_key, snapshot, draft, row_key)
+
+
+class _InterfaceDialogView(_InterfaceDraftView, DraftView):
+    """Render a dialog that only informs about the rows of the tab, with the choices of the draft."""
+
+    template_name = None
+
+    def get(self, request, object_type, pk):
+        """Render the dialog."""
+        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
+        if error:
+            return error
+        if snapshot is None:
+            raise Http404("The snapshot is not available.")
+        rows = self.tab.draft_rows(*self.bound, self.draft_tab.peek(*self.bound).entries())
+        self.tab.partial_template_name = self.template_name
+        context = {"interface_sync": {**rows, "object": obj, "server_key": server_key}}
+        response = self.tab.render_sync_partial(request, obj, server_key, context)
+        # Per-viewer state.
+        response["Cache-Control"] = "no-store"
+        return response
+
+
+class NetBoxOnlyInterfacesView(_InterfaceDialogView):
+    """
+    Render the dialog of the interfaces that exist only in NetBox.
+
+    A device can have thousands of these, so the tab leaves them out until the dialog asks.
+    """
+
+    template_name = "netbox_librenms_plugin/htmx/netbox_only_interfaces.html"
+
+
+class InterfaceDiagnosticsView(_InterfaceDialogView):
+    """Render the dialog that tells what the port_stack data held and what each rule made of it."""
+
+    template_name = "netbox_librenms_plugin/htmx/relationship_diagnostics.html"

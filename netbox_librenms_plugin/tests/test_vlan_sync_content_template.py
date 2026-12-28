@@ -58,7 +58,9 @@ class TestVlanSyncContentTemplateMigratedMode:
         # The live POST form must be gone in migrated mode (a donor must not POST a sync). The
         # filter form is a GET form, so it cannot submit a sync.
         assert '<form method="post"' not in html
-        # The draft writer still posts the choices of this page, so it needs a token with a value.
+        # ...but CSRF + server_key must remain so the JS verify-vlan-group fetch targets the
+        # right server with a USABLE token — an empty value would still POST X-CSRFToken: ''
+        # and 403, so pin a non-empty value, not mere input presence.
         assert re.search(r'name="csrfmiddlewaretoken" value="[^"]+"', html)
         assert re.search(r'<input[^>]*name="server_key"[^>]*value="prod"[^>]*>', html)
         # The form-submit action input is form-only and must NOT render in migrated mode.
