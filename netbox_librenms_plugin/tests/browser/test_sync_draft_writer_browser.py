@@ -288,8 +288,10 @@ class _DraftServer:
 
     def content(self):
         """Render the IP tab content: the refresh button and the sync form with the draft table."""
-        rows = "".join(self.row(key) for key in ROWS)
-        offpage = sorted(self.checked - set(ROWS))
+        search = parse_qs(self.shown_query).get("ipaddresses_q", ["198.18"])[0]
+        shown = [key for key in ROWS if search in key]
+        rows = "".join(self.row(key) for key in shown)
+        offpage = sorted(self.checked - set(shown))
         notice = (
             f"<div data-offpage-selection>{len(offpage)} more selected rows"
             f'<button type="button" data-clear-offpage="{escape(json.dumps(offpage))}">Clear</button></div>'
@@ -302,7 +304,6 @@ class _DraftServer:
             OFF_PAGE_MANAGEMENT_ROW: f"token-{OFF_PAGE_MANAGEMENT_ROW}-",
         }
         # As in the real tab, a refresh replaces the filter form, and a filter answer replaces only the results.
-        search = parse_qs(self.shown_query).get("ipaddresses_q", ["198.18"])[0]
         return f"""<form id="ipaddresses_filter-form" class="sync-filter-form" hx-get="{FILTER_URL}"
                     hx-trigger="submit, input delay:500ms from:#filter-q" hx-target="#ipaddress-sync-content-results"
                     hx-select="#ipaddress-sync-content-results > *" hx-swap="innerHTML"
@@ -2199,11 +2200,11 @@ def test_a_background_save_of_a_row_does_not_cancel_a_filter(page, order):
     if order == "filter runs":
         page.fill("#filter-q", "198.18.0.2")
         server.wait_until(lambda: len(server.held) == 1)
-        _box(page, ROWS[0]).click()
+        _box(page, ROWS[1]).click()
         server.wait_for_commands(1)
         server.release("filter")
     else:
-        _box(page, ROWS[0]).click()
+        _box(page, ROWS[1]).click()
         server.wait_for_commands(1)
         page.fill("#filter-q", "198.18.0.2")
         page.wait_for_timeout(700)
@@ -2211,7 +2212,7 @@ def test_a_background_save_of_a_row_does_not_cancel_a_filter(page, order):
     server.release("selection")
 
     expect(page.locator("#shown-query")).to_have_text("ipaddresses_q=198.18.0.2")
-    expect(_box(page, ROWS[0])).to_be_checked()
+    expect(_box(page, ROWS[1])).to_be_checked()
     expect(page.locator("#librenms-draft-notice")).to_have_count(0)
 
 
