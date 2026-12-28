@@ -1956,7 +1956,12 @@ def test_a_confirmation_after_another_tab_came_changes_nothing_in_the_draft_of_t
     page.click("#cables-tab")
     server.wait_until(lambda: server.held)
     # The user syncs a row before the tab of the link comes, and that tab has a draft of its own.
+    server.hold.add("submit")
     _row_action(page, ROWS[1])
+    server.wait_until(lambda: len(server.held) == 2)
+    # The sync that opens the dialog left the draft at revision 7.
+    server.held[1][2]["headers"] = {"X-Draft-Revision": "7"}
+    server.release("submit")
     expect(page.locator("#htmx-modal")).to_be_visible()
     server.draft_id, server.revision = "draft-of-the-link", 1
     server.hold = {"submit"}
@@ -1966,7 +1971,7 @@ def test_a_confirmation_after_another_tab_came_changes_nothing_in_the_draft_of_t
 
     page.click("#confirm-change")
     server.wait_until(lambda: server.held)
-    assert server.submits[-1]["draft_id"] == "draft-1"
+    assert (server.submits[-1]["draft_id"], server.submits[-1]["expected_revision"]) == ("draft-1", "7")
     # The draft of the dialog has a higher revision than the draft of the tab.
     _kind, route, answer = server.held.pop()
     answer["headers"]["X-Draft-Revision"] = "9"

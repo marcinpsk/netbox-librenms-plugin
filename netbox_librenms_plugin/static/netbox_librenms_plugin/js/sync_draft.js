@@ -1263,8 +1263,7 @@
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
             dropDraft(null);
         }
-        // A dialog of a stale page shows the choices from before the change, so it must not store them.
-        if (!writer.stale) op.unlock?.();
+        op.unlock?.();
         done(op);
     }
 
@@ -1289,6 +1288,8 @@
               : `The save was not confirmed. ${xhr.status ? xhrErrorMessage(xhr) : 'The server did not answer.'}`;
         // A notice of the page would cover the open dialog, so the dialog says it.
         if (open) showDialogRefusal(op.elt, refused ? reason : `${reason} Close this dialog and open it again.`);
+        // The dialog shows the choices from before the change, so it must not store them.
+        if (!refused) op.unlock = null;
         if (!refused && showsDraftOf(op)) {
             dropDraft(open ? null : reason);
         } else if (!open) {
@@ -1460,7 +1461,8 @@
                         ? writer.running.row
                         : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
                     disclosure: null,
-                    version: shownVersion(),
+                    // The answer names the revision that its command left.
+                    version: { ...shownVersion(), revision: numberOf(event.detail.xhr.getResponseHeader(REVISION_HEADER)) ?? writer.revision },
                 };
             }
         }

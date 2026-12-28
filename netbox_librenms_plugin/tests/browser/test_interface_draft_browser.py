@@ -747,6 +747,8 @@ def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, s
     sent = server.wait_for(save)
     assert (sent["draft_id"], sent["expected_revision"]) == ("draft-1", "5")
     expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
+    # The dialog shows the choices of an old draft, so it stores nothing more.
+    expect(dialog.locator("button[type=submit]")).to_be_disabled()
     assert (server.draft, server.revision) == version
     # The page reads its draft again, but not when it already shows a newer one.
     page.evaluate("librenmsSyncDraft.flush()")
@@ -761,7 +763,7 @@ def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, s
     assert server.revision == version[1] + 1
 
 
-@pytest.mark.parametrize("status", [204, 409, 500])
+@pytest.mark.parametrize("status", [204, 400, 409, 500])
 def test_a_dialog_save_after_another_tab_came_changes_nothing_in_the_draft_of_that_tab(page, server, status):
     server.open()
     server.hold |= {"page", "save"}
@@ -783,6 +785,9 @@ def test_a_dialog_save_after_another_tab_came_changes_nothing_in_the_draft_of_th
         status=status, headers=headers if status == 204 else {}, body="Failed." if status == 500 else ""
     )
     expect(dialog.locator("[data-dialog-refusal]")).to_be_visible(visible=status != 204)
+    if status != 204:
+        # Only after a refusal the user can correct the choice and save again.
+        expect(dialog.locator("button[type=submit]")).to_be_enabled(enabled=status == 400)
     page.evaluate("hideModal(document.getElementById('htmx-modal'))")
     page.wait_for_timeout(500)
 
