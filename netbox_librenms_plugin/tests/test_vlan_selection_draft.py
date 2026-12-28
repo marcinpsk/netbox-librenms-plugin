@@ -153,6 +153,22 @@ class TestTheTab:
             assert response.status_code == 200
             assert _normalized_row(response.content.decode()) == _normalized_row(_row_html(shown.html, row_key))
 
+    def test_a_row_read_keeps_the_draft_of_another_name_field(self, client, device):
+        """Another window changed the name field, so the row of this one has no draft."""
+        shown = _tab(client, device, interface_name_field="ifName")
+        other = _tab(client, device, interface_name_field="ifDescr")
+        _choose(client, other, "300", scope_choice(device.groups[1].pk))
+        before = _tab(client, device, interface_name_field="ifDescr")
+
+        response = _read(client, shown, "300")
+
+        assert response.status_code == 200
+        after = _tab(client, device, interface_name_field="ifDescr")
+        assert [after.table[name] for name in ("data-draft-id", "data-draft-revision")] == [
+            before.table[name] for name in ("data-draft-id", "data-draft-revision")
+        ]
+        assert _shown_scope(_row_html(after.html, "300")) == scope_choice(device.groups[1].pk)
+
     def test_a_row_of_several_groups_offers_no_selection_until_the_user_chooses_a_scope(self, client, device):
         _group_a, group_b = device.groups
         VLAN.objects.create(vid=300, name="Users", group=group_b)
