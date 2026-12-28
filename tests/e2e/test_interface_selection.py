@@ -17,8 +17,8 @@ RECORDING = "iosxe-subinterfaces"
 LIBRENMS_ID = recording_device_id(RECORDING)
 TABLE = "#librenms-interface-table"
 NETBOX_ONLY = "e2e-netbox-only"
-# A recording with a port that has a VLAN.
-VLAN_LIBRENMS_ID = recording_device_id("iosxe-c8300")
+# A recording that the stub of the compose stack serves, with a port that has a VLAN.
+VLAN_LIBRENMS_ID = recording_device_id("nokia-timos-transceivers")
 PORTS = {
     port["ifName"]: str(port["port_id"])
     for port in recorded(RECORDING, f"/api/v0/devices/{LIBRENMS_ID}/ports")["ports"]
@@ -63,7 +63,9 @@ def interface_devices(netbox_api: NetBoxAPI, placement: dict):
 def interface_page(logged_in_page: Page, netbox_url: str, netbox_api: NetBoxAPI, interface_devices: list[dict]) -> Page:
     """Open the Interfaces tab with fresh data and a new draft, and give the rows that the tests use a member."""
     for device in interface_devices:
-        for interface in netbox_api.list("dcim/interfaces", device_id=device["id"]):
+        # NetBox does not delete an interface that is the parent of another one.
+        interfaces = netbox_api.list("dcim/interfaces", device_id=device["id"])
+        for interface in sorted(interfaces, key=lambda interface: interface["parent"] is None):
             netbox_api.delete(f"dcim/interfaces/{interface['id']}")
     first = interface_devices[0]
     netbox_api.create("dcim/interfaces", {"device": first["id"], "name": NETBOX_ONLY, "type": "virtual"})
@@ -84,8 +86,10 @@ def vlan_page(logged_in_page: Page, netbox_url: str, netbox_api: NetBoxAPI, inte
             "custom_fields": {"librenms_id": {SERVER_KEY: VLAN_LIBRENMS_ID}},
         },
     )
-    yield _refreshed_tab(logged_in_page, netbox_url, device)
-    netbox_api.delete(f"dcim/devices/{device['id']}")
+    try:
+        yield _refreshed_tab(logged_in_page, netbox_url, device)
+    finally:
+        netbox_api.delete(f"dcim/devices/{device['id']}")
 
 
 def _refreshed_tab(page: Page, netbox_url: str, device: dict) -> Page:
