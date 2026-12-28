@@ -911,6 +911,24 @@ class TestTheVlanDialog:
         assert "mdi-alert" not in shown and "mdi-alert" in missing
         assert self._shown(client, owner, 41) == {"vlan_100": ""}
 
+    @pytest.mark.parametrize("query", ["", "&vid=100&vlan_100="], ids=["the dialog", "a preview"])
+    def test_a_read_of_a_dialog_keeps_the_draft_of_another_window(self, client, vlan_device, query):
+        """The other window changed the name field, so its draft has another scope than the dialog of this one."""
+        owner, (first, second) = vlan_device
+        interface_tab(client, owner)
+        tab = interface_tab(client, owner, interface_name_field="ifDescr")
+        answered(choose_vlans(client, tab, owner, 42, {100: scope_choice(second.pk)}, interface_name_field="ifDescr"))
+        tab = interface_tab(client, owner, interface_name_field="ifDescr")
+        value = scope_choice(first.pk) if query else ""
+
+        response = client.get(f"{dialog_url(owner, 'interface_vlans', row_key='41')}{query}{value}")
+
+        assert response.status_code == 200
+        kept = interface_tab(client, owner, interface_name_field="ifDescr")
+        assert [kept.table[name] for name in ("data-draft-id", "data-draft-revision")] == [
+            tab.table[name] for name in ("data-draft-id", "data-draft-revision")
+        ]
+
     def test_a_save_changes_this_row_only_and_takes_its_approval(self, client, vlan_device):
         owner, (_first, second) = vlan_device
         tab = select_interfaces(client, owner, [41, 42])

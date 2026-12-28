@@ -2,7 +2,6 @@
 
 import json
 import re
-from html import unescape
 from types import SimpleNamespace
 
 from core.models import ObjectChange
@@ -271,7 +270,7 @@ def _select_earlier(client, owner, row_keys, interface_name_field, server_key):
 def interface_sync_url(tab):
     """Return the URL that the interface sync form of *tab* posts to: it carries the query of the page."""
     (form,) = (attrs for attrs in open_tags(tab.html, "form") if attrs.get("id") == "interface-sync-form")
-    return unescape(form["hx-post"])
+    return form["hx-post"]
 
 
 def submit_interfaces(

@@ -770,8 +770,7 @@ def test_a_dialog_that_the_user_opens_during_the_save_of_another_one_can_save(pa
     server.hold.clear()
     server.release()
     server.wait_for("vlans", 2)
-    server.wait_for("page")
-    page.evaluate("librenmsSyncDraft.flush()")
+    expect(page.locator("#librenms-interface-table")).to_have_attribute("data-draft-revision", "6")
 
     dialog.locator("button[type=submit]:enabled").click()
 

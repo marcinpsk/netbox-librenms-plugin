@@ -373,7 +373,9 @@ class InterfaceVLANsView(_DialogCommandView):
             return error
         if snapshot is None:
             raise Http404("The snapshot is not available.")
-        entries = INTERFACE_DRAFT.open(*self.bound).entries()
+        # The user can have a draft of another scope now: the dialog shows no choices then, and its save conflicts.
+        draft = self.draft(*self.bound)
+        entries = draft.entries() if draft is not None else {}
         row = self.rows(entries).row(self.canonical_row_key(row_key))
         plan = row["plan"]
         if plan.owner_withheld:
