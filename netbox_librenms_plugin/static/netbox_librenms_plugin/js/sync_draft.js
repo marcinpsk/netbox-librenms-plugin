@@ -129,7 +129,7 @@
     };
     // The shown dialog: the key of the row that opened it, or null, the disclosure of the click that opened it, and
     // the draft and revision that it was requested on.
-    let openedDialog = { row: null, disclosure: null, version: null };
+    let openedDialog = { row: null, disclosure: null, version: { draftId: null, revision: null } };
     // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
     let returnsFocus = false;
     // The number of times that the user left the shown page: a link click, or Back and Forward.
@@ -142,6 +142,16 @@
     // An operation that changes the draft or NetBox: a write, or a command.
     function writes(op) {
         return WRITES.has(op.kind) || op.kind === 'command';
+    }
+
+    // The draft and the revision that the page shows now.
+    function shownVersion() {
+        return { draftId: writer.draftId, revision: writer.revision };
+    }
+
+    // Whether the page still shows the draft of a command: a dialog can outlive the tab that it was opened on.
+    function showsDraftOf(op) {
+        return op.version.draftId === writer.draftId;
     }
 
     // Whether a write or a command waits or runs: then a table on the page can be older than the draft.
@@ -1106,8 +1116,8 @@
             claims,
             // The user chose in a dialog for the selection that the page showed at the click that opened it.
             disclosure: claims ? disclosure() : command === 'choice' ? openedDialog.disclosure : null,
-            // The choices of a dialog replace the ones that it showed, so they go only to that revision.
-            version: command === 'choice' ? openedDialog.version : null,
+            // Each command names the draft that it was started on: a dialog that of its opening, any other that of its press.
+            version: DIALOG_COMMANDS.has(command) ? openedDialog.version : shownVersion(),
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values,
@@ -1156,7 +1166,7 @@
                 disclosure: disclosure(),
                 run: (op) => {
                     // The writes before the dialog have ended, so this is the revision that they left.
-                    op.version = { draftId: writer.draftId, revision: writer.revision };
+                    op.version = shownVersion();
                     if (op.departures === departures) {
                         if (elt.isConnected) event.detail.issueRequest(true);
                         else notOpened();
@@ -1240,15 +1250,15 @@
     function finishCommand(op, xhr, succeeded) {
         if (writer.running !== op) return;
         const revision = succeeded ? numberOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
-        // A dialog can outlive its page: its answer says nothing about the draft that the page shows now.
-        const shown = !op.version || op.version.draftId === writer.draftId;
+        // An answer about another draft says nothing about the one that the page shows now.
+        const shown = showsDraftOf(op);
         if (revision !== null && shown) {
             writer.revision = revision;
             // A dialog changed rows that the page still shows as they were; its answer asks for the results.
             if (op.command === 'choice') writer.outdated = true;
         } else if (revision === null && op.command === 'choice' && op.xhr) {
-            refuseDialog(op, xhr, shown);
-        } else if (op.claims && op.xhr) {
+            refuseDialog(op, xhr);
+        } else if (op.claims && op.xhr && shown) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
             dropDraft(null);
@@ -1266,10 +1276,9 @@
      *
      * @param {Object} op - The command of the dialog.
      * @param {XMLHttpRequest} xhr - Its answer, or a request without one.
-     * @param {boolean} shown - Whether the page still shows the draft of the dialog.
      * @returns {void}
      */
-    function refuseDialog(op, xhr, shown) {
+    function refuseDialog(op, xhr) {
         const open = op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show');
         const conflicts = isConflict(xhr.status, xhr.responseText);
         const refused = !conflicts && xhr.status >= 400 && xhr.status < 500;
@@ -1280,7 +1289,7 @@
               : `The save was not confirmed. ${xhr.status ? xhrErrorMessage(xhr) : 'The server did not answer.'}`;
         // A notice of the page would cover the open dialog, so the dialog says it.
         if (open) showDialogRefusal(op.elt, refused ? reason : `${reason} Close this dialog and open it again.`);
-        if (!refused && shown) {
+        if (!refused && showsDraftOf(op)) {
             dropDraft(open ? null : reason);
         } else if (!open) {
             showMessage(reason);
@@ -1363,10 +1372,13 @@
                 parameters.set('hidden_rows', op.disclosure.hiddenRows);
             }
         }
-        const { draftId, revision } = op?.version ?? writer;
-        if (['draft', 'confirm', 'choice'].includes(elt.dataset?.draftCommand) && draftId) {
-            parameters.set('draft_id', draftId);
-            parameters.set('expected_revision', String(revision));
+        if (['draft', 'confirm', 'choice'].includes(elt.dataset?.draftCommand)) {
+            // The choices of a dialog replace the ones that it showed, so they go only to that revision.
+            const { draftId, revision } = op.command === 'choice' || !showsDraftOf(op) ? op.version : writer;
+            if (draftId) {
+                parameters.set('draft_id', draftId);
+                parameters.set('expected_revision', String(revision));
+            }
         }
         if (elt.dataset?.draftCommand === 'choice') {
             parameters.set('tokens', JSON.stringify(op.disclosure.tokens));
@@ -1448,7 +1460,7 @@
                         ? writer.running.row
                         : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
                     disclosure: null,
-                    version: null,
+                    version: shownVersion(),
                 };
             }
         }

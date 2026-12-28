@@ -1948,6 +1948,41 @@ def test_a_navigation_answer_from_before_a_confirmation_is_read_again_after_it(p
     assert server.errors == []
 
 
+def test_a_confirmation_after_another_tab_came_changes_nothing_in_the_draft_of_that_tab(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    server.hold.add("page")
+    page.click("#cables-tab")
+    server.wait_until(lambda: server.held)
+    # The user syncs a row before the tab of the link comes, and that tab has a draft of its own.
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal")).to_be_visible()
+    server.draft_id, server.revision = "draft-of-the-link", 1
+    server.hold = {"submit"}
+    server.release("page")
+    expect(page.locator('table[data-draft-id="draft-of-the-link"]')).to_have_count(1)
+    server.reads.clear()
+
+    page.click("#confirm-change")
+    server.wait_until(lambda: server.held)
+    assert server.submits[-1]["draft_id"] == "draft-1"
+    # The draft of the dialog has a higher revision than the draft of the tab.
+    _kind, route, answer = server.held.pop()
+    answer["headers"]["X-Draft-Revision"] = "9"
+    server.revision = 1
+    route.fulfill(**answer)
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    page.wait_for_timeout(500)
+    assert len(server.reads) == 1
+    page.locator(f'tr[data-row-key="{ROWS[0]}"] input').check()
+    server.wait_for_commands(1)
+    sent = server.commands[0][1]
+    assert (sent["draft_id"], sent["expected_revision"]) == ("draft-of-the-link", "1")
+    assert server.errors == []
+
+
 def test_a_navigation_answer_from_before_a_refresh_is_read_again_after_it(page):
     server = _DraftServer(page)
     server.open()
