@@ -531,6 +531,13 @@ def test_an_emptied_group_select_shows_its_group_again_and_sends_no_choice(page)
     page.evaluate(changes)
 
     page.click('tr[data-row-key="310"] .ts-control')
+    # TomSelect opens the menu in a focus step after the click, which must end before the key.
+    page.wait_for_function(
+        """() => {
+            const menu = document.querySelector('tr[data-row-key="310"] select').tomselect;
+            return menu.isOpen && !menu.ignoreFocus;
+        }"""
+    )
     page.keyboard.press("Backspace")
     page.wait_for_timeout(300)
 
@@ -540,6 +547,9 @@ def test_an_emptied_group_select_shows_its_group_again_and_sends_no_choice(page)
     expect(page.locator('tr[data-row-key="310"] select')).to_have_value("global")
     assert server.commands == []
 
+    # The restored group closed the menu, so the user opens it again.
+    expect(page.locator('tr[data-row-key="310"] .ts-dropdown')).to_be_hidden()
+    page.click('tr[data-row-key="310"] .ts-control')
     page.click('tr[data-row-key="310"] .ts-dropdown [data-value="group-1"]')
     server.wait_for_commands(1)
     assert (server.commands[0][1]["row"], server.commands[0][1]["value"]) == ("310", "group-1")
