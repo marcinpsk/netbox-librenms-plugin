@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import expect
 
+from test_interface_draft_browser import _dialog
 from test_sync_cache_browser import (
     _add_page_scripts,
     _navigation_loader,
@@ -1096,51 +1097,100 @@ def test_a_queued_state_choice_that_a_sync_request_cancels_returns_to_the_shown_
     assert query["interfaces_sync_state"] == ["mismatched"]
 
 
+VLANS_URL = f"{PAGE_URL}interface-vlans/"
+SAVE_VLANS = "#interface-vlans-form button[type=submit]"
 WRITE_ROUTES = {
     "#sync-lag": f"{PAGE_URL}lag/",
     "#confirm-delete-interfaces": "**/delete-netbox-interfaces/",
-    "#saveVlanGroups": "**/save-vlan-group-overrides/",
+    SAVE_VLANS: VLANS_URL,
 }
+SELECTION_URL = f"{PAGE_URL}selection/"
+ROW = 'tr[data-row-key="900"]'
 
 
-def _write_page():
-    """Return the tab with its fetch writes and the VLAN editor in the results, where the real tab has them."""
+def _write_page(selected=False):
+    """Return the tab on a draft with one row, its fetch writes, and the dialog of the page around the tabs."""
     controls = f"""
         <button type="button" class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
           data-sync-url="{PAGE_URL}lag/">LAG</button>
         <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
         <button type="button" id="confirm-delete-interfaces">Delete</button>
-        <button type="button" class="vlan-edit-btn" data-row-key="101" data-object-type="device" data-device-id="1"
-          data-interface="eth0"
-          data-vlans='[{{"vid": 100, "type": "T", "scope": "group:7", "group_name": "campus", "css": "", "state": "resolved"}}]'
-          data-vlan-groups='[{{"id": "group:7", "name": "campus", "scope": ""}}]'>Edit VLANs</button>
-        <div class="modal" id="vlanDetailModal" style="display: none">
-          <div class="modal-dialog"><div class="modal-body"><strong id="vlanModalInterfaceName"></strong>
-            <table><tbody id="vlanDetailTableBody"></tbody></table>
-            <input type="checkbox" id="applyVlanGroupToAll"></div>
-            <button type="button" id="saveVlanGroups">Save</button>
-            <button type="button" id="cancel-vlans" data-bs-dismiss="modal">Cancel</button></div></div>
         <button type="submit" id="create-vrf" name="create_vrf" value="1" data-confirm="Create the VRF?">VRF</button>"""
-    return _sync_request_page().replace(f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}"', 1)
+    row = f"""<tbody><tr data-row-key="900" data-evidence="token-900">
+        <td><input type="checkbox" name="select" value="900"{" checked" if selected else ""}></td>
+        <td><button type="button" class="vlan-edit-btn" hx-get="{VLANS_URL}" data-draft-dialog hx-trigger="click"
+          hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace">VLANs</button></td>
+        </tr></tbody>"""
+    draft = f"""data-draft-id="draft-1" data-draft-revision="{6 if selected else 5}" data-draft-hidden="0"
+        data-draft-hidden-rows="" data-selection-url="{SELECTION_URL}" """
+    shell = """<div id="librenms-sync-tabs" data-active-tab="interfaces"><div id="interfaces">@@</div></div>
+        <div class="modal" id="htmx-modal" tabindex="-1" style="display: none"><div class="modal-dialog">
+        <div class="modal-content" id="htmx-modal-content"></div></div></div>"""
+    tab = _filter_tab({})
+    for old, new in (
+        (
+            'action="/sync/">',
+            f'data-draft-command="draft" action="/sync/" hx-post="{SYNC_ROUTE}" hx-target="#htmx-modal-content"'
+            f' hx-swap="innerHTML"><button type="button" id="sync-vlans" hx-post="{SYNC_ROUTE}"'
+            ' hx-target="#htmx-modal-content">VLANs</button>',
+        ),
+        (f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}" {draft}'),
+        ("></table>", f">{row}</table>"),
+    ):
+        assert tab.count(old) == 1
+        tab = tab.replace(old, new)
+    return _sync_document(_navigation_loader() + shell.replace("@@", f'<div id="interface-sync-content">{tab}</div>'))
 
 
 def _serve_write_page(page):
     """Serve the page with its scripts bound; return the held filter requests and the held writes."""
-    held, writes = [], []
-    page.route(f"{PAGE_URL}**", lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page()))
+    held, writes, selections = [], [], []
+
+    def select(route):
+        selections.append(route)
+        state = {"checked": ["900"], "refused": [], "read": [], "hidden_refused": []}
+        headers = {"X-Draft-Revision": "6", "X-Draft-Hidden": "0", "X-Draft-Hidden-Rows": ""}
+        route.fulfill(status=200, content_type="application/json", headers=headers, body=json.dumps(state))
+
+    def vlans(route):
+        if route.request.method == "POST":
+            writes.append(route)
+            return
+        lines = [{"vid": 100, "scope": "group:7", "uses": [{"type": "T", "css_class": "", "note": ""}]}]
+        body = _dialog(
+            "interface_vlans.html", label="eth0", lines=lines, scopes=[("group:7", "campus")], save_url=VLANS_URL
+        )
+        route.fulfill(status=200, content_type="text/html", body=body)
+
+    page.route(
+        f"{PAGE_URL}**",
+        lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page(bool(selections))),
+    )
     page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
     for url in (SYNC_ROUTE, *WRITE_ROUTES.values()):
         page.route(url, lambda route: writes.append(route))
+    page.route(SELECTION_URL, select)
+    page.route(VLANS_URL, vlans)
     page.on("dialog", lambda dialog: dialog.accept())
     _serve_page_scripts(page)
     page.goto(f"{PAGE_URL}?tab=interfaces&server_key=primary")
     return held, writes
 
 
+def _open_vlans(page):
+    page.click(".vlan-edit-btn")
+    expect(page.locator("#interface-vlans-form")).to_be_visible()
+
+
+def _close_dialog(page):
+    page.click("#htmx-modal .modal-footer [data-bs-dismiss]")
+    expect(page.locator(".modal-backdrop")).to_have_count(0)
+
+
 def _start_write(page, button):
-    if button == "#saveVlanGroups":
-        page.click(".vlan-edit-btn")
-        page.check("#applyVlanGroupToAll")
+    if button == SAVE_VLANS:
+        _open_vlans(page)
+        page.check("#apply-vlans-to-all")
     page.click(button)
 
 
@@ -1148,16 +1198,15 @@ def _expect_write_failure_shown(page, button):
     if button == "#sync-lag":
         expect(page.locator("#sync-lag .mdi-alert")).to_have_count(1)
         expect(page.locator("#sync-lag")).to_have_attribute("title", "refused")
-    elif button == "#saveVlanGroups":
-        expect(page.locator("#vlanDetailModal .vlan-override-error")).to_contain_text("refused")
-        page.click("#cancel-vlans")
-        expect(page.locator(".modal-backdrop")).to_have_count(0)
+    elif button == SAVE_VLANS:
+        expect(page.locator("#htmx-modal [data-dialog-refusal]")).to_contain_text("refused")
+        _close_dialog(page)
     else:
         expect(page.locator("#confirm-delete-interfaces")).to_be_enabled()
 
 
 @pytest.mark.parametrize("button", list(WRITE_ROUTES))
-def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_write(page, button):
+def test_a_search_typed_before_or_during_a_write_keeps_the_answer_of_the_write(page, button):
     held, writes = _serve_write_page(page)
     search = page.locator("#id_interfaces_q")
     state = page.locator("#id_interfaces_sync_state")
@@ -1172,7 +1221,9 @@ def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_w
     expect(state).to_have_value("")
     page.wait_for_timeout(700)
     page.evaluate(type_text, ["id_interfaces_q", "eth0"])
-    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
+    # After a 5xx of a dialog save the page reads the whole tab again, so the dialog gets a refusal here.
+    status = 400 if button == SAVE_VLANS else 500
+    write.fulfill(status=status, content_type="application/json", body='{"error": "refused"}')
     page.wait_for_timeout(900)
 
     assert held == []
@@ -1182,21 +1233,28 @@ def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_w
     assert parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)["interfaces_q"] == ["eth0"]
 
 
-def test_a_filter_waits_for_a_vlan_save_whose_editor_the_user_closed(page):
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_filter_waits_for_a_vlan_save_whose_dialog_the_user_closed(page, status):
     held, writes = _serve_write_page(page)
     state = page.locator("#id_interfaces_sync_state")
-    _start_write(page, "#saveVlanGroups")
+    _start_write(page, SAVE_VLANS)
     write = _next_request(page, writes, 1)
-    page.click("#cancel-vlans")
+    page.click("#htmx-modal .btn-close")
     expect(page.locator(".modal.show")).to_have_count(0)
     state.select_option("mismatched")
-    expect(state).to_have_value("")
-    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
-    page.wait_for_function("runningSyncTabWork === 0")
+    page.wait_for_timeout(700)
     assert held == []
 
-    state.select_option("mismatched")
-    _next_request(page, held, 1)
+    write.fulfill(status=status, content_type="application/json", body='{"error": "refused"}')
+
+    # The choice shows the draft after the save, and the page still says what became of the save.
+    query = parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)
+    assert query["interfaces_sync_state"] == ["mismatched"]
+    expect(state).to_have_value("mismatched")
+    _answer(held[0])
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-sync_state", "mismatched")
+    expect(page.locator("#librenms-draft-notice")).to_contain_text("refused")
+    assert len(held) == 1
 
 
 def test_a_filter_waits_for_a_confirmed_sync_whose_dialog_the_user_closed(page):
@@ -1244,13 +1302,13 @@ def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started
 
 
 @pytest.mark.parametrize("pending", ["typed", "sent", "during"])
-def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
+def test_a_filter_does_not_change_the_results_under_the_open_vlan_dialog(page, pending):
     held, _writes = _serve_write_page(page)
     if pending != "during":
         page.fill("#id_interfaces_q", "eth")
     if pending == "sent":
         search = _next_request(page, held, 1)
-    page.click(".vlan-edit-btn")
+    _open_vlans(page)
     if pending == "during":
         page.locator("#id_interfaces_q").press_sequentially("eth")
     if pending == "sent":
@@ -1258,9 +1316,9 @@ def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
     page.wait_for_timeout(900)
 
     assert len(held) == (1 if pending == "sent" else 0)
-    expect(page.locator("#vlanDetailModal")).to_be_visible()
-    page.click("#cancel-vlans")
-    expect(page.locator(".modal-backdrop")).to_have_count(0)
+    expect(page.locator("#interface-vlans-form")).to_be_visible()
+    expect(page.locator(ROW)).to_have_count(1)
+    _close_dialog(page)
     expect(page.locator("#id_interfaces_q")).to_have_value("eth")
     count = len(held)
     page.press("#id_interfaces_q", "Enter")
@@ -1268,17 +1326,15 @@ def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
 
 
-def test_a_filter_answer_does_not_replace_a_dialog_that_bootstrap_still_opens(page):
+def test_a_filter_answer_does_not_replace_the_row_of_a_dialog_that_bootstrap_still_opens(page):
     held, _writes = _serve_write_page(page)
     page.fill("#id_interfaces_q", "eth")
     search = _next_request(page, held, 1)
     # Bootstrap announces the dialog first, and adds the class ``show`` after the backdrop is in.
-    announce = (
-        "name => document.getElementById('vlanDetailModal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
-    )
+    announce = "name => document.getElementById('htmx-modal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
     page.evaluate(announce, "show.bs.modal")
     _answer_if_running(page, search)
-    expect(page.locator("#vlanDetailModal")).to_have_count(1)
+    expect(page.locator(ROW)).to_have_count(1)
 
     page.evaluate(announce, "hidden.bs.modal")
     page.press("#id_interfaces_q", "Enter")
@@ -1344,27 +1400,31 @@ def test_a_filter_keeps_the_row_that_waits_for_a_confirmation(page, pending):
 def test_a_filter_that_runs_when_a_sync_starts_does_not_change_the_page(page, outcome):
     held, writes = _serve_write_page(page)
     url = page.url
-    table = f"document.getElementById('{TABLE}')"
-    page.evaluate(f"writeStoredSelection({table}, {{'900': {{inputs: {{}}}}}})")
+    page.check(f'{ROW} input[name="select"]')
+    page.evaluate("librenmsSyncDraft.flush()")
     page.fill("#id_interfaces_q", "eth")
     search = _next_request(page, held, 1)
     page.click("#sync")
     write = _next_request(page, writes, 1)
-    assert parse_qs(write.request.post_data)["select"] == ["900"]
+    posted = parse_qs(write.request.post_data)
+    assert (json.loads(posted["checked"][0]), posted["expected_revision"]) == (["900"], ["6"])
     _answer_if_running(page, search)
     assert page.url == url
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    page.evaluate("document.querySelector('tr[data-row-key]').dataset.old = 'true'")
 
     if outcome == "success":
-        write.fulfill(status=200, content_type="text/html", body=_filter_tab({}))
-        expect(page.locator("#id_interfaces_q")).to_have_value("")
+        headers = {"HX-Reswap": "none", "HX-Trigger": '{"lnms-results-stale": null}', "X-Draft-Revision": "7"}
+        write.fulfill(status=200, content_type="text/html", headers=headers, body="")
     elif outcome == "refused":
         write.fulfill(status=500, content_type="text/html", body="refused")
     else:
         write.abort()
-    if outcome != "success":
-        page.wait_for_function(f"offPageSelectionKeys({table}).join() === '900'")
-        expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    # The page reads the tab of its URL again, so the selection of the draft and the rows stay together.
+    expect(page.locator(f"{ROW}:not([data-old])")).to_have_count(1)
+    expect(page.locator(f'{ROW} input[name="select"]')).to_be_checked()
+    expect(page.locator("#id_interfaces_q")).to_have_value("")
     page.wait_for_timeout(700)
     assert len(held) == 1
     assert page.url == url
