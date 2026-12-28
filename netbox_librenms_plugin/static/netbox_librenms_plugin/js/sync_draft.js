@@ -93,7 +93,7 @@
     let messageTimer = null;
     // The navigation and input epochs at which each READ was sent, by its XMLHttpRequest.
     const reads = new WeakMap();
-    // The value of departures at which each dialog request was sent, by its XMLHttpRequest.
+    // The operation that opened each dialog, by its XMLHttpRequest: what the page showed at the click.
     const dialogs = new WeakMap();
     // True while htmx swaps the answer of a page READ, which holds the whole page.
     let pageSwap = false;
@@ -117,7 +117,7 @@
         // A write failed: it waits at the head of the queue for a retry, and nothing else runs.
         failed: false,
         // The draft can differ from the page (another window changed it, or an answer was lost): the page takes no
-        // input and sends no command until the fresh presentation, which it reads.
+        // input, sends no command and opens no dialog until the fresh presentation, which it reads.
         stale: false,
         // The page shows a state that the server does not have (it refused a write, or a dialog changed the
         // draft), so no command goes until a fresh presentation comes; row input still goes.
@@ -127,7 +127,7 @@
         // The row that the user clicked last: its draft ID and row key, or null.
         anchor: null,
     };
-    // The last dialog as the page opened it: the key of the row of its control, or null, and what the page showed.
+    // The shown dialog: the key of the row that opened it, or null, and the disclosure of the click that opened it.
     let openedDialog = { row: null, disclosure: null };
     // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
     let returnsFocus = false;
@@ -158,8 +158,9 @@
      * and row READs (reserveNavigation()); row states join
      * only the batch at the tail of the queue (tailBatch()); a choice replaces only a choice of its row at the
      * tail (enqueue()); a failed write drops every queued operation that is not a write (failure()); a
-     * refused write drops the queued commands but a refresh, and refuses new ones until a fresh presentation
-     * (refusal()); a conflict or a lost answer also drops the queued writes and refuses new input (dropDraft()).
+     * refused write drops the queued dialogs and commands but a refresh, and refuses new commands until a fresh
+     * presentation (refusal()); a conflict or a lost answer also drops the queued writes and refuses new input and
+     * dialogs (dropDraft()).
      *
      * @param {Object} op - The operation: its kind, run(op) that calls done(op) when it ends, and drop(error).
      * @returns {void}
@@ -433,12 +434,14 @@
         return Array.from(rows).map((row) => row.dataset.rowKey).filter(Boolean);
     }
 
-    // What the page shows now, as a bulk submit and the save of a dialog state it.
+    // What the page shows now; a bulk submit takes it at the press, and a dialog at the click that opens it.
     function disclosure() {
+        const shown = shownKeys();
         return {
-            shown: shownKeys(),
+            shown,
             checked: rowKeys(selectableBoxes(draftTable()).filter((box) => box.checked)),
             hiddenRows: writer.hiddenRows,
+            tokens: shownTokens(shown),
         };
     }
 
@@ -491,17 +494,26 @@
      * Only a writer with no write pending takes it: an accepted READ was sent after every write admitted
      * before it, and no input came after it. A table the writer took before keeps the writer's own
      * revision, which later acknowledgements moved on. The writer never goes back to an older revision of
-     * its draft: it keeps its own and reads the tab again.
+     * its draft: it keeps its own and reads the tab again. A tab without a draft table is a presentation too:
+     * it shows no draft, so nothing on it can be old.
      *
      * @returns {void}
      */
     function adoptPresentation() {
         const table = draftTable();
-        if (!table || table === writer.table || writesPending()) return;
+        if ((table && table === writer.table) || writesPending()) return;
+        writer.table = table;
+        writer.stale = false;
+        writer.outdated = false;
+        writer.choices.clear();
+        if (!table) {
+            writer.hidden = 0;
+            writer.hiddenRows = '';
+            return;
+        }
         const revision = Number(table.dataset.draftRevision);
         // A table of an older revision of this draft shows rows that a later command changed: read the tab again.
         const older = table.dataset.draftId === writer.draftId && revision < writer.revision;
-        writer.table = table;
         writer.draftId = table.dataset.draftId;
         writer.revision = older ? writer.revision : revision;
         writer.hidden = Number(table.dataset.draftHidden);
@@ -513,9 +525,6 @@
             clear: table.dataset.clearUrl,
             management: table.dataset.managementUrl,
         };
-        writer.stale = false;
-        writer.outdated = false;
-        writer.choices.clear();
         updateMembersButton();
         // Also while the navigation that brought the table waits for its end: that READ is the stale one.
         if (older) navigate(window.location.href, 'replace');
@@ -710,9 +719,9 @@
         return status === 409 && !body;
     }
 
-    // An action that acts on what the page shows; a refresh does not.
+    // An action that acts on what the page shows: a dialog, and each command but a refresh.
     function isAction(op) {
-        return op.kind === 'command' && op.command !== 'refresh';
+        return op.kind === 'dialog' || (op.kind === 'command' && op.command !== 'refresh');
     }
 
     /**
@@ -863,7 +872,7 @@
     }
 
     function selectableBoxes(table) {
-        return Array.from(table.querySelectorAll(ROW_CHECKBOX)).filter((box) => !box.disabled);
+        return Array.from(table?.querySelectorAll(ROW_CHECKBOX) || []).filter((box) => !box.disabled);
     }
 
     /**
@@ -1094,7 +1103,7 @@
             elt,
             unlock,
             claims,
-            // The user chose in a dialog for the selection that the page showed when it opened.
+            // The user chose in a dialog for the selection that the page showed at the click that opened it.
             disclosure: claims ? disclosure() : command === 'choice' ? openedDialog.disclosure : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
@@ -1132,15 +1141,25 @@
         const elt = event.detail.elt;
         if (elt.matches?.(DIALOG_OPENER)) {
             event.preventDefault();
+            const notOpened = () => showMessage('The tab changed, so the dialog did not open. Open it again.');
+            if (writer.stale) {
+                notOpened();
+                return;
+            }
             admit({
                 kind: 'dialog',
                 departures,
+                row: elt.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+                disclosure: disclosure(),
                 run: (op) => {
                     if (op.departures === departures) {
                         if (elt.isConnected) event.detail.issueRequest(true);
-                        else showMessage('The tab changed, so the dialog did not open. Open it again.');
+                        else notOpened();
                     }
                     done(op);
+                },
+                drop: (error) => {
+                    if (!error) notOpened();
                 },
             });
             return;
@@ -1271,7 +1290,7 @@
 
     // Whether the request opens a dialog on a page that the user left since.
     function isLeftDialog(xhr) {
-        return dialogs.has(xhr) && dialogs.get(xhr) !== departures;
+        return dialogs.has(xhr) && dialogs.get(xhr).departures !== departures;
     }
 
     /**
@@ -1341,7 +1360,7 @@
             parameters.set('expected_revision', String(writer.revision));
         }
         if (elt.dataset?.draftCommand === 'choice') {
-            parameters.set('tokens', JSON.stringify(shownTokens(op.disclosure.shown)));
+            parameters.set('tokens', JSON.stringify(op.disclosure.tokens));
         }
     });
 
@@ -1354,7 +1373,7 @@
             // Not an htmx event: htmx fires those on the element, which another script can remove meanwhile.
             xhr.addEventListener('loadend', () => finishCommand(op, xhr, xhr.status >= 200 && xhr.status < 300));
         }
-        if (elt.matches(DIALOG_OPENER)) dialogs.set(xhr, departures);
+        if (elt.matches(DIALOG_OPENER)) dialogs.set(xhr, op);
         if (elt.id === LOADER_ID) {
             const { url, history, navEpoch: epoch } = event.detail.requestConfig.triggeringEvent.detail;
             reads.set(xhr, { navEpoch: epoch, inputEpoch, url, history });
@@ -1414,11 +1433,12 @@
                     showMessage('An action needs your confirmation, but you left its page. Go back and start it again.');
                 }
             } else if (!sender.closest(DIALOG)) {
-                openedDialog = {
+                // Only a dialog of the draft stores choices, so only its opener keeps a disclosure.
+                openedDialog = dialogs.get(event.detail.xhr) ?? {
                     row: isCommandAnswer(event.detail)
                         ? writer.running.row
                         : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
-                    disclosure: draftTable() ? disclosure() : null,
+                    disclosure: null,
                 };
             }
         }
@@ -1473,8 +1493,6 @@
     document.addEventListener('htmx:afterSwap', function (event) {
         pageSwap = false;
         const read = reads.get(event.detail.xhr);
-        // An accepted READ of the page or of a filter is the fresh presentation that a refusal waits for.
-        if (read?.accepted && !read.rowKey) writer.outdated = false;
         // The row now shows the draft's choice: a choice after this swap compares with the row.
         if (read?.accepted && read.rowKey) writer.choices.delete(read.rowKey);
         adoptPresentation();

@@ -102,6 +102,18 @@ class Disclosure:
         hidden = hidden_selection(entries, self.shown)
         return shown_live <= self.checked and (not hidden or hidden_digest(hidden) == self.hidden_rows)
 
+    def names(self, entries, row_keys):
+        """
+        Return whether *row_keys* are exactly the rows that the page showed or counted as selected.
+
+        Args:
+            entries (Mapping[str, Entry]): The draft entries.
+            row_keys (Set[str]): The keys of the rows that a command would change.
+
+        """
+        hidden = hidden_selection(entries, self.shown)
+        return hidden_digest(hidden) == self.hidden_rows and row_keys == self.checked | hidden
+
 
 @dataclass(frozen=True)
 class DraftTab:

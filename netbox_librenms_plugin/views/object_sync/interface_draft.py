@@ -337,13 +337,14 @@ class InterfaceMembersView(_MemberChoiceMixin, _DialogCommandView):
         )
 
     def change(self, request, entries, shown):
-        """Store the member for each row that the page showed as selected; a submit writes these rows after it."""
+        """Store the member for the selection that the dialog was opened for; a submit writes these rows after it."""
         member = self.member(request.POST.get("member"))
         picked = self.rows(entries).picked(entries)
         # The page can show another selection at the same revision: input that it could not save.
-        if not self.draft_tab.disclosure(request.POST).covers(entries, picked):
+        if not self.draft_tab.disclosure(request.POST).names(entries, picked):
             raise _CommandRefusal(
-                "The selection is not the one that the page showed. Close the dialog and open it again."
+                "The selection is not the one that the dialog was opened for, or a selected interface that the page "
+                "does not show must be selected again. Check the selection, then open the dialog again."
             )
         if not picked:
             raise _CommandRefusal("No selected interface can take the member. Select the interfaces again.")

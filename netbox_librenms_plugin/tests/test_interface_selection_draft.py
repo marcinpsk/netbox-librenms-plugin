@@ -23,7 +23,7 @@ from netbox_librenms_plugin.assessment.vlans import GLOBAL, scope_choice
 from netbox_librenms_plugin.mapping_owner import NO_MASTER_MESSAGE
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
-from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.sync_rows import hidden_digest, signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
@@ -678,6 +678,41 @@ class TestTheMemberChoice:
         assert [response.status_code for response in answers] == [400, 400]
         assert interface_tab(client, first).table["data-draft-revision"] == tab.table["data-draft-revision"]
         assert post_draft_command(client, hidden, url, member=str(second.pk)).status_code == 204
+
+    @pytest.mark.parametrize(
+        "stated",
+        [{"checked": ["2001", "2002"]}, {"hidden_rows": hidden_digest(["2002"])}],
+        ids=["a row of the page", "a hidden row"],
+    )
+    def test_the_dialog_sets_no_member_of_a_part_of_the_selection_that_it_was_opened_for(self, client, chassis, stated):
+        first, second = chassis
+        tab = select_interfaces(client, first, [2001])
+
+        response = post_draft_command(
+            client,
+            tab,
+            dialog_url(first, "interface_members"),
+            state=draft_state(tab, **stated),
+            member=str(second.pk),
+        )
+
+        assert response.status_code == 400
+        assert interface_tab(client, first).table["data-draft-revision"] == tab.table["data-draft-revision"]
+
+    def test_the_dialog_sets_no_member_while_a_hidden_row_needs_a_new_approval(self, client, chassis):
+        """The page counts the row as selected, and the member cannot go to it."""
+        first, second = chassis
+        select_interfaces(client, first, [2001, 2002], members={2002: first.pk})
+        answered(choose_member(client, interface_tab(client, first), 2002, second.pk))
+        tab = interface_tab(client, first, interfaces_filter_name="Ethernet2/1")
+        assert (tab.checked, tab.table["data-draft-hidden"]) == (["2001"], "1")
+        url = dialog_url(first, "interface_members")
+
+        assert post_draft_command(client, tab, url, member=str(second.pk)).status_code == 400
+
+        answered(check_rows(client, interface_tab(client, first), [2002]))
+        tab = interface_tab(client, first, interfaces_filter_name="Ethernet2/1")
+        assert post_draft_command(client, tab, url, member=str(second.pk)).status_code == 204
 
     def test_a_request_that_the_page_cannot_send_gets_no_exception_text(self, client, chassis):
         first, second = chassis

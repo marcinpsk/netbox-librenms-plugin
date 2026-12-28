@@ -45,6 +45,9 @@ class _TabServer:
         self.hidden = 0
         self.hidden_rows = ""
         self.auto_select = True
+        # Whether the tab shows a draft table, and the prefix of the evidence that its rows show.
+        self.table = True
+        self.evidence = "token"
         self.renders = 0
         # The requests as (kind, fields), the kinds whose answer waits, and the waiting answers.
         self.requests = []
@@ -123,6 +126,12 @@ class _TabServer:
         body = _dialog("interface_vlans.html", label="eth21", lines=lines, scopes=scopes, save_url=f"{API}vlans/")
         return {"status": 200, "content_type": "text/html", "body": body}
 
+    def _move(self):
+        return {"status": 204, "body": ""}
+
+    def _refresh(self):
+        return {"status": 200, "content_type": "text/html", "body": self.tab()}
+
     def _members(self):
         body = _dialog("interface_members.html", members=[{"pk": 2, "name": "member-2"}], save_url=f"{API}members/")
         return {"status": 200, "content_type": "text/html", "body": body}
@@ -146,7 +155,7 @@ class _TabServer:
     def row(self, key):
         self.renders += 1
         checked = " checked" if key in self.checked else ""
-        evidence = "" if key in self.unassigned else f'data-evidence="token-{key}"'
+        evidence = "" if key in self.unassigned else f'data-evidence="{self.evidence}-{key}"'
         return f"""<tr data-row-key="{key}" {evidence} data-requires="{" ".join(REQUIRES[key])}"
             data-rendered="{self.renders}" hx-get="{API}row/" hx-trigger="librenms:row-read" hx-target="this"
             hx-swap="outerHTML" hx-sync="this:replace">
@@ -160,12 +169,14 @@ class _TabServer:
                         hx-trigger="click" hx-target="#htmx-modal-content" hx-swap="innerHTML"
                         hx-sync="#htmx-modal-content:replace">VLANs</button></td></tr>"""
 
-    def body(self):
-        return f"""<style>.modal, .d-none {{ display: none }} .modal.show {{ display: block }}</style>{_navigation_loader()}
-            <div id="librenms-sync-tabs" data-active-tab="interfaces" data-server-key="default">
-              <a id="page-2" data-sync-nav href="?tab=interfaces&amp;interfaces_page=2">2</a>
-              {_menu_markup(auto_select=self.auto_select)}
-              <div id="interfaces" data-sync-filter-tab="interfaces">
+    def tab(self):
+        """Return the content of the tab: the draft table and its controls, or an action that needs no draft."""
+        if not self.table:
+            self.renders += 1
+            return f"""<button type="button" id="move" data-draft-command="action" hx-post="{API}move/" hx-swap="none"
+                data-rendered="{self.renders}">Move</button>"""
+        return f"""<button type="button" id="refresh" data-draft-command="refresh" hx-post="{API}refresh/"
+                        hx-target="#interfaces">Refresh</button>
                 <button type="submit" form="interface-sync-form" id="sync-selected">
                   <span class="spinner spinner-border d-none"></span>Sync Selected Interfaces</button>
                 <button type="button" id="bulk-vc-member-button" data-draft-dialog hx-get="{API}members/"
@@ -181,7 +192,14 @@ class _TabServer:
                        data-selection-url="{escape(API)}selection/" data-option-url="{escape(API)}option/"
                        data-choice-url="{escape(API)}choice/">
                   <tbody>{"".join(self.row(key) for key in REQUIRES)}</tbody>
-                </table></form>
+                </table></form>"""
+
+    def body(self):
+        return f"""<style>.modal, .d-none {{ display: none }} .modal.show {{ display: block }}</style>{_navigation_loader()}
+            <div id="librenms-sync-tabs" data-active-tab="interfaces" data-server-key="default">
+              <a id="page-2" data-sync-nav href="?tab=interfaces&amp;interfaces_page=2">2</a>
+              {_menu_markup(auto_select=self.auto_select)}
+              <div id="interfaces" data-sync-filter-tab="interfaces">{self.tab()}
               </div>
             </div>
             <div id="htmx-modal" class="modal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"
@@ -600,11 +618,18 @@ def test_a_dialog_save_without_an_answer_reads_the_draft_and_does_not_say_that_n
     assert server.wait_for("selection")["expected_revision"] == "6"
 
 
-def _reopened_after_a_failed_save(page, server):
-    """Show A as selected, select B instead during a save that fails, and open the members dialog on that page."""
+def _read_a_tab_without_a_table(page, server):
+    """Read the tab as the cache check does, when the server shows no draft on it any more."""
+    server.table = False
+    page.evaluate("document.dispatchEvent(new CustomEvent('lnms-results-stale'))")
+    expect(page.locator("#librenms-interface-table")).to_have_count(0)
+
+
+@pytest.mark.parametrize("pressed", ["before the answer", "during the read"])
+def test_no_dialog_opens_on_the_selection_that_a_failed_save_dropped(page, server, pressed):
     server.checked = {"20"}
     server.open()
-    server.hold.add("save")
+    server.hold |= {"save", "page"}
     server.refusal = {"status": 500, "content_type": "text/plain", "body": "Failed."}
     dialog = _open_vlans(page)
     dialog.locator("button[type=submit]").click()
@@ -613,18 +638,102 @@ def _reopened_after_a_failed_save(page, server):
     expect(dialog).to_be_hidden()
     _box(page, "20").uncheck()
     _box(page, "30").check()
-    page.click("#bulk-vc-member-button")
-    server.hidden_rows = "rows-after-the-read"
-    server.hold.add("page")
+    if pressed == "before the answer":
+        page.click("#bulk-vc-member-button")
     server.release()
     server.wait_for("page")
-    server.refusal = None
+    if pressed == "during the read":
+        page.click("#bulk-vc-member-button")
+    server.release()
+    expect(_box(page, "20")).to_be_checked()
+
+    page.wait_for_timeout(200)
+    assert "members" not in [sent for sent, _fields in server.requests]
+    # The user opens it again on the selection that the page shows now.
+    page.click("#bulk-vc-member-button")
     expect(dialog.locator("#interface-members-form")).to_be_visible()
-    return dialog
+
+
+def test_no_dialog_opens_on_the_input_that_the_server_refused_before_it(page, server):
+    server.open()
+    held = []
+    page.route(f"{API}selection/", lambda route: held.append(route))
+    _box(page, "30").check()
+    page.click("#bulk-vc-member-button")
+    server.wait_until(lambda: held)
+
+    held[0].fulfill(status=400, content_type="text/plain", body="Row 30 is gone.")
+
+    server.wait_for("page")
+    expect(page.locator("#librenms-draft-notice")).to_contain_text("Row 30 is gone.")
+    page.wait_for_timeout(200)
+    assert "members" not in [sent for sent, _fields in server.requests]
+
+
+@pytest.mark.parametrize("read", ["before the dialog came", "under the dialog"])
+def test_the_members_dialog_names_the_selection_of_the_click_that_opened_it(page, server, read):
+    server.checked = {"20"}
+    server.hidden_rows = "rows-at-the-click"
+    server.open()
+    server.hold.add("members")
+    page.click("#bulk-vc-member-button")
+    server.wait_for("members")
+    dialog = page.locator("#htmx-modal")
+    if read == "under the dialog":
+        server.release()
+        expect(dialog).to_be_visible()
+    # Another window changed the selection and its rows.
+    server.checked, server.hidden_rows, server.evidence = {"30"}, "rows-after-the-read", "later"
+    _read_tab(page)
+    if read == "before the dialog came":
+        server.release()
+
+    dialog.locator("button[type=submit]").click()
+
+    sent = server.wait_for("members_save")
+    assert (json.loads(sent["checked"]), sent["hidden_rows"]) == (["20"], "rows-at-the-click")
+    assert json.loads(sent["shown"]) == list(REQUIRES)
+    assert json.loads(sent["tokens"]) == {key: f"token-{key}" for key in REQUIRES}
+
+
+@pytest.mark.parametrize("read", ["before the dialog came", "under the dialog"])
+def test_a_dialog_save_after_the_draft_table_went_away_reaches_the_server(page, server, read):
+    server.checked = {"20"}
+    server.open()
+    server.hold.add("members")
+    page.click("#bulk-vc-member-button")
+    server.wait_for("members")
+    dialog = page.locator("#htmx-modal")
+    if read == "under the dialog":
+        server.release()
+        expect(dialog).to_be_visible()
+    _read_a_tab_without_a_table(page, server)
+    if read == "before the dialog came":
+        server.release()
+    server.refusal = _refused_save(409)
+    rendered = page.locator("#move").get_attribute("data-rendered")
+
+    dialog.locator("button[type=submit]").click()
+
+    assert json.loads(server.wait_for("members_save")["checked"]) == ["20"]
+    expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
+    page.evaluate("hideModal(document.getElementById('htmx-modal'))")
+    expect(page.locator("#move")).not_to_have_attribute("data-rendered", rendered)
+    page.click("#move")
+    server.wait_for("move")
 
 
 def test_no_dialog_save_goes_while_the_page_reads_the_draft_again(page, server):
-    dialog = _reopened_after_a_failed_save(page, server)
+    server.checked = {"20"}
+    server.open()
+    page.click("#bulk-vc-member-button")
+    dialog = page.locator("#htmx-modal")
+    expect(dialog).to_be_visible()
+    server.hold.add("page")
+    page.route(f"{API}selection/", lambda route: route.fulfill(status=409))
+    # The dialog covers the row for a user; a write that waited gives the same answer.
+    _box(page, "30").evaluate("box => box.click()")
+    server.wait_for("page")
 
     dialog.locator("button[type=submit]").click()
 
@@ -634,17 +743,35 @@ def test_no_dialog_save_goes_while_the_page_reads_the_draft_again(page, server):
     assert "members_save" not in [sent for sent, _fields in server.requests]
 
 
-def test_the_members_dialog_names_the_selection_that_the_page_showed_when_it_opened(page, server):
-    server.hidden_rows = "rows-at-the-open"
-    dialog = _reopened_after_a_failed_save(page, server)
-    server.release()
-    expect(_box(page, "20")).to_be_checked()
-
+def test_an_action_without_a_draft_goes_when_the_read_after_a_conflict_brought_no_table(page, server):
+    server.open()
+    dialog = _open_vlans(page)
+    server.refusal = _refused_save(409)
+    # Another window migrated the device.
+    server.table = False
     dialog.locator("button[type=submit]").click()
+    expect(page.locator("#librenms-interface-table")).to_have_count(0)
+    page.evaluate("hideModal(document.getElementById('htmx-modal'))")
 
-    sent = server.wait_for("members_save")
-    assert (json.loads(sent["checked"]), sent["hidden_rows"]) == (["30"], "rows-at-the-open")
-    assert json.loads(sent["shown"]) == list(REQUIRES)
+    page.click("#move")
+
+    server.wait_for("move")
+
+
+@pytest.mark.parametrize("status", [400, 409])
+def test_an_action_without_a_draft_goes_when_a_refresh_brought_no_table(page, server, status):
+    server.open()
+    server.hold.add("page")
+    page.route(f"{API}selection/", lambda route: route.fulfill(status=status))
+    _box(page, "30").check()
+    server.wait_for("page")
+    server.table = False
+    page.click("#refresh")
+    expect(page.locator("#librenms-interface-table")).to_have_count(0)
+
+    page.click("#move")
+
+    server.wait_for("move")
 
 
 def test_a_save_without_an_answer_also_says_that_the_input_after_it_was_lost(page, server):
