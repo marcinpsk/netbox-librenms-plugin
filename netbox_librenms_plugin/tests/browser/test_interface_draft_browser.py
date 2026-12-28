@@ -748,7 +748,10 @@ def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, s
     assert (sent["draft_id"], sent["expected_revision"]) == ("draft-1", "5")
     expect(dialog.locator("[data-dialog-refusal]")).to_be_visible()
     assert (server.draft, server.revision) == version
-    expect(page.locator('tr[data-row-key="21"]')).not_to_have_attribute("data-rendered", rendered)
+    # The page reads its draft again, but not when it already shows a newer one.
+    page.evaluate("librenmsSyncDraft.flush()")
+    row = expect(page.locator('tr[data-row-key="21"]'))
+    (row.to_have_attribute if version[0] == "draft-2" else row.not_to_have_attribute)("data-rendered", rendered)
     page.keyboard.press("Escape")
     expect(dialog).to_be_hidden()
     # The next dialog opens on the draft that the page read.
@@ -756,6 +759,38 @@ def test_a_dialog_stores_nothing_in_a_draft_that_changed_after_it_opened(page, s
     dialog.locator("button[type=submit]:enabled").click()
     expect(dialog).to_be_hidden()
     assert server.revision == version[1] + 1
+
+
+@pytest.mark.parametrize("status", [204, 409, 500])
+def test_a_dialog_save_after_another_tab_came_changes_nothing_in_the_draft_of_that_tab(page, server, status):
+    server.open()
+    server.hold |= {"page", "save"}
+    page.click("#page-2")
+    server.wait_for("page")
+    # The link shows another tab with a draft of its own; the user opens a dialog before the tab comes.
+    dialog = _open_vlans(page)
+    server.draft, server.revision = "draft-ip", 1
+    server.held[0][2].update(server._page())
+    server.release()
+    expect(page.locator("#librenms-interface-table")).to_have_attribute("data-draft-id", "draft-ip")
+    server.hold.remove("page")
+    server.requests.clear()
+    dialog.locator("button[type=submit]").click()
+    sent = server.wait_for("save")
+    assert (sent["draft_id"], sent["expected_revision"]) == ("draft-1", "5")
+    headers = {"X-Draft-Revision": "6", "HX-Trigger": json.dumps({"lnms-results-stale": None, "closeModal": None})}
+    server.held.pop()[1].fulfill(
+        status=status, headers=headers if status == 204 else {}, body="Failed." if status == 500 else ""
+    )
+    expect(dialog.locator("[data-dialog-refusal]")).to_be_visible(visible=status != 204)
+    page.evaluate("hideModal(document.getElementById('htmx-modal'))")
+    page.wait_for_timeout(500)
+
+    # Only a stored choice asks for the results, and once.
+    assert [kind for kind, _fields in server.requests].count("page") == (1 if status == 204 else 0)
+    _box(page, "20").check()
+    sent = server.wait_for("selection")
+    assert (sent["draft_id"], sent["expected_revision"]) == ("draft-ip", "1")
 
 
 def test_a_dialog_that_the_user_opens_during_the_save_of_another_one_can_save(page, server):

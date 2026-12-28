@@ -1108,8 +1108,8 @@ SELECTION_URL = f"{PAGE_URL}selection/"
 ROW = 'tr[data-row-key="900"]'
 
 
-def _write_page(selected=False):
-    """Return the tab on a draft with one row, its fetch writes, and the dialog of the page around the tabs."""
+def _write_page(revision=5):
+    """Return the tab on *revision* of a draft with one row, which the first write ticks, its fetch writes, and the dialog of the page around the tabs."""
     controls = f"""
         <button type="button" class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
           data-sync-url="{PAGE_URL}lag/">LAG</button>
@@ -1117,11 +1117,11 @@ def _write_page(selected=False):
         <button type="button" id="confirm-delete-interfaces">Delete</button>
         <button type="submit" id="create-vrf" name="create_vrf" value="1" data-confirm="Create the VRF?">VRF</button>"""
     row = f"""<tbody><tr data-row-key="900" data-evidence="token-900">
-        <td><input type="checkbox" name="select" value="900"{" checked" if selected else ""}></td>
+        <td><input type="checkbox" name="select" value="900"{" checked" if revision > 5 else ""}></td>
         <td><button type="button" class="vlan-edit-btn" hx-get="{VLANS_URL}" data-draft-dialog hx-trigger="click"
           hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace">VLANs</button></td>
         </tr></tbody>"""
-    draft = f"""data-draft-id="draft-1" data-draft-revision="{6 if selected else 5}" data-draft-hidden="0"
+    draft = f"""data-draft-id="draft-1" data-draft-revision="{revision}" data-draft-hidden="0"
         data-draft-hidden-rows="" data-selection-url="{SELECTION_URL}" """
     shell = """<div id="librenms-sync-tabs" data-active-tab="interfaces"><div id="interfaces">@@</div></div>
         <div class="modal" id="htmx-modal" tabindex="-1" style="display: none"><div class="modal-dialog">
@@ -1164,7 +1164,7 @@ def _serve_write_page(page):
 
     page.route(
         f"{PAGE_URL}**",
-        lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page(bool(selections))),
+        lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page(6 if selections else 5)),
     )
     page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
     for url in (SYNC_ROUTE, *WRITE_ROUTES.values()):
@@ -1413,7 +1413,13 @@ def test_a_filter_that_runs_when_a_sync_starts_does_not_change_the_page(page, ou
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
     expect(page.locator("#id_interfaces_q")).to_have_value("eth")
     page.evaluate("document.querySelector('tr[data-row-key]').dataset.old = 'true'")
+    reads = []
 
+    def read(route):
+        reads.append(route.request.url)
+        route.fulfill(status=200, content_type="text/html", body=_write_page(7 if outcome == "success" else 6))
+
+    page.route(f"{PAGE_URL}?**", read)
     if outcome == "success":
         headers = {"HX-Reswap": "none", "HX-Trigger": '{"lnms-results-stale": null}', "X-Draft-Revision": "7"}
         write.fulfill(status=200, content_type="text/html", headers=headers, body="")
@@ -1428,6 +1434,7 @@ def test_a_filter_that_runs_when_a_sync_starts_does_not_change_the_page(page, ou
     page.wait_for_timeout(700)
     assert len(held) == 1
     assert page.url == url
+    assert reads == [url]
 
 
 @pytest.mark.parametrize("failure", ["network", "status"])

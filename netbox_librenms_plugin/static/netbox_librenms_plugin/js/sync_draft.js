@@ -1240,12 +1240,14 @@
     function finishCommand(op, xhr, succeeded) {
         if (writer.running !== op) return;
         const revision = succeeded ? numberOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
-        if (revision !== null) {
+        // A dialog can outlive its page: its answer says nothing about the draft that the page shows now.
+        const shown = !op.version || op.version.draftId === writer.draftId;
+        if (revision !== null && shown) {
             writer.revision = revision;
             // A dialog changed rows that the page still shows as they were; its answer asks for the results.
             if (op.command === 'choice') writer.outdated = true;
-        } else if (op.command === 'choice' && op.xhr) {
-            refuseDialog(op, xhr);
+        } else if (revision === null && op.command === 'choice' && op.xhr) {
+            refuseDialog(op, xhr, shown);
         } else if (op.claims && op.xhr) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
@@ -1264,9 +1266,10 @@
      *
      * @param {Object} op - The command of the dialog.
      * @param {XMLHttpRequest} xhr - Its answer, or a request without one.
+     * @param {boolean} shown - Whether the page still shows the draft of the dialog.
      * @returns {void}
      */
-    function refuseDialog(op, xhr) {
+    function refuseDialog(op, xhr, shown) {
         const open = op.departures === departures && op.elt.closest(DIALOG)?.classList.contains('show');
         const conflicts = isConflict(xhr.status, xhr.responseText);
         const refused = !conflicts && xhr.status >= 400 && xhr.status < 500;
@@ -1277,7 +1280,7 @@
               : `The save was not confirmed. ${xhr.status ? xhrErrorMessage(xhr) : 'The server did not answer.'}`;
         // A notice of the page would cover the open dialog, so the dialog says it.
         if (open) showDialogRefusal(op.elt, refused ? reason : `${reason} Close this dialog and open it again.`);
-        if (!refused) {
+        if (!refused && shown) {
             dropDraft(open ? null : reason);
         } else if (!open) {
             showMessage(reason);
