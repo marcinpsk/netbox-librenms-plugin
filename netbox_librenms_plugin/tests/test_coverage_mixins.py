@@ -123,7 +123,7 @@ class TestBuildMigratedContextLazyWinner:
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
 
-        from netbox_librenms_plugin.tests.conftest import make_device
+        from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
         from netbox_librenms_plugin.utils import build_migrated_context
         from netbox_librenms_plugin.server_mappings import mark_migrated
         from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
@@ -132,10 +132,11 @@ class TestBuildMigratedContextLazyWinner:
         donor = make_device("bmc-donor")
         apply_mapping_change(donor, mark_migrated(donor, winner.pk, "default"))
         donor.save()
+        viewer = make_superuser("bmc-viewer")
 
         # Building the context must NOT fetch the winner row (the boolean-only partials never read it).
         with CaptureQueriesContext(connection) as cap_build:
-            ctx = build_migrated_context(donor, "default")
+            ctx = build_migrated_context(donor, "default", user=viewer)
         assert ctx["migrated_to_marker"].device_id == winner.pk  # banner boolean present
         assert self._winner_lookups(cap_build, winner.pk) == []  # winner Device not fetched yet
 

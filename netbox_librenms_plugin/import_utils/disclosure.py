@@ -153,6 +153,15 @@ def visible_object_label(obj, user) -> tuple[str, str] | None:
     return ("VM" if model_name == "virtualmachine" else "device", name)
 
 
+def visible_named_label(obj, user) -> str | None:
+    """Return ``"<object_label> '<name>'"`` when *user* may see *obj* and it has a name, else ``None``."""
+    model_name = obj._meta.model_name
+    scope = ViewerScope(user)
+    # visible_object_label() names an unnamed object UNNAMED_OBJECT_LABEL; this label names no unnamed object.
+    name = scope.name_of(model_name, obj.pk) if scope.can_see(model_name, obj.pk) else None
+    return f"{'VM' if model_name == 'virtualmachine' else 'device'} '{name}'" if name else None
+
+
 def serial_conflict_text(conflict, serial: str, user) -> str:
     """
     Return the text that tells *user* why serial *serial* is not written.

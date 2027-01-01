@@ -14,7 +14,7 @@ from django.views import View
 from utilities.exceptions import PermissionsViolation
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import Discovery, RowFacts, Signal, log_refusal, named_verdict, recheck
+from netbox_librenms_plugin.identity_rule import RowFacts, log_refusal, named_verdict, recheck
 from netbox_librenms_plugin.assessment.mapping_lifecycle import host_change_action
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text, visible_object_label
@@ -77,7 +77,7 @@ from netbox_librenms_plugin.server_mappings import (
     save_mapping_fields,
     set_preference,
 )
-from netbox_librenms_plugin.server_selection import build_server_mappings
+from netbox_librenms_plugin.server_selection import build_server_mappings, installation_default_server_key
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.transactions import (
     TRY_AGAIN_MESSAGE,
@@ -130,7 +130,6 @@ _REFUSAL_LEVELS = {
 VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
 VC_SERIALS_NO_CHASSIS = "Device is not part of a virtual chassis"
-VC_SERIALS_NO_LINK = "The virtual chassis stores no LibreNMS ID on this server."
 VC_INVENTORY_UNREADABLE = "Could not read the LibreNMS inventory."
 # The refusals that only a stale page or a hand-made post meets; format them with the names in braces.
 DEVICE_GONE = "Device no longer exists."
@@ -574,7 +573,7 @@ def _live_platform_row(view, subject, server_key):
     """
     source = mapping_owner(subject)
     if source.pk != subject.pk and not view.restricted_queryset(type(source), "change").filter(pk=source.pk).exists():
-        # Discovery stores the master's ID, and the writer needs change on every member: refuse before any lookup.
+        # The writer needs change on every member, the master included: refuse before any lookup.
         return None, None, None, CHASSIS_MEMBER_DENIED_MESSAGE
     checked = view.live_host_row(source)
     refusal = view.host_row_refusal(source, checked)
@@ -1045,13 +1044,11 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
             return LIBRENMS_SERVER_UNCONFIGURED, None
-        # The dialog reads the inventory of the mapping owner; a read check must not store a discovered ID.
+        # The dialog reads the inventory of the mapping owner.
         source = mapping_owner(device)
-        checked = self.live_host_row(source, discovery=Discovery.NONE)
+        checked = self.live_host_row(source)
         if refusal := self.host_row_refusal(source, checked):
             return refusal, None
-        if checked.signal is not Signal.STORED:
-            return VC_SERIALS_NO_LINK, None
         success, inventory = self.librenms_api.get_device_inventory(checked.device_id, missing_is_empty=True)
         if not success:
             return VC_INVENTORY_UNREADABLE, None
@@ -1227,6 +1224,10 @@ class _SerialsRefused(Exception):
 _SERIAL_MISMATCH_MESSAGE = (
     "Serial number not confirmed: the device does not hold the LibreNMS serial, or another device holds it too. "
     "Cannot convert the legacy ID."
+)
+LEGACY_ID_OTHER_SERVER = (
+    "A legacy LibreNMS ID belongs to the installation default server, not to '{server}'. "
+    "Convert it on the default server."
 )
 
 
@@ -1499,7 +1500,6 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows
     A change that replaces an own ID or removes or replaces an OOB ID needs a confirmation.
     Two host changes at once are refused: each one has its own confirmation.
     """
-    entry = host_entry(owner, server_key)
 
     def verdict_for(role, identity, slots):
         holder = device_identity_owner(server_key, identity, exclude_model=type(owner), exclude_pk=owner.pk)
@@ -1510,6 +1510,7 @@ def _editor_host_change(owner, server_key, own_id, oob_id, oob_type, shown, rows
         return named_verdict(owner, server_key, role, rows[identity], slots)
 
     try:
+        entry = host_entry(owner, server_key)
         change = edit_server(
             owner,
             server_key,
@@ -1726,9 +1727,13 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
             messages.error(request, "librenms_id is not a valid integer; cannot convert.")
             return self._sync_url(object_type, pk)
         librenms_id = mapping.legacy.readable_id
+        # The sync page opens a legacy ID only on the installation default server, so the conversion binds only there.
+        if server_key != installation_default_server_key():
+            messages.error(request, LEGACY_ID_OTHER_SERVER.format(server=server_key))
+            return self._sync_url(object_type, pk)
 
         # The conversion binds the ID to one server, so the row must be this object there.
-        checked = self.live_host_row(obj, discovery=Discovery.NONE)
+        checked = self.live_host_row(obj)
         if refusal := self.host_row_refusal(obj, checked):
             messages.error(request, refusal)
             return self._sync_url(object_type, pk)

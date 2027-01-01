@@ -16,6 +16,7 @@ from django.urls import reverse
 from django.contrib import messages
 from django.utils.html import escape
 
+from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE, NO_MASTER_MESSAGE, NOT_OWNER_MESSAGE
 from netbox_librenms_plugin.models import LibreNMSSettings
 from netbox_librenms_plugin.tests.conftest import (
@@ -26,7 +27,12 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.link_intent_helpers import message_texts
-from netbox_librenms_plugin.tests.mapping_fixtures import mapped_on_server_constraint, mapping_summary, seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    mapped_on_server_constraint,
+    mapping_summary,
+    oob_change,
+    seed_mapping,
+)
 from netbox_librenms_plugin.tests.mock_librenms_server import librenms_mock_server
 from netbox_librenms_plugin.tests.test_server_mapping_edit import _editor_forms
 from netbox_librenms_plugin.tests.view_test_helpers import (
@@ -335,7 +341,7 @@ def test_a_donor_page_names_no_winner_that_the_viewer_may_not_see(client, server
 
     assert bool(response.context.get("server_selection_blocked")) is (server_key == RETIRED)
     assert response.context["migrated_to_marker"] is not None
-    assert response.context["migrated_to_winner_hidden"] is True
+    assert response.context["migrated_to_winner_hidden"]() is True
     html = response.content.decode()
     assert winner.name not in html
     assert winner.get_absolute_url() not in html
@@ -385,7 +391,7 @@ def test_misplaced_ids_block_discovery_on_the_master(client, servers):
 
 
 @pytest.mark.django_db
-def test_discovery_never_stores_an_id_on_a_member_that_is_not_the_master(client, servers):
+def test_a_member_refresh_never_looks_up_or_stores_an_id_on_the_member(client, servers):
     _vc, (master, member) = _chassis("owner-member-discovery")
     seed_mapping(master, PRIMARY, own=7022)
     member.primary_ip4 = ip_on(member, "198.18.71.2/24", "mgmt0")
@@ -401,7 +407,9 @@ def test_discovery_never_stores_an_id_on_a_member_that_is_not_the_master(client,
 
     assert mapping_summary(_fresh(member)) == {}
     assert response.status_code == 200
-    assert escape(NOT_OWNER_MESSAGE) in response.content.decode()
+    # IP addresses belong to the member itself, which has no stored link: the refresh refuses and asks nothing.
+    assert _requests(servers) == []
+    assert "Not linked to " in response.content.decode()
 
 
 @pytest.mark.django_db
@@ -430,6 +438,8 @@ def test_a_member_page_keeps_the_migration_marker_of_the_master(client, servers)
     stored = read_mapping(_fresh(master))
     assert stored.own_id(PRIMARY) is None
     assert stored.migrated_to(PRIMARY).device_id == winner.pk
+    # The marker of the master is a merge, not a stored mapping that needs repair.
+    assert response.context["link"] is None
 
 
 @pytest.mark.django_db
@@ -572,6 +582,43 @@ def test_move_refuses_a_chassis_that_has_no_misplaced_data(client, servers, stat
     assert response.status_code == 302
     assert domain_state() == before
     assert message_texts(response) == [NO_MASTER_MESSAGE if state == "no-master" else NOTHING_TO_MOVE_MESSAGE]
+
+
+@pytest.mark.django_db
+def test_move_refuses_a_chassis_with_a_member_whose_custom_fields_are_not_an_object(client, servers):
+    from netbox_librenms_plugin.mapping_owner import MALFORMED_MESSAGE
+
+    _vc, (_master, holder, malformed) = _chassis("owner-move-malformed", count=3)
+    seed_mapping(holder, PRIMARY, own=7071)
+    Device.objects.filter(pk=malformed.pk).update(custom_field_data=[])
+    client.force_login(make_superuser("owner-move-malformed"))
+    before = domain_state()
+
+    response = _move(client, holder)
+
+    assert response.status_code == 302
+    assert domain_state() == before
+    assert message_texts(response) == [MALFORMED_MESSAGE]
+
+
+@pytest.mark.django_db
+def test_move_refuses_a_chassis_whose_master_custom_fields_are_not_an_object(client, servers):
+    from netbox_librenms_plugin.mapping_owner import MALFORMED_MESSAGE
+
+    _vc, (master, holder) = _chassis("owner-move-malformed-master")
+    seed_mapping(holder, PRIMARY, own=7072)
+    Device.objects.filter(pk=master.pk).update(custom_field_data=[])
+    client.force_login(make_superuser("owner-move-malformed-master"))
+    before = domain_state()
+
+    problem = client.get(_sync_url(holder)).context["chassis_owner_problem"]
+    response = _move(client, holder)
+
+    assert (problem["problem"], problem["can_move"]) == ("malformed", False)
+    assert [entry["name"] for entry in problem["holders"]] == [master.name]
+    assert response.status_code == 302
+    assert domain_state() == before
+    assert message_texts(response) == [MALFORMED_MESSAGE]
 
 
 @pytest.mark.django_db
@@ -858,6 +905,40 @@ def test_a_serial_match_on_a_member_of_a_chassis_without_an_owner_gets_no_role(c
 
 
 @pytest.mark.django_db
+def test_an_oob_link_refuses_an_unmarked_master_whose_chassis_member_holds_a_merge_marker(client, servers):
+    from netbox_librenms_plugin.import_utils.device_operations import validate_device_for_import
+    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+    from netbox_librenms_plugin.tests.conftest import make_device
+
+    winner = make_device("owner-merged-member-winner")
+    _vc, (master, member) = _chassis("owner-merged-member")
+    seed_mapping(member, PRIMARY, migrated_to=winner.pk)
+    servers.primary.device_info_response(
+        device_id=7147, hostname=master.name, hardware="Test chassis", os="idrac", serial="", ip=""
+    )
+    servers.primary.vc_inventory_callable(7147, [], {})
+    api = LibreNMSAPI(server_key=PRIMARY)
+
+    validation = validate_device_for_import(api.get_device_info(7147)[1], api=api, server_key=PRIMARY)
+    client.force_login(make_superuser("owner-merged-member"))
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[7147]),
+        {"server_key": PRIMARY, "existing_device_id": master.pk},
+        HTTP_HX_REQUEST="true",
+    )
+
+    # The preview reads the writer's check; the locked owner check also refuses the marker of a non-master member.
+    assert validation["oob_candidate"] is None
+    assert response["HX-Reswap"] == "none"
+    assert mapping_summary(_fresh(master)) == {}
+    assert mapping_summary(_fresh(member)) == {PRIMARY: {"migrated_to": winner.pk}}
+    # The POST refuses before the builder, so the builder is called directly: it must refuse on its own.
+    with pytest.raises(ValueError) as refused:
+        oob_change(_fresh(master), PRIMARY, 7147, oob_type="oob")
+    assert str(refused.value) == REFUSALS[Reason.MERGED]
+
+
+@pytest.mark.django_db
 def test_a_device_type_sync_refuses_a_hostname_match_in_a_chassis_without_an_owner(client, servers):
     from dcim.models import DeviceType
 
@@ -1101,82 +1182,6 @@ def test_a_legacy_conversion_refuses_a_master_that_lost_the_master_role_during_t
 
 def _paths(server):
     return [request["path"] for request in server.requests]
-
-
-@pytest.mark.django_db
-def test_discovery_refuses_a_device_that_joined_a_chassis_as_a_member_after_it_was_read(servers):
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI, LibreNMSIDConflictError
-    from netbox_librenms_plugin.tests.conftest import make_device
-
-    chassis, (master,) = _chassis("owner-discovery-join", count=1)
-    seed_mapping(master, PRIMARY, own=7140)
-    joiner = make_device("owner-discovery-join-late")
-    joiner.primary_ip4 = ip_on(joiner, "198.18.73.1/24", "mgmt0")
-    joiner.save()
-    stale = _fresh(joiner)
-    joiner.virtual_chassis = chassis
-    joiner.vc_position = 2
-    joiner.save()
-    servers.primary.register("/api/v0/devices/198.18.73.1", {"status": "ok", "devices": [{"device_id": 7141}]})
-
-    with pytest.raises(LibreNMSIDConflictError, match=NOT_OWNER_MESSAGE):
-        LibreNMSAPI(server_key=PRIMARY).get_librenms_id(stale, store=True)
-
-    assert mapping_summary(_fresh(joiner)) == {}
-    assert mapping_summary(_fresh(master)) == {PRIMARY: {"own": 7140}}
-
-
-@pytest.mark.django_db
-def test_without_the_mapping_field_discovery_caches_no_id_for_a_member_that_is_not_the_master(client, servers):
-    from extras.models import CustomField
-
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-
-    CustomField.objects.filter(name="librenms_id").delete()
-    _vc, (_master, member) = _chassis("owner-cache-discovery")
-    member.primary_ip4 = ip_on(member, "198.18.74.1/24", "mgmt0")
-    member.save()
-    servers.primary.register("/api/v0/devices/198.18.74.1", {"status": "ok", "devices": [{"device_id": 7150}]})
-    client.force_login(make_superuser("owner-cache-discovery"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_ipaddress_sync", args=[member.pk]),
-        {"server_key": PRIMARY},
-        HTTP_HX_REQUEST="true",
-    )
-
-    assert response.status_code == 200
-    assert escape(NOT_OWNER_MESSAGE) in response.content.decode()
-    assert LibreNMSAPI(server_key=PRIMARY).get_cached_librenms_ids([member]) == [None]
-    assert "/api/v0/devices/7150/ip" not in _paths(servers.primary)
-
-
-@pytest.mark.django_db
-def test_without_the_mapping_field_a_member_refresh_reads_no_cached_id(client, servers):
-    from django.core.cache import cache
-    from extras.models import CustomField
-
-    from netbox_librenms_plugin.acquisition.coordinator import SubjectNotMapped, acquire, plan_acquisition
-    from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-
-    CustomField.objects.filter(name="librenms_id").delete()
-    _vc, (_master, member) = _chassis("owner-cache-read")
-    # The member held this ID before it joined the chassis.
-    cache.set(librenms_id_cache_key(member, PRIMARY), 7160, timeout=300)
-    client.force_login(make_superuser("owner-cache-read"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:device_ipaddress_sync", args=[member.pk]),
-        {"server_key": PRIMARY},
-        HTTP_HX_REQUEST="true",
-    )
-    with pytest.raises(SubjectNotMapped):
-        acquire(plan_acquisition(member, server_key=PRIMARY, resources=[Resource.IP_ADDRESSES]))
-
-    assert response.status_code == 200
-    assert response.context["ip_sync"]["table"] is None
-    assert not any(path.startswith("/api/v0/devices/7160") for path in _paths(servers.primary))
 
 
 _WAITING_WRITERS = {

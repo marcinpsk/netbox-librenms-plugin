@@ -265,7 +265,7 @@ def _read_unknown_keys(raw, known, path, found) -> None:
     found.reasons.extend(Reason("unknown_key", (*path, key)) for key in sorted(set(raw) - known))
 
 
-def _read_oob(raw, path, space, found):
+def _read_oob(raw, path, found):
     """Return ``(recorded, id, type)`` of an OOB entry. A null entry is no OOB entry."""
     if raw is None:
         return False, None, None
@@ -278,8 +278,6 @@ def _read_oob(raw, path, space, found):
     if oob_type is not None and not isinstance(oob_type, str):
         found.reasons.append(Reason("invalid_oob_type", (*path, "type")))
         oob_type = None
-    if raw and space == SPACE_PORT:
-        found.reasons.append(Reason("oob_in_port_space", path))
     return bool(raw), oob_id, oob_type
 
 
@@ -318,21 +316,31 @@ def _add_server_state(target, space, server_key, state, found) -> None:
         found.identities.append(Identity(server_key, space, oob_id, is_own=False, is_oob=True))
 
 
-def _read_entry(target, space, server_key, entry, found) -> None:
-    """Read one server entry: a bare id, or a dict with an own id, an OOB entry and a migration marker."""
+def _read_entry_shape(server_key, entry, space, found):
+    """Return ``(own id, OOB id, OOB recorded, OOB type, marker)`` of one server entry in the identity *space*."""
     path = (server_key,)
     if not isinstance(entry, dict):
-        own_id = _read_id(entry, path, found)
-        _add_server_state(target, space, server_key, (own_id, None, False, None, None), found)
-        return
+        return _read_id(entry, path, found), None, False, None, None
     _read_unknown_keys(entry, ENTRY_KEYS, path, found)
     own_id = _read_id(entry.get("id"), (*path, "id"), found)
-    oob_recorded, oob_id, oob_type = _read_oob(entry.get("oob"), (*path, "oob"), space, found)
-    marker = None
-    # A marker beside a live id has no effect, so it is dropped.
-    if own_id is None and oob_id is None:
-        marker = _read_marker(entry.get(MIGRATED_TO_FIELD), server_key, (*path, MIGRATED_TO_FIELD), found)
-    _add_server_state(target, space, server_key, (own_id, oob_id, oob_recorded, oob_type, marker), found)
+    oob_recorded, oob_id, oob_type = _read_oob(entry.get("oob"), (*path, "oob"), found)
+    if oob_recorded and space == SPACE_PORT:
+        found.reasons.append(Reason("oob_in_port_space", (*path, "oob")))
+    # The runtime records a dict marker as a merge beside any own or OOB ID, so the marker is read for every entry.
+    marker = _read_marker(entry.get(MIGRATED_TO_FIELD), server_key, (*path, MIGRATED_TO_FIELD), found)
+    return own_id, oob_id, oob_recorded, oob_type, marker
+
+
+def entry_shape_reasons(server_key, entry, space) -> tuple:
+    """Return why one server entry in the identity *space* does not convert; a valid entry gives ()."""
+    found = _Found()
+    _read_entry_shape(server_key, entry, space, found)
+    return tuple(sorted(found.reasons))
+
+
+def _read_entry(target, space, server_key, entry, found) -> None:
+    """Read one server entry: a bare id, or a dict with an own id, an OOB entry and a migration marker."""
+    _add_server_state(target, space, server_key, _read_entry_shape(server_key, entry, space, found), found)
 
 
 def _read_scoped(target, space, value, found) -> None:

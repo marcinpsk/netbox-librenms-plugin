@@ -7,14 +7,17 @@ To enhance device identification and synchronization between NetBox and LibreNMS
 !!! info "Automatic Creation"
     The plugin **automatically creates** the `librenms_id` custom field when migrations run. The field is created for Device, Virtual Machine, Interface, and VM Interface objects with JSON type for per-server device tracking.
 
-For Device and Virtual Machine objects without a LibreNMS ID, the LibreNMS Sync page and the status lists look the object up in LibreNMS by its primary IP address, the DNS name of that address, and its name. The plugin stores the ID that it finds only when all of these are true:
+For Device and Virtual Machine objects, the plugin never stores the LibreNMS ID when a page loads. It
+proposes the LibreNMS device that matches the object, and stores the ID only when you click **Link**. See
+[Link a device or virtual machine](#link-a-device-or-virtual-machine).
 
-- You have the **Change** permission on LibreNMS Settings and on the object. Without them, the plugin stores nothing. The Sync page then says that the object is not linked and shows no sync tabs. If the object has a stored out-of-band controller, the cable tab stays, with only the cables of that controller. The status lists show whether LibreNMS has the device.
+A match can be linked only when all of these are true:
+
 - No other NetBox object has the ID on the same LibreNMS server, and no other member of the same Virtual Chassis has a link to that server. An old ID without a server name counts for every server.
-- LibreNMS reports an IP address for the device, or finds the device by the primary IP address of the object.
+- LibreNMS reports an IP address for the device, or finds the device by a primary IP address of the object.
 - The LibreNMS device is the object itself, and not an out-of-band controller. The plugin refuses a device that answers at an out-of-band IP address, or that looks like a controller when the NetBox object is not modeled as one. The exception is an out-of-band IP address that is also the primary IP address of its device, when that device belongs to the object. The object itself, the members of its Virtual Chassis, the devices that are merged into it, and the Virtual Chassis of a merged device belong to the object. The out-of-band IP address of any other device is always refused.
 
-A refused device is not stored. The plugin then tries the next lookup value, and the page shows the reason only when no lookup finds an allowed device. The plugin does not look up a name or a DNS name that has only digits, because LibreNMS reads such a value as a device ID.
+When the plugin refuses a device, it tries the next lookup value. The page shows the refused match and the reason only when no lookup finds a device that can be linked. The plugin does not look up a name or a DNS name that has only digits, because LibreNMS reads such a value as a device ID.
 
 The plugin also checks a stored ID before each write of a name, serial number, device type, platform or location. If the LibreNMS device is not the object, the plugin writes nothing, and the Sync page shows a banner with the reason. A missing IP address in LibreNMS does not stop these writes.
 
@@ -106,8 +109,7 @@ each interface that it clears.
       [Out-of-Band Management](../device_import/oob_management.md).
     - Clear the OOB controller ID to remove the OOB controller. A row keeps a LibreNMS ID or an OOB
       controller ID, so you cannot clear the OOB controller ID of a row that has no LibreNMS ID.
-    - You can replace a LibreNMS ID, but you cannot remove it here: the next load of the sync page
-      finds the device in LibreNMS and stores its ID again.
+    - You can replace a LibreNMS ID, but you cannot remove it here.
 
 4. **Save the row:**
 
@@ -132,12 +134,14 @@ value with an invalid format.
 
 The master of a virtual chassis holds all the mappings of the chassis: the LibreNMS ID and the OOB
 controller of each server, a legacy value, and the preferred server. Leave `librenms_id` empty on
-the other members. The sync page of each member shows and edits the mappings of the master.
+the other members. The sync page of each member shows and edits the mappings of the master. When
+the master has no LibreNMS ID, the sync page of each member shows the match of the master, and
+**Link** stores the ID on the master.
 
 - When the chassis has no master, the sync page of each member shows an error, and no sync or
-  discovery runs. Set the master of the virtual chassis.
+  match runs. Set the master of the virtual chassis.
 - When a member that is not the master holds mapping data, the sync page of each member names that
-  member and the master, and no sync or discovery runs. Click **Move to master** to move the data.
+  member and the master, and no sync or match runs. Click **Move to master** to move the data.
   The move needs the plugin write permission, and change permission on the master and on each
   member that holds data. It moves nothing when the master and a member hold different values for
   the same server or different preferred servers. The sync page cannot change the data of a member
@@ -149,7 +153,7 @@ the other members. The sync page of each member shows and edits the mappings of 
   repair the `librenms_id` custom field so that only the master holds the mappings of the chassis.
 - **Move to master** also moves nothing when the device joined another chassis, or when the chassis
   got another master, after the page loaded. Reload the page and check the names again.
-- When the master has no primary IP and no LibreNMS ID, the plugin looks up the chassis in
+- When the master has no primary IP and no LibreNMS ID, the plugin matches the chassis in
   LibreNMS only by the name of the master. It does not use the primary IP of another member.
 
 To remove the mapping for a server that is no longer configured, click **Remove** on its row in the
@@ -160,6 +164,33 @@ stored in the mapping as `_preferred_server`; do not use that name as a server k
 
 Interfaces get their `librenms_id` value from the interface sync, so the sync page has no editor for
 them.
+
+### Link a device or virtual machine
+
+When an object has no LibreNMS ID on the active server, the sync page looks for it in LibreNMS by the
+primary IP address, then the DNS name of the primary IP, then the object name. The **LibreNMS Status**
+card shows the match: the LibreNMS ID, its hostname and what matched it. Click **Link** to store the ID.
+When no device matches, the card offers **Add to LibreNMS**. When the IPv4 and the IPv6 primary address,
+or their DNS names, match two different LibreNMS devices, the card shows both IDs and proposes no link
+and no **Add to LibreNMS**. When LibreNMS does not answer, the card says that LibreNMS could not be
+reached, and nothing is proposed.
+
+The **Device LibreNMS Status** and **Virtual Machine LibreNMS Status** lists show the stored link of
+every listed object. For the unlinked objects on the visible page, they also show the match. Click
+**Link** on a row, or select rows and click **Link selected**. Matching on one page stops after 15
+seconds, and the rows that were not checked show **Not checked**. A reload checks the rows again in the
+same order, so a slow row earlier on the page can stop the same rows again. To check a row that stays
+**Not checked**, filter the list down to fewer objects. A reload helps when LibreNMS was slow only for a
+short time.
+
+The plugin refuses a link when:
+
+- the LibreNMS ID belongs to another object (the list names it only when you can view it);
+- two rows on the page match the same LibreNMS device, or two selected rows link one ID;
+- the object changed after the page showed the match, for example a new primary IP address, or it got
+  a LibreNMS ID in the meantime. Reload the page and try again.
+
+You need change permission on the object, and the plugin write permission.
 
 ## Notes
 

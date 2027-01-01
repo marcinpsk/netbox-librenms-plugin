@@ -13,7 +13,7 @@ from django.core.cache import cache
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Discovery, Reason, checked_host_row
+from netbox_librenms_plugin.identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, Reason, checked_host_row
 from netbox_librenms_plugin.import_utils import get_import_device_cache_key
 from netbox_librenms_plugin.import_utils.cache import DEVICE_ROW_FETCHED_AT, fetch_time
 from netbox_librenms_plugin.models import PlatformMapping
@@ -211,7 +211,7 @@ class TestControllerRowWithoutAMatch:
 
         device = _imported()
         assert device is not None
-        assert checked_host_row(api, device, live=True, discovery=Discovery.NONE).host_id == ROW_ID
+        assert checked_host_row(api, device, live=True).host_id == ROW_ID
 
     def test_a_controller_platform_lets_a_vm_through(self, client, api, librenms_server, user):
         """A VM has no device type, so only its platform models a controller."""
@@ -484,7 +484,7 @@ class TestRowWithoutAnAddress:
             imported = _imported()
 
         assert imported is not None
-        assert checked_host_row(api, imported, live=True, discovery=Discovery.NONE).host_id == ROW_ID
+        assert checked_host_row(api, imported, live=True).host_id == ROW_ID
 
     def test_the_first_write_of_the_sync_page_accepts_the_imported_device(self, client, librenms_server, seed):
         _import(client, seed["role"], **_declare("host"))
@@ -514,7 +514,7 @@ class TestRowWithoutAnAddress:
         imported = import_row()
 
         assert imported.platform.name == "Dell iDRAC"
-        assert checked_host_row(api, imported, live=True, discovery=Discovery.NONE).host_id == ROW_ID
+        assert checked_host_row(api, imported, live=True).host_id == ROW_ID
 
     def test_a_chosen_value_stays_over_a_refresh_and_applies_its_rule(self, client, seed):
         """Another control of the row posts the choice again."""

@@ -5,14 +5,15 @@ A virtual machine, and a device outside a virtual chassis, holds its own mapping
 chassis has one owner: its master. Every server mapping of the chassis lives on the master: the
 own and OOB IDs of each server, a legacy bare value and the preferred server. A chassis without a
 master has no owner. A chassis in which another member holds mapping data has no owner until
-that data moves to the master. Every reader and writer asks this module for the owner,
-so no caller decides it again.
+that data moves to the master. A chassis in which a member, the master included, has custom
+fields that are not a JSON object has no owner until those fields are repaired. Every reader and writer asks this
+module for the owner, so no caller decides it again.
 """
 
 from dataclasses import dataclass
 from enum import StrEnum
 
-from netbox_librenms_plugin.server_mappings import prefetch_mappings, read_mapping
+from netbox_librenms_plugin.server_mappings import MalformedCustomFieldData, prefetch_mappings, read_mapping
 
 
 class OwnerProblem(StrEnum):
@@ -20,6 +21,7 @@ class OwnerProblem(StrEnum):
 
     NO_MASTER = "no_master"
     MISPLACED = "misplaced"
+    MALFORMED = "malformed"
 
 
 NO_MASTER_MESSAGE = (
@@ -34,8 +36,16 @@ MISPLACED_MESSAGE = (
 HIDDEN_MAPPING_OWNER_MESSAGE = (
     "The master of this virtual chassis holds its LibreNMS mappings, and you cannot view the master."
 )
+MALFORMED_MESSAGE = (
+    "A member of this virtual chassis has custom fields that are not a JSON object, so the LibreNMS mappings "
+    "of the chassis cannot be read. Repair the custom fields of that member first."
+)
 NOT_OWNER_MESSAGE = "The master of this virtual chassis holds the LibreNMS mappings of the chassis. Use the master."
-_PROBLEM_MESSAGES = {OwnerProblem.NO_MASTER: NO_MASTER_MESSAGE, OwnerProblem.MISPLACED: MISPLACED_MESSAGE}
+_PROBLEM_MESSAGES = {
+    OwnerProblem.NO_MASTER: NO_MASTER_MESSAGE,
+    OwnerProblem.MISPLACED: MISPLACED_MESSAGE,
+    OwnerProblem.MALFORMED: MALFORMED_MESSAGE,
+}
 
 
 @dataclass(frozen=True)
@@ -44,7 +54,8 @@ class MappingOwnership:
     The object that holds the mappings of one Device or VM, or why its virtual chassis has none.
 
     ``owner`` is None when ``problem`` is set. ``master`` is the chassis master, when the chassis
-    has one. ``holders`` are the members that are not the master and hold mapping data, in pk order.
+    has one. ``holders`` are the members that are not the master and hold mapping data, in pk order;
+    for a ``MALFORMED`` problem they are the members, the master included, whose custom fields are not a JSON object.
     """
 
     owner: object | None
@@ -82,10 +93,21 @@ def chassis_ownership(master_id, members) -> MappingOwnership:
     master = next((member for member in members if member.pk == master_id), None)
     if master is None:
         return MappingOwnership(owner=None, problem=OwnerProblem.NO_MASTER)
-    # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # each caller prefetches members
-    holders = tuple(member for member in members if member.pk != master.pk and read_mapping(member).has_recorded_state)
+    holders, malformed = [], []
+    for member in members:
+        try:
+            # nosemgrep: mapping-read-loop-needs-prefetch  # noqa: ERA001  # each caller prefetches members
+            recorded = read_mapping(member).has_recorded_state
+        except MalformedCustomFieldData:
+            malformed.append(member)
+            continue
+        if recorded and member.pk != master.pk:
+            holders.append(member)
+    # Unreadable custom fields can hold any mapping, so the chassis fails closed before a move or a link.
+    if malformed:
+        return MappingOwnership(owner=None, problem=OwnerProblem.MALFORMED, master=master, holders=tuple(malformed))
     if holders:
-        return MappingOwnership(owner=None, problem=OwnerProblem.MISPLACED, master=master, holders=holders)
+        return MappingOwnership(owner=None, problem=OwnerProblem.MISPLACED, master=master, holders=tuple(holders))
     return MappingOwnership(owner=master, master=master)
 
 

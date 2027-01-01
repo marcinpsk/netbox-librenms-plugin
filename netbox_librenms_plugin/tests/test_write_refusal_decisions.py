@@ -93,7 +93,6 @@ ACTIONS = {
             (DEVICE_FIELDS, "_live_platform_row"),
             (DEVICE_FIELDS, "CreateAndAssignPlatformView._bound_live_row"),
             (DEVICE_FIELDS, "_require_host_row"),
-            (SYNC_PAGE, "BaseLibreNMSSyncView._read_host_row"),
         ),
         unscanned=_WRITERS_WITH_OWN_TEXTS,
     ),

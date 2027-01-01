@@ -7,7 +7,6 @@ from django.views import View
 from virtualization.models import VirtualMachine
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.identity_rule import Discovery
 from netbox_librenms_plugin.mapping_owner import ensure_mapping_owner
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.views.mixins import (
@@ -188,8 +187,8 @@ class UpdateDeviceLocationView(LibreNMSPermissionMixin, NetBoxObjectPermissionMi
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return _device_sync_redirect(request, pk, server_key)
 
-        # The request reads the device and writes nothing to NetBox, so it stores no discovered ID.
-        checked = self.live_host_row(device, discovery=Discovery.READ)
+        # The live row gives the location that LibreNMS holds now.
+        checked = self.live_host_row(device)
         if refusal := self.host_row_refusal(device, checked):
             messages.error(request, refusal)
             return _device_sync_redirect(request, pk, server_key)

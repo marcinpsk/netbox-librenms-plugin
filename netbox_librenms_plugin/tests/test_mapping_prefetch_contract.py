@@ -19,6 +19,7 @@ from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from virtualization.models import VMInterface
 
+from netbox_librenms_plugin.assessment.mapping_lifecycle import LinkState
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests.conftest import (
@@ -915,7 +916,10 @@ def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner
     assert content.count("mdi-check-circle") == 1
     assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
     status = {row.record.name: row.record.librenms_status for row in response.context["table"].rows}
-    assert {name for name, found in status.items() if found} == {f"prefetch-status-malformed-{malformed}-0-m1"}
+    linked = {name for name, state in status.items() if state == LinkState.LINKED}
+    # Each master with a readable stored ID; the broken member hides no ID of its master.
+    readable = range(2) if malformed == "unlisted-member" else range(1)
+    assert linked == {f"prefetch-status-malformed-{malformed}-{chassis}-m1" for chassis in readable}
 
 
 @pytest.mark.django_db
