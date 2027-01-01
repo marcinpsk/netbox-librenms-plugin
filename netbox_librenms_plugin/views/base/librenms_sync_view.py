@@ -14,7 +14,11 @@ from netbox.views import generic
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
 from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
-from netbox_librenms_plugin.import_utils.virtual_chassis import extract_vc_members
+from netbox_librenms_plugin.import_utils.virtual_chassis import (
+    VCNumberingError,
+    extract_vc_members,
+    stack_rows_refusal,
+)
 from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
@@ -722,6 +726,8 @@ class BaseLibreNMSSyncView(
             "librenms_device_location": "-",
             "librenms_device_hardware_match": None,
             "vc_inventory_serials": [],
+            "vc_inventory_unavailable": False,
+            "vc_inventory_refusal": "",
         }
 
         # A lookup that failed for its own reason must not be reported as a missing device.
@@ -790,6 +796,8 @@ class BaseLibreNMSSyncView(
                         user=self.request.user,
                         context=self._serial_context(obj),
                         permission_refusal=permission_refusal,
+                        # Only the VC Serials dialog assigns the serial of a chassis member.
+                        direct=True,
                     )
                     if is_device
                     else ("", None)
@@ -804,8 +812,7 @@ class BaseLibreNMSSyncView(
                         "serial_matches": self._serial_matches(obj, librenms_serial),
                         "serial_unavailable": self._serial_context(obj).unavailable,
                         # A serial without an identity matches nothing, so the page shows no mismatch for it.
-                        "serial_admitted": is_serial_value(librenms_serial)
-                        and is_identity(librenms_serial, self._serial_context(obj)),
+                        "serial_admitted": is_identity(librenms_serial, self._serial_context(obj)),
                         # A legacy stored form names the same hardware; the update action writes the LibreNMS text.
                         "serial_stored_form_differs": obj._meta.model_name == "device"
                         and stored_form_differs(obj.serial, librenms_serial, self._serial_context(obj)),
@@ -832,7 +839,14 @@ class BaseLibreNMSSyncView(
 
                 # For Virtual Chassis, fetch inventory
                 if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-                    librenms_device_details["vc_inventory_serials"] = self._get_vc_inventory_serials(obj)
+                    try:
+                        serials = self._get_vc_inventory_serials(obj)
+                    except VCNumberingError as exc:
+                        # The dialog offers no member for an inventory that import refuses as a stack.
+                        serials = []
+                        librenms_device_details["vc_inventory_refusal"] = str(exc)
+                    librenms_device_details["vc_inventory_serials"] = serials or []
+                    librenms_device_details["vc_inventory_unavailable"] = serials is None
                 # The serial row and its stored-form badge offer Sync to NetBox on one condition.
                 librenms_device_details["serial_sync_offered"] = (
                     is_device and not serial_refusal and not librenms_device_details["vc_inventory_serials"]
@@ -1031,7 +1045,7 @@ class BaseLibreNMSSyncView(
             obj: NetBox device object (VC member)
 
         Returns:
-            list: [
+            list | None: None if the read failed, or a list of:
                 {
                     'description': 'Member component description',
                     'serial': 'the LibreNMS serial, as the dialog shows it',
@@ -1046,12 +1060,14 @@ class BaseLibreNMSSyncView(
                     'shared_holder': whether another row has the same assigned member
                     'fit_refusal': why the writer cannot store the serial, or ""
                 }
-            ]
+
+        Raises:
+            VCNumberingError: The inventory repeats an ENTITY index, or the stack root or a member row has none.
 
         """
-        success, inventory = self.librenms_api.get_device_inventory(self.librenms_id)
+        success, inventory = self.librenms_api.get_device_inventory(self.librenms_id, missing_is_empty=True)
         if not success:
-            return []
+            return None
 
         # Each member reads its own serial context, so load the rows that decide it with the members.
         vc_members = obj.virtual_chassis.members.select_related("device_type", "virtual_chassis__master__device_type")
@@ -1069,6 +1085,7 @@ class BaseLibreNMSSyncView(
             can_write=self.has_write_permission(),
             can_change=obj.pk in changeable,
             in_chassis=obj.virtual_chassis_id is not None,
+            inventory_refusal=stack_rows_refusal(inventory),
         )
         # The writer rolls back the whole post for a member outside the change scope, so the dialog offers none.
         assignable = (

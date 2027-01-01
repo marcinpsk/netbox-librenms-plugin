@@ -1,5 +1,13 @@
 """
-Disclosure control for import-preview validation results.
+Disclosure control for import-preview validation results, and the disclosure rule of every page.
+
+The rule: a NetBox object that the request did not load through a view-scoped queryset
+(``.restrict(user, "view")``) reaches a page (its name, model, ``str()``, pk or URL, in HTML, a data
+attribute, a tooltip, a copyable report or an alert) only through the helpers of this module
+(:func:`visible_pks`, :func:`visible_object_label`). Otherwise the page shows neutral text and no pk.
+A related object, such as ``module.module_type`` or the members of a chassis, is not in the view scope
+of the object that holds it. The opengrep rule ``module-type-name-through-view-scope`` checks the most
+frequent case: a template that reads a related module type.
 
 The conflict searches in :func:`validate_device_for_import` are unrestricted on purpose: a duplicate
 the viewer cannot see is still a real conflict that must block the import. Identity is therefore
@@ -158,8 +166,10 @@ def serial_conflict_text(conflict, serial: str, user) -> str:
         str: The refusal text.
 
     """
-    from netbox_librenms_plugin.serial_identity import ResolutionKind
+    from netbox_librenms_plugin.serial_identity import ResolutionKind, page_text
 
+    # The serial is LibreNMS text, and a UTF-8 page cannot encode an unpaired surrogate.
+    serial = page_text(serial)
     if conflict.kind is ResolutionKind.UNAVAILABLE:
         return f"Serial '{serial}' cannot be matched. {conflict.reason}"
     if conflict.kind is ResolutionKind.AMBIGUOUS:
@@ -319,7 +329,10 @@ def _render_serial_conflict(validation: dict, scope: ViewerScope) -> None:
     conflict = validation.get("serial_conflict")
     if not isinstance(conflict, dict):
         return
-    serial = conflict.get("serial") or ""
+    from netbox_librenms_plugin.serial_identity import page_text
+
+    # The serial is LibreNMS text, and a UTF-8 page cannot encode an unpaired surrogate.
+    serial = page_text(conflict.get("serial"))
     pk = conflict.get("pk")
     if conflict.get("unavailable"):
         message = _SERIAL_CONFLICT_UNAVAILABLE.format(serial=serial, reason=conflict["unavailable"])

@@ -96,6 +96,24 @@ def _linked_chassis(librenms, name, *devices, server=SERVER_KEY):
     return chassis
 
 
+def _discoverable_chassis_for_a_member_user(name, client, server):
+    """Log in a user who may change only the second member; discovery would match the unmapped master's IP."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import ip_on
+
+    master = make_device(f"{name}-master")
+    member = make_device(f"{name}-member")
+    make_virtual_chassis(name, master, member)
+    Device.objects.filter(pk=master.pk).update(primary_ip4=ip_on(master, "198.18.77.1/24", "eth0"))
+    server.device_info_response(device_id=6577, hostname=master.name, ip="198.18.77.1")
+    server.register("/api/v0/devices/198.18.77.1", {"status": "ok", "devices": [{"device_id": 6577}]})
+    client.force_login(
+        make_user_with_perms(f"{name}-user", [("view", Device), ("change", Device)], constraints={"name": member.name})
+    )
+    return master, member
+
+
 def _linked_device(name, device_id, **kwargs):
     return make_device(name, librenms_cf={SERVER_KEY: device_id}, **kwargs)
 
@@ -326,6 +344,52 @@ class TestUpdateDeviceSerialView:
         assert response.status_code == 302
         assert device.serial == "KEPT-SERIAL"
         assert _messages(response, "error") == ["LibreNMS reports a serial that is not text or a number."]
+
+    def test_a_live_row_for_another_device_id_writes_no_serial(self, logged_in_client, librenms_server):
+        """LibreNMS answers the request for 6516 with device 6517: its serial says nothing about this device."""
+        from netbox_librenms_plugin.librenms_api import LibreNMSAPI
+
+        device = _linked_device("serial-other-device", 6516, serial="KEPT-SERIAL")
+        librenms_server.register(
+            "/api/v0/devices/6516",
+            {"status": "ok", "devices": [{"device_id": 6517, "hostname": device.name, "serial": "OTHER-SERIAL"}]},
+        )
+
+        response = _post(logged_in_client, "update_device_serial", device)
+
+        device.refresh_from_db()
+        assert response.status_code == 302
+        assert device.serial == "KEPT-SERIAL"
+        assert len(_messages(response, "error")) == 1
+        # The client cached nothing for 6516, so a later cached read asks LibreNMS again and gets device 6516.
+        cache_key = f"librenms_device_info_{SERVER_KEY}_6516"
+        assert cache.get(cache_key) is None
+        librenms_server.device_info_response(device_id=6516, hostname=device.name, serial="REAL-SERIAL")
+        found, row = LibreNMSAPI(server_key=SERVER_KEY).get_device_info(6516)
+        assert (found, row["device_id"]) == (True, 6516)
+        # The key is the one that the client caches under.
+        assert cache.get(cache_key) == (True, row)
+
+    @pytest.mark.parametrize("serial", ["ABC\ud800DEF", "ABC\x00DEF"], ids=["surrogate", "nul"])
+    def test_a_serial_that_the_database_cannot_hold_is_refused_with_a_message(
+        self, logged_in_client, librenms_server, serial
+    ):
+        """PostgreSQL text holds no NUL and no text that UTF-8 cannot encode, so the update refuses it."""
+        from dcim.models import Device
+
+        from netbox_librenms_plugin.serial_identity import stored_form_refusal
+
+        device = _linked_device(f"serial-unstorable-{len(serial)}-{ord(serial[3])}", 6518, serial="KEPT-SERIAL")
+        librenms_server.device_info_response(device_id=6518, hostname=device.name, serial=serial)
+
+        response = _post(logged_in_client, "update_device_serial", device)
+
+        device.refresh_from_db()
+        assert response.status_code == 302
+        assert device.serial == "KEPT-SERIAL"
+        refusal = stored_form_refusal(serial, Device)
+        assert refusal
+        assert any(refusal in text for text in _messages(response, "error"))
 
     def test_first_serial_uses_the_set_message(self, logged_in_client, librenms_server):
         device = _linked_device("serial-first", 6513)
@@ -781,6 +845,85 @@ class TestAssignVCSerialView:
         assert any("assigned 2 serial" in text for text in _messages(response, "success"))
         assert_update_logged(first, "serial", "", "FIRST-VC-SERIAL")
         assert_update_logged(second, "serial", "", "SECOND-VC-SERIAL")
+
+    def test_an_inventory_that_repeats_a_member_index_assigns_no_serial(self, logged_in_client, librenms_server):
+        """The dialog refuses a stack whose member rows share an ENTITY index, so Sync All refuses it too."""
+        from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
+
+        first = make_device("vc-serial-repeat-first")
+        second = make_device("vc-serial-repeat-second")
+        _linked_chassis(librenms_server, "vc-serial-repeat", first, second)
+        librenms_server.inventory_response(
+            6500,
+            [
+                {"entPhysicalIndex": 1, "entPhysicalClass": "stack", "entPhysicalContainedIn": 0},
+                {"entPhysicalIndex": 100, "entPhysicalClass": "chassis", "entPhysicalContainedIn": 1},
+                {"entPhysicalIndex": 100, "entPhysicalClass": "chassis", "entPhysicalContainedIn": 1},
+            ],
+        )
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            first,
+            {"librenms_serial_1": "REPEAT-FREE-SERIAL", "member_id_1": str(second.pk)},
+        )
+
+        second.refresh_from_db()
+        assert second.serial == ""
+        assert _messages(response, "success") == []
+        assert _messages(response, "error") == [VC_NUMBERING_UNRECOGNIZED]
+
+    def test_a_chassis_without_a_librenms_device_assigns_no_serial(self, logged_in_client, librenms_server):
+        """The dialog lists the inventory of the chassis sync device, so a chassis without one has no serial to assign."""
+        first = make_device("vc-serial-unlinked-first")
+        second = make_device("vc-serial-unlinked-second")
+        make_virtual_chassis("vc-serial-unlinked", first, second)
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            first,
+            {"librenms_serial_1": "UNLINKED-SERIAL", "member_id_1": str(second.pk)},
+        )
+
+        second.refresh_from_db()
+        assert second.serial == ""
+        assert _messages(response, "error") == ["Device not found in LibreNMS"]
+
+    def test_the_inventory_check_stores_no_mapping_on_an_unmapped_master(self, client, librenms_server):
+        """Discovery would match the master's primary IP; the writer reads only the stored ID, so it links nothing."""
+        master, member = _discoverable_chassis_for_a_member_user("vc-serial-discover", client, librenms_server)
+
+        response = _post(
+            client, "assign_vc_serial", member, {"librenms_serial_1": "DISCOVER-SERIAL", "member_id_1": str(member.pk)}
+        )
+
+        master.refresh_from_db()
+        member.refresh_from_db()
+        assert stored_mapping_for_test(master) is None
+        assert member.serial == ""
+        assert _messages(response, "error") == ["Device not found in LibreNMS"]
+
+    def test_an_unreadable_inventory_assigns_no_serial(self, logged_in_client, librenms_server):
+        """The dialog shows no member for an inventory that it cannot read, so Sync All writes none."""
+        from netbox_librenms_plugin.views.sync.device_fields import VC_INVENTORY_UNREADABLE
+
+        first = make_device("vc-serial-unreadable-first")
+        second = make_device("vc-serial-unreadable-second")
+        _linked_chassis(librenms_server, "vc-serial-unreadable", first, second)
+        librenms_server.inventory_response(6500, [], status=503)
+
+        response = _post(
+            logged_in_client,
+            "assign_vc_serial",
+            first,
+            {"librenms_serial_1": "UNREADABLE-SERIAL", "member_id_1": str(second.pk)},
+        )
+
+        second.refresh_from_db()
+        assert second.serial == ""
+        assert _messages(response, "error") == [VC_INVENTORY_UNREADABLE]
 
     @transactional_db_with_all_apps()
     def test_a_lock_conflict_on_one_member_changes_no_member(self, logged_in_client, librenms_server):

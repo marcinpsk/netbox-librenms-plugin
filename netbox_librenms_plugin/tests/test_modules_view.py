@@ -2265,6 +2265,33 @@ class TestPostInventoryRefresh:
             method="GET",
         )
 
+    def test_post_saves_no_discovered_id_on_a_master_outside_the_chassis(self, librenms_server, server_keys):
+        """The chassis names an outside master with a primary IP; ID discovery must not write that device."""
+        from dcim.models import Device, VirtualChassis
+
+        from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_ip, make_virtual_chassis
+        from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request, post
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        server_key, _ = server_keys
+        page = make_device("module-outside-master-page")
+        member = make_device("module-outside-master-member")
+        chassis = make_virtual_chassis("module-outside-master-vc", page, member)
+        outside = make_device("module-outside-master")
+        address = make_ip("198.18.52.9/24", assigned_object=make_interface(outside, "eth0"))
+        Device.objects.filter(pk=outside.pk).update(primary_ip4=address)
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=outside)
+        librenms_server.register(
+            "/api/v0/devices/198.18.52.9", {"status": "ok", "devices": [{"device_id": 777}]}, method="GET"
+        )
+        self._register_successful_refresh(librenms_server)
+
+        response = post(DeviceModuleTableView(), make_request("post", {"server_key": server_key}), pk=page.pk)
+
+        assert response.status_code == 200
+        assert stored_mapping_for_test(Device.objects.get(pk=outside.pk)) is None
+
     @pytest.mark.parametrize("entity_index", [300, 7], ids=["entity-index", "port-ifindex"])
     def test_post_compares_optic_serials_with_the_device_manufacturer_rules(
         self, librenms_server, server_keys, entity_index
@@ -7940,6 +7967,7 @@ class TestScopePreservedAcrossIntegratedContainer:
             "port_holders": {},
             "server_key": "test-server",
             "withheld": False,
+            "hidden_bay_ids": frozenset(),
         }
 
         xiom_item = {
@@ -8858,7 +8886,7 @@ def test_a_name_match_bound_to_another_port_is_not_shown(client, settings, ifnam
 @pytest.mark.django_db
 def test_the_stored_form_badge_does_not_show_the_stored_serial(client, settings):
     """The bay loader is not scoped to the viewer's Module access, so the badge names no NetBox serial."""
-    from dcim.models import Device
+    from dcim.models import Device, ModuleBay
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -8888,7 +8916,7 @@ def test_the_stored_form_badge_does_not_show_the_stored_serial(client, settings)
     cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"), payload, 300)
     cache.set("librenms_device_info_default_9304", (True, {"device_id": 9304, "hostname": device.name}), 300)
     # The viewer may see the Device but not its Modules.
-    client.force_login(make_user_with_perms("stored-form-device-viewer", [("view", Device)]))
+    client.force_login(make_user_with_perms("stored-form-device-viewer", [("view", Device), ("view", ModuleBay)]))
 
     response = client.get(
         reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
@@ -8954,6 +8982,45 @@ def test_update_serial_is_offered_for_a_stored_form_only_when_the_serial_fits(cl
     assert len(update_forms) == (1 if fits else 0)
     reason = "The LibreNMS serial has 51 characters; the field holds at most 50."
     assert (escape(reason) in table_html) is (not fits)
+
+
+@pytest.mark.django_db
+def test_the_modules_tab_renders_a_serial_with_an_unpaired_surrogate(client, settings):
+    """UTF-8 cannot encode an unpaired surrogate from a JSON escape, so the table shows a replacement character."""
+    from django.core.cache import cache
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import install_module, make_device_with_module_bays, make_superuser
+    from netbox_librenms_plugin.tests.view_test_helpers import trusted_module_inventory_payload
+    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+    configure_servers(
+        settings, {"default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"}}
+    )
+    device = make_device_with_module_bays("surrogate-serial-modules", ["Slot 1"])
+    module = install_module(device, "Slot 1", "SURROGATE-SERIAL-CARD", serial="STORED-CARD")
+    item = {
+        "entPhysicalIndex": 86,
+        "entPhysicalClass": "module",
+        "entPhysicalName": "Slot 1",
+        "entPhysicalContainedIn": 0,
+        "entPhysicalModelName": module.module_type.model,
+        "entPhysicalSerialNum": "ABC\ud800DEF",
+    }
+    payload = trusted_module_inventory_payload(device, [item], librenms_id=9306)
+    cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"), payload, 300)
+    cache.set("librenms_device_info_default_9306", (True, {"device_id": 9306, "hostname": device.name}), 300)
+    client.force_login(make_superuser("surrogate-serial-modules-user"))
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[device.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    assert response.status_code == 200
+    table_html = response.context["module_sync"]["table"].as_html(response.wsgi_request)
+    assert "ABC\ufffdDEF" in table_html
+    assert "ABC\ufffdDEF" in response.content.decode()
 
 
 @pytest.mark.django_db
