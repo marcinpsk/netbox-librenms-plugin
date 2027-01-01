@@ -70,6 +70,8 @@ function showModal(el) {
         el._syncDismissHandlersBound = true;
     }
 
+    stopFilters();
+
     // Try Bootstrap 5 native (preferred — handles dismiss, backdrop, keyboard)
     if (typeof bootstrap !== 'undefined' && bootstrap.Modal) {
         const instance = bootstrap.Modal.getInstance(el) || new bootstrap.Modal(el);
@@ -1043,19 +1045,27 @@ function checkSyncCacheStatus() {
     return controller.checking;
 }
 
-function initializeSyncCacheConsistency() {
-    const controller = syncCacheController();
-    if (!controller || controller.root.dataset.listenersInitialized === 'true') return;
-    controller.root.dataset.listenersInitialized = 'true';
+// The page listeners outlive a history restore, which replaces the cache-state root and its controller.
+let syncCachePageListenersBound = false;
 
-    window.addEventListener('blur', () => { controller.lostFocus = true; });
+function initializeSyncCacheConsistency() {
+    if (!syncCacheController() || syncCachePageListenersBound) return;
+    syncCachePageListenersBound = true;
+
+    window.addEventListener('blur', () => {
+        const controller = syncCacheController();
+        if (controller) controller.lostFocus = true;
+    });
     window.addEventListener('focus', () => {
-        if (controller.lostFocus) {
+        const controller = syncCacheController();
+        if (controller?.lostFocus) {
             controller.lostFocus = false;
             checkSyncCacheStatus();
         }
     });
     document.addEventListener('librenmsCacheChanged', event => {
+        const controller = syncCacheController();
+        if (!controller) return;
         const payload = event.detail?.value || event.detail || {};
         Object.values(payload.revisions || {}).forEach(revision => controller.ownRevisions.add(revision));
         if (payload.source_fragment_required) {
@@ -1474,6 +1484,12 @@ function initializeTableCheckboxes(tableId) {
  * Initialize checkbox handling for all sync comparison tables.
  */
 function initializeCheckboxes() {
+    // Each tab renders its scope in every state, also with no table, so a scope change always starts empty.
+    document.querySelectorAll('[data-sync-filter-tab][data-selection-scope]').forEach((tab) => {
+        SELECTABLE_TABLE_IDS
+            .filter((tableId) => SELECTABLE_TABLE_TABS[tableId] === tab.dataset.syncFilterTab)
+            .forEach((tableId) => pruneOtherSelectionScopes(tableId, tab.dataset.selectionScope));
+    });
     initializeTableCheckboxes('librenms-interface-table');
     initializeTableCheckboxes('librenms-interface-table-vm');
     initializeTableCheckboxes('librenms-cable-table');
@@ -1851,33 +1867,71 @@ function offPageRecords(table, selection) {
 }
 
 /** Tables whose selection survives pagination, and the tab each belongs to. */
-const SELECTABLE_TABLE_IDS = [
-    'librenms-interface-table',
-    'librenms-interface-table-vm',
-    'librenms-cable-table',
-    'librenms-cable-table-vc',
-    'librenms-ipaddress-table',
-    'librenms-vlan-table',
-    'librenms-port-vlan-table',
-    'librenms-module-table',
-];
+const SELECTABLE_TABLE_TABS = {
+    'librenms-interface-table': 'interfaces',
+    'librenms-interface-table-vm': 'interfaces',
+    'librenms-cable-table': 'cables',
+    'librenms-cable-table-vc': 'cables',
+    'librenms-ipaddress-table': 'ipaddresses',
+    'librenms-vlan-table': 'vlans',
+    'librenms-port-vlan-table': 'vlans',
+    'librenms-module-table': 'modules',
+};
+const SELECTABLE_TABLE_IDS = Object.keys(SELECTABLE_TABLE_TABS);
 
 /**
  * Build the sessionStorage key for one table.
  *
- * Scoped to the object being synced (the path), the table, the LibreNMS server, and the filter
- * signature the server renders on a filtered table, so two devices, two tabs, two servers or two
- * filters never share a selection. The page number, sort and page size are deliberately left out:
- * carrying the selection across pages is the whole point.
+ * Scoped to the object being synced (the path), the table, the LibreNMS server, and the selection
+ * scope the server renders on the tab (the name field and the ignored toggle), so two devices, two
+ * tabs or two servers never share a selection. The page number, sort, page size and filters are left
+ * out: the selection follows the user across pages and filters.
  *
  * @param {HTMLElement} table - The table element.
  * @returns {string} The storage key.
  */
 function _selectionStorageKey(table) {
-    const serverKey = syncServerKey();
-    const key = 'lnmsSelection:' + window.location.pathname + ':' + table.id + ':' + serverKey;
-    const signature = table.dataset.filterSignature;
-    return signature ? key + ':' + signature : key;
+    const key = _selectionStoreBase(table.id);
+    const scope = table.closest('[data-selection-scope]')?.dataset.selectionScope;
+    return scope ? key + ':' + scope : key;
+}
+
+/**
+ * Build the part of a table's storage key that every selection scope of the table shares.
+ *
+ * @param {string} tableId - The table element ID.
+ * @returns {string} The key without the selection scope.
+ */
+function _selectionStoreBase(tableId) {
+    return 'lnmsSelection:' + window.location.pathname + ':' + tableId + ':' + syncServerKey();
+}
+
+/**
+ * Forget the stored selections of the table's other selection scopes on this server.
+ *
+ * A scope change starts with no rows selected, and a return to an earlier scope must not restore
+ * its old selection. Each scope store has a ':mgmt' companion, which goes with it.
+ *
+ * @param {string} tableId - The table element ID.
+ * @param {string|undefined} scope - The selection scope of the current render.
+ * @returns {void}
+ */
+function pruneOtherSelectionScopes(tableId, scope) {
+    if (!scope) return;
+    const base = _selectionStoreBase(tableId);
+    try {
+        const stale = [];
+        for (let i = 0; i < window.sessionStorage.length; i++) {
+            const key = window.sessionStorage.key(i);
+            const owner = key.endsWith(':mgmt') ? key.slice(0, -':mgmt'.length) : key;
+            const rest = owner === base ? '' : owner.startsWith(base + ':') ? owner.slice(base.length + 1) : null;
+            // The scope is URL-encoded and has no colon, so a colon in the rest names another server's key.
+            if (rest !== null && rest !== scope && !rest.includes(':')) stale.push(key);
+        }
+        stale.forEach((key) => window.sessionStorage.removeItem(key));
+    } catch (_) {
+        // Without storage, no selection of another scope can come back.
+    }
 }
 
 /**
@@ -2630,8 +2684,7 @@ document.addEventListener('htmx:confirm', function (e) {
  *
  * The relationship is applied when that interface already exists in NetBox, but an interface
  * NetBox does not have yet is only created by syncing its own row, so the notice says where to
- * find it rather than promising it is handled. The selection stays on another page of the same
- * filter, but another filter has its own selection.
+ * find it rather than promising it is handled. The selection survives the trip.
  *
  * The notice auto-dismisses after 5 seconds.
  *
@@ -2670,7 +2723,7 @@ function _showRequiredRowCrossPageNotice(relatedName, kind) {
     notice.appendChild(
         document.createTextNode(
             ' is not shown on this page (another page, or excluded by the filter). If it is not in NetBox yet,'
-            + ' select it on its page too. If you change the filter to show it, select both interfaces again.'
+            + ' show it and select it too; this page keeps your selection.'
         )
     );
     const closeBtn = document.createElement('button');
@@ -3172,7 +3225,7 @@ function initializeVlanModalSave() {
                 alertEl.textContent = 'Failed to save VLAN group overrides: CSRF token not found.';
                 return;
             }
-            const endHold = holdAutomaticFilter();
+            const endWrite = startSyncTabWork();
             fetch('/plugins/librenms_plugin/save-vlan-group-overrides/', {
                 method: 'POST',
                 headers: {
@@ -3201,7 +3254,7 @@ function initializeVlanModalSave() {
                     modalEl.querySelector('.modal-body')?.appendChild(alertEl);
                 }
                 alertEl.textContent = 'Failed to save VLAN group overrides: ' + error.message;
-            }).finally(endHold);
+            }).finally(endWrite);
         } else {
             // No server persist needed — apply DOM mutations and close immediately
             applyButtonUpdates();
@@ -4160,7 +4213,7 @@ function updateBulkActionButton() {
  *
  * The server chose the rows at the last load. A client-side repaint can change the text or the
  * state that the filter matched, and the cells alone cannot prove a match, so the row is marked
- * and never hidden or moved. Apply reloads the table and clears every mark.
+ * and never hidden or moved. A filter load renders the table again and clears every mark.
  *
  * @param {?HTMLTableRowElement} row - The repainted row.
  * @returns {void}
@@ -4195,7 +4248,7 @@ function showFilterStaleNotice(table) {
     notice.setAttribute('role', 'status');
     table.parentNode.insertBefore(notice, table);
     // The live region is in the page before its text changes, so a screen reader announces it.
-    notice.textContent = 'Results reflect the last load. Apply to update.';
+    notice.textContent = 'Results reflect the last load. Filter again or reload the page to update.';
 }
 
 // ============================================
@@ -4250,61 +4303,182 @@ function applyFilterDisclosureState(section, button, expanded) {
     }
 }
 
-let liveSearchTimer;
-let runningRequests = 0;
-let pageLeaves = false;
+const pendingFilterApplies = new WeakSet();
+const initializedFilterTargets = new WeakSet();
+// An IME composition is no search text until it ends, and its compositionend trigger searches then.
+const composingSearches = new WeakSet();
+document.addEventListener('compositionstart', event => composingSearches.add(event.target));
+document.addEventListener('compositionend', event => composingSearches.delete(event.target));
+
+// Keep an explicit Apply when queue-last replaces its submit with a later change.
+document.addEventListener('submit', function (event) {
+    if (event.target.matches('.sync-filter-form')) pendingFilterApplies.add(event.target);
+}, true);
+
+// Restored HTML has initial control values; the restored URL names the displayed filters.
+// A cached snapshot keeps the binding markers of its controls but not their listeners; the swap binds them again.
+document.addEventListener('htmx:historyCacheHit', function (event) {
+    const snapshot = document.createElement('template');
+    snapshot.innerHTML = event.detail.item.content;
+    snapshot.content.querySelectorAll('*').forEach(element => {
+        Object.keys(element.dataset).filter(key => /(^initialized|Initialized|Bound)$/.test(key)).forEach(key => {
+            delete element.dataset[key];
+        });
+    });
+    // TomSelect markup stays without its instance, and NetBox enhances only a plain select: undo it as destroy() does.
+    snapshot.content.querySelectorAll('.ts-wrapper').forEach(wrapper => wrapper.remove());
+    snapshot.content.querySelectorAll('select.tomselected').forEach(select => {
+        select.classList.remove('tomselected', 'ts-hidden-accessible');
+        select.removeAttribute('tabindex');
+    });
+    event.detail.item.content = snapshot.innerHTML;
+});
+
+document.addEventListener('htmx:historyRestore', function () {
+    // A verification request can only update its original controls. Fetch fresh rows for the restored URL.
+    if (document.querySelector('[data-verify-locked], [data-verify-pending]')) {
+        window.location.reload();
+        return;
+    }
+    const parameters = new URLSearchParams(window.location.search);
+    document.querySelectorAll('.sync-filter-form').forEach(form => {
+        [...form.elements].filter(control => control.id && control.name).forEach(control => {
+            control.value = parameters.get(control.name) ?? '';
+        });
+    });
+});
+
+// The tabs are busy while a request or a fetch write of the tabs or of the shared dialog runs, and while a dialog is open.
+// The start of busy stops the running filter, so no filter answer replaces the results that are in use.
+let runningSyncTabWork = 0;
+let lastSyncTabWorkAt = -Infinity;
+let runningFilter = null;
+const filterActedAt = new WeakMap();
+
+function stopFilters() {
+    lastSyncTabWorkAt = performance.now();
+    runningFilter?.xhr.abort();
+}
 
 /**
- * Hold the automatic filter submits while a request runs: a submit loads the page and loses the response.
+ * Keep the results in place for a request or a fetch write of the tabs.
  *
- * @returns {function(): void} Ends the hold; call it once, when the request ends.
+ * @returns {function(): void} Call it when the page shows the answer.
  */
-function holdAutomaticFilter() {
-    runningRequests += 1;
-    clearTimeout(liveSearchTimer);
-    return () => { runningRequests -= 1; };
+function startSyncTabWork() {
+    runningSyncTabWork += 1;
+    stopFilters();
+    return () => {
+        runningSyncTabWork -= 1;
+        lastSyncTabWorkAt = performance.now();
+    };
 }
 
-function automaticFilterHeld() {
-    return pageLeaves || runningRequests > 0 || interfaceNameFieldSaving;
+document.addEventListener('htmx:beforeSend', function (event) {
+    const { elt, target, xhr } = event.detail;
+    const tabs = document.getElementById('librenms-sync-tabs');
+    if (elt.matches('.sync-filter-form')) {
+        runningFilter = { xhr, sentAt: performance.now() };
+    } else if (tabs?.contains(elt) || tabs?.contains(target) || target?.id === 'htmx-modal-content') {
+        // The request itself reports its end, also when its element left the page.
+        xhr.addEventListener('loadend', startSyncTabWork(), { once: true });
+    }
+});
+document.addEventListener('show.bs.modal', stopFilters);
+
+['input', 'change', 'submit'].forEach(type => document.addEventListener(type, function (event) {
+    const form = type === 'submit' ? event.target : event.target.form;
+    if (!form?.matches?.('.sync-filter-form')) return;
+    const filters = type === 'submit' || event.target.matches(type === 'input' ? '.sync-filter-search' : 'select');
+    if (filters) filterActedAt.set(form, event.timeStamp);
+}, true));
+
+// The last search, choice or Apply of the user decides, because its request sends every field.
+function filterMayStart(form) {
+    return runningSyncTabWork === 0 && !document.querySelector('.modal.show')
+        && (filterActedAt.get(form) ?? Infinity) >= lastSyncTabWorkAt;
 }
 
-function initializeSyncFilters() {
-    document.querySelectorAll('.sync-filter-form').forEach((form) => {
-        if (form.dataset.liveSearchBound) return;
-        form.dataset.liveSearchBound = 'true';
-        const cancel = () => clearTimeout(liveSearchTimer);
-        const schedule = () => {
-            cancel();
-            if (!automaticFilterHeld()) liveSearchTimer = setTimeout(() => form.requestSubmit(), 400);
-        };
-        Array.from(form.elements).forEach((field) => {
-            if (field.type === 'search') {
-                // An IME composition is no search text until it ends.
-                field.addEventListener('compositionstart', cancel);
-                field.addEventListener('compositionend', schedule);
-                field.addEventListener('input', (event) => { if (!event.isComposing) schedule(); });
-            } else if (field.name.endsWith('_sync_state')) {
-                field.addEventListener('change', () => {
-                    if (!automaticFilterHeld()) form.requestSubmit();
-                    // The table still shows the rows of the rendered state.
-                    else field.value = Array.from(field.options).find((option) => option.defaultSelected)?.value ?? '';
-                });
+// For a filter that did not change the table: the search text stays, and the select shows the state of the rows.
+function endFilter(form, target) {
+    // A newer search or choice still sends the select as it is.
+    if (filterMayStart(form) && filterActedAt.get(form) > runningFilter?.sentAt) return;
+    pendingFilterApplies.delete(form);
+    const results = target.querySelector('[data-filter-search]');
+    const state = [...form.elements].find(control => control.tagName === 'SELECT');
+    if (results && state) state.value = results.dataset.filterState;
+}
+
+document.addEventListener('htmx:afterRequest', function (event) {
+    const { elt, target, successful } = event.detail;
+    if (!successful && elt.matches('.sync-filter-form')) endFilter(elt, target);
+});
+
+// An empty field means no filter, so it stays out of the page URL that the response pushes.
+document.addEventListener('htmx:configRequest', function (event) {
+    if (event.detail.elt instanceof HTMLFormElement && event.detail.elt.matches('.sync-filter-form')) {
+        const form = event.detail.elt;
+        const target = event.detail.target;
+        if (!initializedFilterTargets.has(target)) {
+            // Cache expiry or Back can replace this target before the response arrives, so reject its stale swap and URL.
+            target.addEventListener('htmx:beforeSwap', function (swap) {
+                if (!target.isConnected) swap.preventDefault();
+            });
+            initializedFilterTargets.add(target);
+        }
+        const results = target.querySelector('[data-filter-search]');
+        const search = [...form.elements].find(control => control.matches('.sync-filter-search'));
+        if (composingSearches.has(search)) {
+            event.preventDefault();
+            return;
+        }
+        if (!filterMayStart(form)) {
+            event.preventDefault();
+            endFilter(form, target);
+            return;
+        }
+        // A cancelled automatic choice must not apply column edits made after that choice.
+        if (event.detail.triggeringEvent?.type === 'change' && !pendingFilterApplies.has(form)) {
+            const state = [...form.elements].find(control => control.tagName === 'SELECT');
+            if (search?.value === results.dataset.filterSearch && state?.value === results.dataset.filterState) {
+                event.preventDefault();
+                return;
+            }
+        }
+        pendingFilterApplies.delete(form);
+        const parameters = event.detail.parameters;
+        [...parameters.keys()].filter(key => parameters.getAll(key).every(value => value === '')).forEach(key => parameters.delete(key));
+    }
+});
+
+// Validation belongs to the response, while the user's controls stay connected.
+document.addEventListener('htmx:afterSwap', function () {
+    document.querySelectorAll('.sync-filter-form').forEach(form => {
+        const errors = document.getElementById(form.id.replace('filter-form', 'filter-errors'));
+        const invalidIds = new Set([...errors?.querySelectorAll('[data-filter-error-for]') || []]
+            .map(error => error.dataset.filterErrorFor));
+        [...form.elements].filter(control => control.id && control.name).forEach(control => {
+            const invalid = invalidIds.has(control.id);
+            control.classList.toggle('is-invalid', invalid);
+            if (invalid) {
+                control.setAttribute('aria-invalid', 'true');
+                control.setAttribute('aria-describedby', errors.id);
+            } else {
+                control.removeAttribute('aria-invalid');
+                control.removeAttribute('aria-describedby');
             }
         });
     });
-}
-
-// A form or link that loads a page starts here; a later filter submit would replace that load.
-window.addEventListener('beforeunload', () => {
-    clearTimeout(liveSearchTimer);
-    pageLeaves = true;
 });
-window.addEventListener('pageshow', () => { pageLeaves = false; });
 
-// Every sent request ends with loadend, also when it fails, stops, or its response throws in htmx.
-document.addEventListener('htmx:beforeSend', (event) => {
-    event.detail.xhr.addEventListener('loadend', holdAutomaticFilter());
+// HTMX must bind the new Refresh control before cache expiry moves it. Only a filter response reports expiry.
+document.addEventListener('htmx:afterSettle', function (event) {
+    if (!event.detail?.requestConfig?.elt?.matches?.('.sync-filter-form')) return;
+    const settled = event.detail?.elt || event.target;
+    if (!(settled instanceof Element)) return;
+    const pane = settled.closest('.tab-pane[data-tab-id]');
+    if (!pane) return;
+    pane.querySelectorAll('[data-filter-snapshot="false"]').forEach(expireSyncTabFromElement);
 });
 
 function initializeFilterDisclosures() {
@@ -4507,13 +4681,12 @@ function updateInterfaceNameField() {
         if (radio.dataset.nameFieldBound) return;
         radio.dataset.nameFieldBound = 'true';
         radio.addEventListener('change', function () {
-            const target = interfaceNameFieldUrl(this.value);
             // One choice loads the page, so an earlier save cannot navigate after a later choice.
+            // The page URL can change during the save, so the new URL is built after it.
             interfaceNameFieldSaving = true;
-            clearTimeout(liveSearchTimer);
             setInterfaceNameFieldsDisabled(true);
             saveInterfaceNameFieldPreference(this.closest('[data-save-pref-url]'), this.value)
-                .then(() => window.location.assign(target));
+                .then(() => window.location.assign(interfaceNameFieldUrl(this.value)));
         });
     });
 }
@@ -4604,6 +4777,19 @@ function setInterfaceNameFieldFromURL() {
     }
 }
 
+// The dialog loads its rows once, and htmx swaps no error answer, so a failed load replaces the spinner here.
+HTMX_FAILURE_EVENTS.forEach(name => {
+    document.body.addEventListener(name, function (event) {
+        const rows = event.target;
+        if (rows?.id !== 'netbox-only-interfaces-rows') return;
+        const alert = document.createElement('div');
+        alert.className = 'alert alert-warning mb-0';
+        alert.setAttribute('role', 'alert');
+        alert.textContent = 'The NetBox-only interfaces could not load. Refresh the Interfaces tab, then open this dialog again.';
+        rows.replaceChildren(alert);
+    });
+});
+
 
 // NetBox-only interfaces functionality
 function initializeNetBoxOnlyInterfaces() {
@@ -4693,7 +4879,7 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
     deleteButton.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>Deleting...';
     deleteButton.disabled = true;
 
-    const endHold = holdAutomaticFilter();
+    const endWrite = startSyncTabWork();
     fetch(deleteUrl, {
         method: 'POST',
         body: formData,
@@ -4731,10 +4917,10 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
             showErrorToast('Error deleting interfaces: ' + error.message);
         })
         .finally(() => {
-            endHold();
             // Restore button state
             deleteButton.innerHTML = originalText;
             deleteButton.disabled = false;
+            endWrite();
         });
 }
 
@@ -5047,7 +5233,6 @@ function initializeScripts() {
     initializeVlanGroupSelects();
     initializeVlanModalSave();
     initializeFilterDisclosures();
-    initializeSyncFilters();
     initializeCountdowns();
     initializeCheckboxListeners();
     initializeBulkEditApply();
@@ -5317,7 +5502,7 @@ document.addEventListener('click', function (e) {
     btn.disabled = true;
     btn.innerHTML = '<i class="mdi mdi-loading mdi-spin"></i>';
 
-    const endHold = holdAutomaticFilter();
+    const endWrite = startSyncTabWork();
     fetch(url, {
         method: 'POST',
         headers: { 'X-CSRFToken': csrf, 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -5356,5 +5541,5 @@ document.addEventListener('click', function (e) {
             btn.innerHTML = '<i class="mdi mdi-alert text-danger"></i>';
             btn.title = e.message || 'Request failed';
         })
-        .finally(endHold);
+        .finally(endWrite);
 });
