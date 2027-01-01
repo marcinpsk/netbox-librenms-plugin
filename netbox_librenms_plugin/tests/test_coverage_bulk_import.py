@@ -3,6 +3,8 @@
 import re
 
 import pytest
+
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping
 from django.core.cache import cache
 from django.utils.html import escape
 
@@ -12,7 +14,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping
 
 
 class TestStackKey:
@@ -227,7 +229,7 @@ class TestCollisionDetection:
         from netbox_librenms_plugin.import_utils.bulk_import import detect_collisions_for_device_ids
         from netbox_librenms_plugin.tests.test_coverage_device_operations import _broken_serial_rule
 
-        target = make_device("collision-legacy-target", serial="LEGACY-COLLIDE", librenms_cf=53)
+        target = seed_stored_mapping(make_device("collision-legacy-target", serial="LEGACY-COLLIDE"), 53, save=True)
         _broken_serial_rule("collision-legacy")
         legacy = _libre_device(53, "collision-legacy-other-name", serial="LEGACY-COLLIDE")
         by_name = _libre_device(54, target.name)
@@ -337,7 +339,7 @@ class TestBulkImportIntegration:
         assert len(result["success"]) == 1
         imported = Device.objects.get(name="bulk-new-device")
         assert imported.serial == "TEST-SERIAL-81"
-        assert stored_mapping_for_test(imported)["default"] == 81
+        assert mapping_summary(imported)["default"] == {"own": 81}
 
     @pytest.mark.parametrize(
         "serial", [True, ["SECOND-CARD"], "ABC\x00DEF", "ABC\ud800DEF"], ids=["boolean", "list", "nul", "surrogate"]
@@ -1584,11 +1586,11 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
         live_librenms.server.register(f"/api/v0/inventory/{refused}", {"status": "error"}, status=500)
         reason = STACK_DETECTION_FAILED_MESSAGE
     elif case == "existing":
-        make_device("confirm-existing-holder", librenms_cf={"default": refused})
+        seed_mapping(make_device("confirm-existing-holder"), "default", own=refused)
         reason = f"Device {refused} already exists in NetBox"
     elif case == "ambiguous-id":
         for index in range(2):
-            make_device(f"confirm-ambiguous-holder-{index}", librenms_cf={"default": refused})
+            seed_mapping(make_device(f"confirm-ambiguous-holder-{index}"), "default", own=refused)
         reason = "Import blocked: ambiguous LibreNMS ID matches multiple NetBox records."
     elif case == "duplicate-serial":
         for index in range(2):
@@ -1596,7 +1598,7 @@ def test_the_bulk_confirmation_omits_a_row_that_the_writer_refuses_before_any_wr
         reason = f"Cannot import device {refused}: a NetBox device already has serial '{row['serial']}'. "
     elif case == "existing-vm":
         # Validation switches the row to VM mode, but the form submits the Device selection.
-        seed_stored_mapping(make_vm("confirm-existing-vm"), {"default": refused}, save=True)
+        seed_mapping(make_vm("confirm-existing-vm"), "default", own=refused)
         reason = f"Device {refused} already exists in NetBox"
     else:
         _stray_chassis_member("confirm-unavailable-serial", row["serial"])
@@ -1616,8 +1618,6 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
 ):
     """PostgreSQL text holds no NUL byte and no lone surrogate, so the form omits the row and the writer refuses it."""
     from dcim.models import Device, VirtualChassis
-
-    from netbox_librenms_plugin.tests.mapping_fixtures import stored_mapping_for_test
 
     from netbox_librenms_plugin.import_utils.bulk_import import bulk_import_devices
     from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
@@ -1659,7 +1659,7 @@ def test_a_serial_that_postgresql_cannot_store_refuses_its_row_and_the_batch_goe
     assert not Device.objects.filter(serial__contains=str(refused)).exists()
     assert not VirtualChassis.objects.filter(domain=f"librenms-default-{refused}").exists()
     imported = Device.objects.get(pk=result["success"][0]["device"].pk)
-    assert (imported.serial, stored_mapping_for_test(imported)) == (f"ELIGIBLE-{eligible}", {"default": eligible})
+    assert (imported.serial, mapping_summary(imported)) == (f"ELIGIBLE-{eligible}", {"default": {"own": eligible}})
 
 
 @pytest.mark.django_db
@@ -1671,7 +1671,7 @@ def test_the_bulk_confirmation_names_a_refused_row_beside_a_row_that_it_cannot_r
     unread, refused = 321, 322
     live_librenms.server.register(f"/api/v0/devices/{unread}", {"status": "error"}, status=404)
     _register_device(live_librenms, _cached_row(refused, "confirm-expiry-refused", "EXPIRY-322", prerequisites))
-    make_device("confirm-expiry-holder", librenms_cf={"default": refused})
+    seed_mapping(make_device("confirm-expiry-holder"), "default", own=refused)
 
     submitted, content = _confirm(client, [unread, refused], "expiry")
 

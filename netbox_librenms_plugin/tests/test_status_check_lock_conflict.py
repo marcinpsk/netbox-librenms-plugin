@@ -22,7 +22,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
     transactional_db_with_all_apps,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, retire_into, seed_mapping
 from netbox_librenms_plugin.tests.lock_conflict_helpers import lock_row, lock_timeout, second_connection
 from netbox_librenms_plugin.tests.view_test_helpers import messages_on
 from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
@@ -58,7 +58,7 @@ def test_a_lock_conflict_in_the_discovery_write_leaves_the_status_unknown(client
     assert UNKNOWN in content
     assert NOT_FOUND not in content
     obj.refresh_from_db()
-    assert stored_mapping_for_test(obj) in (None, {})
+    assert mapping_summary(obj) == {}
 
 
 @pytest.mark.django_db
@@ -68,7 +68,7 @@ def test_an_id_claimed_by_another_object_leaves_the_status_unknown(client, setti
     bind_librenms_server(settings, librenms_server, server_key="default")
     if kind == "device":
         obj = make_device("status-claimed.example.net")
-        make_device("status-claimed-owner.example.net", librenms_cf={"default": 4402})
+        seed_mapping(make_device("status-claimed-owner.example.net"), "default", own=4402)
         url, filters = "device_status_list", {"site": obj.site_id}
     else:
         cluster = make_cluster("status-claimed-cluster")
@@ -89,7 +89,7 @@ def test_an_id_claimed_by_another_object_leaves_the_status_unknown(client, setti
     assert messages_on(response.wsgi_request) == [("error", LIBRENMS_ID_OWNED_MESSAGE)]
     assert statuses[obj.pk] is None
     obj.refresh_from_db()
-    assert stored_mapping_for_test(obj) in (None, {})
+    assert mapping_summary(obj) == {}
 
 
 @pytest.mark.django_db
@@ -104,7 +104,7 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
         librenms_server.register_device_row(member.name, 4410 + number, hostname=member.name)
     # A search before the merge can leave the ID of a donor in the cache.
     cache.set(librenms_id_cache_key(retired[0], "default"), 4420, timeout=300)
-    stored = {device.pk: stored_mapping_for_test(device) for device in retired}
+    stored = {device.pk: mapping_summary(device) for device in retired}
     client.force_login(make_superuser("status-retired-user"))
 
     with CaptureQueriesContext(connection) as queries:
@@ -120,4 +120,4 @@ def test_the_list_finds_and_links_no_device_of_a_retired_chassis(client, setting
     assert len(member_reads) == 2
     for device in retired:
         device.refresh_from_db()
-        assert stored_mapping_for_test(device) == stored[device.pk]
+        assert mapping_summary(device) == stored[device.pk]

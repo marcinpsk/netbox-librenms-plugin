@@ -25,7 +25,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_device,
     make_superuser,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown, queued_request
 
 SERVER = "default"
@@ -317,7 +317,7 @@ class TestRowThatBelongsToAnotherObject:
         other = make_device("identity-import-oob-owner")
         other.oob_ip = ip_on(other, f"{ADDRESS}/32", "mgmt0")
         # A linked controller of the other Device ends the match of the address.
-        seed_stored_mapping(other, {SERVER: {"oob": {"id": 6602, "type": "bmc"}}})
+        seed_mapping(other, SERVER, oob=6602, oob_type="bmc", save=False)
         other.save()
         _serve(librenms_server, seed, os="linux", ip="", hostname=ADDRESS)
 
@@ -385,7 +385,7 @@ def test_a_cached_search_row_gets_and_loses_the_refusal_with_its_match(api, libr
 
     row = _serve(librenms_server, _prerequisites())
     librenms_server.register("/api/v0/devices", {"status": "ok", "devices": [row]})
-    device = make_device("identity-import-cached-match", librenms_cf={SERVER: ROW_ID})
+    device = seed_mapping(make_device("identity-import-cached-match"), SERVER, own=ROW_ID)
     validation = search()
     assert validation["existing_device"] == device
     assert CONTROLLER_TEXT not in validation["issues"]
@@ -395,7 +395,7 @@ def test_a_cached_search_row_gets_and_loses_the_refusal_with_its_match(api, libr
     assert validation["existing_device"] is None
     assert validation["issues"].count(CONTROLLER_TEXT) == 1
 
-    make_device("identity-import-second-match", librenms_cf={SERVER: ROW_ID})
+    seed_mapping(make_device("identity-import-second-match"), SERVER, own=ROW_ID)
     validation = search()
     assert validation["existing_device"] is not None
     assert CONTROLLER_TEXT not in validation["issues"]
@@ -544,7 +544,7 @@ class TestRowWithoutAnAddress:
 
     def test_the_confirmation_submits_no_row_whose_id_two_devices_hold(self, client, seed):
         for name in ("identity-import-first", "identity-import-second"):
-            make_device(name, librenms_cf={SERVER: ROW_ID})
+            seed_mapping(make_device(name), SERVER, own=ROW_ID)
 
         text = _confirm(client, seed["role"], **_declare("host"))
 
@@ -668,7 +668,7 @@ class TestRowWithoutAnAddress:
         """The OOB IP of another Device refuses; the row alone passes with each choice."""
         other = make_device("identity-import-declared-owner")
         other.oob_ip = ip_on(other, f"{ADDRESS}/32", "mgmt0")
-        seed_stored_mapping(other, {SERVER: {"oob": {"id": 6602, "type": "bmc"}}})
+        seed_mapping(other, SERVER, oob=6602, oob_type="bmc", save=False)
         other.save()
         _serve(librenms_server, seed, os="custom", ip="", hostname=ADDRESS)
 
@@ -683,7 +683,7 @@ class TestRowWithoutAnAddress:
         assert _imported() is not None
 
     def test_a_matched_row_has_no_choice(self, client, seed):
-        make_device("identity-import-matched", librenms_cf={SERVER: ROW_ID})
+        seed_mapping(make_device("identity-import-matched"), SERVER, own=ROW_ID)
 
         assert _choice(_refresh_row(client)) is None
 
@@ -735,7 +735,7 @@ class TestAnswerForAnotherDevice:
     @pytest.fixture
     def target(self, api, librenms_server, user):
         """Link a Device to the other LibreNMS device, whose row answers for both IDs."""
-        device = make_device("identity-import-other", librenms_cf={SERVER: self.OTHER_ID})
+        device = seed_mapping(make_device("identity-import-other"), SERVER, own=self.OTHER_ID)
         row = {"hostname": "other.example.net", "sysName": "other.example.net", "os": "other-os", "version": "1.0"}
         row |= {"serial": "OTHER-SERIAL", "hardware": device.device_type.model, "location": device.site.name}
         for identifier in (ROW_ID, self.OTHER_ID):
@@ -776,7 +776,7 @@ class TestAnswerForAnotherDevice:
         stored = Device.objects.get(pk=target.pk)
         assert ANOTHER_DEVICE_ROW in text
         assert (stored.name, stored.serial, stored.platform) == (target.name, target.serial, None)
-        assert stored_mapping_for_test(stored) == {SERVER: self.OTHER_ID}
+        assert mapping_summary(stored) == {SERVER: {"own": self.OTHER_ID}}
         assert not Platform.objects.filter(name="New other OS").exists()
         assert cache.get(self.CACHE_KEY) is None
 
@@ -796,7 +796,7 @@ class TestAPlatformActionReadsTheLiveRow:
 
     @pytest.fixture
     def target(self, api, librenms_server, user):
-        device = make_device(NAME, librenms_cf={SERVER: ROW_ID})
+        device = seed_mapping(make_device(NAME), SERVER, own=ROW_ID)
         row = {"hostname": NAME, "sysName": NAME, "serial": "", "version": "", "hardware": device.device_type.model}
         cached = {**row, "device_id": ROW_ID, "os": "accepted-os", "ip": "198.51.100.67", "location": device.site.name}
         cache.set(get_import_device_cache_key(ROW_ID, SERVER), cached, 300)
