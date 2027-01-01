@@ -18,6 +18,7 @@ from netbox_librenms_plugin.constants import (
     LIBRENMS_PORTS_COLUMNS,
     RELATIONSHIP_KINDS,
 )
+from netbox_librenms_plugin.inventory_tree import entity_number
 from netbox_librenms_plugin.librenms_ids import row_identity_matches
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
@@ -264,6 +265,16 @@ class _TokenScopedSession(requests.Session):
 
 # Module-level so every call shares one connection pool, and so tests have one seam to patch.
 _session = _TokenScopedSession()
+
+
+def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
+    """
+    Return the inventory rows without any field whose name starts with an underscore.
+
+    The plugin marks its own inventory row fields with a leading underscore (for example the row key, the
+    transceiver API marker and the LibreNMS port id). LibreNMS reports no such field, so a response cannot set one.
+    """
+    return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
 
 
 class LibreNMSAPI:
@@ -1774,7 +1785,7 @@ class LibreNMSAPI:
                 msg = inventory_data.get("message", "") if isinstance(inventory_data, dict) else ""
                 logger.warning(f"Unexpected inventory response for device {device_id}: {inventory_data}")
                 return False, msg or "Unexpected response format: invalid 'inventory' payload"
-            return True, inventory
+            return True, librenms_inventory_rows(inventory)
         except requests.exceptions.HTTPError as e:
             # Opt-in only, exactly as in get_inventory_filtered: LibreNMS answers 404 for a
             # device that holds no inventory rows as well as for one it does not have.
@@ -1947,7 +1958,7 @@ class LibreNMSAPI:
 
                 # If we got results or didn't specify filters, return
                 if inventory or not params:
-                    return True, inventory
+                    return True, librenms_inventory_rows(inventory)
 
             # If filtered endpoint returned empty but we have filters,
             # try /all endpoint and filter client-side
@@ -1963,10 +1974,13 @@ class LibreNMSAPI:
                 if ent_physical_class:
                     filtered = [item for item in filtered if item.get("entPhysicalClass") == ent_physical_class]
                 if ent_physical_contained_in is not None:
+                    # One number rule: "01" and 1 name one parent, and a fraction or a bool names none.
+                    contained_in = entity_number(ent_physical_contained_in)
                     filtered = [
                         item
                         for item in filtered
-                        if str(item.get("entPhysicalContainedIn")) == str(ent_physical_contained_in)
+                        if contained_in is not None
+                        and entity_number(item.get("entPhysicalContainedIn")) == contained_in
                     ]
 
                 return True, filtered

@@ -350,6 +350,24 @@ def rendered_module_form(html, path_part, ent_index=None):
     return matches[0]["action"], dict(matches[0]["fields"])
 
 
+def assert_unattributed_module_row(html, ent_index):
+    """Assert that each row of *ent_index* renders as unattributed, with no form and no Replace or Move control."""
+    rows = re.findall(rf'<tr[^>]*data-ent-index="{ent_index}".*?</tr>', html, flags=re.S)
+    parsed = module_tab_forms(html)
+    assert rows
+    for row in rows:
+        assert "data-member-unattributed" in row
+        # A Move form names no inventory index, so the row must hold no form and no POST control at all.
+        assert module_tab_forms(row).forms == []
+        assert "hx-post" not in row
+    assert not [
+        form
+        for form in parsed.forms
+        if str(ent_index) in (form["fields"].get("ent_index"), form["fields"].get("parent_index"))
+    ]
+    assert not [link for link in parsed.links if f"ent_index={ent_index}&" in f"{link.get('hx-get', '')}&"]
+
+
 def rendered_preview_url(html, ent_index):
     """Return the mismatch preview URL the rendered Replace button of row *ent_index* opens."""
     from urllib.parse import parse_qs, urlsplit
@@ -582,9 +600,10 @@ def stack_inventory(rows, members, *, on_member=None):
     Return *rows* as the stack inventory of the Virtual Chassis *members*.
 
     Each root ``chassis`` row moves under a stack root at the position of the member whose serial
-    it carries, else of the next member without a row. Each member without a row gets a
-    serial-less chassis row, so the stack names every member. *on_member* maps a row index to a
-    member position: that row moves under the member's chassis row.
+    it carries, else of the next member without a row. Each member without a row gets a chassis
+    row with the member's serial, so the stack names every member, as only a member row serial
+    names a member. *on_member* maps a row index to a member position: that row moves under the
+    member's chassis row.
     """
     from netbox_librenms_plugin.utils import coerce_positive_int
 
@@ -620,7 +639,7 @@ def stack_inventory(rows, members, *, on_member=None):
                 "entPhysicalContainedIn": STACK_ROOT_INDEX,
                 "entPhysicalClass": "chassis",
                 "entPhysicalName": f"Member {member.vc_position}",
-                "entPhysicalSerialNum": "",
+                "entPhysicalSerialNum": member.serial,
                 "entPhysicalParentRelPos": member.vc_position,
             }
         )

@@ -800,6 +800,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
         """The first container below the card gives "Port 1" of FPC 0, which a row of FPC 2 does not take."""
         from dcim.models import Module, ModuleBay
 
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
         from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
@@ -831,7 +832,7 @@ class TestFpcSlotMatchesOnSlashedPositions:
 
         decision = BaseModuleTableView.decide_bay(
             rows[2],
-            {row["entPhysicalIndex"]: row for row in rows},
+            inventory_parents(rows),
             {bay.name: bay},
             exact_mappings=[],
             regex_mappings=[],
@@ -3106,6 +3107,61 @@ class TestPostInventoryRefresh:
             "serial_context": SerialRules.load().for_device(device).fingerprint,
         }
 
+    def test_a_main_row_never_takes_a_controller_row_as_its_parent(self, librenms_server, server_keys):
+        """The card names missing parent 1002; the controller's "Slot 2" at 2 must not land on that index."""
+        from django.core.cache import cache
+
+        from netbox_librenms_plugin.tests.conftest import make_module_bay, make_module_type
+        from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change, oob_change
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request, post
+        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
+
+        server_key, _ = server_keys
+        device = _mapped_device("module-refresh-split-sources", server_key)
+        make_module_bay(device, "Slot 2")
+        make_module_type("HOST-CARD", manufacturer=device.device_type.manufacturer)
+        apply_mapping_change(device, oob_change(device, server_key, 999, oob_type="idrac9"))
+        device.save(update_fields=["custom_field_data"])
+        card = {
+            "entPhysicalIndex": 5,
+            "entPhysicalName": "Host card",
+            "entPhysicalClass": "module",
+            "entPhysicalModelName": "HOST-CARD",
+            "entPhysicalSerialNum": "SN-HOST-CARD",
+            "entPhysicalContainedIn": 1002,
+        }
+        self._register_successful_refresh(librenms_server, inventory=[card])
+        librenms_server.register(
+            "/api/v0/inventory/999/all",
+            {
+                "status": "ok",
+                "inventory": [
+                    {
+                        "entPhysicalIndex": 2,
+                        "entPhysicalName": "Slot 2",
+                        "entPhysicalClass": "container",
+                        "entPhysicalContainedIn": 0,
+                    },
+                ],
+            },
+            method="GET",
+        )
+        view = DeviceModuleTableView()
+
+        response = post(view, make_request("post", {"server_key": server_key}), pk=device.pk)
+
+        assert response.status_code == 200
+        snapshot = cache.get(view.get_cache_key(device, "inventory", server_key=server_key))
+        controller_indexes = {row["entPhysicalIndex"] for row in snapshot["inventory"] if row.get("_source") == "oob"}
+        assert controller_indexes
+        assert 1002 not in controller_indexes
+        # The controller's "Slot 2" names no bay of the host card.
+        request = make_request("get", {"server_key": server_key})
+        view = DeviceModuleTableView()
+        view.setup(request)
+        rows = list(view.get_context_data(request, device, server_key=server_key)["table"].data)
+        assert next(row for row in rows if row["name"] == "Host card")["module_bay"] == "-"
+
     def test_post_treats_non_int_main_index_as_fetch_failure(self, librenms_server, server_keys):
         """A main inventory row with a string index fails closed before the OOB offset."""
         from django.core.cache import cache
@@ -3690,6 +3746,21 @@ class TestProdShapeWS4908Matching:
             f"Expected module_bay='SFP 2' but got {row['module_bay']!r} — "
             "positional fallback should map the 2nd port-container child of CVR-X2-SFP to SFP 2"
         )
+
+    def test_a_sibling_cage_at_index_0_still_counts_for_the_second_optic(self):
+        """The first cage reports index 0; it is still a sibling below the converter, so the second optic keeps SFP 2."""
+        from netbox_librenms_plugin.tests.conftest import load_contrib_bay_mappings
+
+        load_contrib_bay_mappings()
+        device = _build_prod_ws4908_device()
+        inventory = [
+            {**row, "entPhysicalIndex": 0} if row["entPhysicalIndex"] == 3028 else row
+            for row in _prod_inventory_ws_x4908()
+        ]
+
+        row = self._row(_run_build_context_real(_make_view(), inventory, device), "GigabitEthernet3/12")
+
+        assert row["module_bay"] == "SFP 2"
 
     def test_ge_no_bay_when_cvr_not_installed_in_netbox(self):
         """Verify a matched bay without an installed converter leaves its child transceiver with no bay."""
@@ -6005,8 +6076,9 @@ class TestPositionalMatchClassAware:
             "entPhysicalParentRelPos": 0,
         }
         inventory.append(item)
-        index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+
+        return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 
     @staticmethod
     def _bay(name, position=None):
@@ -6049,8 +6121,9 @@ class TestPositionalMatchClassAware:
             "_librenms_ifdescr": ifdescr,
         }
         inventory.append(item)
-        index_map = {i["entPhysicalIndex"]: i for i in inventory}
-        return BaseModuleTableView._decide_bay_by_position(item, index_map, bays, frozenset()).bay
+        from netbox_librenms_plugin.import_utils.virtual_chassis import inventory_parents
+
+        return BaseModuleTableView._decide_bay_by_position(item, inventory_parents(inventory), bays, frozenset()).bay
 
     def test_fan_does_not_match_slot_bay(self):
         """A fan (class=fan) must not land in a 'Slot 1' bay even when positional says slot 1."""
@@ -8271,6 +8344,24 @@ class TestBuildHolderInstallHintNarrowing:
 
 
 class TestNestSyntheticTransceivers:
+    @pytest.mark.parametrize("number", [2, 0])
+    def test_a_numeric_row_name_makes_a_shared_name(self, number):
+        """LibreNMS returns the name "2" as a JSON number, so it names the parent of 2/1 as "Slot 2" does."""
+        from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
+
+        inv = [
+            {"entPhysicalIndex": 50, "entPhysicalName": f"Slot {number}", "entPhysicalContainedIn": 1},
+            {"entPhysicalIndex": 60, "entPhysicalName": number, "entPhysicalContainedIn": 1},
+            {
+                "entPhysicalIndex": 1001,
+                "entPhysicalName": f"{number}/1",
+                "entPhysicalContainedIn": 0,
+                "_from_transceiver_api": True,
+            },
+        ]
+        BaseModuleTableView._nest_synthetic_transceivers(inv)
+        assert inv[2]["entPhysicalContainedIn"] == 0
+
     def test_nests_under_parent_with_path_suffix(self):
         from netbox_librenms_plugin.views.base.modules_view import BaseModuleTableView
 
@@ -8949,6 +9040,10 @@ def test_the_modules_tab_checks_complete_serials_once_across_members(client, set
 
     bind_librenms_server(settings, librenms_server, server_key="default")
     _, members = make_virtual_chassis_members("module-serial-lookup", count=3)
+    for member in members:
+        # Only a member row serial names a member, so each stack row carries its member's serial.
+        member.serial = f"SERIAL-LOOKUP-MEMBER-{member.vc_position}"
+        member.save(update_fields=["serial"])
     owner = members[0]
     module_type = make_module_type("SERIAL-LOOKUP-CARD", manufacturer=owner.device_type.manufacturer)
     inventory = []
@@ -9478,6 +9573,7 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
             "entPhysicalName": "Chassis 1",
             "entPhysicalParentRelPos": 1,
             "entPhysicalContainedIn": 140,
+            "entPhysicalSerialNum": page.serial,
         },
         {
             "entPhysicalIndex": 141,
@@ -9485,8 +9581,9 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
             "entPhysicalName": "Chassis 2",
             "entPhysicalParentRelPos": 2,
             "entPhysicalContainedIn": 140,
+            "entPhysicalSerialNum": member.serial,
         },
-        # No serial and no position of its own: only the parent chassis ties it to the member.
+        # No serial and no position of its own: only the parent chassis serial ties it to the member.
         {
             "entPhysicalIndex": 142,
             "entPhysicalClass": "other",
@@ -9501,7 +9598,7 @@ def test_a_rule_admitted_row_keeps_its_attributed_member_context():
 
     admitted = next(row for row in rows if row["ent_physical_index"] == 142)
     assert admitted["selected_device_id"] == member.pk
-    assert admitted["member_resolution_source"] == "parent-context"
+    assert admitted["member_resolution_source"] == "ancestor-serial"
 
 
 @pytest.mark.django_db
@@ -9555,8 +9652,8 @@ def test_vc_descendants_use_their_own_member_context():
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("parent_class", ["module", "fan", "chassis", "container"])
-def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings, parent_class):
-    """A local child slot must not change its hardware parent's default member."""
+def test_vc_hardware_parent_outside_the_stack_gives_its_child_no_member(client, settings, parent_class):
+    """A hardware parent outside the stack proves no member, and its child's slot number names none either."""
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -9585,7 +9682,7 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
             "entPhysicalContainedIn": 120,
         },
     ]
-    # The stack is a second root, so the hardware parent and its child sit outside every member row.
+    # The stack is a second root, so the hardware parent and its child sit outside the stack.
     inventory = [*stack_inventory([], [page, _member]), *inventory]
     payload = trusted_module_inventory_payload(page, inventory, librenms_id=9302)
     cache.set(DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"), payload, 300)
@@ -9600,8 +9697,7 @@ def test_vc_default_hardware_parent_keeps_child_on_page_device(client, settings,
     assert response.status_code == 200
     rows = list(response.context["module_sync"]["table"].data)
     child = next(row for row in rows if row["ent_physical_index"] == 121)
-    assert child["selected_device_id"] == page.pk
-    assert child["member_resolution_source"] == "default"
+    assert (child["member_unattributed"], child["member_resolution_source"]) == (True, "unattributed")
 
 
 @pytest.mark.django_db
@@ -9727,8 +9823,8 @@ def test_a_standalone_device_with_a_junos_vc_inventory_keeps_every_row(client, s
 
 
 @pytest.mark.django_db
-def test_a_decorated_junos_fpc_serial_is_serial_evidence_on_the_page(client, settings, librenms_server):
-    """Juniper reports "S/N 12350"; after the serial rules it names its member even where the position disagrees."""
+def test_a_decorated_junos_fpc_serial_that_names_another_member_refuses_the_table(client, settings, librenms_server):
+    """Juniper reports "S/N 12350"; after the serial rules it names the member at the other position, so no row shows."""
     from django.core.cache import cache
     from django.urls import reverse
 
@@ -9765,9 +9861,8 @@ def test_a_decorated_junos_fpc_serial_is_serial_evidence_on_the_page(client, set
 
     assert any("/inventory/" in request["path"] for request in librenms_server.requests)
     assert response.status_code == 200
-    rows = {row["ent_physical_index"]: row for row in response.context["module_sync"]["table"].data}
-    assert rows[1210]["selected_device_id"] == master.pk
-    assert rows[1210]["member_resolution_source"] == "ancestor-serial"
+    assert response.context["module_sync"]["table"] is None
+    assert response.context["module_sync"]["vc_numbering_error"]
 
 
 @pytest.mark.django_db

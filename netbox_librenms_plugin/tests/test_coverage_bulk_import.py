@@ -1,7 +1,10 @@
 """Bulk-import behavior tests against real HTTP, cache, and NetBox rows."""
 
+import re
+
 import pytest
 from django.core.cache import cache
+from django.utils.html import escape
 
 from netbox_librenms_plugin.tests.conftest import (
     delete_keeping_pk,
@@ -975,6 +978,285 @@ def test_the_bulk_confirmation_blocks_a_stack_whose_member_serial_does_not_fit(c
     assert submitted == [293]
     reason = "Stack member 2: The LibreNMS serial has 51 characters; the field holds at most 50."
     assert f"Device ID 294 cannot be imported: {reason}" in content
+
+
+def _validation_details(client, device_id):
+    """Return the details dialog response of the row *device_id* and its validation."""
+    from django.urls import reverse
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_validation_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert response.status_code == 200
+    return response, response.context["validation"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("unnamed_device", "held"), [(False, False), (True, False), (False, True)])
+def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_by_its_serial(
+    client, live_librenms, unnamed_device, held
+):
+    """No DeviceType matches, so the members have no position; the refusal names the member by its serial."""
+
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    # A member without a name can not collide with an unrelated Device that has no name.
+    if unnamed_device:
+        make_device(None, serial="UNRELATED-UNNAMED")
+    device_id = 391
+    member_serial = "N" * 51
+    refusal = "The LibreNMS serial has 51 characters; the field holds at most 50."
+    if held:
+        # The member serial lookup refuses the stack before the serial length check.
+        member_serial = "SN-UNNUMBERED-HELD"
+        for index in range(2):
+            make_device(f"confirm-stack-unnumbered-holder-{index}", serial=member_serial)
+        refusal = (
+            f"Cannot create VC member with serial '{member_serial}': several NetBox devices already hold this serial."
+        )
+    row = _libre_device(
+        device_id,
+        "confirm-stack-unnumbered",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], member_serial))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-unnumbered-user"))
+
+    response, validation = _validation_details(client, device_id)
+
+    # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+    assert f"Stack member with serial '{member_serial}': {refusal}" in validation["issues"]
+    assert not any(issue.startswith("Stack member None") for issue in validation["issues"])
+    # The dialog shows the refusal, not only the generic "Cannot Import" state.
+    shown = re.search(r"<ul[^>]*data-import-refusals>(.*?)</ul>", response.content.decode(), flags=re.S)
+    assert shown is not None
+    assert escape(f"Stack member with serial '{member_serial}': {refusal}") in shown.group(1)
+
+
+@pytest.mark.django_db
+def test_the_details_dialog_escapes_the_nul_serial_of_a_member_of_a_stack_without_numbers(client, live_librenms):
+    """The issue names the member by its serial; a NUL byte shows as an escape, which the job's JSON data can hold."""
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.serial_identity import SERIAL_UNSTORABLE_REFUSAL
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 394
+    row = _libre_device(
+        device_id,
+        "confirm-stack-unnumbered-nul",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], "SN-NUL\x00-MEMBER"))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-unnumbered-nul-user"))
+
+    _response, validation = _validation_details(client, device_id)
+
+    assert f"Stack member with serial 'SN-NUL\\x00-MEMBER': {SERIAL_UNSTORABLE_REFUSAL}" in validation["issues"]
+    assert not any("\x00" in issue for issue in validation["issues"])
+
+
+@pytest.mark.django_db
+def test_the_details_dialog_names_both_twin_members_of_a_stack_without_numbers_by_their_serials(client, live_librenms):
+    """No DeviceType matches; "S/N 200017-TWIN" names the hardware of "200017-TWIN", and neither member has a number."""
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import (
+        _name_pattern,
+        _seed_stack,
+        _seeded_serial_rule,
+    )
+
+    _seeded_serial_rule()
+    _name_pattern("-{serial}")
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 395
+    row = _libre_device(
+        device_id,
+        "confirm-stack-unnumbered-twins",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], "200017-TWIN", "S/N 200017-TWIN"))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser("confirm-stack-unnumbered-twins-user"))
+
+    _response, validation = _validation_details(client, device_id)
+
+    assert validation["virtual_chassis"]["numbering_available"] is False
+    # The stack refusal joins its issues into one text.
+    (refusal,) = [issue for issue in validation["issues"] if issue.startswith("Stack member")]
+    assert (
+        "Stack member with serial 'S/N 200017-TWIN': its serial 'S/N 200017-TWIN' names the same hardware as "
+        "stack member with serial '200017-TWIN'."
+    ) in refusal
+    assert (
+        "Stack member with serial 'S/N 200017-TWIN': the member name pattern '-{serial}' gives it the name of "
+        "stack member with serial '200017-TWIN'."
+    ) in refusal
+    assert not any("None" in issue for issue in validation["issues"])
+
+
+def _unnumbered_stack_validation(client, live_librenms, device_id, tag, serials, pattern):
+    """Return the details dialog validation of a stack that no DeviceType numbers, under the name *pattern*."""
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _name_pattern, _seed_stack
+
+    _name_pattern(pattern)
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    row = _libre_device(
+        device_id,
+        f"confirm-stack-unnumbered-{tag}",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], *serials))
+    live_librenms.server.register(f"/api/v0/devices/{device_id}", {"status": "ok", "devices": [row]})
+    client.force_login(make_superuser(f"confirm-stack-unnumbered-{tag}-user"))
+    _response, validation = _validation_details(client, device_id)
+    assert validation["virtual_chassis"]["numbering_available"] is False
+    return validation
+
+
+@pytest.mark.django_db
+def test_a_position_format_of_the_name_pattern_does_not_stop_the_validation_of_a_stack_without_numbers(
+    client, live_librenms
+):
+    """A member without a number has no ``{position:02d}`` name yet, so the validation names no member and goes on."""
+    from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+
+    validation = _unnumbered_stack_validation(
+        client, live_librenms, 396, "position-format", ("SN-POSITION-FORMAT",), "-M{position:02d}-{serial}"
+    )
+
+    assert not any(issue.startswith(VALIDATION_ERROR_ISSUE_PREFIX) for issue in validation["issues"])
+    assert not any("None" in issue for issue in validation["issues"])
+
+
+@pytest.mark.django_db
+def test_the_details_dialog_names_a_member_of_a_stack_without_numbers_whose_name_is_taken_by_its_serial(
+    client, live_librenms
+):
+    """A ``-{serial}`` name needs no number, so a Device that has it refuses the member, which the issue names by serial."""
+    make_device("confirm-stack-unnumbered-taken-SN-TAKEN-1", serial="")
+
+    validation = _unnumbered_stack_validation(client, live_librenms, 397, "taken", ("SN-TAKEN-1",), "-{serial}")
+
+    assert (
+        "Stack member with serial 'SN-TAKEN-1': a NetBox device already has the name that the import gives this member."
+    ) in validation["issues"]
+    assert not any("None" in issue for issue in validation["issues"])
+
+
+@pytest.mark.django_db
+def test_two_members_of_a_stack_without_numbers_that_one_device_holds_refuse_the_stack(client, live_librenms):
+    """Only the holder's maker keys "AB-HELD-2/0" to "AB-HELD-2"; both members are that Device, and neither has a number."""
+    from netbox_librenms_plugin.models import NormalizationRule
+    from netbox_librenms_plugin.tests.test_bulk_import_review_regressions import _device_of_new_maker
+
+    holder_type = _device_of_new_maker("unnumbered-held-holder", "AB-HELD-2", "unnumbered-held")
+    NormalizationRule.objects.create(
+        scope="serial", manufacturer=holder_type.manufacturer, match_pattern=r"^(AB-HELD-2)/0$", replacement=r"\1"
+    )
+
+    validation = _unnumbered_stack_validation(
+        client, live_librenms, 398, "held-twins", ("AB-HELD-2", "AB-HELD-2/0"), "-M{position}"
+    )
+
+    assert (
+        "Stack member with serial 'AB-HELD-2/0': its serial 'AB-HELD-2/0' names the same hardware as "
+        "stack member with serial 'AB-HELD-2'."
+    ) in validation["issues"]
+
+
+@pytest.mark.django_db
+def test_the_details_dialog_lists_the_numbering_refusal_of_a_stack(client, live_librenms):
+    """A member number above the vc_position range refuses the stack in the writer; the dialog names the reason."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_INVALID
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _chassis, _stack_root
+
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 392
+    row = _cached_row(device_id, "details-numbering", f"STACK-MASTER-{device_id}", prerequisites)
+    live_librenms.server.device_info_response(
+        device_id=device_id, hostname=row["hostname"], hardware=row["hardware"], serial=row["serial"]
+    )
+    top = Device._meta.get_field("vc_position").validators[-1].limit_value
+    members = [_chassis(100, row["serial"], position=1), _chassis(101, "SN-NUMBERING-B", position=top + 1)]
+    live_librenms.server.vc_inventory_callable(device_id, [_stack_root(index=1)], {1: members})
+    client.force_login(make_superuser("details-numbering-user"))
+
+    response, validation = _validation_details(client, device_id)
+
+    assert (validation["virtual_chassis"]["numbering_error"], validation["write_refusals"]) == (
+        VC_NUMBERING_INVALID,
+        [],
+    )
+    shown = re.search(r"<ul[^>]*data-import-refusals>(.*?)</ul>", response.content.decode(), flags=re.S)
+    assert shown is not None
+    assert escape(VC_NUMBERING_INVALID) in shown.group(1)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("member_serial", "refused"), [("12", True), ("SN-UNNUMBERED-B", False)])
+def test_the_details_dialog_names_an_unnamed_member_of_a_stack_without_numbers_by_its_serial(
+    client, live_librenms, member_serial, refused
+):
+    """A ``-{serial}`` pattern gives serial 12 no name; the issue names the member by its serial, not its position."""
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.import_utils.cache import get_import_device_cache_key
+    from netbox_librenms_plugin.models import LibreNMSSettings
+    from netbox_librenms_plugin.tests.test_virtual_chassis_fallbacks import _seed_stack
+
+    settings_row = LibreNMSSettings.objects.order_by("pk").first() or LibreNMSSettings()
+    settings_row.vc_member_name_pattern = "-{serial}"
+    settings_row.save()
+    prerequisites = TestBulkImportIntegration()._prerequisites()
+    device_id = 392 if refused else 393
+    row = _libre_device(
+        device_id,
+        f"confirm-stack-unnumbered-unnamed-{refused}",
+        serial=f"STACK-MASTER-{device_id}",
+        hardware="Unmatched stack hardware",
+        location=prerequisites["location"],
+    )
+    _seed_stack(live_librenms.server, device_id, serials=(row["serial"], member_serial))
+    cache.set(get_import_device_cache_key(device_id, "default"), row, timeout=300)
+    client.force_login(make_superuser(f"confirm-stack-unnumbered-unnamed-user-{refused}"))
+
+    response, validation = _validation_details(client, device_id)
+
+    issue = (
+        f"Stack member with serial '{member_serial}': its serial '{member_serial}' has no identity, "
+        "so the member name pattern '-{serial}' gives it no name."
+    )
+    assert validation["virtual_chassis"]["numbering_available"] is False
+    assert not any(issue.startswith("Stack member None") for issue in validation["issues"])
+    if refused:
+        # The import refusal names the missing DeviceType first, so the validation of the row holds the member issue.
+        assert issue in validation["issues"]
+        return
+    assert issue not in validation["issues"]
+    # The member list of the stack dialog shows the serial that identifies the member without a number.
+    stack = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_vc_details", kwargs={"device_id": device_id}),
+        {"server_key": "default"},
+        HTTP_HX_REQUEST="true",
+    )
+    assert f"<code>{member_serial}</code>" in stack.content.decode()
 
 
 @pytest.mark.django_db
