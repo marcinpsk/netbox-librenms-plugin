@@ -17,7 +17,7 @@ from enum import StrEnum
 from types import MappingProxyType
 
 from netbox_librenms_plugin.constants import OOB_TYPES, PERM_CHANGE_PLUGIN, normalize_oob_type
-from netbox_librenms_plugin.ip_addressing import parse_host_address
+from netbox_librenms_plugin.ip_addressing import parse_host_address, primary_ips
 from netbox_librenms_plugin.librenms_api import (
     ANOTHER_DEVICE_ROW,
     LIBRENMS_ID_OWNED_MESSAGE,
@@ -810,64 +810,97 @@ def recheck(
     return replace(verdict, reasons=verdict.reasons | {Reason.IDENTITY_CHANGED})
 
 
-def _lookup_values(obj) -> list[str]:
-    """Return what LibreNMS can know *obj* by: its primary IP, the DNS name of that IP, and its name."""
-    primary_ip = getattr(obj, "primary_ip", None)
-    address = getattr(getattr(primary_ip, "address", None), "ip", None)
-    names = [getattr(primary_ip, "dns_name", None), getattr(obj, "name", None)]
-    # LibreNMS reads a value of only digits as a device ID, and a URL path drops a segment of only dots.
-    names = [name for name in names if name and name.strip(".") and not (name.isascii() and name.isdigit())]
-    return list(dict.fromkeys(([str(address)] if address else []) + names))
+def _lookup_sources(obj) -> tuple[tuple[str, list[str]], ...]:
+    """Return what LibreNMS can know *obj* by, in lookup order: its primary IPs, the DNS names of those IPs, and its name."""
+    addresses = primary_ips(obj)
+
+    def usable(names) -> list[str]:
+        # LibreNMS reads a value of only digits as a device ID, and a URL path drops a segment of only dots.
+        return [name for name in names if name and name.strip(".") and not (name.isascii() and name.isdigit())]
+
+    return (
+        ("primary IP addresses", [str(address.address.ip) for address in addresses]),
+        ("DNS names of the primary IP addresses", usable(address.dns_name for address in addresses)),
+        ("name", usable([getattr(obj, "name", None)])),
+    )
 
 
 def discover_host(api, obj, *, store: bool, merged: bool | None = None) -> CheckedRow:
     """
     Find the LibreNMS row of an object that holds no ID, and store its ID when *store* and the rule allow it.
 
-    The evidence for one device ID adds up over the lookups, and a refused ID stays refused. When LibreNMS
-    has only refused rows, the result has no ID and carries the first refusal. An object that a merge retired
-    has no row, so LibreNMS gets no request for it. *merged* is that fact from a caller that read it for a list
-    (``merged_pks``).
+    The evidence for one device ID adds up over the lookups, and a refused ID stays refused. Two values of one
+    source (the two primary IPs, or their DNS names) that find different devices prove no host, except that a
+    controller contradicts nothing. When LibreNMS has only refused rows, the result has no ID and carries the
+    first refusal. An object that a merge retired has no row, so LibreNMS gets no request for it. *merged* is
+    that fact from a caller that read it for a list (``merged_pks``).
     """
     server = api.server_key
     if chassis_links(obj, server).is_merged if merged is None else merged:
         return _not_found(obj, server, Signal.NEW)
     evidence: dict[int, RowFacts] = {}
-    first_refusal, refused = None, set()
-    for value in _lookup_values(obj):
-        row = api._device_row(value)
+    first_refusal, refused, answers = None, set(), {}
+    for source, values in _lookup_sources(obj):
+        rows = _discovered_rows(api, values, evidence, answers)
+        checks = [
+            _checked(obj, server, row, evidence[device_id], signal=Signal.NEW, kind=Kind.RESOLVE)
+            for device_id, row in rows.items()
+        ]
+        # A refused host still contradicts another one.
+        hosts = [checked for checked in checks if not checked.verdict.refused_as_controller]
+        if len(hosts) > 1:
+            found = sorted(checked.device_id for checked in hosts)
+            logger.info("The %s of %s pk=%s find LibreNMS devices %s", source, type(obj).__name__, obj.pk, found)
+            return _not_found(
+                obj, server, Signal.NEW, message=f"The {source} used for the lookup find different LibreNMS devices."
+            )
+        for checked in checks:
+            if checked.device_id in refused:
+                continue
+            if checked.verdict.allowed and store:
+                try:
+                    verdict = api._store_librenms_id(obj, checked)
+                except LibreNMSIDConflictError as exc:
+                    # Another session deleted the object, or two objects claim the ID.
+                    return _not_found(obj, server, Signal.NEW, message=str(exc))
+                checked = replace(
+                    checked,
+                    verdict=verdict,
+                    expected_binding=checked.device_id if verdict.allowed else None,
+                )
+            if checked.verdict.allowed:
+                return checked
+            refused.add(checked.device_id)
+            first_refusal = first_refusal or checked.verdict
+    if first_refusal is None:
+        return _not_found(obj, server, Signal.NEW)
+    log_refusal(first_refusal)
+    return _not_found(obj, server, Signal.NEW, verdict=first_refusal, message=first_refusal.refusal)
+
+
+def _discovered_rows(api, values, evidence: dict[int, RowFacts], answers: dict[str, dict | None]) -> dict[int, dict]:
+    """
+    Return the row of each device that LibreNMS finds by *values*, and add its facts to *evidence*.
+
+    *answers* holds the row of each value of the discovery, so a value that two sources share gets one request.
+    """
+    rows = {}
+    for value in values:
+        if value not in answers:
+            answers[value] = api._device_row(value)
+        row = answers[value]
         if row is None:
             continue
         try:
             facts = RowFacts.from_row(row, lookup_address=value)
         except ValueError:
-            logger.info("LibreNMS answered a device lookup on server %r with a row without a device ID", server)
+            logger.info("LibreNMS answered a device lookup on server %r with a row without a device ID", api.server_key)
             continue
         if facts.device_id in evidence:
             facts = facts.merged(evidence[facts.device_id])
         evidence[facts.device_id] = facts
-        if facts.device_id in refused:
-            continue
-        checked = _checked(obj, server, row, facts, signal=Signal.NEW, kind=Kind.RESOLVE)
-        if checked.verdict.allowed and store:
-            try:
-                verdict = api._store_librenms_id(obj, checked)
-            except LibreNMSIDConflictError as exc:
-                # Another session deleted the object, or two objects claim the ID.
-                return _not_found(obj, server, Signal.NEW, message=str(exc))
-            checked = replace(
-                checked,
-                verdict=verdict,
-                expected_binding=checked.device_id if verdict.allowed else None,
-            )
-        if checked.verdict.allowed:
-            return checked
-        refused.add(facts.device_id)
-        first_refusal = first_refusal or checked.verdict
-    if first_refusal is None:
-        return _not_found(obj, server, Signal.NEW)
-    log_refusal(first_refusal)
-    return _not_found(obj, server, Signal.NEW, verdict=first_refusal, message=first_refusal.refusal)
+        rows[facts.device_id] = row
+    return rows
 
 
 def checked_host_row(api, obj, *, live: bool, discovery: Discovery) -> CheckedRow:
