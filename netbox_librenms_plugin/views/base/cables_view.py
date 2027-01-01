@@ -2149,7 +2149,7 @@ class BaseCableTableView(
         if fetch_fresh:
             self._cable_refresh_error = None
             plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.CABLES])
-            coordinator = SyncCacheConsistency.for_refresh(plan)
+            coordinator = SyncCacheConsistency.for_refresh(plan, request)
             owner = plan.owner(Resource.CABLES)
             librenms_id, lookup_error = self.resolve_librenms_id(owner)
             mapping = read_mapping(owner)
