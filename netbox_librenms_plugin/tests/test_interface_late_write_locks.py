@@ -173,7 +173,6 @@ def _run_schedule(client, device, interface, hold_sql, *, exclude_columns):
                 [10],
                 htmx=False,
                 exclude_columns=exclude_columns,
-                extra={"vlan_group_10_200": "global"},
             )
         holder.result(timeout=10)
     return response, sqlstates

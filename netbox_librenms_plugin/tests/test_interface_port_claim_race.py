@@ -80,6 +80,14 @@ def first_writer_clears_the_tabs_after_the_second_answers(monkeypatch):
     monkeypatch.setattr(SyncCacheConsistency, "_apply_mutation", apply_after_the_second_answer)
 
 
+# The second writer approved a sync of the free interface, and the first writer bound the port to the other one.
+CHANGED_BY_THE_FIRST_WRITER = (
+    "warning",
+    f"{LONG_NAME}: not synced, changed after the selection (assumptions.target.pk, assumptions.target.name, "
+    "assumptions.target.port_id, effects.name.value). Select again.",
+)
+
+
 def _seed():
     """Return a device with a module interface ``Gi0/1`` and a plain ``GigabitEthernet0/1``, both unbound."""
     from dcim.models import Interface, Module, ModuleBay, ModuleType
@@ -273,7 +281,7 @@ def _second_waits_on_the_device_row(device):
 
 
 def test_two_interface_syncs_of_one_device_wait_on_the_device_row_lock(settings):
-    """The ifName sync holds the device row; the ifDescr sync waits for it and then finds the holder."""
+    """The ifName sync holds the device row; the ifDescr sync waits for it and is refused."""
     configure_default_librenms_server(settings)
     device, _module, short, long = _seed()
     user_pk = make_superuser("port-claim-user").pk
@@ -287,14 +295,7 @@ def test_two_interface_syncs_of_one_device_wait_on_the_device_row_lock(settings)
 
     assert second_waited, "the second sync did not wait on the first sync's backend"
     assert _port_holders() == [short.pk]
-    assert second_messages == [
-        (
-            "warning",
-            f"Interface '{SHORT_NAME}' kept its current name because the reported name is in use "
-            f"on the same interface owner: '{LONG_NAME}'.",
-        ),
-        ("success", SYNCED),
-    ]
+    assert second_messages == [CHANGED_BY_THE_FIRST_WRITER]
     assert _persisted(long) == before
 
 
@@ -329,15 +330,7 @@ def test_module_bind_and_interface_sync_of_one_device_wait_on_the_device_row_loc
             ],
         )
     else:
-        assert second_messages == [
-            (
-                "warning",
-                f"Interface '{SHORT_NAME}' kept its current name because the reported name is in use "
-                f"on the same interface owner: '{LONG_NAME}'.",
-            ),
-            ("success", "Selected interfaces synced successfully."),
-            ("info", "Other sync tabs were cleared because you synchronized data from LibreNMS."),
-        ]
+        assert second_messages == [CHANGED_BY_THE_FIRST_WRITER]
     assert _persisted(loser) == before
     # A change record for the winner shows that both writers run with change logging on.
     assert _persisted(winner)[1] > winner_changes
@@ -350,12 +343,4 @@ def test_module_bind_and_interface_sync_of_one_device_wait_on_the_device_row_loc
         long.refresh_from_db()
         assert long.module_id == module.pk
     else:
-        assert second_messages == [
-            (
-                "warning",
-                f"Interface '{SHORT_NAME}' kept its current name because the reported name is in use "
-                f"on the same interface owner: '{LONG_NAME}'.",
-            ),
-            ("success", SYNCED),
-            ("info", TABS_CLEARED),
-        ]
+        assert second_messages == [CHANGED_BY_THE_FIRST_WRITER]

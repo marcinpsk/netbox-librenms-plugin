@@ -338,7 +338,7 @@ class TestTheRealTabRendersIt:
 class TestTheVerifyPathAgrees:
     """A single-row verify re-renders the same cell, so it must re-derive the same badge."""
 
-    def test_an_inline_verify_keeps_the_member_badge(self, client, settings):
+    def test_the_row_read_keeps_the_member_badge(self, client, settings):
         from django.urls import reverse
 
         from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
@@ -352,19 +352,12 @@ class TestTheVerifyPathAgrees:
         _seed_snapshot(device)
         client.force_login(make_superuser("member-badge-verify-user"))
 
-        response = client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            {
-                "device_id": device.pk,
-                "interface_name": "ae0",
-                "interface_name_field": "ifName",
-                "port_id": 10,
-                "server_key": SERVER_KEY,
-            },
-            content_type="application/json",
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:interface_row", args=["device", device.pk, "10"]),
+            {"server_key": SERVER_KEY, "interface_name_field": "ifName"},
         )
 
         assert response.status_code == 200
-        parent_cell = response.json()["formatted_row"]["parent"]
+        parent_cell = response.content.decode()
         assert "</i>2 members</span>" in parent_cell
         assert "</i>1 sub-interface</span>" in parent_cell

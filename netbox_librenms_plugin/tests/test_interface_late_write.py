@@ -197,7 +197,6 @@ def test_a_concurrent_change_to_unowned_columns_survives_the_vlan_write(client, 
             [10],
             htmx=False,
             exclude_columns=("mac_address",),
-            extra={"vlan_group_10_100": "global"},
         )
 
     assert commits.commits == 1
@@ -238,7 +237,7 @@ def test_a_concurrent_lag_keeps_a_planned_virtual_type_from_being_stored(client,
 @transactional_db_with_all_apps()
 @pytest.mark.parametrize("relation", ["lag", "parent", "bridge"])
 def test_a_link_that_another_operation_clears_is_not_written_again(client, attempts, monkeypatch, relation):
-    """A rule ignores the port at the other end: the plan keeps the present link, but a sync may not set it."""
+    """A rule ignores the port at the other end: the approved row keeps its present link, but a sync may not set it."""
     device = seed_mapping(make_device(f"late-write-cleared-{relation}"), SERVER_KEY, own=4)
     source_name, target_name, target_type, pairs = {
         "lag": ("eth10", "bond0", "lag", [port_pair(10, 100)]),
@@ -263,13 +262,11 @@ def test_a_link_that_another_operation_clears_is_not_written_again(client, attem
         )
         response = post_interface_sync(client, device, [10], htmx=False)
 
-    assert _column_values(source, ["description", f"{relation}_id"]) == {
-        "description": "uplink",
-        f"{relation}_id": None,
-    }
+    # The user approved the row with the link, so the row without it needs a new approval.
+    assert _column_values(source, ["description", f"{relation}_id"]) == {"description": "", f"{relation}_id": None}
     assert attempts.count == 2, "the row is not the planned one any more, so the sync plans again"
-    [skipped] = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
-    assert target_name in skipped
+    [refused] = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
+    assert refused.startswith(f"{source_name}: ") and relation in refused
 
 
 # ---------------------------------------------------------------------------
@@ -343,7 +340,6 @@ def test_a_tagged_vlan_only_change_records_the_before_state(client, monkeypatch)
         [10],
         htmx=False,
         exclude_columns=("mac_address",),
-        extra={"vlan_group_10_100": "global", "vlan_group_10_200": "global"},
     )
 
     assert set(interface.tagged_vlans.values_list("pk", flat=True)) == {old_vlan.pk, new_vlan.pk}
@@ -475,7 +471,11 @@ def test_a_row_that_left_its_owner_after_the_read_is_not_written(client, attempt
 
     assert attempts.count == 2
     assert messages_on(response.wsgi_request) == [
-        ("warning", "1 interface(s) skipped: eth10 (LibreNMS port ID is already assigned to another NetBox interface).")
+        (
+            "warning",
+            "eth10: cannot be synced now (LibreNMS port ID is already assigned to another NetBox interface), "
+            "so no longer selected.",
+        )
     ]
     assert _column_values(interface, ["device_id", "description"]) == {"device_id": elsewhere.pk, "description": ""}
 
@@ -485,7 +485,10 @@ def test_a_row_that_left_its_owner_after_the_read_is_not_written(client, attempt
 # ---------------------------------------------------------------------------
 
 LEFT_THE_SCOPE = {"name": "private-link"}
-SKIPPED_OUT_OF_SCOPE = ("warning", "1 interface(s) skipped: eth10 (port already mapped elsewhere or ambiguous).")
+CHANGED_OUT_OF_SCOPE = (
+    "warning",
+    "eth10: not synced, changed after the selection (assumptions.target, effects.name.kind). Select again.",
+)
 
 
 def _user_who_may_change_only_eth_interfaces(username, *perm_specs):
@@ -499,7 +502,7 @@ def _user_who_may_change_only_eth_interfaces(username, *perm_specs):
 @transactional_db_with_all_apps()
 @COMMIT_POINTS
 def test_a_row_that_leaves_the_change_scope_during_the_write(client, attempts, monkeypatch, commit_point):
-    """The row is not the planned one any more: the retry plans it again and skips it, and no text has its new name."""
+    """The row is not the planned one any more: the retry plans it again and refuses it, and no text has its new name."""
     device = seed_mapping(make_device(f"late-write-scope-attr-{commit_point}"), SERVER_KEY, own=8)
     interface = bound_interface(device, "eth10", 10)
     seed_ports(device, [sync_port(10, "eth10", alias="uplink")])
@@ -516,7 +519,7 @@ def test_a_row_that_leaves_the_change_scope_during_the_write(client, attempts, m
 
     assert commits.commits == 1
     assert attempts.count == 2
-    assert messages_on(response.wsgi_request) == [SKIPPED_OUT_OF_SCOPE]
+    assert messages_on(response.wsgi_request) == [CHANGED_OUT_OF_SCOPE]
     assert _column_values(interface, ["name", "description", "speed"]) == {
         "name": "private-link",
         "description": "",

@@ -108,7 +108,8 @@ def test_a_get_writes_no_mapping_and_no_change_record(client, unlinked, name, vi
     assert arguments <= _ROUTE_ARGUMENTS, "Supply the arguments of the new GET route"
     subject = unlinked[kind]
     # An IP row read names the row of the subject's primary IP, which the LibreNMS fake matches.
-    row_key = "100" if name.endswith(":vlan_row") else f"{_MATCHES[kind][0]}/24"
+    by_id = name.endswith((":vlan_row", ":interface_row", ":interface_vlans"))
+    row_key = "100" if by_id else f"{_MATCHES[kind][0]}/24"
     kwargs = {"pk": subject.pk, "object_type": kind, "tab": tab, "row_key": row_key}
     url = reverse(name, kwargs={key: value for key, value in kwargs.items() if key in arguments})
     client.force_login(make_superuser("walk-reader"))

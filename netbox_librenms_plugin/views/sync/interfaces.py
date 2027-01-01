@@ -1,5 +1,6 @@
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from functools import partial
 
 from dcim.models import Device, Interface, VirtualChassis
@@ -12,13 +13,13 @@ from django.urls import reverse
 from django.views import View
 from virtualization.models import VirtualMachine, VMInterface
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.assessment.interfaces import (
     HIDDEN_INTERFACE,
     TARGET_UNAVAILABLE_REASON,
-    InterfaceChoices,
     plan_interface_rows,
 )
-from netbox_librenms_plugin.assessment.vlans import choice_group
 from netbox_librenms_plugin.constants import (
     NAME_OWNER_STALE,
     OOB_INVENTORY_SOURCE,
@@ -52,6 +53,8 @@ from netbox_librenms_plugin.interface_sync import (
 )
 from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.mapping_owner import mapping_owner
+from netbox_librenms_plugin.required_rows import normalized, requirement_edges
+from netbox_librenms_plugin.selection_draft import NO_ENTRY, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     LibreNMSPortBindingConflict,
@@ -64,10 +67,10 @@ from netbox_librenms_plugin.server_mappings import (
 from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     apply_request_cache_transition,
-    apply_transition_to_response,
     schedule_request_cache_mutation,
 )
 from netbox_librenms_plugin.sync_query import page_query_url
+from netbox_librenms_plugin.sync_rows import Disclosure
 from netbox_librenms_plugin.sync_view_scope import Withheld, visible_to
 from netbox_librenms_plugin.transactions import (
     CommittedFollowUpError,
@@ -83,7 +86,15 @@ from netbox_librenms_plugin.utils import (
     normalize_relationship_maps,
     validation_error_detail,
 )
-from netbox_librenms_plugin.views.base.interfaces_view import interface_state, read_interface_assessment
+from netbox_librenms_plugin.views.base.draft_views import ApprovedRows, DraftSubmitMixin
+from netbox_librenms_plugin.views.base.interfaces_view import (
+    INTERFACE_DRAFT,
+    assess_stored_snapshot,
+    interface_choices,
+    interface_state,
+    read_interface_assessment,
+    row_requirements,
+)
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
     LibreNMSAPIMixin,
@@ -96,8 +107,16 @@ from netbox_librenms_plugin.views.mixins import (
 logger = logging.getLogger(__name__)
 
 
-class _DuplicatedSelectionError(Exception):
-    """The related-row walk reached a port ID the cached snapshot holds more than once."""
+# The submit names another draft or revision than the user's draft has now.
+SELECTION_CHANGED = (
+    "The selection changed in another window, or the interface data was refreshed. Review the tab and sync again."
+)
+# A row action of a page that does not show the row as it is now.
+ROW_CHANGED = "The interface changed after the page showed it, so it was not synced. Review the row and sync it again."
+
+
+class _UndisclosedSelectionError(Exception):
+    """The page of a bulk submit did not show each row that the submit would write."""
 
 
 @dataclass
@@ -178,12 +197,6 @@ class _RowsOutsideScopeError(Exception):
         super().__init__(self.user_message)
 
 
-_DUPLICATED_SELECTION_MESSAGE = (
-    "Selected LibreNMS port IDs are duplicated in the cached interface data. "
-    "Refresh LibreNMS data and resolve the duplicate IDs before syncing."
-)
-
-
 MIGRATED_SOURCE_REASON = "This LibreNMS source has been migrated and is read-only"
 MIGRATED_SOURCE_MESSAGE = f"{MIGRATED_SOURCE_REASON}."
 
@@ -193,44 +206,60 @@ def _is_migrated_source(obj, server_key):
     return isinstance(obj, Device) and build_migrated_context(obj, server_key)["migrated_to_marker"] is not None
 
 
-def _duplicated_port_ids(ports_data):
-    """Return the port IDs the snapshot holds more than once, or on both the host and the OOB side."""
-    host_port_id_counts = {}
-    port_id_sources = {}
-    for port in ports_data:
-        port_id = normalize_librenms_port_id(port.get("port_id"))
-        if port_id is not None:
-            is_oob = port.get("_source") == OOB_INVENTORY_SOURCE
-            port_id_sources.setdefault(port_id, set()).add(is_oob)
-            if not is_oob:
-                host_port_id_counts[port_id] = host_port_id_counts.get(port_id, 0) + 1
-    return {
-        port_id
-        for port_id, sources in port_id_sources.items()
-        if host_port_id_counts.get(port_id, 0) > 1 or len(sources) > 1
-    }
-
-
 def _skipped_text(name, reason):
     """Return how the skipped-rows message names one row that a sync did not write, or one link."""
     return f"{name or '(unnamed)'} ({reason})"
 
 
 @dataclass(frozen=True)
+class _Submission:
+    """The rows that one submit asks for, and the choices of every row of the draft."""
+
+    assessment: dict
+    name_field: str
+    server_key: str
+    excluded: tuple
+    # Every entry of the draft: a row that is not selected can have a choice that decides the name of a selected one.
+    entries: Mapping
+    # The rows to write, by row key, each with the token that approves it.
+    selected: Mapping
+    # What the page of a bulk submit showed; None for a row action, whose token says it.
+    disclosure: Disclosure | None = None
+    # Whether the selected rows take the rows that they require.
+    auto_select: bool = False
+
+    @property
+    def normalize(self):
+        """Return the normalisation of the draft after the submit, see ``SelectionDraft.restore``."""
+        return partial(normalized, edges=requirement_edges(self.assessment["port_stack_relationships"]))
+
+
+@dataclass(frozen=True)
 class _InterfaceSyncOutcome:
     """What one committed sync attempt reports; ``post()`` publishes it after the transaction."""
 
-    skipped_conflicts: tuple
-    kept_name_conflicts: tuple
-    synced_count: int
-    mutated: bool
-    warnings: tuple
+    # The row keys of the written interfaces.
+    written: frozenset = frozenset()
+    # What the attempt did with the selected rows; None when it found no owner to lock.
+    approval: ApprovedRows | None = None
+    skipped_conflicts: tuple = ()
+    kept_name_conflicts: tuple = ()
+    mutated: bool = False
+    warnings: tuple = ()
 
 
 class SyncInterfacesView(
-    LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, VlanAssignmentMixin, CacheMixin, View
+    DraftSubmitMixin,
+    LibreNMSPermissionMixin,
+    NetBoxObjectPermissionMixin,
+    LibreNMSAPIMixin,
+    VlanAssignmentMixin,
+    CacheMixin,
+    View,
 ):
     """Sync selected interfaces from LibreNMS into NetBox."""
+
+    draft_tab = INTERFACE_DRAFT
 
     def get_required_permissions_for_object_type(self, object_type):
         """Return the required permissions based on object type."""
@@ -244,7 +273,13 @@ class SyncInterfacesView(
             raise Http404(f"Invalid object type: {object_type}")
 
     def post(self, request, object_type, object_id):
-        """Sync selected interfaces from LibreNMS into NetBox."""
+        """
+        Sync interface rows from the stored LibreNMS snapshot into NetBox.
+
+        A bulk submit takes the selected rows of the user's draft (a claim) and puts back every row that it
+        did not write. ``sync_one`` syncs one row, which its token (``evidence``) approves, and takes only this
+        row out of the selection.
+        """
         # Set permissions dynamically based on object type
         self.required_object_permissions = {
             "POST": self.get_required_permissions_for_object_type(object_type),
@@ -257,83 +292,108 @@ class SyncInterfacesView(
         obj = self.get_object(object_type, object_id)
         self.object = obj  # Store for use in sync methods
 
-        interface_name_field = get_interface_name_field(request, obj)
-
         # Rebind the client to the POSTed server so cache reads, per-server id writes and
         # the redirect all use the exact server the user was viewing. Fail closed on a
-        # stale/unknown key — the old `or self.librenms_api.server_key` fallback rebuilt
-        # the lazy client, which can resolve to a different server (wrong-server sync) or
-        # raise on a misconfigured default (500).
+        # stale/unknown key: a fallback can resolve to a different server (wrong-server sync).
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, "Selected LibreNMS server is no longer configured.")
-            return self._tab_response(request, object_type, interface_name_field, None)
-        submitted = self.get_selected_port_ids(request)
-        if submitted is None:
-            return self._tab_response(request, object_type, interface_name_field, server_key)
-
-        assessment = self.read_assessment(request, obj, server_key)
-        if assessment is None:
-            return self._tab_response(request, object_type, interface_name_field, server_key)
-        if submitted & _duplicated_port_ids(assessment["ports"]):
-            messages.warning(request, _DUPLICATED_SELECTION_MESSAGE)
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            return self.tab_answer(request, object_type, None)
+        snapshot = self.read_snapshot(request, obj, server_key)
+        if snapshot is None:
+            return self.tab_answer(request, object_type, server_key)
+        draft = INTERFACE_DRAFT.find(request, obj, server_key, snapshot)
         try:
-            choices = self._row_choices(submitted, assessment["ports"])
-        except ValueError:
-            messages.error(
-                request, "The request names a VLAN scope that does not exist. Refresh the page and try again."
-            )
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            claim, submission = self._submission(request, obj, snapshot, server_key, draft)
+        except DraftConflict:
+            messages.error(request, SELECTION_CHANGED)
+            return self.tab_answer(request, object_type, server_key)
 
         try:
-            outcome = run_transaction(
-                lambda: self._sync_attempt(
-                    submitted,
-                    choices,
-                    assessment,
-                    request.POST.getlist("exclude_columns"),
-                    interface_name_field,
-                    server_key,
-                )
-            )
+            outcome = self._run(submission)
+        except _UndisclosedSelectionError:
+            return self.undisclosed(draft, claim, submission.normalize)
+        except CommittedFollowUpError as exc:
+            # The written rows committed, so they do not go back.
+            self._finish(request, obj, draft, claim, exc.result, submission)
+            raise
+        except Exception:
+            # Every other failure wrote nothing, so the claimed rows go back as the user left them.
+            if claim is not None:
+                draft.restore(claim, claim.entries, normalize=submission.normalize)
+            raise
+        self._finish(request, obj, draft, claim, outcome, submission)
+        self._publish(submission, outcome)
+        return apply_request_cache_transition(request, self.tab_answer(request, object_type, server_key, draft))
+
+    def _submission(self, request, obj, snapshot, server_key, draft):
+        """
+        Return the claim of a bulk submit (None for a row action), and what the submit asks for.
+
+        Raises:
+            DraftConflict: A bulk submit names another draft or revision than the user's draft has now.
+
+        """
+        # Everything that can fail comes before the claim, which takes the selection out of the draft.
+        name_field = get_interface_name_field(request, obj)
+        assessment = assess_stored_snapshot(snapshot, name_field)
+        row_key = request.POST.get("sync_one")
+        claim, page = None, {}
+        if row_key is None:
+            claim, disclosure = self.claim(request, draft)
+            entries = claim.entries
+            selected = {key: entry for key, entry in entries.items() if entry.is_selected}
+            page = {"disclosure": disclosure, "auto_select": draft.auto_select}
+        else:
+            entries = draft.entries() if draft is not None else {}
+            evidence = request.POST.get("evidence") or None
+            row = NO_ENTRY.with_intent(Intent.ON, evidence)
+            selected = {row_key: row} if INTERFACE_DRAFT.is_row_key(row_key) else {}
+        return claim, _Submission(
+            assessment=assessment,
+            name_field=name_field,
+            server_key=server_key,
+            excluded=tuple(request.POST.getlist("exclude_columns")),
+            entries=entries,
+            selected=selected,
+            **page,
+        )
+
+    def _run(self, submission):
+        """Run the sync transaction and return its outcome: an empty one, with a message, when it wrote nothing."""
+        if not submission.selected:
+            messages.error(self.request, "No interfaces selected for synchronization.")
+            return _InterfaceSyncOutcome()
+        try:
+            return run_transaction(partial(self._sync_attempt, submission))
         except LibreNMSPortBindingConflict as conflict:
-            messages.warning(request, str(conflict))
-            return self._tab_response(request, object_type, interface_name_field, server_key)
-        except _DuplicatedSelectionError:
-            # The walk reached a duplicated port before anything was written; the attempt rolled back.
-            messages.warning(request, _DUPLICATED_SELECTION_MESSAGE)
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            messages.warning(self.request, str(conflict))
         except _RowsOutsideScopeError as refused:
-            messages.error(request, refused.user_message)
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            messages.error(self.request, refused.user_message)
         except IntegrityError:
             # The runner checks Django's deferred foreign keys as the attempt's last step. A related
             # row deleted mid-sync therefore surfaces here, past every inner savepoint handler.
             logger.warning("Bulk sync: rolled back by a concurrent DB conflict", exc_info=True)
             messages.error(
-                request,
+                self.request,
                 "The sync was rolled back by a concurrent change to a related interface. "
                 "Refresh the LibreNMS data and try again.",
             )
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+        return _InterfaceSyncOutcome()
 
-        self._publish(outcome)
+    def _finish(self, request, obj, draft, claim, outcome, submission):
+        """Take the written rows out of the selection, put the others back, and publish the change of the tab."""
+        withdrawn = outcome.approval.withdrawn if claim is not None and outcome.approval is not None else frozenset()
+        self.settle(request, draft, claim, outcome.written, withdrawn, submission.normalize)
         if outcome.mutated:
-            cache_transition = schedule_request_cache_mutation(
-                request,
-                obj,
-                SyncTab.INTERFACES,
-                server_key,
-            )
-        else:
-            cache_transition = None
-        return apply_transition_to_response(
-            request, self._tab_response(request, object_type, interface_name_field, server_key), cache_transition
-        )
+            schedule_request_cache_mutation(request, obj, SyncTab.INTERFACES, submission.server_key)
 
-    def _publish(self, outcome):
+    def _publish(self, submission, outcome):
         """Add the messages of the committed *outcome*."""
+        if submission.disclosure is not None:
+            self.report_refusals(self.request, outcome.approval)
+        elif outcome.approval is not None and not outcome.approval.operations:
+            messages.error(self.request, ROW_CHANGED)
         for warning in outcome.warnings:
             messages.warning(self.request, warning)
         if outcome.skipped_conflicts:
@@ -350,45 +410,16 @@ class SyncInterfacesView(
             )
             subject = HIDDEN_INTERFACE.capitalize() if current_name is None else f"Interface '{current_name}'"
             messages.warning(self.request, f"{subject} kept its current name because {reason}: '{reported_name}'.")
-        # Only claim success when at least one interface was actually synced. Track an explicit
-        # synced count rather than comparing skip-vs-selected sizes: a single selected display name
-        # can be skipped after another selected port succeeds, so the explicit count remains the
-        # source of truth for the success banner.
-        if outcome.synced_count > 0:
+        if outcome.written:
             messages.success(self.request, "Selected interfaces synced successfully.")
 
-    def _row_choices(self, submitted, ports):
-        """
-        Return the member and the VLAN scopes that the form posts for the *submitted* rows.
-
-        Every other row keeps its inferred member and the automatic VLAN rule.
-
-        Raises:
-            ValueError: A posted value names no VLAN scope.
-
-        """
-        posted = self.request.POST
-        members, vlans = {}, {}
-        for port in ports:
-            port_id = normalize_librenms_port_id(port.get("port_id"))
-            if port_id not in submitted:
-                continue
-            members[port_id] = tuple(posted.getlist(f"device_selection_{port_id}"))
-            vlans[port_id] = {}
-            for vid in filter(None, (port["untagged_vlan"], *port["tagged_vlans"])):
-                choice = posted.get(f"vlan_group_{port_id}_{vid}")
-                if choice is not None:
-                    choice_group(choice)
-                    vlans[port_id][vid] = choice
-        return InterfaceChoices(members=members, vlans=vlans)
-
-    def _sync_attempt(self, submitted, choices, assessment, excluded, interface_name_field, server_key):
+    def _sync_attempt(self, submission):
         """
         Run one attempt of the sync transaction and return what it reports.
 
         ``run_transaction`` calls this once for each attempt. Each attempt locks the owners, claims the
-        ports, reads NetBox and plans the rows again, so a retry reads nothing that a failed attempt
-        derived. It adds no message: ``post()`` publishes the committed outcome.
+        ports, reads NetBox, plans the rows and verifies the approvals again, so a retry reads nothing that a
+        failed attempt derived. It adds no message: ``post()`` publishes the committed outcome.
 
         Three rules decide the scope, each in one place. Selection: the state that the attempt loads
         before its first write says which rows it may change and which a text may name. Write: after the
@@ -398,112 +429,130 @@ class SyncInterfacesView(
         not retry it. Display: every text names a row through that state.
 
         Args:
-            submitted (set[int]): The port IDs the user selected.
-            choices (InterfaceChoices): The members and VLAN scopes that the form posts.
-            assessment (dict): The assessed snapshot.
-            excluded (list[str]): The columns this sync must not write.
-            interface_name_field (str): Port field that contains the interface name.
-            server_key (str): The validated POSTed server key.
+            submission (_Submission): What the submit asks for.
 
         Returns:
             _InterfaceSyncOutcome: What the attempt synced, skipped and warned about.
 
         Raises:
             _RowsOutsideScopeError: A written row is outside the user's add or change scope.
-            _DuplicatedSelectionError: The related-row walk reached a port that the snapshot holds twice.
+            _UndisclosedSelectionError: The page did not show each row that the submit would write.
 
         """
-        relations = (
-            normalize_relationship_maps(assessment["port_stack_relationships"])
-            if self.request.POST.get("auto_select_lag_members")
-            else ()
-        )
+        excluded = submission.excluded
         with collect_component_writes(self.request.user) as writes:
             owners = self._lock_owners(self.object)
             if not owners:
-                return self._refused_outcome(
-                    submitted, assessment["ports"], interface_name_field, TARGET_UNAVAILABLE_REASON
-                )
+                return self._refused_outcome(submission, TARGET_UNAVAILABLE_REASON)
             # A merge can commit after the read of the snapshot, and it marks the owner of the mapping.
-            if _is_migrated_source(mapping_owner(self.object), server_key):
-                return self._refused_outcome(
-                    submitted, assessment["ports"], interface_name_field, MIGRATED_SOURCE_REASON
-                )
-            self._claim_ports(submitted, relations, assessment["ports"], server_key)
-            state, plans = self._plan_rows(owners, choices, assessment, interface_name_field, server_key)
-            taken, skipped = self._expand_related_rows(submitted, relations, assessment["ports"], plans)
-            # The form has no VLAN choice for a row that the walk adds, so its VLANs stay.
-            rows = {
-                port_id: plan.without_vlans() if port_id in taken else plan
-                for port_id, plan in plans.items()
-                if port_id in submitted | taken
-            }
+            if _is_migrated_source(mapping_owner(self.object), submission.server_key):
+                return self._refused_outcome(submission, MIGRATED_SOURCE_REASON)
+            self._claim_ports(submission)
+            state, plans = self._plan_rows(
+                owners,
+                interface_choices(submission.entries),
+                submission.assessment,
+                submission.name_field,
+                submission.server_key,
+            )
+            approval = self._verify(submission, plans)
+            # In the order of the page.
+            rows = {port_id: plan for port_id, plan in plans.items() if str(port_id) in approval.operations}
             applied = apply_rows(rows.values(), state, excluded=excluded)
         selection = _RowSelection.of_state(state)
         for port_id in applied.created:
             selection.add_created(applied.written[port_id].pk, rows[port_id].effects.name.value)
         selection.check_writes(writes)
-        skipped += [_skipped_text(rows[port_id].label, reason) for port_id, reason in applied.refused.items()]
-        skipped += [
-            _skipped_text(selection.shown(applied.written[port_id]), rows[port_id].link_refusal(relation, reason))
-            for port_id, relation, reason in applied.refused_links
+        skipped = [
+            *self._blocked_related_rows(submission, plans, approval),
+            *(_skipped_text(rows[port_id].label, reason) for port_id, reason in applied.refused.items()),
+            *(
+                _skipped_text(selection.shown(applied.written[port_id]), rows[port_id].link_refusal(relation, reason))
+                for port_id, relation, reason in applied.refused_links
+            ),
         ]
-        vlan_warning = None if "vlans" in excluded else self._vlan_scope_warning(rows, submitted, state)
+        vlan_warning = None if "vlans" in excluded else self._vlan_scope_warning(rows.values(), state)
         return _InterfaceSyncOutcome(
+            written=frozenset(map(str, applied.written)),
+            approval=approval,
             skipped_conflicts=tuple(skipped),
             kept_name_conflicts=tuple(
                 (selection.shown_name(state.model, interface.pk), kept.reported, kept.reason)
                 for port_id, interface in applied.written.items()
                 if (kept := rows[port_id].kept_name) is not None and "name" not in excluded
             ),
-            synced_count=len(applied.written),
             mutated=applied.changed,
             warnings=(vlan_warning,) if vlan_warning else (),
         )
 
-    @staticmethod
-    def _refused_outcome(submitted, ports, interface_name_field, reason):
-        """Return the outcome of an attempt that skips every submitted row for one *reason*."""
-        return _InterfaceSyncOutcome(
-            skipped_conflicts=tuple(
-                _skipped_text(port.get(interface_name_field), reason)
-                for port in ports
-                if normalize_librenms_port_id(port.get("port_id")) in submitted
-            ),
-            kept_name_conflicts=(),
-            synced_count=0,
-            mutated=False,
-            warnings=(),
+    def _verify(self, submission, plans):
+        """
+        Verify the approval of each selected row against its plan, before the attempt writes.
+
+        Returns:
+            ApprovedRows: The approved operations, and why each other selected row is refused.
+
+        Raises:
+            _UndisclosedSelectionError: The page did not show each row that the submit would write.
+
+        """
+        request, obj, server_key = self.request, self.object, submission.server_key
+        offered = {str(port_id): plan.offered for port_id, plan in plans.items()}
+        verification = INTERFACE_DRAFT.verify_tokens(
+            request, obj, server_key, [entry.evidence for entry in submission.selected.values()], offered
+        )
+        # The token of a row action can sign another row than the one that the action names.
+        approved = {key: value for key, value in verification.approved.items() if key in submission.selected}
+        if submission.disclosure is not None and not submission.disclosure.covers(submission.entries, approved):
+            raise _UndisclosedSelectionError
+        return self.approved_rows(
+            request,
+            obj,
+            server_key,
+            submission.selected,
+            offered,
+            replace(verification, approved=approved),
+            labels={str(port_id): plan.label for port_id, plan in plans.items()},
+            reasons={str(port_id): plan.refusal for port_id, plan in plans.items()},
         )
 
     @staticmethod
-    def _related_port_ids(port_ids, relations):
-        """Return the ports that one step of the related-row walk reaches from *port_ids*."""
-        if not relations:
-            return set()
-        lag_members, sub_interfaces, bridge_members = relations
-        related = {member_id for member_id, aggregate_id in lag_members.items() if aggregate_id in port_ids}
-        related.update(parent_id for child_id, parent_id in sub_interfaces.items() if child_id in port_ids)
-        related.update(bridge_id for member_id, bridge_id in bridge_members.items() if member_id in port_ids)
-        return related
+    def _blocked_related_rows(submission, plans, approval):
+        """Return the text of each row that the written rows require, that no sync writes and that is not selected."""
+        if not submission.auto_select:
+            return []
+        required = row_requirements(submission.assessment, plans).blocked_by(
+            approval.operations.keys(),
+            declined={key for key, entry in submission.entries.items() if entry.intent is Intent.OFF},
+        )
+        # The approval names each selected row that it refuses.
+        named = required - submission.selected.keys()
+        blocked = [plan for port_id, plan in plans.items() if str(port_id) in named]
+        return [f"related row {plan.label or plan.port_id} not synced: {plan.refusal}" for plan in blocked]
 
-    def _claim_ports(self, submitted, relations, ports, server_key):
+    @staticmethod
+    def _refused_outcome(submission, reason):
+        """Return the outcome of an attempt that skips every selected row for one *reason*."""
+        return _InterfaceSyncOutcome(
+            skipped_conflicts=tuple(
+                _skipped_text(port.get(submission.name_field), reason)
+                for port in submission.assessment["ports"]
+                if str(normalize_librenms_port_id(port.get("port_id"))) in submission.selected
+            ),
+        )
+
+    @staticmethod
+    def _claim_ports(submission):
         """
         Claim every port that the attempt can write, before it reads NetBox.
-
-        The plan decides which related rows the walk adds, so every port that the walk can reach is claimed.
 
         Raises:
             LibreNMSPortBindingBusy: Another open transaction holds one of the claims.
 
         """
-        claimed, frontier = set(), set(submitted)
-        while frontier:
-            claimed |= frontier
-            frontier = self._related_port_ids(frontier, relations) - claimed
-        reported = {normalize_librenms_port_id(port.get("port_id")) for port in ports}
-        for port_id in sorted(claimed & reported):
-            claim_librenms_port_binding(port_id, server_key)
+        reported = {normalize_librenms_port_id(port.get("port_id")) for port in submission.assessment["ports"]}
+        for port_id in sorted(reported & {int(key) for key in submission.selected}):
+            claim_librenms_port_binding(port_id, submission.server_key)
 
     def _plan_rows(self, owners, choices, assessment, interface_name_field, server_key):
         """Return the state of the locked *owners* and the plan of every row of the snapshot against it."""
@@ -519,49 +568,10 @@ class SyncInterfacesView(
         )
         return state, plan_interface_rows(assessment, choices, state, name_field=interface_name_field)
 
-    def _expand_related_rows(self, submitted, relations, ports, plans):
-        """
-        Return the related rows that the walk adds to the *submitted* rows, and the text of each one that it refuses.
-
-        A row is added, and walked through, only when its plan has an owner that the attempt locked and
-        the interface rules allow a write.
-
-        Raises:
-            _DuplicatedSelectionError: The walk reaches a port the snapshot holds more than once.
-
-        """
-
-        def refusal(port_id):
-            plan = plans.get(port_id)
-            if plan is None:
-                return "not in the cached LibreNMS data; refresh the data"
-            if plan.owner is None or plan.owner_withheld:
-                return TARGET_UNAVAILABLE_REASON
-            return decision_reason(plan.decision)
-
-        duplicated = _duplicated_port_ids(ports)
-        taken, refused, skipped = set(), set(), []
-        frontier = {port_id for port_id in submitted if refusal(port_id) is None}
-        while frontier:
-            related, frontier = self._related_port_ids(frontier, relations), set()
-            for port_id in related - submitted - taken - refused:
-                if port_id in duplicated:
-                    raise _DuplicatedSelectionError(port_id)
-                reason = refusal(port_id)
-                if reason is None:
-                    frontier.add(port_id)
-                    continue
-                refused.add(port_id)
-                name = plans[port_id].label if port_id in plans else None
-                skipped.append(f"related row {name or port_id} not synced: {reason}")
-            taken |= frontier
-        return taken, skipped
-
     @staticmethod
-    def _vlan_scope_warning(rows, submitted, state):
-        """Return why the VLANs of the *submitted* rows were not written, or None."""
-        owner_ids = {plan.owner.pk for port_id, plan in rows.items() if port_id in submitted and plan.owner is not None}
-        scopes = [scope for owner_id, scope in state.vlan_scopes.items() if owner_id in owner_ids]
+    def _vlan_scope_warning(rows, state):
+        """Return why the VLANs of the *rows* were not written, or None."""
+        scopes = [state.vlan_scopes[pk] for pk in {plan.owner.pk for plan in rows} if pk in state.vlan_scopes]
         if hidden := list(dict.fromkeys(name for scope in scopes for name in scope.hidden_permissions)):
             return (
                 f"VLANs were not synced for the selected interfaces: your account is missing "
@@ -622,55 +632,33 @@ class SyncInterfacesView(
             }
         return locked
 
-    def _tab_response(self, request, object_type, interface_name_field, server_key):
+    def tab_answer(self, request, object_type, server_key, draft=None):
         """
-        Return the interfaces tab after a sync or rebind POST.
-
-        The action URL carries the page query, so both answers keep the tab's filters, page and page
-        size. An htmx submit gets the ``#interface-sync-content`` fragment in place, so the scroll
-        position survives too. A plain submit gets a redirect to the tab. The tab is rendered from
-        ``self.object``: the page object as the sync locked and decided it, so the render reads the
-        platform the writer read.
+        Answer an action of the tab in place (see ``in_place_answer``); a plain POST is redirected to the tab.
 
         Args:
             request (HttpRequest): The sync or rebind request.
             object_type (str): ``device`` or ``virtualmachine``.
-            interface_name_field (str): Port field that contains the interface name.
             server_key (str | None): The validated POSTed server key, or None when it names no server.
+            draft (SelectionDraft | None): The draft that a sync settled.
 
         Returns:
-            HttpResponse: The fragment, or a redirect to the interfaces tab.
+            HttpResponse: The in-place answer, or a redirect to the interfaces tab.
 
         """
-        obj = self.object
-        if not request.htmx:
-            url_name = (
-                "dcim:device_librenms_sync"
-                if object_type == "device"
-                else "plugins:netbox_librenms_plugin:vm_librenms_sync"
-            )
-            changes = {"tab": "interfaces", "interface_name_field": interface_name_field, "server_key": server_key}
-            return redirect(page_query_url(request, reverse(url_name, kwargs={"pk": obj.pk}), changes))
-
-        # Imported here: the object_sync views import this module's view stack.
-        from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
-        from netbox_librenms_plugin.views.object_sync.vms import VMInterfaceTableView
-
-        tab_view = DeviceInterfaceTableView() if object_type == "device" else VMInterfaceTableView()
-        tab_view.setup(request, pk=obj.pk)
-        if server_key is None:
-            # The same empty tab the refresh renders for a server that is no longer configured.
-            server_key = self.active_server_key
-            context = {"object": obj, "table": None, "cache_expiry": None, "server_key": None}
-        else:
-            tab_view.rebind_api_for_server(server_key)
-            context = tab_view.get_context_data(request, obj, interface_name_field, server_key)
-        return tab_view.render_sync_partial(
-            request,
-            obj,
-            server_key,
-            {"interface_sync": context, "interface_name_field": interface_name_field},
+        if request.htmx:
+            return self.in_place_answer(request, draft)
+        url_name = (
+            "dcim:device_librenms_sync"
+            if object_type == "device"
+            else "plugins:netbox_librenms_plugin:vm_librenms_sync"
         )
+        changes = {
+            "tab": "interfaces",
+            "interface_name_field": get_interface_name_field(request, self.object),
+            "server_key": server_key,
+        }
+        return redirect(page_query_url(request, reverse(url_name, kwargs={"pk": self.object.pk}), changes))
 
     def get_object(self, object_type, object_id):
         """Return the Device or VirtualMachine for the given type and ID (object-scoped)."""
@@ -680,33 +668,13 @@ class SyncInterfacesView(
             return self.visible_object_or_404(VirtualMachine, pk=object_id)
         raise Http404("Invalid object type.")
 
-    def get_selected_port_ids(self, request):
-        """Return selected visible LibreNMS port IDs from POST data."""
-        # A row's own Sync button wins over the tick boxes: the user pressed one row, not the
-        # selection, and the browser submits both. Same shape as the cables tab, so the row goes
-        # through this one view with the same permission, cache and duplicate-id checks.
-        sync_one = normalize_librenms_port_id(request.POST.get("sync_one"))
-        if sync_one is not None:
-            return {sync_one}
-        visible = {
-            port_id
-            for raw_port_id in request.POST.getlist("select")
-            if (port_id := normalize_librenms_port_id(raw_port_id)) is not None
-        }
-        if not visible:
-            messages.error(request, "No interfaces selected for synchronization.")
-            return None
-        return visible
-
     @staticmethod
-    def read_assessment(request, obj, server_key):
-        """Return the stored interfaces snapshot, assessed for the request, or None after a warning when none is stored."""
-        assessment = read_interface_assessment(
-            obj, server_key, get_interface_name_field(request, obj), user=request.user
-        )
-        if assessment is None:
+    def read_snapshot(request, obj, server_key):
+        """Return the stored interfaces snapshot for the request user, or None after a warning when none is stored."""
+        snapshot = source_cache.read(obj, Resource.INTERFACES, server_key, user=request.user)
+        if snapshot is None:
             messages.warning(request, "No cached data found. Please refresh the data before syncing.")
-        return assessment
+        return snapshot
 
 
 class _RebindRefusedError(Exception):
@@ -749,45 +717,50 @@ class RebindInterfacePortView(SyncInterfacesView):
         server_key = self.rebind_api_for_posted_server(request.POST)
         if server_key is None:
             messages.error(request, "Selected LibreNMS server is no longer configured.")
-            return self._tab_response(request, object_type, interface_name_field, None)
+            return self.tab_answer(request, object_type, None)
         if _is_migrated_source(obj, server_key):
             messages.error(request, MIGRATED_SOURCE_MESSAGE)
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            return self.tab_answer(request, object_type, server_key)
         port_id = normalize_librenms_port_id(request.POST.get("rebind_one"))
         expected_port_id = normalize_librenms_port_id(request.POST.get(f"rebind_expected_port_{port_id}"))
         if port_id is None or expected_port_id is None:
             messages.error(request, "The Rebind request is incomplete. Refresh the page and try again.")
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            return self.tab_answer(request, object_type, server_key)
 
-        assessment = self.read_assessment(request, obj, server_key)
-        if assessment is None:
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+        snapshot = self.read_snapshot(request, obj, server_key)
+        if snapshot is None:
+            return self.tab_answer(request, object_type, server_key)
+        assessment = assess_stored_snapshot(snapshot, interface_name_field)
+        # The row has the members that the tab shows: the ones that the user's draft holds.
+        draft = INTERFACE_DRAFT.find(request, obj, server_key, snapshot)
+        choices = interface_choices(draft.entries() if draft is not None else {})
         try:
             with atomic_with_events():
-                interface = self._rebind(assessment, port_id, expected_port_id, interface_name_field, server_key)
+                interface = self._rebind(
+                    assessment, choices, port_id, expected_port_id, interface_name_field, server_key
+                )
         except LibreNMSPortBindingConflict as conflict:
             messages.error(request, str(conflict))
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            return self.tab_answer(request, object_type, server_key)
         except _RebindRefusedError as refusal:
             messages.error(request, str(refusal))
-            return self._tab_response(request, object_type, interface_name_field, server_key)
+            return self.tab_answer(request, object_type, server_key)
 
         messages.success(
             request,
             f"NetBox interface '{interface.name}' is now bound to LibreNMS port {port_id} instead of port "
             f"{expected_port_id}. Sync the row to update its other fields.",
         )
-        transition = schedule_request_cache_mutation(request, obj, SyncTab.INTERFACES, server_key)
-        return apply_transition_to_response(
-            request, self._tab_response(request, object_type, interface_name_field, server_key), transition
-        )
+        schedule_request_cache_mutation(request, obj, SyncTab.INTERFACES, server_key)
+        return apply_request_cache_transition(request, self.tab_answer(request, object_type, server_key))
 
-    def _rebind(self, assessment, port_id, expected_port_id, interface_name_field, server_key):
+    def _rebind(self, assessment, choices, port_id, expected_port_id, interface_name_field, server_key):
         """
         Read every precondition from the plan of the row under the owner locks, then move the binding.
 
         Args:
             assessment (dict): The assessed snapshot.
+            choices (InterfaceChoices): The choices that the user's draft holds.
             port_id (int): The submitted row's normalized port ID.
             expected_port_id (int): The holder's port ID that the operator saw and confirmed.
             interface_name_field (str): Port field that contains the selected interface name.
@@ -810,10 +783,7 @@ class RebindInterfacePortView(SyncInterfacesView):
             raise _RebindRefusedError("The interface owner is no longer available.")
         if _is_migrated_source(mapping_owner(self.object), server_key):
             raise _RebindRefusedError(MIGRATED_SOURCE_MESSAGE)
-        members = {port_id: tuple(self.request.POST.getlist(f"device_selection_{port_id}"))}
-        state, plans = self._plan_rows(
-            owners, InterfaceChoices(members=members), assessment, interface_name_field, server_key
-        )
+        state, plans = self._plan_rows(owners, choices, assessment, interface_name_field, server_key)
         plan = plans[port_id]
         if plan.owner is None or plan.owner_withheld:
             raise _RebindRefusedError(f"LibreNMS port {port_id} has no interface owner. Select one and try again.")

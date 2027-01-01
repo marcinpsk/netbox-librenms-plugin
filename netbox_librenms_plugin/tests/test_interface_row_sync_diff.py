@@ -458,16 +458,17 @@ class TestThePerRowButtonSyncsOneRow:
         return device
 
     def _post(self, client, device, *, sync_one, select=()):
-        from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync
+        from netbox_librenms_plugin.tests.interface_sync_post_helpers import select_interfaces, sync_interface_row
         from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
 
         client.force_login(make_superuser(f"row-sync-{device.pk}"))
-        return post_interface_sync(client, device, select, htmx=False, exclude_columns=(), extra={"sync_one": sync_one})
+        select_interfaces(client, device, select)
+        return sync_interface_row(client, device, sync_one, htmx=False, exclude_columns=())
 
     def test_sync_one_writes_only_its_own_row(self, client, settings):
         device = self._setup("row-sync-one", settings)
 
-        response = self._post(client, device, sync_one="11")
+        response = self._post(client, device, sync_one=11)
 
         assert response.status_code == 302
         assert sorted(device.interfaces.values_list("name", flat=True)) == ["Ethernet11"]
@@ -476,13 +477,19 @@ class TestThePerRowButtonSyncsOneRow:
         """The browser submits both, and the user pressed one row, not the selection."""
         device = self._setup("row-sync-wins", settings)
 
-        self._post(client, device, sync_one="11", select=[10, 12])
+        self._post(client, device, sync_one=11, select=[10, 12])
 
         assert sorted(device.interfaces.values_list("name", flat=True)) == ["Ethernet11"]
 
-    def test_an_unusable_sync_one_falls_back_to_the_selection(self, client, settings):
+    def test_an_unusable_sync_one_writes_nothing(self, client, settings):
+        from netbox_librenms_plugin.tests.interface_sync_post_helpers import select_interfaces, submit_interfaces
+        from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
+
         device = self._setup("row-sync-fallback", settings)
 
-        self._post(client, device, sync_one="", select=[10, 12])
+        client.force_login(make_superuser(f"row-sync-{device.pk}"))
+        tab = select_interfaces(client, device, [10, 12])
 
-        assert sorted(device.interfaces.values_list("name", flat=True)) == ["Ethernet10", "Ethernet12"]
+        submit_interfaces(client, device, tab, htmx=False, sync_one="")
+
+        assert not device.interfaces.exists()

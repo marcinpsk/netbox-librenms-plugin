@@ -5,7 +5,6 @@ Every test renders the real tab through a real request from a seeded snapshot. T
 come from real ``InterfaceTypeMapping`` rows and the real owner platform.
 """
 
-import json
 import re
 from html import unescape
 from urllib.parse import parse_qs
@@ -25,6 +24,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import answered, choose_member, interface_tab
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair, seed_interfaces_snapshot
 
@@ -66,13 +66,24 @@ def _seed(owner, ports, port_stack=()):
 
 
 def _netbox_only(client, owner):
-    """Return the NetBox-only rows that the interfaces tab dialog loads when it opens."""
+    """Return the NetBox-only dialog of the interfaces tab."""
     url = reverse(
         "plugins:netbox_librenms_plugin:netbox_only_interfaces", kwargs={"object_type": "device", "pk": owner.pk}
     )
     response = client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"})
     assert response.status_code == 200
     return response.content.decode()
+
+
+def _read_row(client, owner, port_id):
+    """Return one row as the page reads it again after the change of a choice."""
+    url = reverse(
+        "plugins:netbox_librenms_plugin:interface_row",
+        kwargs={"object_type": "device", "pk": owner.pk, "row_key": str(port_id)},
+    )
+    response = client.get(url, {"server_key": SERVER_KEY, "interface_name_field": "ifName"})
+    assert response.status_code == 200
+    return unescape(response.content.decode())
 
 
 def _tab(client, owner, object_type="device", **params):
@@ -88,7 +99,7 @@ def _tab(client, owner, object_type="device", **params):
 def _rows(html):
     return {
         int(match.group(1)): match.group(0)
-        for match in re.finditer(r'<tr[^>]*data-port-id="(\d+)"[^>]*>.*?</tr>', html, flags=re.S)
+        for match in re.finditer(r'<tr[^>]*data-row-key="(\d+)"[^>]*>.*?</tr>', html, flags=re.S)
     }
 
 
@@ -374,57 +385,33 @@ class TestVirtualChassisOwners:
         assert sorted(_rows(hidden)) == [720]
         assert 'data-rule-state="ignored"' in _row_tag(shown[721])
 
-    def test_the_verify_repaint_decides_with_the_selected_member(self, superuser_client):
-        first, second = self._chassis("rule-tab-verify")
+    def test_the_row_read_decides_with_the_chosen_member(self, superuser_client):
+        first, second = self._chassis("rule-tab-choice")
         _seed(first, [_port(600, "Vlan10", if_type="propVirtual")])
         InterfaceTypeMapping.objects.create(
             action=IGNORE, platform=first.platform, name_pattern="^Vlan", librenms_type="propVirtual"
         )
 
-        def _verify(member):
-            response = superuser_client.post(
-                reverse("plugins:netbox_librenms_plugin:verify_interface"),
-                json.dumps(
-                    {
-                        "device_id": member.pk,
-                        "origin_device_id": first.pk,
-                        "port_id": 600,
-                        "interface_name_field": "ifName",
-                        "server_key": SERVER_KEY,
-                    }
-                ),
-                content_type="application/json",
-            )
-            assert response.status_code == 200
-            return response.json()["formatted_row"]
+        def _row_of(member):
+            answered(choose_member(superuser_client, interface_tab(superuser_client, first), 600, member.pk))
+            return _read_row(superuser_client, first, 600)
 
-        on_first, on_second = _verify(first), _verify(second)
+        on_first, on_second = _row_of(first), _row_of(second)
 
-        assert on_first["rule_state"] == "ignored"
-        assert on_first["selection"] == ""
-        assert on_second["rule_state"] == ""
-        assert 'name="select"' in on_second["selection"]
+        assert 'data-rule-state="ignored"' in _row_tag(on_first)
+        assert "data-evidence" not in on_first
+        assert 'data-rule-state=""' in _row_tag(on_second)
+        assert "data-evidence" in on_second
 
-    def test_a_rule_broken_after_the_render_answers_the_verify_with_a_json_error(self, superuser_client):
-        """The member select posts with fetch() and parses JSON, so a redirect would lose the rule's name."""
-        first, second = self._chassis("rule-tab-verify-broken")
+    def test_a_rule_broken_after_the_render_answers_the_choice_with_a_json_error(self, superuser_client):
+        """The page posts the choice with fetch(), so a redirect would lose the rule's name."""
+        first, second = self._chassis("rule-tab-choice-broken")
         _seed(first, [_port(610, "Gi1/0/1")])
+        tab = interface_tab(superuser_client, first)
         rule = InterfaceTypeMapping.objects.get(platform=first.platform)
         InterfaceTypeMapping.objects.filter(pk=rule.pk).update(name_pattern="(")
 
-        response = superuser_client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            json.dumps(
-                {
-                    "device_id": second.pk,
-                    "origin_device_id": first.pk,
-                    "port_id": 610,
-                    "interface_name_field": "ifName",
-                    "server_key": SERVER_KEY,
-                }
-            ),
-            content_type="application/json",
-        )
+        response = choose_member(superuser_client, tab, 610, second.pk)
 
         assert response.status_code == 409
         assert list(response.json()) == ["error"]
@@ -433,7 +420,7 @@ class TestVirtualChassisOwners:
 
 @pytest.mark.django_db
 class TestAnIncompleteRecordIsBlocked:
-    """The table and the verify repaint run the writer's check, so they never offer a sync it refuses."""
+    """The table and the row read run the writer's check, so they never offer a sync it refuses."""
 
     @staticmethod
     def _incomplete_port(port_id):
@@ -456,30 +443,16 @@ class TestAnIncompleteRecordIsBlocked:
         assert 'name="select"' not in row
         assert 'name="sync_one"' not in row
 
-    def test_the_verify_repaint_asks_for_a_refresh(self, superuser_client):
-        _vc, (first, _second) = make_virtual_chassis_members("rule-tab-incomplete-verify")
-        seed_mapping(first, SERVER_KEY, own=68, save=False)
-        first.save()
-        _seed(first, [self._incomplete_port(801)])
+    def test_the_row_read_asks_for_a_refresh(self, superuser_client):
+        device = _device("rule-tab-incomplete-read", _platform("rule-tab-incomplete-read"))
+        _seed(device, [self._incomplete_port(801)])
 
-        response = superuser_client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            json.dumps(
-                {
-                    "device_id": first.pk,
-                    "port_id": 801,
-                    "interface_name_field": "ifName",
-                    "server_key": SERVER_KEY,
-                }
-            ),
-            content_type="application/json",
-        )
+        row = _read_row(superuser_client, device, 801)
 
-        formatted = response.json()["formatted_row"]
-        assert formatted["rule_state"] == "incomplete"
-        assert formatted["selection"] == ""
-        assert "Refresh needed" in formatted["actions"]
-        assert 'name="sync_one"' not in formatted["actions"]
+        assert 'data-rule-state="incomplete"' in _row_tag(row)
+        assert "data-evidence" not in row
+        assert "Refresh needed" in _cell(row, "actions")
+        assert 'name="sync_one"' not in row
 
 
 @pytest.mark.django_db
@@ -533,7 +506,7 @@ class TestTheRulePillSitsInTheActionsCell:
         assert OWNER_PILL in _cell(row, "actions")
         assert f'title="{OWNER_HINT}' in _cell(row, "actions")
 
-    def test_the_verify_repaint_puts_the_pill_in_the_actions_cell(self, superuser_client):
+    def test_the_row_read_puts_the_pill_in_the_actions_cell(self, superuser_client):
         platform = _platform("rule-tab-pill-verify")
         InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform, name_pattern="^Gi")
         _vc, (first, _second) = make_virtual_chassis_members("rule-tab-pill-verify")
@@ -542,31 +515,18 @@ class TestTheRulePillSitsInTheActionsCell:
         first.save()
         _seed(first, [_port(40, "ae0", if_type="ieee8023adLag"), _port(41, "Gi1/0/1")], [port_pair(41, 40)])
 
-        response = superuser_client.post(
-            reverse("plugins:netbox_librenms_plugin:verify_interface"),
-            json.dumps(
-                {
-                    "device_id": first.pk,
-                    "origin_device_id": first.pk,
-                    "port_id": 41,
-                    "interface_name_field": "ifName",
-                    "server_key": SERVER_KEY,
-                }
-            ),
-            content_type="application/json",
-        )
+        row = _read_row(superuser_client, first, 41)
 
-        assert response.status_code == 200
-        formatted = response.json()["formatted_row"]
-        assert formatted["rule_state"] == "ignored"
-        assert "LAG" in formatted["parent"] and "ae0" in formatted["parent"]
-        assert "Ignored" not in formatted["parent"]
-        assert "Ignored" in formatted["actions"]
-        assert "lag-sync-btn" not in formatted["parent"]
+        relationships, actions = _cell(row, "parent"), _cell(row, "actions")
+        assert 'data-rule-state="ignored"' in _row_tag(row)
+        assert "LAG" in relationships and "ae0" in relationships
+        assert "Ignored" not in relationships
+        assert "Ignored" in actions
+        assert "lag-sync-btn" not in relationships
 
 
 @pytest.mark.django_db
-def test_the_tab_renders_every_blocked_port_for_the_browser_walk(superuser_client):
+def test_only_a_row_that_no_rule_blocks_offers_an_operation(superuser_client):
     platform = _platform("rule-tab-blocked")
     InterfaceTypeMapping.objects.create(action=IGNORE, platform=platform, name_pattern="^Vlan")
     InterfaceTypeMapping.objects.create(platform=platform, name_pattern="^Te", netbox_type="10gbase-x-sfpp")
@@ -576,10 +536,10 @@ def test_the_tab_renders_every_blocked_port_for_the_browser_walk(superuser_clien
     del incomplete["ifSpeed"]
     _seed(device, [_port(900, "eth0"), _port(901, "Vlan10", if_type="propVirtual"), _port(902, "Te1/1"), incomplete])
 
-    html = _tab(superuser_client, device)
+    rows = _rows(_tab(superuser_client, device, interfaces_show_ignored="1"))
 
-    blocked = json.loads(re.search(r'data-blocked-port-ids="(\[.*?\])"', html).group(1))
-    assert sorted(blocked) == ["901", "902", "903"]
+    assert sorted(rows) == [900, 901, 902, 903]
+    assert [port_id for port_id, row in rows.items() if "data-evidence" in row] == [900]
 
 
 @pytest.mark.django_db

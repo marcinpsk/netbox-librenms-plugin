@@ -170,16 +170,20 @@ from .object_sync import (
     DeviceModuleTableView,
     DeviceVLANTableView,
     IdentityBannerView,
-    SaveVlanGroupOverridesView,
-    SingleInterfaceVerifyView,
-    SingleModuleVerifyView,
-    SingleVlanGroupVerifyView,
+    InterfaceChoiceView,
+    InterfaceClearView,
     InterfaceDiagnosticsView,
+    InterfaceMembersView,
+    InterfaceOptionView,
+    InterfaceRowView,
+    InterfaceSelectionView,
     InterfaceTypeHelpView,
+    InterfaceVLANsView,
     NetBoxOnlyInterfacesView,
+    SingleModuleVerifyView,
     SyncCacheFragmentView,
-    SyncTabFilterView,
     SyncCacheStatusView,
+    SyncTabFilterView,
     VMInterfaceTableView,
     VMIPAddressTableView,
     VMLibreNMSSyncView,
@@ -187,6 +191,7 @@ from .object_sync import (
 from .settings_views import LibreNMSSettingsView, TestLibreNMSConnectionView
 from .status_check import DeviceStatusListView, VMStatusListView
 from .sync.cables import CableRemoteCreateView, SyncCablesView
+from .sync.chassis_mappings import MoveChassisMappingsView
 from .sync.device_fields import (
     AssignVCSerialView,
     ConvertLegacyLibreNMSIdView,
@@ -211,7 +216,6 @@ from .sync.interfaces import (
 )
 from .sync.ip_addresses import CreateVRFFromIPRowView, SyncIPAddressesView
 from .sync.locations import SyncSiteLocationView
-from .sync.chassis_mappings import MoveChassisMappingsView
 from .sync.mapping_lifecycle import BulkLinkView, MappingLifecycleView
 from .sync.migrate import (
     MoveInterfaceToWinnerView,

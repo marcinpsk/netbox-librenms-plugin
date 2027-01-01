@@ -811,7 +811,7 @@ def plan_row(port, *, netbox_interface=None, rules=None, vlans=(), vlan_choices=
         rules=InterfaceRuleMatcher.load() if rules is None else rules,
         vlan_scopes={owner.pk: VLANScope(groups=groups, ranks={group.pk: 0 for group in groups}, vlans=vlans_by_vid)},
     )
-    choices = InterfaceChoices(members={port_id: (str(owner.pk),)}, vlans_for_all=vlan_choices or {})
+    choices = InterfaceChoices(members={port_id: owner.pk}, vlans={port_id: vlan_choices or {}})
     assessment = {"ports": [port], "port_stack_relationships": {}, "oob_incomplete": False}
     return state, plan_interface_rows(assessment, choices, state, name_field="ifName")[port_id]
 
@@ -824,6 +824,7 @@ def stamp_row_plan(record, **kwargs):
     state, plan = plan_row(port, netbox_interface=record.get("netbox_interface"), **kwargs)
     project_row(port, plan, state.subject)
     record.update(port)
+    record["row_key"] = str(plan.port_id)
     return record
 
 

@@ -151,13 +151,11 @@ class TestVlanTabDegradesOnUnbuildableClient:
 @pytest.mark.parametrize(
     ("route_name", "body"),
     [
-        ("verify_interface", {"port_id": 4001}),
         ("verify_cable", {"row_id": "row-1"}),
         ("verify_module", {"ent_physical_index": 100, "depth": 0}),
-        ("save_vlan_group_overrides", {"object_type": "device", "choices": {"10": "group:1"}}),
     ],
 )
-def test_a_verify_or_override_post_without_a_usable_server_answers_unavailable(client, route_name, body):
+def test_a_verify_post_without_a_usable_server_answers_unavailable(client, route_name, body):
     import json
 
     from django.urls import reverse

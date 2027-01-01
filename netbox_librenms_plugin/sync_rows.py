@@ -102,6 +102,18 @@ class Disclosure:
         hidden = hidden_selection(entries, self.shown)
         return shown_live <= self.checked and (not hidden or hidden_digest(hidden) == self.hidden_rows)
 
+    def names(self, entries, row_keys):
+        """
+        Return whether *row_keys* are exactly the rows that the page showed or counted as selected.
+
+        Args:
+            entries (Mapping[str, Entry]): The draft entries.
+            row_keys (Set[str]): The keys of the rows that a command would change.
+
+        """
+        hidden = hidden_selection(entries, self.shown)
+        return hidden_digest(hidden) == self.hidden_rows and row_keys == self.checked | hidden
+
 
 @dataclass(frozen=True)
 class DraftTab:
@@ -148,7 +160,11 @@ class DraftTab:
     def peek(self, request, obj, server_key, snapshot):
         """Return the request user's draft for a read of a part of the tab, or an empty one that is never stored."""
         # No published generation: `open` starts no draft then.
-        return SelectionDraft.open(*self._identity(request, obj, server_key, snapshot), published=lambda: None)
+        return SelectionDraft.open(
+            *self._identity(request, obj, server_key, snapshot),
+            published=lambda: None,
+            auto_select=self.auto_select is not None and self.auto_select(request),
+        )
 
     def find(self, request, obj, server_key, snapshot):
         """Return the request user's stored draft of the snapshot that a command read, or None."""
@@ -179,7 +195,11 @@ class DraftTab:
         return verified[0] if len(verified) == 1 else None
 
     def offered(self, rows):
-        """Return the operation that each assessed row offers now, or None, by row key."""
+        """
+        Return the operation that each assessed row offers now, or None, by row key.
+
+        A row that offers one only after a choice of the user has ``confirmation_intent.Unavailable`` instead.
+        """
         return {row[self.key_field]: row.get("operation") for row in rows if row[self.key_field] is not None}
 
     def verify_tokens(self, request, obj, server_key, tokens, offered):
@@ -239,12 +259,14 @@ class DraftTab:
 
         Returns:
             str | None: ``"pending"`` when the entry approves no evidence, ``"expired"`` when its token is too old,
-                ``"changed"`` when its token signs another operation than the one the row offers, ``"withdrawn"``
-                when the row offers none.
+                ``"changed"`` when its token signs another operation than the one the row offers, ``"incomplete"``
+                when the row offers one only after a choice of the user, ``"withdrawn"`` when it offers none.
 
         """
         if operation is None:
             return "withdrawn"
+        if isinstance(operation, intent.Unavailable):
+            return "incomplete"
         if entry.evidence is None:
             return "pending"
         signed = self.authentic_operation(request, obj, server_key, entry.evidence)
@@ -253,13 +275,17 @@ class DraftTab:
         return None if signed == operation else "changed"
 
     def refused_rows(self, request, obj, server_key, entries, offered):
-        """Return the :meth:`selection_problem` of each selected row of *entries* that a submit would refuse, by row key."""
+        """
+        Return the :meth:`selection_problem` of each selected row of *entries* that the user must select again or clear.
+
+        An incomplete row is none of them: the user picked it, and only its choice is missing.
+        """
         problems = {
             key: self.selection_problem(request, obj, server_key, entry, offered.get(key))
             for key, entry in entries.items()
             if entry.is_selected
         }
-        return {key: problem for key, problem in problems.items() if problem is not None}
+        return {key: problem for key, problem in problems.items() if problem not in (None, "incomplete")}
 
     def row_url(self, query, obj, server_key, row_key):
         """Return the row read URL of one row: the page query and the server on the row route."""
@@ -302,9 +328,9 @@ class DraftTab:
             key = row[self.key_field]
             entry = entries.get(key)
             on = entry is not None and entry.is_selected
-            row["selection_problem"] = (
-                self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
-            )
+            problem = self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
+            # An incomplete row stays picked, and its own cells say which choice is missing.
+            row["selection_problem"] = None if problem == "incomplete" else problem
             row["selected"] = on and row["selection_problem"] is None
             row["row_read_url"] = self.row_url(query, obj, server_key, key) if key else ""
 

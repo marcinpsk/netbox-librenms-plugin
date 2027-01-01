@@ -21,7 +21,6 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     post_interface_sync,
     seed_ports,
-    shown_vlan_choices,
     sync_port,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
@@ -37,8 +36,7 @@ def sync(client, settings):
 
     def post(interface, vlan_fields):
         seed_ports(interface.device, [sync_port(10, interface.name, **vlan_fields)])
-        choices = shown_vlan_choices(client, interface.device)
-        post_interface_sync(client, interface.device, [10], htmx=False, exclude_columns=("mac_address",), extra=choices)
+        post_interface_sync(client, interface.device, [10], htmx=False, exclude_columns=("mac_address",))
         interface.refresh_from_db()
         tagged = sorted(interface.tagged_vlans.values_list("vid", flat=True))
         return interface.mode, interface.untagged_vlan and interface.untagged_vlan.vid, tagged

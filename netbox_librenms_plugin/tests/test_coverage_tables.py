@@ -60,14 +60,19 @@ def _port(port_id=42, *, rules=NO_RULES, vlans=(), vlan_choices=None, **override
 
 
 def _interface_table(device=None, *, data=None, server_key="default", interface_name_field="ifName"):
-    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
+    from django.http import QueryDict
 
-    return LibreNMSInterfaceTable(
+    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
+    from netbox_librenms_plugin.sync_query import SyncQuery
+
+    table = LibreNMSInterfaceTable(
         data=data or [],
         device=device,
         interface_name_field=interface_name_field,
         server_key=server_key,
     )
+    table.sync_query = SyncQuery(QueryDict())
+    return table
 
 
 @pytest.mark.django_db
@@ -1066,7 +1071,7 @@ class TestInterfaceTableFields:
 
     def test_untrusted_interface_values_are_escaped_at_each_html_sink(self):
         xss = '<img src=x onerror="alert(1)">'
-        table = _interface_table()
+        table = _interface_table(make_device("interface-escape"))
         record = _port(
             exists_in_netbox=False,
             ifName=xss,
@@ -1212,7 +1217,7 @@ class TestInterfaceTypeMappings:
 
 @pytest.mark.django_db
 class TestInterfaceVlans:
-    def test_real_vlan_assignments_drive_match_colors_and_hidden_inputs(self):
+    def test_real_vlan_assignments_drive_match_colors(self):
         from ipam.models import VLAN, VLANGroup
 
         device = make_device("interface-vlans")
@@ -1241,12 +1246,10 @@ class TestInterfaceVlans:
         assert "200(T)" in html
         assert '<span class="text-success">100(U)' in html
         assert '<span class="text-success">200(T)' in html
-        assert f'name="vlan_group_10_100" value="group:{group.pk}"' in html
-        assert f'name="vlan_group_10_200" value="group:{group.pk}"' in html
         assert group.name in html
 
     def test_empty_and_long_vlan_sets_render_compactly(self):
-        table = _interface_table()
+        table = _interface_table(make_device("vlan-compact-device"))
 
         assert str(table.render_vlans(None, _port())) == "—"
         html = str(
@@ -1293,84 +1296,6 @@ class TestInterfaceVlans:
 
         assert "VLAN 100(U) \u2192 Global" in html
         assert "VLAN 200(T) \u2192 \u26a0 Ambiguous" in html
-        assert re.search(r'name="vlan_group_42_100" value="global"[^>]*data-vid="100">', html)
-        # The user must choose a scope, so the row submits none.
-        assert re.search(r'name="vlan_group_42_200" value=""[^>]* disabled>', html)
-
-    def test_the_modal_payload_carries_one_entry_per_vlan_with_its_css_and_group(self):
-        """data-vlans drives the edit modal, so every field it reads must survive."""
-        import json
-        from html import unescape
-
-        from ipam.models import VLAN, VLANGroup
-
-        group = VLANGroup.objects.create(name="vlan-modal-group", slug="vlan-modal-group")
-        vlan = VLAN.objects.create(vid=100, name="vlan-modal", group=group)
-        table = _interface_table(make_device("vlan-modal-device"))
-        record = _port(
-            untagged_vlan=100,
-            tagged_vlans=[200],
-            vlans=[vlan],
-        )
-
-        html = str(table.render_vlans(None, record))
-        payload = json.loads(unescape(html.split("data-vlans='")[1].split("'")[0]))
-
-        assert [entry["vid"] for entry in payload] == [100, 200]
-        assert [entry["type"] for entry in payload] == ["U", "T"]
-        assert payload[0]["group_name"] == group.name
-        assert payload[0]["scope"] == f"group:{group.pk}"
-        assert payload[0]["state"] == "resolved"
-        # A missing VLAN is labelled in the modal, not silently shown as Global.
-        assert payload[1]["group_name"] == "Not in NetBox"
-        assert payload[1]["scope"] == "global"
-        assert payload[1]["state"] == "missing"
-
-    def test_the_modal_css_matches_the_inline_css_for_the_same_vlan(self):
-        """The inline summary and the modal derive the class separately; they must agree."""
-        import json
-        import re
-        from html import unescape
-
-        table = _interface_table(make_device("vlan-csspair-device"))
-        record = _port(exists_in_netbox=False, untagged_vlan=100, tagged_vlans=[200])
-
-        html = str(table.render_vlans(None, record))
-        payload = json.loads(unescape(html.split("data-vlans='")[1].split("'")[0]))
-        inline = dict(re.findall(r'<span class="([^"]+)">(\d+)\(', html))
-
-        by_vid = {str(entry["vid"]): entry["css"] for entry in payload}
-        assert by_vid, "the modal payload must carry a css class per VLAN"
-        for css, vid in inline.items():
-            assert by_vid[vid] == css, f"VLAN {vid} renders {css} inline but {by_vid[vid]} in the modal"
-
-    def test_the_group_dropdown_offers_the_global_option_first(self):
-        import json
-        from html import unescape
-
-        from ipam.models import VLAN, VLANGroup
-
-        group = VLANGroup.objects.create(name="vlan-options-group", slug="vlan-options-group")
-        vlan = VLAN.objects.create(vid=100, name="vlan-options", group=group)
-        table = _interface_table(make_device("vlan-options-device"))
-        record = _port(untagged_vlan=100, vlans=[vlan])
-
-        html = str(table.render_vlans(None, record))
-        options = json.loads(unescape(html.split("data-vlan-groups='")[1].split("'")[0]))
-
-        assert options[0] == {"id": "global", "name": "-- No Group (Global) --", "scope": ""}
-        assert {"id": f"group:{group.pk}", "name": group.name, "scope": ""} in options
-
-    def test_the_edit_button_targets_the_row_selected_device_when_one_is_chosen(self):
-        """A VC member override must not submit VLAN edits against the page device."""
-        page = make_device("vlan-device-page")
-        member = make_device("vlan-device-member")
-        table = _interface_table(page)
-        record = _port(untagged_vlan=100, netbox_interface=make_interface(member, "Ethernet1"))
-
-        html = str(table.render_vlans(None, record))
-
-        assert f'data-device-id="{member.pk}"' in html
 
 
 @pytest.mark.django_db
@@ -1453,38 +1378,6 @@ class TestInterfaceRelationships:
 
 @pytest.mark.django_db
 class TestInterfaceFormatting:
-    def test_the_formatted_row_keeps_the_resolved_interface(self):
-        """The verify view resolves the interface by port_id first, so formatting must not change it."""
-        device = make_device("format-interface")
-        interface = make_interface(device, "Ethernet1")
-        main = _port(netbox_interface=interface, exists_in_netbox=True, _source="main")
-
-        main_result = _interface_table(device).format_interface_data(main)
-
-        assert main["netbox_interface"] == interface
-        assert main["exists_in_netbox"] is True
-        assert set(main_result) == {
-            "selection",
-            "rule_state",
-            "name",
-            "type",
-            "speed",
-            "mac_address",
-            "mtu",
-            "enabled",
-            "description",
-            "vlans",
-            "librenms_id",
-            "parent",
-            "actions",
-            "librenms_lag_port_id",
-            "librenms_lag_name",
-            "librenms_parent_port_id",
-            "librenms_parent_name",
-            "librenms_bridge_port_id",
-            "librenms_bridge_name",
-        }
-
     def test_constructor_state_is_per_instance(self):
         device = make_device("table-instance-state")
         first = _interface_table(device, interface_name_field="ifDescr", server_key="primary")
@@ -1504,11 +1397,6 @@ class TestInterfaceFormatting:
         table.configure(request)
 
         assert table.page.paginator.per_page == 1
-
-    def test_real_port_id_row_attr_is_preserved(self):
-        table = _interface_table(make_device("row-attr-real-port-id"))
-
-        assert table.row_attrs["data-port-id"](_port(port_id=42)) == "42"
 
 
 @pytest.mark.django_db
@@ -1593,7 +1481,7 @@ class TestVirtualChassisInterfaceTable:
 
         assert owners == [first.pk, second.pk, first.pk, second.pk]
 
-    def test_duplicate_display_names_still_use_port_ids_as_form_keys(self):
+    def test_duplicate_display_names_still_use_port_ids_as_keys(self):
         from netbox_librenms_plugin.tables.interfaces import VCInterfaceTable
 
         first, _second = self._members("vc-keys")
@@ -1610,8 +1498,8 @@ class TestVirtualChassisInterfaceTable:
 
         assert 'name="select" value="10"' in selections[0]
         assert 'name="select" value="11"' in selections[1]
-        assert 'name="device_selection_10"' in dropdowns[0]
-        assert 'name="device_selection_11"' in dropdowns[1]
+        assert 'id="device_selection_10"' in dropdowns[0]
+        assert 'id="device_selection_11"' in dropdowns[1]
 
     def test_member_names_are_escaped_in_dropdown_options(self):
         first = make_device("vc-escape-first")
@@ -1623,14 +1511,6 @@ class TestVirtualChassisInterfaceTable:
 
         assert "<script>" not in html
         assert "&lt;script&gt;" in html
-
-    def test_formatting_adds_the_real_member_selector(self):
-        first, _second = self._members("vc-format")
-        table = self._table(first)
-
-        result = table.format_interface_data(_port())
-
-        assert "vc-member-select" in str(result["device_selection"])
 
 
 @pytest.mark.django_db

@@ -29,11 +29,11 @@ def test_the_remote_port_badges_are_named():
 def test_the_missing_vlan_warning_is_named():
     from netbox_librenms_plugin.assessment.interfaces import VLANOutcome
     from netbox_librenms_plugin.assessment.vlans import VLANResolution, VLANState
-    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
+    from netbox_librenms_plugin.tables.interfaces import _vlan_note
 
     outcome = VLANOutcome(10, VLANResolution(VLANState.MISSING, None))
 
-    assert len(assert_titled_icons_are_named(LibreNMSInterfaceTable._vlan_note(outcome))) == 1
+    assert len(assert_titled_icons_are_named(_vlan_note(outcome))) == 1
 
 
 def test_the_ambiguous_vlan_group_warning_is_named():

@@ -3,8 +3,7 @@ Render the real _interface_sync_content.html template in both modes.
 
 In migrated mode the POST form is replaced by a plain <div> (a migrated donor must not be
 able to POST an interface sync). The CSRF token must still be emitted in migrated mode, because
-the interface table still renders interactive relationship/VC-member dropdowns whose
-verify-interface / LAG-sync POSTs read document.querySelector('[name=csrfmiddlewaretoken]').value.
+the draft writer of the page still posts the selection of its rows with this token.
 A bare hidden input never auto-submits, so emitting it doesn't reintroduce the live-form problem
 migrated mode exists to avoid. The server key of a script request comes from the sync page.
 """
@@ -76,7 +75,7 @@ class TestInterfaceSyncContentTemplateMigratedMode:
         # The live POST form must be gone in migrated mode (a donor must not POST a sync). The
         # filter form is a GET form, so it cannot submit a sync.
         assert '<form method="post"' not in html
-        # ...but the CSRF token must remain so JS-driven verify-interface / LAG-sync POSTs authenticate.
+        # ...but the CSRF token must remain so the POSTs of the page scripts authenticate.
         assert re.search(r'name="csrfmiddlewaretoken" value="[^"]+"', html)
 
     def test_normal_mode_emits_form_with_csrf_and_server_key(self):

@@ -16,15 +16,10 @@ from dataclasses import dataclass, field, replace
 from dcim.models import Interface
 from virtualization.models import VMInterface
 
+from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.acquisition.resources import blocked_scopes, device_os
-from netbox_librenms_plugin.assessment.vlans import (
-    GLOBAL,
-    VLANResolution,
-    VLANState,
-    choice_group,
-    resolve_vlan,
-)
+from netbox_librenms_plugin.assessment.vlans import VLANResolution, resolve_vlan
 from netbox_librenms_plugin.constants import (
     NAME_OWNER_STALE,
     DUPLICATE_PORT_ID_REASON,
@@ -56,7 +51,6 @@ from netbox_librenms_plugin.utils import (
     ReportedNameOwner,
     apply_lag_vlan_fill,
     coerce_interface_mtu,
-    coerce_model_pk,
     convert_speed_to_kbps,
     effective_vlan_mode,
     get_interface_port_identity_sets,
@@ -251,6 +245,9 @@ HOST_INTERFACE_NAME_REASON = "host interface already uses this name"
 NO_CHANGE_PERMISSION_REASON = "you have no permission to change its NetBox interface"
 DUPLICATE_NAME_REASON = "LibreNMS reports the name of an unbound NetBox interface for more than one port"
 
+# What a draft reads of a row that offers no operation until the user chooses its member.
+MEMBER_MISSING = intent.Unavailable("choices.member")
+
 # The relation fields of an interface, with the word that a text uses for each.
 RELATION_LABELS = {"lag": "LAG", "parent": "parent", "bridge": "bridge"}
 
@@ -308,13 +305,12 @@ class InterfaceChoices:
     """
     What the user chose for the rows, in place of the inferred member and of the automatic VLAN rule.
 
-    A port in ``vlans`` answers for each of its VIDs: a VID without a choice there is ambiguous.
-    Every other port takes the choice of ``vlans_for_all``, and else the automatic rule.
+    ``members`` holds the chosen member pk by port ID. ``vlans`` holds, by port ID, the scope choice of each
+    chosen VID; every other VID takes the automatic rule.
     """
 
     members: Mapping = field(default_factory=dict)
     vlans: Mapping = field(default_factory=dict)
-    vlans_for_all: Mapping = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -337,6 +333,12 @@ class InterfaceVLANs:
     mode: str | None
     untagged: VLANOutcome | None
     tagged: tuple[VLANOutcome, ...]
+
+    @property
+    def outcomes(self):
+        """Return the outcome of each VID: the untagged one first, then the tagged ones by VID."""
+        untagged = (self.untagged,) if self.untagged is not None else ()
+        return (*untagged, *sorted(self.tagged, key=lambda outcome: outcome.vid))
 
     def digest(self):
         """Return one digest of the outcomes, whose size does not depend on the number of VLANs."""
@@ -372,8 +374,6 @@ class RelationOutcome:
     target: int | None = None
     # The target is the only interface of the chassis with the name: a sync that selects the row does not use it.
     is_namesake: bool = False
-    # No target is proven, and the present link matches: it stays unless the sync also writes the row of the port.
-    keeps_match: bool = False
     # Whether the link must change the type of the aggregate or of the child, when the sync keeps that type.
     promotes_as_is: bool = False
     # The same, when the sync writes that type first.
@@ -419,9 +419,8 @@ class InterfaceRowAssumptions:
 
 @dataclass(frozen=True)
 class InterfaceRowEffects:
-    """Every value that a sync gives to one interface."""
+    """Every value that a sync gives to one interface, beside the port of the row."""
 
-    port_id: int
     name: NameOutcome
     # A VMInterface has no type and no speed.
     type: str | None
@@ -439,14 +438,22 @@ class InterfaceRowEffects:
     bridge: RelationOutcome
 
 
+@intent.register
 @dataclass(frozen=True)
 class InterfaceRowSync:
     """Create or update the interface of one LibreNMS port."""
+
+    RESOURCE = intent.Resource.INTERFACE
+    ACTION = "sync_row"
 
     identity: InterfaceRowIdentity
     choices: InterfaceRowOwner
     assumptions: InterfaceRowAssumptions
     effects: InterfaceRowEffects
+
+    def claims(self):
+        """Claim nothing but the port: the plan of a row never waits for another row of the submit."""
+        return ()
 
 
 @dataclass(frozen=True)
@@ -467,7 +474,8 @@ class InterfaceRowPlan:
     port_id: int
     # The name that a text gives the row.
     label: str | None
-    # The operation, or None when the row is refused.
+    # The operation that the page offers. A row that only a hidden interface refuses offers one too: the writer
+    # refuses it (refusal_for), so nothing on the page tells about that interface.
     operation: InterfaceRowSync | None
     # Why no sync writes the row. A reader asks refusal_for() or shown_refusal(), which count the excluded columns.
     refusal: str | None = None
@@ -475,6 +483,8 @@ class InterfaceRowPlan:
     refusal_hidden: bool = False
     # Why a sync refuses a bound row while the name column is not excluded: NetBox cannot store its name.
     name_refusal: str | None = None
+    # Only the choice of a Virtual Chassis member is missing, so the user can pick the row and give it one.
+    needs_member: bool = False
     # The owner, or None when the row has none. An owner that the user may not view is withheld.
     owner: object = None
     owner_withheld: bool = False
@@ -504,6 +514,14 @@ class InterfaceRowPlan:
     relation_names: Mapping = field(default_factory=dict)
     # Why a reported link is not offered, by relation.
     refused_relations: Mapping = field(default_factory=dict)
+    # The relations without a proven target whose present link matches: it stays unless the sync also writes the row of
+    # the port. The operation does not hold them, because they change only what a text says.
+    matched_relations: frozenset = frozenset()
+
+    @property
+    def offered(self):
+        """Return what a selection of the row can hold: its operation, ``MEMBER_MISSING``, or None for nothing."""
+        return self.operation or (MEMBER_MISSING if self.needs_member else None)
 
     @property
     def is_ignored(self):
@@ -527,13 +545,9 @@ class InterfaceRowPlan:
         """Return what the page says of :meth:`refusal_for`: None when only a hidden interface refuses the row."""
         return None if self.refusal_hidden else self.refusal_for(excluded)
 
-    def without_vlans(self):
-        """Return the plan of the same row that leaves its VLANs."""
-        if self.effects is None:
-            return replace(self, vlans=None)
-        effects = replace(self.effects, mode=None, vlans=None)
-        operation = replace(self.operation, effects=effects) if self.operation is not None else None
-        return replace(self, vlans=None, effects=effects, operation=operation)
+    def evidence(self, context):
+        """Return the token that approves :attr:`operation` for the user and the page of *context*, or None without one."""
+        return intent.offer(self.operation, context).token if self.operation is not None else None
 
 
 @dataclass(frozen=True)
@@ -602,7 +616,7 @@ def link_writes(plan, excluded, rows):
     writes = {relation: LinkWrite(refusal=reason) for relation, reason in plan.refused_relations.items()}
     for relation in RELATION_LABELS:
         outcome = getattr(plan.effects, relation)
-        if outcome != NO_RELATION and (not outcome.keeps_match or rows.get(outcome.port_id)):
+        if outcome != NO_RELATION and (relation not in plan.matched_relations or rows.get(outcome.port_id)):
             writes[relation] = _link_write(plan, relation, outcome, "type" in excluded, rows)
     return writes
 
@@ -728,6 +742,34 @@ def _needs_promotion(needs, interface, planned_type):
     return needs(end)
 
 
+def _resolve_in_scope(vid, choice, scope):
+    """Return the ``VLANResolution`` of one VID in the VLAN *scope* of an owner."""
+    return resolve_vlan(vid, choice, scope.ranks, scope.vlans)
+
+
+def port_vlans(port, choices, scope, *, resolve=_resolve_in_scope):
+    """
+    Return the outcome of each VID of a port row: the one rule for the plan and for the VLAN dialog.
+
+    Args:
+        port (dict): The assessed port row.
+        choices (Mapping[int, str]): The scope choice by VID. Another VID takes the automatic rule.
+        scope (VLANScope): The VLANs in the scope of the owner of the row.
+        resolve (Callable): Resolves a VID with its choice in *scope*.
+
+    """
+    untagged = port.get("untagged_vlan")
+
+    def outcome(vid):
+        return VLANOutcome(vid, resolve(vid, choices.get(vid), scope))
+
+    return InterfaceVLANs(
+        mode=effective_vlan_mode(port),
+        untagged=outcome(untagged) if untagged else None,
+        tagged=tuple(outcome(vid) for vid in port.get("tagged_vlans") or ()),
+    )
+
+
 class _RowPlanner:
     """Plan every row of one assessment against one state: owners first, then names, then the other facts."""
 
@@ -776,7 +818,7 @@ class _RowPlanner:
                 rows[port_id] = _Row(port, port_id, port.get("_source") == OOB_INVENTORY_SOURCE)
         for row in rows.values():
             row.owner, row.owner_refusal = self._owner(row)
-            chosen = any(self.choices.members.get(row.port_id, ()))
+            chosen = row.port_id in self.choices.members
             row.matched_owner = row.owner or (None if chosen else self.state.subject)
             row.decision = self._decision(row)
         self._name_rows(rows)
@@ -789,11 +831,8 @@ class _RowPlanner:
 
     def _owner(self, row):
         """Return the owner of a row, and why it has none that a sync may write."""
-        chosen = [value for value in self.choices.members.get(row.port_id, ()) if value]
-        if len(chosen) > 1:
-            return None, "the request names more than one Virtual Chassis member for it"
-        if chosen:
-            owner = self.members.get(coerce_model_pk(chosen[0]))
+        if row.port_id in self.choices.members:
+            owner = self.members.get(self.choices.members[row.port_id])
             if owner is None or owner.pk not in self.state.visible_ids:
                 return None, TARGET_UNAVAILABLE_REASON
             return owner, None
@@ -1006,10 +1045,14 @@ class _RowPlanner:
     # Relations
 
     def _relations(self, row):
-        """Return the outcome, the shown target name and the refusal of each link that LibreNMS reports for a row."""
-        outcomes, names, refused = {}, {}, {}
+        """
+        Return the outcome, the shown target name and the refusal of each link that LibreNMS reports for a row.
+
+        The last value names the relations without a proven target whose present link matches.
+        """
+        outcomes, names, refused, matched = {}, {}, {}, set()
         if row.is_oob or row.port_id not in self.unique_port_ids or self._syncable_name(row) is None:
-            return outcomes, names, refused
+            return outcomes, names, refused, frozenset()
         for relation, edges in self.relations.items():
             related = self.rows.get(edges.get(row.port_id))
             if (
@@ -1023,16 +1066,16 @@ class _RowPlanner:
             target, is_namesake = self._relation_target(related, linked)
             related_name = (related.label or f"port {related.port_id}") if target is None else target.name
             names[relation] = related_name
-            keeps_match = target is None and self._is_match(linked, related)
+            if target is None and self._is_match(linked, related):
+                matched.add(relation)
             if target is None and not related.is_offered:
-                if not keeps_match:
+                if relation not in matched:
                     refused[relation] = f"{related_name}: {related.refusal}"
                 continue
             link = RelationOutcome(
                 port_id=related.port_id,
                 target=target.pk if target is not None else None,
                 is_namesake=is_namesake,
-                keeps_match=keeps_match,
                 **self._promotions(relation, row, related, target, related_name),
             )
             is_set = target is not None and linked == target.pk
@@ -1042,7 +1085,7 @@ class _RowPlanner:
                 refused[relation] = f"{related_name}: {reason}"
             else:
                 outcomes[relation] = link
-        return outcomes, names, refused
+        return outcomes, names, refused, frozenset(matched)
 
     def _write_decision(self, related, target):
         """Return the rule decision of the related port on the owner of the interface that stands for it."""
@@ -1114,31 +1157,11 @@ class _RowPlanner:
 
     # VLANs
 
-    def _vlans(self, row, scope):
-        """Return the outcome of each VID of a row in the VLAN *scope* of its owner."""
-        port = row.port
-        untagged = port.get("untagged_vlan")
-        return InterfaceVLANs(
-            mode=effective_vlan_mode(port),
-            untagged=VLANOutcome(untagged, self._vlan(row, scope, untagged)) if untagged else None,
-            tagged=tuple(VLANOutcome(vid, self._vlan(row, scope, vid)) for vid in port.get("tagged_vlans") or ()),
-        )
-
-    def _vlan(self, row, scope, vid):
-        """Resolve one VID with the choice of the row, else with the choice for all rows, else automatically."""
-        chosen = self.choices.vlans.get(row.port_id)
-        if chosen is not None:
-            choice = chosen.get(vid)
-            if choice is None:
-                return VLANResolution(VLANState.AMBIGUOUS, None)
-        else:
-            choice = self.choices.vlans_for_all.get(vid)
-            if choice is not None and choice != GLOBAL and choice_group(choice) not in scope.ranks:
-                choice = None
-        # The rows of one owner share most VIDs, so each VID is resolved once.
+    def _resolved_vlan(self, vid, choice, scope):
+        """Resolve one VID once for all rows of one owner, which share most of their VIDs."""
         key = (id(scope), vid, choice)
         if key not in self.resolved_vlans:
-            self.resolved_vlans[key] = resolve_vlan(vid, choice, scope.ranks, scope.vlans)
+            self.resolved_vlans[key] = _resolve_in_scope(vid, choice, scope)
         return self.resolved_vlans[key]
 
     # The plan
@@ -1148,19 +1171,20 @@ class _RowPlanner:
         # A row without a member shows its VLANs in the scope of the page object.
         scope = self.state.vlan_scopes.get(row.matched_owner.pk) if row.matched_owner is not None else None
         scope = scope or HIDDEN_VLAN_SCOPE
-        vlans = self._vlans(row, scope)
-        effects, relation_names, refused_relations = None, {}, {}
+        vlans = port_vlans(row.port, self.choices.vlans.get(row.port_id, {}), scope, resolve=self._resolved_vlan)
+        effects, relation_names, refused_relations, matched_relations = None, {}, {}, frozenset()
         if row.name is not None and row.decision is not None and self._rule_refusal(row) is None:
-            outcomes, relation_names, refused_relations = self._relations(row)
+            outcomes, relation_names, refused_relations, matched_relations = self._relations(row)
             effects = self._effects(row, None if scope.incomplete else vlans, outcomes)
         holder = self._name_holder(row)
         return InterfaceRowPlan(
             port_id=row.port_id,
             label=row.label,
-            operation=self._operation(row, effects) if row.refusal is None else None,
+            operation=self._operation(row, effects) if row.is_offered else None,
             refusal=row.refusal,
             refusal_hidden=row.refusal_hidden,
             name_refusal=row.name_refusal,
+            needs_member=row.decision is None and row.refusal == row.owner_refusal,
             owner=row.owner,
             owner_withheld=row.owner is not None and row.owner.pk not in self.state.visible_ids,
             port_id_shared=row.port_id not in self.unique_port_ids,
@@ -1180,13 +1204,13 @@ class _RowPlanner:
             vlan_scope_incomplete=scope.incomplete,
             relation_names=relation_names,
             refused_relations=refused_relations,
+            matched_relations=matched_relations,
         )
 
     def _effects(self, row, vlans, relations):
         """Return the values that a sync gives to the interface of a row; *vlans* is None when none is written."""
         port, model = row.port, self.state.model
         return InterfaceRowEffects(
-            port_id=row.port_id,
             name=row.name,
             type=row.type,
             speed=convert_speed_to_kbps(port.get("ifSpeed")) if model is Interface else None,
@@ -1200,12 +1224,15 @@ class _RowPlanner:
         )
 
     def _operation(self, row, effects):
-        """Return the operation of a row that no fact refuses."""
+        """Return the operation of a row that the page offers."""
         interface = row.interface
         target = None
         if interface is not None:
             bound = normalize_librenms_port_id(read_mapping(interface).own_id(self.state.server_key))
             target = InterfaceTarget(interface.pk, interface.name, bound)
+        if row.kept_name is not None and not row.kept_name.holder_shown:
+            # The page tells of no interface that keeps the name, so its token holds what the page tells.
+            effects = replace(effects, name=NameOutcome("rename", row.kept_name.reported))
         return InterfaceRowSync(
             identity=InterfaceRowIdentity(row.port_id, OOB_INVENTORY_SOURCE if row.is_oob else MAIN_INVENTORY_SOURCE),
             choices=InterfaceRowOwner(row.owner._meta.label_lower, row.owner.pk),

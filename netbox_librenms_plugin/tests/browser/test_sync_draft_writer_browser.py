@@ -1543,7 +1543,7 @@ def _interface_dialog_openers():
     buttons = {}
     for tag in re.findall(r'<button[^>]*hx-target="#htmx-modal-content"[^>]*>', template.read_text()):
         tag = re.sub(r'hx-get="{%.*?%}"', f'hx-get="{DIALOGS_URL}{len(buttons)}/"', tag)
-        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"', "", tag))
+        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"| disabled', "", tag))
         buttons[str(len(buttons))] = tag.replace("<button", f'<button id="opener-{len(buttons)}"') + "Open</button>"
     return buttons
 
@@ -1945,6 +1945,46 @@ def test_a_navigation_answer_from_before_a_confirmation_is_read_again_after_it(p
 
     page.wait_for_url(f"{PAGE_URL}?tab=cables")
     expect(page.locator(f'tr[data-row-key="{ROWS[1]}"] td[data-col="status"]')).to_have_text("Synced")
+    assert server.errors == []
+
+
+def test_a_confirmation_after_another_tab_came_changes_nothing_in_the_draft_of_that_tab(page):
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    server.hold.add("page")
+    page.click("#cables-tab")
+    server.wait_until(lambda: server.held)
+    # The user syncs a row before the tab of the link comes, and that tab has a draft of its own.
+    server.hold.add("submit")
+    _row_action(page, ROWS[1])
+    server.wait_until(lambda: len(server.held) == 2)
+    # The sync that opens the dialog left the draft at revision 7.
+    server.held[1][2]["headers"] = {"X-Draft-Revision": "7"}
+    server.release("submit")
+    expect(page.locator("#htmx-modal")).to_be_visible()
+    server.draft_id, server.revision = "draft-of-the-link", 1
+    server.hold = {"submit"}
+    server.release("page")
+    expect(page.locator('table[data-draft-id="draft-of-the-link"]')).to_have_count(1)
+    server.reads.clear()
+
+    page.click("#confirm-change")
+    server.wait_until(lambda: server.held)
+    assert (server.submits[-1]["draft_id"], server.submits[-1]["expected_revision"]) == ("draft-1", "7")
+    # The draft of the dialog has a higher revision than the draft of the tab.
+    _kind, route, answer = server.held.pop()
+    answer["headers"]["X-Draft-Revision"] = "9"
+    server.revision = 1
+    route.fulfill(**answer)
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    page.wait_for_timeout(500)
+    assert len(server.reads) == 1
+    page.locator(f'tr[data-row-key="{ROWS[0]}"] input').check()
+    server.wait_for_commands(1)
+    sent = server.commands[0][1]
+    assert (sent["draft_id"], sent["expected_revision"]) == ("draft-of-the-link", "1")
     assert server.errors == []
 
 

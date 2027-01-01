@@ -144,7 +144,7 @@ def _interface_page(client, settings, librenms_server, tag, query):
 
 
 def _rows_and_count(html):
-    rows = [int(port_id) for port_id in re.findall(r'<tr[^>]*data-port-id="(\d+)"', html)]
+    rows = [int(port_id) for port_id in re.findall(r'<tr[^>]*data-row-key="(\d+)"', html)]
     return rows, re.search(r"Showing (\d+)-(\d+) of (\d+)", html).groups()
 
 

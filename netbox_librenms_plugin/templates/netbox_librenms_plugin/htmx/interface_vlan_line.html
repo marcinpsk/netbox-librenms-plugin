@@ -1,0 +1,2 @@
+{# The uses of one VID in the row: the type, with the colour and the note of the scope that the dialog shows. #}
+{% for use in uses %}<span class="{{ use.css_class }} me-2">{% if use.type == "U" %}Untagged{% else %}Tagged{% endif %}{{ use.note }}</span>{% endfor %}

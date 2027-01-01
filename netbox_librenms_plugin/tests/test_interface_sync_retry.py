@@ -32,6 +32,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
     assert_try_again_answer,
     bound_interface,
     count_sync_attempts,
+    interface_tab,
     post_interface_sync,
     seed_ports,
     sync_port,
@@ -48,7 +49,7 @@ from netbox_librenms_plugin.tests.lock_conflict_helpers import (
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, messages_on
 from netbox_librenms_plugin.views.sync import interfaces as interfaces_view
-from netbox_librenms_plugin.views.sync.interfaces import DeleteNetBoxInterfacesView, _InterfaceSyncOutcome
+from netbox_librenms_plugin.views.sync.interfaces import DeleteNetBoxInterfacesView
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
 # Long enough for a blocked statement to be a real lock wait, short enough for two attempts.
@@ -56,14 +57,23 @@ LOCK_TIMEOUT_MS = 200
 PLAIN_AND_HTMX = pytest.mark.parametrize("htmx", [False, True], ids=["plain", "htmx"])
 
 
-def _outcome(*, synced_count, skipped_conflicts=(), kept_name_conflicts=(), warnings=()):
-    """The outcome of a committed attempt that changed NetBox."""
-    return _InterfaceSyncOutcome(
-        skipped_conflicts=skipped_conflicts,
-        kept_name_conflicts=kept_name_conflicts,
-        synced_count=synced_count,
-        mutated=True,
-        warnings=warnings,
+def _outcome(*, written, refusals=(), kept_name_conflicts=(), warnings=()):
+    """Return what the outcome of a committed attempt that changed NetBox reports."""
+    return {
+        "written": frozenset(written),
+        "refusals": refusals,
+        "skipped_conflicts": (),
+        "kept_name_conflicts": kept_name_conflicts,
+        "mutated": True,
+        "warnings": warnings,
+    }
+
+
+def _refused_name(port_id):
+    """Return the refusal of ``eth7``, whose reported name belongs to *port_id*."""
+    return (
+        f"eth7: cannot be synced now (reported name belongs to a different LibreNMS port {port_id}), "
+        "so no longer selected."
     )
 
 
@@ -86,7 +96,8 @@ def committed_outcomes(monkeypatch):
 
     def recording_run(work):
         outcome = real_run(work)
-        outcomes.append(outcome)
+        reported = {name: getattr(outcome, name) for name in _outcome(written=()) if name != "refusals"}
+        outcomes.append({**reported, "refusals": outcome.approval.refusals})
         return outcome
 
     monkeypatch.setattr(interfaces_view, "run_transaction", recording_run)
@@ -107,7 +118,7 @@ def test_a_lock_conflict_on_the_first_attempt_is_retried_once(client, attempts, 
             response = post_interface_sync(client, device, [10], htmx=htmx)
 
     assert attempts.count == 2
-    assert committed_outcomes == [_outcome(synced_count=1)]
+    assert committed_outcomes == [_outcome(written={"10"})]
     assert response.status_code == (200 if htmx else 302)
     assert Interface.objects.filter(device=device, name="eth10").exists()
     assert [text for level, text in messages_on(response.wsgi_request) if level == "success"] == [SYNCED]
@@ -143,7 +154,7 @@ def test_a_busy_port_claim_on_the_first_attempt_is_retried_once(client, attempts
         response = post_interface_sync(client, device, [10], htmx=False)
 
     assert attempts.count == 2
-    assert committed_outcomes == [_outcome(synced_count=1)]
+    assert committed_outcomes == [_outcome(written={"10"})]
     assert Interface.objects.filter(device=device, name="eth10").exists()
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
 
@@ -176,7 +187,7 @@ def test_a_real_deadlock_on_the_first_attempt_is_retried_once(client, attempts, 
         holder.result(timeout=10)
 
     assert attempts.count == 2
-    assert committed_outcomes == [_outcome(synced_count=1)]
+    assert committed_outcomes == [_outcome(written={"10"})]
     assert response.status_code == 302
     assert [text for level, text in messages_on(response.wsgi_request) if level == "success"] == [SYNCED]
     interface.refresh_from_db()
@@ -220,15 +231,15 @@ def test_a_retried_sync_reports_its_warnings_skips_and_success_once(client, atte
     assert attempts.count == 2
     assert committed_outcomes == [
         _outcome(
-            synced_count=2,
-            skipped_conflicts=("eth7 (reported name belongs to a different LibreNMS port 8)",),
+            written={"10", "11"},
+            refusals=(_refused_name(8),),
             kept_name_conflicts=(("old11", "eth12", None),),
             warnings=(vlan_warning,),
         )
     ]
     assert messages_on(response.wsgi_request) == [
+        ("warning", _refused_name(8)),
         ("warning", vlan_warning),
-        ("warning", "1 interface(s) skipped: eth7 (reported name belongs to a different LibreNMS port 8)."),
         (
             "warning",
             "Interface 'old11' kept its current name because the reported name is in use on the same "
@@ -316,8 +327,8 @@ def test_a_relationship_conflict_after_a_written_attribute_pass_leaves_one_sync_
     assert relationship_passes == [True, True], "each attempt wrote the member before its relationship pass"
     assert committed_outcomes == [
         _outcome(
-            synced_count=2,
-            skipped_conflicts=(f"eth7 (reported name belongs to a different LibreNMS port {base + 8})",),
+            written={str(base + 1), str(base + 11)},
+            refusals=(_refused_name(base + 8),),
             kept_name_conflicts=(("old11", "eth12", None),),
         )
         for base in (1000, 2000)
@@ -327,10 +338,7 @@ def test_a_relationship_conflict_after_a_written_attribute_pass_leaves_one_sync_
     assert _one_sync_result(device, aggregate)["macs"] == 1
     for sync_response, base in ((control_response, 1000), (response, 2000)):
         assert messages_on(sync_response.wsgi_request) == [
-            (
-                "warning",
-                f"1 interface(s) skipped: eth7 (reported name belongs to a different LibreNMS port {base + 8}).",
-            ),
+            ("warning", _refused_name(base + 8)),
             (
                 "warning",
                 "Interface 'old11' kept its current name because the reported name is in use on the same "
@@ -370,6 +378,8 @@ def test_a_follow_up_conflict_after_the_commit_is_reported_and_not_retried(clien
     assert attempts.count == 1
     assert_try_again_answer(response, device, htmx, FOLLOW_UP_FAILED_MESSAGE)
     assert Interface.objects.filter(device=device, name="eth10").exists(), "the committed sync stays"
+    row = interface_tab(client, device).rows["10"]
+    assert "data-evidence-changed" not in row, "the written row left the selection"
 
 
 @pytest.mark.django_db
@@ -494,4 +504,4 @@ def test_only_the_steps_outside_the_transaction_add_messages():
     }
 
     # post() adds messages before run_transaction(), and _publish() after it returns; the other two run before it.
-    assert adders == {"post", "_publish", "get_selected_port_ids", "read_assessment"}
+    assert adders == {"post", "_run", "_publish", "read_snapshot"}

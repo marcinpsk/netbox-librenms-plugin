@@ -81,9 +81,9 @@ def _chassis_with_links(tag, count, *, linked, iface_type):
 
 
 def _shapes(statements):
-    """Count *statements* without their values and without the name of a server-side cursor."""
+    """Count *statements* without their values and without the name of a savepoint or a server-side cursor."""
     selects = (statement[max(statement.find("SELECT"), 0) :] for statement in statements)
-    without_values = (re.sub(r"'[^']*'|\b\d+\b", "?", statement) for statement in selects)
+    without_values = (re.sub(r"'[^']*'|\"s\d+_x\d+\"|(?: -)?\b\d+\b", "?", statement) for statement in selects)
     return Counter(re.sub(r"\(\?(, \?)*\)", "(?)", statement) for statement in without_values)
 
 
@@ -91,7 +91,7 @@ def _growth(small, large):
     """Return the source and both counts of each read that *large* has more often than *small*."""
     small, large = _shapes(small), _shapes(large)
     # A list, because two reads with other columns can have the same source.
-    return [(shape[shape.find(" FROM ") :], small[shape], n) for shape, n in large.items() if n > small[shape]]
+    return [(shape[max(shape.find(" FROM "), 0) :], small[shape], n) for shape, n in large.items() if n > small[shape]]
 
 
 def test_the_tab_reads_the_same_for_more_rows_with_a_type_change(client):
@@ -124,7 +124,6 @@ def test_a_sync_looks_up_no_vlan_for_a_row_and_checks_its_port_once(client):
         for port in ports:
             bound_interface(device, port["ifName"], port["port_id"])
         seed_ports(device, ports)
-        extra = {f"vlan_group_{port['port_id']}_{vid}": "global" for port in ports for vid in vids}
         with CaptureQueriesContext(connection) as captured:
             post_interface_sync(
                 client,
@@ -132,7 +131,6 @@ def test_a_sync_looks_up_no_vlan_for_a_row_and_checks_its_port_once(client):
                 [port["port_id"] for port in ports],
                 htmx=False,
                 exclude_columns=("mac_address",),
-                extra=extra,
             )
         written = Interface.objects.filter(device=device, tagged_vlans__vid=vids[-1])
         assert written.count() == rows

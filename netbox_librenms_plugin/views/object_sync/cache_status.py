@@ -30,6 +30,13 @@ FILTER_TABS = frozenset(
 )
 
 
+def require_available_snapshot(request, obj, server_key, tab):
+    """Raise Http404 when *tab* has no snapshot to show; a payload in the cache can belong to a withheld state."""
+    status = SyncCacheConsistency(obj).status(server_key, actor_id=request_actor_id(request)).get(tab.value)
+    if not status or not status["snapshot_available"]:
+        raise Http404("The sync snapshot is not available.")
+
+
 class SyncCacheStatusView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
     """Return current cache state without contacting LibreNMS."""
 
@@ -130,14 +137,11 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         if not server_key or server_key not in mapped_device_servers(obj, active_server=server_key):
             raise Http404("LibreNMS server is not mapped to this object.")
 
-        coordinator = SyncCacheConsistency(obj)
         view_class = self._tab_view(object_type, sync_tab)
         if view_class is None:
             raise Http404("This sync tab is not available for the object type.")
         if require_snapshot:
-            tab_status = coordinator.status(server_key, actor_id=request_actor_id(request)).get(sync_tab.value)
-            if not tab_status or not tab_status.get("snapshot_available"):
-                raise Http404("The sync snapshot is not available.")
+            require_available_snapshot(request, obj, server_key, sync_tab)
         tab_view = view_class()
         tab_view.request = copy.copy(request)
         tab_view.cache_only = True
@@ -155,41 +159,6 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         else:
             payload = {"vlan_sync": tab_view.get_vlan_context(request, obj)}
         return obj, tab_view, server_key, payload, None
-
-
-class _InterfaceDialogView(SyncCacheFragmentView):
-    """Render a dialog of the interfaces tab from the cached rows of the tab."""
-
-    template_name = None
-
-    def get(self, request, object_type, pk):
-        """Render the dialog."""
-        obj, tab_view, server_key, payload, error = self._cached_tab(request, object_type, pk, SyncTab.INTERFACES.value)
-        if error:
-            return error
-        if payload["interface_sync"]["table"] is None:
-            # The tab shows this user no rows, for example when the snapshot belongs to a hidden chassis master.
-            raise Http404("The sync snapshot is not available.")
-        tab_view.partial_template_name = self.template_name
-        response = tab_view.render_sync_partial(request, obj, server_key, payload)
-        response["Cache-Control"] = "no-store"
-        return response
-
-
-class NetBoxOnlyInterfacesView(_InterfaceDialogView):
-    """
-    Render the dialog of the interfaces that exist only in NetBox.
-
-    A device can have thousands of these, so the tab leaves them out until the dialog asks.
-    """
-
-    template_name = "netbox_librenms_plugin/htmx/netbox_only_interfaces.html"
-
-
-class InterfaceDiagnosticsView(_InterfaceDialogView):
-    """Render the dialog that tells what the port_stack data held and what each rule made of it."""
-
-    template_name = "netbox_librenms_plugin/htmx/relationship_diagnostics.html"
 
 
 class InterfaceTypeHelpView(LibreNMSPermissionMixin, View):

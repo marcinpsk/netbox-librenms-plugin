@@ -6,28 +6,51 @@ database or source snapshot, and submits the token to the real applying route ov
 submit leaves every domain table as it was.
 """
 
+import dataclasses
 import importlib
 import json
 import pkgutil
 import re
 import time
+import typing
 
 import pytest
-from dcim.models import Device, Interface
+from dcim.models import Device, Interface, VirtualChassis
 from django.core import signing
 from django.urls import reverse
 from ipam.models import VLAN, VRF, IPAddress, VLANGroup
 
 from netbox_librenms_plugin import confirmation_intent as intent
+from netbox_librenms_plugin.assessment.interfaces import InterfaceRowSync
+from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests import link_intent_helpers as links
-from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device, make_interface
+from netbox_librenms_plugin.tests.conftest import (
+    configure_librenms_servers,
+    make_device,
+    make_interface,
+    make_virtual_chassis_members,
+)
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    bound_interface,
+    interface_tab,
+    post_draft_command,
+    submit_interfaces,
+    sync_port,
+)
 from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
-from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
-from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
+from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined, seed_unmapped
+from netbox_librenms_plugin.tests.source_snapshot_helpers import (
+    ip_address_row,
+    port_pair,
+    port_vlans,
+    seed_interfaces_snapshot,
+    seed_ip_snapshot,
+)
 from netbox_librenms_plugin.tests.view_test_helpers import (
     acknowledged,
     domain_state,
     draft_state,
+    grant,
     ip_tab,
     make_user_with_perms,
 )
@@ -40,6 +63,7 @@ SERVERS = {
 VLAN_PERMISSIONS = [("view", Device), ("view", VLAN), ("view", VLANGroup), ("add", VLAN), ("change", VLAN)]
 # One message names every VLAN of a refused group.
 _STALE = re.compile(r"^(VLAN \d+(?:, VLAN \d+)*): .*\(([^)]*)\)")
+_INTERFACE_STALE = re.compile(r"^[^:]+: .*\(([^)]*)\)")
 _IP_STALE = re.compile(r"^IP address (\S+): .*\(([^)]*)\)")
 
 
@@ -631,7 +655,318 @@ class _IPRowScenario:
         return [legacy, f"ip_address:{legacy}"]
 
 
+class _InterfaceRowScenario:
+    """
+    A device whose snapshot binds port 7910 to interface eth10, and a user who may sync interfaces.
+
+    The interface differs from the port in its MTU, so an applied sync shows.
+    """
+
+    resource = intent.Resource.INTERFACE
+    action = "sync_row"
+    permissions = [
+        ("view", Device),
+        ("view", Interface),
+        ("add", Interface),
+        ("change", Interface),
+        ("view", VLAN),
+        ("view", VLANGroup),
+    ]
+    row = "7910"
+    relevant = {
+        "other_role": "identity.role",
+        "interface_of_other_member": "choices.pk",
+        "interface_replaced": "assumptions.target.pk",
+        "interface_gone": "assumptions.target",
+        "interface_renamed": "assumptions.target.name",
+        "interface_unbound": "assumptions.target.port_id",
+        "port_renamed": "effects.name.value",
+        "port_type": "effects.type",
+        "port_speed": "effects.speed",
+        "port_alias": "effects.description",
+        "port_mtu": "effects.mtu",
+        "port_disabled": "effects.enabled",
+        "port_mac": "effects.mac_address",
+        "port_without_mode": "effects.mode",
+        "vlan_removed": "effects.vlans",
+        "aggregate_appears": "effects.lag.port_id",
+        "parent_appears": "effects.parent.port_id",
+        "bridge_appears": "effects.bridge.port_id",
+        "source_row_gone": "row.unavailable",
+    }
+    unrelated = ("other_row_mtu", "interface_mtu", "unrelated_vlan")
+    target_gone_path = "assumptions.target"
+    revoked = "add"
+
+    def __init__(self, tag, client, settings, librenms_server):
+        self.tag = tag
+        self.client = client
+        self.device = make_device(f"contract-{tag}")
+        self.vlan = VLAN.objects.create(vid=100, name="users", status="active")
+        self.interface = self.linked(self.device)
+        self.user = make_user_with_perms(f"contract-{tag}", self.permissions)
+        client.force_login(self.user)
+
+    def linked(self, device, server_key="default"):
+        seed_mapping(device, server_key, own=42)
+        interface = make_interface(device, "eth10", iface_type="1000base-t")
+        interface.mtu = 9000
+        seed_mapping(interface, server_key, own=7910)
+        self.seed(device, server_key)
+        return interface
+
+    def ports(self, name="eth10", **fields):
+        port = sync_port(7910, name, mac="00:00:5e:00:53:10", **port_vlans("access", 100))
+        return [{**port, **fields}, sync_port(7920, "eth20")]
+
+    def seed(self, subject=None, server_key="default", ports=None, **fields):
+        seed_interfaces_snapshot(subject or self.device, ports or self.ports(), server_key=server_key, **fields)
+
+    def mint(self):
+        return interface_tab(self.client, self.device).rows[self.row]["data-evidence"]
+
+    def submit(self, tokens, *, subject=None, server_key="default"):
+        """Select the tokens' rows in the subject's draft as the page does, then submit the draft."""
+        subject = subject or self.device
+        tab = interface_tab(self.client, subject, server_key=server_key)
+        assignments = {}
+        for token in tokens:
+            # A repeated token goes to the other row, as a forged page could post it.
+            assignments["7920" if self.row in assignments else self.row] = {"state": "on", "token": token}
+        state = draft_state(tab)
+        if assignments:
+            selected = post_draft_command(
+                self.client, tab, "data-selection-url", tokens="{}", assignments=json.dumps(assignments)
+            )
+            if selected.status_code != 200:
+                return selected
+            state = draft_state(
+                tab,
+                revision=selected["X-Draft-Revision"],
+                checked=selected.json()["checked"],
+                hidden_rows=selected["X-Draft-Hidden-Rows"],
+            )
+        return submit_interfaces(self.client, subject, tab, page=state, exclude_columns=(), server_key=server_key)
+
+    def applied(self):
+        return self.device.interfaces.filter(name="eth10", mtu=1500).exists()
+
+    def stale_paths(self, response):
+        return {
+            path
+            for text in message_texts(response)
+            if (match := _INTERFACE_STALE.match(text))
+            for path in match.group(1).split(", ")
+        }
+
+    def change(self, name):
+        def paired(name, if_type, port_name="eth10", **fields):
+            ports = [*self.ports(port_name), sync_port(7930, name, if_type=if_type)]
+            return {"ports": ports, "port_stack": [port_pair(7910, 7930)], **fields}
+
+        reseeds = {
+            "other_role": lambda: {"ports": [self.ports()[1]], "oob_ports": [self.ports()[0]]},
+            "port_renamed": lambda: {"ports": self.ports("eth11")},
+            "port_type": lambda: {"ports": self.ports(ifType="ieee8023adLag")},
+            "port_speed": lambda: {"ports": self.ports(ifSpeed=10**10)},
+            "port_alias": lambda: {"ports": self.ports(ifAlias="uplink")},
+            "port_mtu": lambda: {"ports": self.ports(ifMtu=1400)},
+            "port_disabled": lambda: {"ports": self.ports(ifAdminStatus="down")},
+            "port_mac": lambda: {"ports": self.ports(ifPhysAddress="00:00:5e:00:53:11")},
+            "port_without_mode": lambda: {"ports": self.ports(**port_vlans())},
+            "aggregate_appears": lambda: paired("po1", "ieee8023adLag"),
+            "parent_appears": lambda: paired("eth1", "ethernetCsmacd", port_name="eth1.10"),
+            "bridge_appears": lambda: paired("br0", "bridge", device={"os": "linux"}),
+            "source_row_gone": lambda: {"ports": [self.ports()[1]]},
+            "other_row_mtu": lambda: {"ports": [self.ports()[0], sync_port(7920, "eth20", ifMtu=1400)]},
+        }
+        if name == "other_role":
+            seed_mapping(self.device, "default", oob=43)
+        if name in reseeds:
+            self.seed(**reseeds[name]())
+        elif name == "interface_of_other_member":
+            _chassis, (_master, member) = make_virtual_chassis_members(f"contract-{self.tag}")
+            VirtualChassis.objects.filter(pk=member.virtual_chassis_id).update(master=self.device)
+            Device.objects.filter(pk=self.device.pk).update(virtual_chassis=member.virtual_chassis, vc_position=9)
+            Interface.objects.filter(pk=self.interface.pk).update(device=member)
+            self.seed()
+        elif name == "interface_replaced":
+            self.interface.delete()
+            seed_mapping(make_interface(self.device, "eth10", iface_type="1000base-t"), "default", own=7910)
+        elif name == "interface_gone":
+            self.interface.delete()
+        elif name == "interface_renamed":
+            Interface.objects.filter(pk=self.interface.pk).update(name="eth9")
+        elif name == "interface_unbound":
+            seed_unmapped(self.interface)
+        elif name == "vlan_removed":
+            self.vlan.delete()
+        elif name == "interface_mtu":
+            Interface.objects.filter(pk=self.interface.pk).update(mtu=9100)
+        elif name == "unrelated_vlan":
+            VLAN.objects.create(vid=200, name="printers", status="active")
+        else:
+            raise AssertionError(name)
+
+    def remove_target(self):
+        self.change("interface_gone")
+
+    def revoke(self, action):
+        from users.models import ObjectPermission
+
+        ObjectPermission.objects.filter(users=self.user, actions=[action], object_types__model="interface").delete()
+
+    def other_subject(self):
+        other = make_device(f"other-subject-{self.tag}")
+        self.linked(other)
+        return other
+
+    def prepare_server(self, server_key):
+        seed_mapping(self.device, server_key, own=42)
+        seed_mapping(self.interface, server_key, own=7910)
+        self.seed(server_key=server_key)
+
+    def legacy_tokens(self):
+        legacy = signing.dumps({"row": self.row}, salt="netbox_librenms_plugin.selection_evidence.interfaces")
+        return [legacy, f"interface:{legacy}"]
+
+
+class _LinkedRowScenario(_InterfaceRowScenario):
+    """A device in a chassis whose other member holds the interface that the port links to; the sync renames its own."""
+
+    # The name and the LibreNMS type of the port, and the type of its interface.
+    port = ()
+    # The name, the port ID and the type of the interface at the other end.
+    end = ()
+
+    def __init__(self, tag, client, settings, librenms_server):
+        super().__init__(tag, client, settings, librenms_server)
+        Interface.objects.filter(pk=self.interface.pk).update(name="old", type=self.port[2])
+
+    def linked(self, device, server_key="default"):
+        chassis, (_master, self.member) = make_virtual_chassis_members(f"contract-{self.tag}")
+        VirtualChassis.objects.filter(pk=chassis.pk).update(master=device)
+        Device.objects.filter(pk=device.pk).update(virtual_chassis=chassis, vc_position=9)
+        device.refresh_from_db()
+        self.bind_end()
+        return super().linked(device, server_key)
+
+    def bind_end(self):
+        name, port_id, iface_type = self.end
+        self.target = bound_interface(self.member, name, port_id, iface_type=iface_type)
+
+    def seed(self, subject=None, server_key="default", ports=None, **fields):
+        name, if_type, _type = self.port
+        super().seed(subject, server_key, [{**self.ports(name)[0], "ifType": if_type}, *self.end_ports()], **fields)
+
+    def applied(self):
+        return Interface.objects.get(pk=self.interface.pk).mtu == 1500
+
+
+class _LAGMemberRowScenario(_LinkedRowScenario):
+    """The port is a member of a LAG."""
+
+    port = ("eth10", "ethernetCsmacd", "1000base-t")
+    end = ("po1", 7930, "lag")
+    relevant = {
+        "name_taken": "effects.name.kind",
+        "aggregate_replaced": "effects.lag.target",
+        "aggregate_retyped": "effects.lag.promotes_as_is",
+        "aggregate_no_longer_changeable": "effects.lag.promotion_refusal",
+    }
+
+    def end_ports(self):
+        return [sync_port(7930, "po1", if_type="ieee8023adLag")]
+
+    def seed(self, *args, **fields):
+        super().seed(*args, port_stack=[port_pair(7910, 7930)], **fields)
+
+    def change(self, name):
+        if name == "name_taken":
+            make_interface(self.device, "eth10")
+        elif name == "aggregate_replaced":
+            self.target.delete()
+            self.bind_end()
+        elif name == "aggregate_retyped":
+            Interface.objects.filter(pk=self.target.pk).update(type="other")
+        elif name == "aggregate_no_longer_changeable":
+            self.revoke("change")
+            grant(self.user, "change", Interface, constraints={"pk": self.interface.pk})
+        else:
+            raise AssertionError(name)
+
+
+class _SubInterfaceRowScenario(_LinkedRowScenario):
+    """The port is a sub-interface."""
+
+    port = ("Ethernet9/1.10", "l2vlan", "virtual")
+    end = ("Ethernet9/1", 7940, "1000base-t")
+    relevant = {
+        "parent_unbound": "effects.parent.is_namesake",
+        "port_type_mapped": "effects.parent.promotes_as_synced",
+    }
+
+    def end_ports(self):
+        return [sync_port(7940, "Ethernet9/1")]
+
+    def change(self, name):
+        if name == "parent_unbound":
+            seed_unmapped(self.target)
+        elif name == "port_type_mapped":
+            InterfaceTypeMapping.objects.create(librenms_type="l2vlan", netbox_type="1000base-t")
+        else:
+            raise AssertionError(name)
+
+
+LINKED_ROWS = (_LAGMemberRowScenario, _SubInterfaceRowScenario)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("scenario", "fact"), [(scenario, fact) for scenario in LINKED_ROWS for fact in (None, *scenario.relevant)]
+)
+def test_a_change_of_a_link_or_of_the_name_outcome_is_stale_with_its_path(
+    client, settings, librenms_server, scenario, fact
+):
+    configure_librenms_servers(settings, SERVERS)
+    row = scenario("linked-row", client, settings, librenms_server)
+    token = row.mint()
+    if fact is None:
+        row.submit([token])
+        assert row.applied()
+        return
+    row.change(fact)
+
+    response = _assert_refused(row, [token])
+
+    assert row.relevant[fact] in row.stale_paths(response)
+
+
+def _leaves(kind, prefix=""):
+    """Yield the path of every field below the dataclass *kind* that holds no dataclass itself."""
+    for name, hint in typing.get_type_hints(kind).items():
+        nested = [part for part in (hint, *typing.get_args(hint)) if dataclasses.is_dataclass(part)]
+        if nested:
+            yield from _leaves(nested[0], f"{prefix}{name}.")
+        else:
+            yield f"{prefix}{name}"
+
+
+def test_every_signed_fact_of_an_interface_row_has_a_scenario():
+    """A new field, at any depth, needs a scenario that changes its fact between the approval and the submit."""
+    covered = {path for rows in (_InterfaceRowScenario, *LINKED_ROWS) for path in rows.relevant.values()}
+
+    def of_any_link(path):
+        """Return one path for the same field of the three links: only the port decides which link it is."""
+        return re.sub(r"^effects\.(lag|parent|bridge)\.(?!port_id)", "effects.link.", path)
+
+    signed = {of_any_link(path) for path in _leaves(InterfaceRowSync)}
+    # The row key names the port, and one tab has one owner model.
+    assert signed - set(map(of_any_link, covered)) == {"identity.port_id", "choices.model"}
+
+
 SCENARIOS = {
+    (intent.Resource.INTERFACE, "sync_row"): _InterfaceRowScenario,
     (intent.Resource.VLAN, "create"): _VLANCreateScenario,
     (intent.Resource.VLAN, "update"): _VLANUpdateScenario,
     (intent.Resource.MAPPING_LIFECYCLE, "link"): _LinkScenario,

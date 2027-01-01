@@ -8,6 +8,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import expect
 
+from test_interface_draft_browser import _dialog
 from test_sync_cache_browser import (
     _add_page_scripts,
     _navigation_loader,
@@ -18,7 +19,6 @@ from test_sync_cache_browser import (
 )
 
 PAGE_URL = "https://plugin.example.com/dcim/devices/1/librenms-sync/"
-VERIFY_ROUTE = "**/plugins/librenms_plugin/verify-interface/*"
 SAVE_PREF_URL = "https://plugin.example.com/plugins/librenms_plugin/save-user-pref/"
 TABLE = "librenms-interface-table"
 REFRESH_ENDPOINT = "https://plugin.example.com/plugins/librenms_plugin/device/1/refresh-interfaces/"
@@ -31,148 +31,17 @@ def _serve(page, html, url=PAGE_URL):
     _add_page_scripts(page)
 
 
-def _selection_page(scope, port_ids):
-    rows = "".join(
-        f'<tr data-port-id="{port_id}"><td data-col="selection">'
-        f'<input type="checkbox" name="select" value="{port_id}" id="cb-{port_id}"></td></tr>'
-        for port_id in port_ids
-    )
-    return f"""<!doctype html><html><body>
-        <input type="hidden" name="server_key" value="default">
-        <div data-sync-filter-tab="interfaces" data-selection-scope="{scope}">
-          <form method="post"><table id="{TABLE}"><tbody>{rows}</tbody></table></form></div>
-        </body></html>"""
-
-
-def test_the_selection_follows_the_user_across_filters_and_a_new_name_field_starts_an_empty_one(page):
-    # The server renders one scope for every filter of the tab: only the name field and the ignored toggle change it.
-    _serve(page, _selection_page("interface_name_field=ifName", ["101", "102"]))
-    page.evaluate("initializeCheckboxes()")
-    page.check("#cb-101")
-
-    # Another filter shows other rows: the checked row stays selected, and the notice counts it.
-    _serve(page, _selection_page("interface_name_field=ifName", ["201"]))
-    page.evaluate("initializeCheckboxes()")
-    assert page.evaluate(f"offPageSelectionKeys(document.getElementById('{TABLE}'))") == ["101"]
-    expect(page.locator(f"#{TABLE}-offpage-selection")).to_be_visible()
-
-    # A filter that shows the row again shows it checked.
-    _serve(page, _selection_page("interface_name_field=ifName", ["101", "201"]))
-    page.evaluate("initializeCheckboxes()")
-    expect(page.locator("#cb-101")).to_be_checked()
-
-    # Another name field names other rows, so it starts an empty selection.
-    _serve(page, _selection_page("interface_name_field=ifDescr", ["101"]))
-    page.evaluate("initializeCheckboxes()")
-    expect(page.locator("#cb-101")).not_to_be_checked()
-    assert page.locator(f"#{TABLE}-offpage-selection").count() == 0
-
-
-CELLS = ("name", "type", "speed", "mac_address", "mtu", "enabled", "description", "vlans", "librenms_id")
-
-
-def _member_row_page(filter_active):
-    cells = "".join(f'<td data-col="{column}">old</td>' for column in CELLS)
-    return f"""<!doctype html><html><body>
-        <input type="hidden" name="csrfmiddlewaretoken" value="token">
-        <input type="hidden" name="server_key" value="default">
-        <table id="{TABLE}" data-filter-active="{"true" if filter_active else "false"}"><tbody>
-          <tr data-port-id="101" data-interface="eth0">
-            <td data-col="selection"><input type="checkbox" name="select" value="101"></td>
-            <td data-col="device_selection"><select class="vc-member-select" data-interface="eth0">
-              <option value="1" selected>m1</option><option value="2">m2</option></select></td>
-            {cells}<td data-col="parent"></td><td data-col="actions"></td>
-          </tr>
-        </tbody></table></body></html>"""
-
-
-def _formatted_row():
-    row = {column: f"<span>new {column}</span>" for column in CELLS}
-    row.update(selection='<input type="checkbox" name="select" value="101">', parent="", actions="", rule_state="")
-    return json.dumps({"status": "success", "formatted_row": row})
-
-
-def _verify_member(page):
-    page.evaluate("handleInterfaceChange(document.querySelector('.vc-member-select'), '2')")
-
-
-def test_a_member_repaint_of_a_filtered_row_marks_it_stale(page):
-    requests = []
-
-    def answer(route):
-        requests.append(route.request.url)
-        route.fulfill(status=200, content_type="application/json", body=_formatted_row())
-
-    page.route(VERIFY_ROUTE, answer)
-    _serve(page, _member_row_page(filter_active=True), f"{PAGE_URL}?tab=interfaces&interfaces_q=eth")
-
-    _verify_member(page)
-
-    expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"]')).to_have_count(1)
-    expect(page.locator('td[data-col="name"] .filter-stale-badge')).to_have_count(1)
-    notice = page.locator(f'#{TABLE}-filter-stale-notice[role="status"]')
-    expect(notice).to_have_count(1)
-    # The verify request carries the page query, so a repainted Rebind posts back to the same view.
-    assert parse_qs(urlsplit(requests[0]).query) == {"tab": ["interfaces"], "interfaces_q": ["eth"]}
-
-    # A second repaint keeps one badge and one notice.
-    _verify_member(page)
-    page.wait_for_function("document.querySelectorAll('.filter-stale-badge').length === 1")
-    expect(notice).to_have_count(1)
-
-
-def test_a_member_repaint_without_a_filter_marks_nothing(page):
-    page.route(
-        VERIFY_ROUTE, lambda route: route.fulfill(status=200, content_type="application/json", body=_formatted_row())
-    )
-    _serve(page, _member_row_page(filter_active=False))
-
-    _verify_member(page)
-
-    expect(page.locator('td[data-col="name"]')).to_have_text("new name")
-    assert page.locator("[data-filter-stale]").count() == 0
-    assert page.locator(f"#{TABLE}-filter-stale-notice").count() == 0
-
-
-def _vlan_modal_page():
-    vlans = json.dumps(
-        [{"vid": 100, "type": "U", "scope": "global", "group_name": "Global", "css": "text-danger", "state": "missing"}]
-    )
-    groups = json.dumps([{"id": "global", "name": "Global"}, {"id": "group:7", "name": "campus"}])
-    return f"""<!doctype html><html><body>
-        <table id="{TABLE}" data-filter-active="true"><tbody>
-          <tr data-port-id="101"><td data-col="name">eth0</td><td data-col="vlans">
-            <span title="VLAN 100(U)"><span class="text-danger">100(U)</span></span><button type="button"
-              class="vlan-edit-btn" data-row-key="101" data-vlans='{vlans}' data-vlan-groups='{groups}'>Edit</button>
-          </td></tr>
-          <tr data-port-id="102"><td data-col="name">eth1</td></tr>
-        </tbody></table>
-        <div class="modal" id="vlanDetailModal" data-current-row-key="101">
-          <table><tbody id="vlanDetailTableBody"><tr><td><select class="vlan-modal-group-select" data-vid="100">
-            <option value="global">Global</option><option value="group:7" selected>campus</option></select></td></tr></tbody></table>
-          <input type="checkbox" id="applyVlanGroupToAll">
-          <button type="button" id="saveVlanGroups">Save</button>
-        </div></body></html>"""
-
-
-def test_a_vlan_group_change_on_a_filtered_row_marks_it_stale(page):
-    _serve(page, _vlan_modal_page())
-    page.evaluate("initializeVlanModalSave()")
-
-    page.click("#saveVlanGroups")
-
-    expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"] .filter-stale-badge')).to_have_count(1)
-    assert page.locator('tr[data-port-id="102"][data-filter-stale]').count() == 0
-    expect(page.locator(f'#{TABLE}-filter-stale-notice[role="status"]')).to_have_count(1)
+def _name_field_controls():
+    return f"""<div id="interface-name-field-selector" data-platform-id="" data-save-pref-url="{SAVE_PREF_URL}">
+          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifDescr" id="if-descr">
+          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifName" id="if-name" checked>
+        </div>"""
 
 
 def _name_field_page():
     return f"""<!doctype html><html><body>
         <input type="hidden" name="csrfmiddlewaretoken" value="token">
-        <div id="interface-name-field-selector" data-platform-id="" data-save-pref-url="{SAVE_PREF_URL}">
-          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifDescr" id="if-descr">
-          <input type="radio" class="interface-name-field" name="interface_name_field" value="ifName" id="if-name" checked>
-        </div></body></html>"""
+        {_name_field_controls()}</body></html>"""
 
 
 def test_a_name_field_change_saves_once_then_loads_the_page_with_the_filters_and_no_page(page):
@@ -334,30 +203,6 @@ def test_a_row_read_without_a_filter_marks_nothing(page):
 
     assert page.locator("[data-filter-stale]").count() == 0
     assert page.locator("#librenms-ipaddress-table-filter-stale-notice").count() == 0
-
-
-def test_apply_to_all_on_a_filtered_table_saves_the_groups_for_the_whole_device(page):
-    saved = []
-
-    def save(route):
-        saved.append(json.loads(route.request.post_data))
-        route.fulfill(status=200, content_type="application/json", body="{}")
-
-    page.route("**/plugins/librenms_plugin/save-vlan-group-overrides/", save)
-    html = _vlan_modal_page().replace(
-        'id="vlanDetailModal" data-current-row-key="101"',
-        'id="vlanDetailModal" data-current-row-key="101" data-current-device-id="1"',
-    )
-    _serve(page, html.replace("<body>", '<body><input type="hidden" name="csrfmiddlewaretoken" value="token">'))
-    page.evaluate("initializeVlanModalSave()")
-
-    page.check("#applyVlanGroupToAll")
-    page.click("#saveVlanGroups")
-
-    # The option covers every page and filter: the server stores the groups for the device, not for the shown rows.
-    page.wait_for_function("document.querySelectorAll('.filter-stale-badge').length === 1")
-    assert saved == [{"device_id": "1", "choices": {"100": "group:7"}, "server_key": None}]
-    expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"]')).to_have_count(1)
 
 
 CABLE_TABLE = "librenms-cable-table-vc"
@@ -567,16 +412,15 @@ def test_a_name_field_change_without_a_table_does_not_restore_the_earlier_select
     assert _submitted_cables(page) == []
 
 
-def test_apply_clears_the_stale_marks_and_a_later_repaint_marks_again(page):
-    page.route(
-        VERIFY_ROUTE, lambda route: route.fulfill(status=200, content_type="application/json", body=_formatted_row())
-    )
+def test_apply_clears_the_stale_marks_and_a_later_row_read_marks_again(page):
     apply_form = '<form method="get" class="sync-filter-form"><button type="submit" id="apply">Apply</button></form>'
-    html = _member_row_page(filter_active=True).replace("<body>", f"<body>{apply_form}", 1)
-    _serve(page, html, f"{PAGE_URL}?tab=interfaces&interfaces_q=eth")
-    _verify_member(page)
+    html = _ip_row_page(filter_active=True).replace("<body>", f"<body>{apply_form}", 1)
+    _serve(page, html, f"{PAGE_URL}?tab=ipaddresses&ipaddresses_q=198")
+    _swap_ip_row(page)
+    _swap_ip_row(page)
+    # A second row read keeps one badge and one notice.
     expect(page.locator(".filter-stale-badge")).to_have_count(1)
-    expect(page.locator(f"#{TABLE}-filter-stale-notice")).to_have_count(1)
+    expect(page.locator("#librenms-ipaddress-table-filter-stale-notice")).to_have_count(1)
 
     # Apply loads the page again: the server chose the rows afresh, so no mark is left.
     with page.expect_navigation():
@@ -584,12 +428,12 @@ def test_apply_clears_the_stale_marks_and_a_later_repaint_marks_again(page):
     _add_page_scripts(page)
     assert page.locator("[data-filter-stale]").count() == 0
     assert page.locator(".filter-stale-badge").count() == 0
-    assert page.locator(f"#{TABLE}-filter-stale-notice").count() == 0
+    assert page.locator("#librenms-ipaddress-table-filter-stale-notice").count() == 0
 
-    _verify_member(page)
-    expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"]')).to_have_count(1)
+    _swap_ip_row(page)
+    expect(page.locator('tr[data-row-key="198.18.0.1/24"][data-filter-stale="true"]')).to_have_count(1)
     expect(page.locator(".filter-stale-badge")).to_have_count(1)
-    expect(page.locator(f"#{TABLE}-filter-stale-notice")).to_have_count(1)
+    expect(page.locator("#librenms-ipaddress-table-filter-stale-notice")).to_have_count(1)
 
 
 TEMPLATES_ROOT = Path(__file__).parents[2] / "templates"
@@ -691,8 +535,8 @@ def _filter_tab(query):
         </form></div></div>"""
 
 
-def _filter_page(query, extra=""):
-    tab = f'<div id="librenms-sync-tabs"><div id="interface-sync-content">{_filter_tab(query)}</div></div>'
+def _filter_page(query, extra="", controls=""):
+    tab = f'<div id="librenms-sync-tabs">{controls}<div id="interface-sync-content">{_filter_tab(query)}</div></div>'
     return _sync_document(f"{_navigation_loader()}{tab}{extra}")
 
 
@@ -700,14 +544,18 @@ def _route_query(route):
     return {key: values[0] for key, values in parse_qs(urlsplit(route.request.url).query).items()}
 
 
-def _serve_filter_tab(page, extra=""):
-    """Serve the sync page for its query, and hold each filter request until the test answers it."""
+def _serve_filter_tab(page, extra="", controls=""):
+    """
+    Serve the sync page for its query, and hold each filter request until the test answers it.
+
+    A READ replaces *controls*, which are in the tabs; *extra* stays on the page.
+    """
     held = []
     _serve_page_scripts(page)
     page.route(
         f"{PAGE_URL}**",
         lambda route: route.fulfill(
-            status=200, content_type="text/html", body=_filter_page(_route_query(route), extra)
+            status=200, content_type="text/html", body=_filter_page(_route_query(route), extra, controls)
         ),
     )
     page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
@@ -1129,27 +977,19 @@ def test_back_and_forward_load_the_filter_controls_with_the_results(page):
 
 
 def test_back_loads_the_tabs_again_and_binds_each_control_once(page):
-    vlan_modal = """<div id="vlanDetailModal" data-current-row-key="r1" data-current-device-id="1">
-        <div class="modal-body"></div><table><tbody id="vlanDetailTableBody"><tr><td>
-        <select class="vlan-modal-group-select" data-vid="10"><option value="5" selected>g</option></select>
-        </td></tr></tbody></table><input type="checkbox" id="applyVlanGroupToAll" checked>
-        <button type="button" id="saveVlanGroups">Save</button></div>"""
     saves = []
-    page.route(
-        "**/save-vlan-group-overrides/",
-        lambda route: (
-            saves.append(route.request),
-            route.fulfill(status=200, content_type="application/json", body="{}"),
-        ),
-    )
-    held = _serve_filter_tab(page, extra=vlan_modal)
+    page.route(SAVE_PREF_URL, lambda route: saves.append(route.request))
+    held = _serve_filter_tab(page, controls=_name_field_controls())
     page.fill("#id_interfaces_q", "eth")
     _answer(_next_request(page, held, 1))
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
 
+    first_controls = page.query_selector("#if-descr")
+
     page.go_back()
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
-    page.click("#saveVlanGroups")
+    assert first_controls.evaluate("control => !control.isConnected")
+    page.check("#if-descr")
     page.wait_for_timeout(300)
 
     assert len(saves) == 1
@@ -1257,51 +1097,100 @@ def test_a_queued_state_choice_that_a_sync_request_cancels_returns_to_the_shown_
     assert query["interfaces_sync_state"] == ["mismatched"]
 
 
+VLANS_URL = f"{PAGE_URL}interface-vlans/"
+SAVE_VLANS = "#interface-vlans-form button[type=submit]"
 WRITE_ROUTES = {
     "#sync-lag": f"{PAGE_URL}lag/",
     "#confirm-delete-interfaces": "**/delete-netbox-interfaces/",
-    "#saveVlanGroups": "**/save-vlan-group-overrides/",
+    SAVE_VLANS: VLANS_URL,
 }
+SELECTION_URL = f"{PAGE_URL}selection/"
+ROW = 'tr[data-row-key="900"]'
 
 
-def _write_page():
-    """Return the tab with its fetch writes and the VLAN editor in the results, where the real tab has them."""
+def _write_page(revision=5):
+    """Return the tab on *revision* of a draft with one row, which the first write ticks, its fetch writes, and the dialog of the page around the tabs."""
     controls = f"""
         <button type="button" class="lag-sync-btn" id="sync-lag" data-port-id="1" data-lag-port-id="2" data-object-id="3"
           data-sync-url="{PAGE_URL}lag/">LAG</button>
         <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
         <button type="button" id="confirm-delete-interfaces">Delete</button>
-        <button type="button" class="vlan-edit-btn" data-row-key="101" data-object-type="device" data-device-id="1"
-          data-interface="eth0"
-          data-vlans='[{{"vid": 100, "type": "T", "scope": "group:7", "group_name": "campus", "css": "", "state": "resolved"}}]'
-          data-vlan-groups='[{{"id": "group:7", "name": "campus", "scope": ""}}]'>Edit VLANs</button>
-        <div class="modal" id="vlanDetailModal" style="display: none">
-          <div class="modal-dialog"><div class="modal-body"><strong id="vlanModalInterfaceName"></strong>
-            <table><tbody id="vlanDetailTableBody"></tbody></table>
-            <input type="checkbox" id="applyVlanGroupToAll"></div>
-            <button type="button" id="saveVlanGroups">Save</button>
-            <button type="button" id="cancel-vlans" data-bs-dismiss="modal">Cancel</button></div></div>
         <button type="submit" id="create-vrf" name="create_vrf" value="1" data-confirm="Create the VRF?">VRF</button>"""
-    return _sync_request_page().replace(f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}"', 1)
+    row = f"""<tbody><tr data-row-key="900" data-evidence="token-900">
+        <td><input type="checkbox" name="select" value="900"{" checked" if revision > 5 else ""}></td>
+        <td><button type="button" class="vlan-edit-btn" hx-get="{VLANS_URL}" data-draft-dialog hx-trigger="click"
+          hx-target="#htmx-modal-content" hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace">VLANs</button></td>
+        </tr></tbody>"""
+    draft = f"""data-draft-id="draft-1" data-draft-revision="{revision}" data-draft-hidden="0"
+        data-draft-hidden-rows="" data-selection-url="{SELECTION_URL}" """
+    shell = """<div id="librenms-sync-tabs" data-active-tab="interfaces"><div id="interfaces">@@</div></div>
+        <div class="modal" id="htmx-modal" tabindex="-1" style="display: none"><div class="modal-dialog">
+        <div class="modal-content" id="htmx-modal-content"></div></div></div>"""
+    tab = _filter_tab({})
+    for old, new in (
+        (
+            'action="/sync/">',
+            f'data-draft-command="draft" action="/sync/" hx-post="{SYNC_ROUTE}" hx-target="#htmx-modal-content"'
+            f' hx-swap="innerHTML"><button type="button" id="sync-vlans" hx-post="{SYNC_ROUTE}"'
+            ' hx-target="#htmx-modal-content">VLANs</button>',
+        ),
+        (f'<table id="{TABLE}"', f'{controls}<table id="{TABLE}" {draft}'),
+        ("></table>", f">{row}</table>"),
+    ):
+        assert tab.count(old) == 1
+        tab = tab.replace(old, new)
+    return _sync_document(_navigation_loader() + shell.replace("@@", f'<div id="interface-sync-content">{tab}</div>'))
 
 
 def _serve_write_page(page):
     """Serve the page with its scripts bound; return the held filter requests and the held writes."""
-    held, writes = [], []
-    page.route(f"{PAGE_URL}**", lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page()))
+    held, writes, selections = [], [], []
+
+    def select(route):
+        selections.append(route)
+        state = {"checked": ["900"], "refused": [], "read": [], "hidden_refused": []}
+        headers = {"X-Draft-Revision": "6", "X-Draft-Hidden": "0", "X-Draft-Hidden-Rows": ""}
+        route.fulfill(status=200, content_type="application/json", headers=headers, body=json.dumps(state))
+
+    def vlans(route):
+        if route.request.method == "POST":
+            writes.append(route)
+            return
+        lines = [{"vid": 100, "scope": "group:7", "uses": [{"type": "T", "css_class": "", "note": ""}]}]
+        body = _dialog(
+            "interface_vlans.html", label="eth0", lines=lines, scopes=[("group:7", "campus")], save_url=VLANS_URL
+        )
+        route.fulfill(status=200, content_type="text/html", body=body)
+
+    page.route(
+        f"{PAGE_URL}**",
+        lambda route: route.fulfill(status=200, content_type="text/html", body=_write_page(6 if selections else 5)),
+    )
     page.route(f"{FILTER_ENDPOINT}**", lambda route: held.append(route))
     for url in (SYNC_ROUTE, *WRITE_ROUTES.values()):
         page.route(url, lambda route: writes.append(route))
+    page.route(SELECTION_URL, select)
+    page.route(VLANS_URL, vlans)
     page.on("dialog", lambda dialog: dialog.accept())
     _serve_page_scripts(page)
     page.goto(f"{PAGE_URL}?tab=interfaces&server_key=primary")
     return held, writes
 
 
+def _open_vlans(page):
+    page.click(".vlan-edit-btn")
+    expect(page.locator("#interface-vlans-form")).to_be_visible()
+
+
+def _close_dialog(page):
+    page.click("#htmx-modal .modal-footer [data-bs-dismiss]")
+    expect(page.locator(".modal-backdrop")).to_have_count(0)
+
+
 def _start_write(page, button):
-    if button == "#saveVlanGroups":
-        page.click(".vlan-edit-btn")
-        page.check("#applyVlanGroupToAll")
+    if button == SAVE_VLANS:
+        _open_vlans(page)
+        page.check("#apply-vlans-to-all")
     page.click(button)
 
 
@@ -1309,16 +1198,15 @@ def _expect_write_failure_shown(page, button):
     if button == "#sync-lag":
         expect(page.locator("#sync-lag .mdi-alert")).to_have_count(1)
         expect(page.locator("#sync-lag")).to_have_attribute("title", "refused")
-    elif button == "#saveVlanGroups":
-        expect(page.locator("#vlanDetailModal .vlan-override-error")).to_contain_text("refused")
-        page.click("#cancel-vlans")
-        expect(page.locator(".modal-backdrop")).to_have_count(0)
+    elif button == SAVE_VLANS:
+        expect(page.locator("#htmx-modal [data-dialog-refusal]")).to_contain_text("refused")
+        _close_dialog(page)
     else:
         expect(page.locator("#confirm-delete-interfaces")).to_be_enabled()
 
 
 @pytest.mark.parametrize("button", list(WRITE_ROUTES))
-def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_write(page, button):
+def test_a_search_typed_before_or_during_a_write_keeps_the_answer_of_the_write(page, button):
     held, writes = _serve_write_page(page)
     search = page.locator("#id_interfaces_q")
     state = page.locator("#id_interfaces_sync_state")
@@ -1333,7 +1221,9 @@ def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_w
     expect(state).to_have_value("")
     page.wait_for_timeout(700)
     page.evaluate(type_text, ["id_interfaces_q", "eth0"])
-    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
+    # After a 5xx of a dialog save the page reads the whole tab again, so the dialog gets a refusal here.
+    status = 400 if button == SAVE_VLANS else 500
+    write.fulfill(status=status, content_type="application/json", body='{"error": "refused"}')
     page.wait_for_timeout(900)
 
     assert held == []
@@ -1343,21 +1233,28 @@ def test_a_search_typed_before_or_during_a_fetch_write_keeps_the_answer_of_the_w
     assert parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)["interfaces_q"] == ["eth0"]
 
 
-def test_a_filter_waits_for_a_vlan_save_whose_editor_the_user_closed(page):
+@pytest.mark.parametrize("status", [400, 500])
+def test_a_filter_waits_for_a_vlan_save_whose_dialog_the_user_closed(page, status):
     held, writes = _serve_write_page(page)
     state = page.locator("#id_interfaces_sync_state")
-    _start_write(page, "#saveVlanGroups")
+    _start_write(page, SAVE_VLANS)
     write = _next_request(page, writes, 1)
-    page.click("#cancel-vlans")
+    page.click("#htmx-modal .btn-close")
     expect(page.locator(".modal.show")).to_have_count(0)
     state.select_option("mismatched")
-    expect(state).to_have_value("")
-    write.fulfill(status=500, content_type="application/json", body='{"error": "refused"}')
-    page.wait_for_function("runningSyncTabWork === 0")
+    page.wait_for_timeout(700)
     assert held == []
 
-    state.select_option("mismatched")
-    _next_request(page, held, 1)
+    write.fulfill(status=status, content_type="application/json", body='{"error": "refused"}')
+
+    # The choice shows the draft after the save, and the page still says what became of the save.
+    query = parse_qs(urlsplit(_next_request(page, held, 1).request.url).query)
+    assert query["interfaces_sync_state"] == ["mismatched"]
+    expect(state).to_have_value("mismatched")
+    _answer(held[0])
+    expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-sync_state", "mismatched")
+    expect(page.locator("#librenms-draft-notice")).to_contain_text("refused")
+    assert len(held) == 1
 
 
 def test_a_filter_waits_for_a_confirmed_sync_whose_dialog_the_user_closed(page):
@@ -1405,13 +1302,13 @@ def test_a_filter_answer_does_not_replace_the_rows_of_a_fetch_write_that_started
 
 
 @pytest.mark.parametrize("pending", ["typed", "sent", "during"])
-def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
+def test_a_filter_does_not_change_the_results_under_the_open_vlan_dialog(page, pending):
     held, _writes = _serve_write_page(page)
     if pending != "during":
         page.fill("#id_interfaces_q", "eth")
     if pending == "sent":
         search = _next_request(page, held, 1)
-    page.click(".vlan-edit-btn")
+    _open_vlans(page)
     if pending == "during":
         page.locator("#id_interfaces_q").press_sequentially("eth")
     if pending == "sent":
@@ -1419,9 +1316,9 @@ def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
     page.wait_for_timeout(900)
 
     assert len(held) == (1 if pending == "sent" else 0)
-    expect(page.locator("#vlanDetailModal")).to_be_visible()
-    page.click("#cancel-vlans")
-    expect(page.locator(".modal-backdrop")).to_have_count(0)
+    expect(page.locator("#interface-vlans-form")).to_be_visible()
+    expect(page.locator(ROW)).to_have_count(1)
+    _close_dialog(page)
     expect(page.locator("#id_interfaces_q")).to_have_value("eth")
     count = len(held)
     page.press("#id_interfaces_q", "Enter")
@@ -1429,17 +1326,15 @@ def test_a_filter_does_not_replace_the_open_vlan_editor(page, pending):
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "eth")
 
 
-def test_a_filter_answer_does_not_replace_a_dialog_that_bootstrap_still_opens(page):
+def test_a_filter_answer_does_not_replace_the_row_of_a_dialog_that_bootstrap_still_opens(page):
     held, _writes = _serve_write_page(page)
     page.fill("#id_interfaces_q", "eth")
     search = _next_request(page, held, 1)
     # Bootstrap announces the dialog first, and adds the class ``show`` after the backdrop is in.
-    announce = (
-        "name => document.getElementById('vlanDetailModal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
-    )
+    announce = "name => document.getElementById('htmx-modal').dispatchEvent(new CustomEvent(name, {bubbles: true}))"
     page.evaluate(announce, "show.bs.modal")
     _answer_if_running(page, search)
-    expect(page.locator("#vlanDetailModal")).to_have_count(1)
+    expect(page.locator(ROW)).to_have_count(1)
 
     page.evaluate(announce, "hidden.bs.modal")
     page.press("#id_interfaces_q", "Enter")
@@ -1505,30 +1400,41 @@ def test_a_filter_keeps_the_row_that_waits_for_a_confirmation(page, pending):
 def test_a_filter_that_runs_when_a_sync_starts_does_not_change_the_page(page, outcome):
     held, writes = _serve_write_page(page)
     url = page.url
-    table = f"document.getElementById('{TABLE}')"
-    page.evaluate(f"writeStoredSelection({table}, {{'900': {{inputs: {{}}}}}})")
+    page.check(f'{ROW} input[name="select"]')
+    page.evaluate("librenmsSyncDraft.flush()")
     page.fill("#id_interfaces_q", "eth")
     search = _next_request(page, held, 1)
     page.click("#sync")
     write = _next_request(page, writes, 1)
-    assert parse_qs(write.request.post_data)["select"] == ["900"]
+    posted = parse_qs(write.request.post_data)
+    assert (json.loads(posted["checked"][0]), posted["expected_revision"]) == (["900"], ["6"])
     _answer_if_running(page, search)
     assert page.url == url
     expect(page.locator(f"#{TABLE}")).to_have_attribute("data-rendered-q", "")
+    expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    page.evaluate("document.querySelector('tr[data-row-key]').dataset.old = 'true'")
+    reads = []
 
+    def read(route):
+        reads.append(route.request.url)
+        route.fulfill(status=200, content_type="text/html", body=_write_page(7 if outcome == "success" else 6))
+
+    page.route(f"{PAGE_URL}?**", read)
     if outcome == "success":
-        write.fulfill(status=200, content_type="text/html", body=_filter_tab({}))
-        expect(page.locator("#id_interfaces_q")).to_have_value("")
+        headers = {"HX-Reswap": "none", "HX-Trigger": '{"lnms-results-stale": null}', "X-Draft-Revision": "7"}
+        write.fulfill(status=200, content_type="text/html", headers=headers, body="")
     elif outcome == "refused":
         write.fulfill(status=500, content_type="text/html", body="refused")
     else:
         write.abort()
-    if outcome != "success":
-        page.wait_for_function(f"offPageSelectionKeys({table}).join() === '900'")
-        expect(page.locator("#id_interfaces_q")).to_have_value("eth")
+    # The page reads the tab of its URL again, so the selection of the draft and the rows stay together.
+    expect(page.locator(f"{ROW}:not([data-old])")).to_have_count(1)
+    expect(page.locator(f'{ROW} input[name="select"]')).to_be_checked()
+    expect(page.locator("#id_interfaces_q")).to_have_value("")
     page.wait_for_timeout(700)
     assert len(held) == 1
     assert page.url == url
+    assert reads == [url]
 
 
 @pytest.mark.parametrize("failure", ["network", "status"])
