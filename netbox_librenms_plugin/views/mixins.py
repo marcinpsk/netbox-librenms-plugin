@@ -32,7 +32,7 @@ from netbox_librenms_plugin.librenms_api import (
     stored_librenms_id,
 )
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
-from netbox_librenms_plugin.server_mappings import MappingRole, chassis_links
+from netbox_librenms_plugin.server_mappings import MappingRole, can_store_device_mapping, chassis_links
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode, is_list_of_dicts
 
 logger = logging.getLogger(__name__)
@@ -610,12 +610,13 @@ class LibreNMSAPIMixin:
             self._librenms_api = LibreNMSAPI()
         return self._librenms_api
 
-    def resolve_librenms_id(self, obj, *, store=None):
+    def resolve_librenms_id(self, obj, *, store=None, merged=None):
         """
         Return ``(LibreNMS ID, None)``, or ``(None, lookup error)`` when *obj* has none that this request can use.
 
         A discovery stores the ID. A user who may not store it gets no discovery and a :class:`NotLinkedError`.
-        A caller that only shows the ID passes *store* False to discover it without a write.
+        A caller that only shows the ID passes *store* False to discover it without a write. A list passes *merged*,
+        whether a merge retired *obj*, from one query (``merged_pks``).
         """
         if store is None:
             store = can_store(self.request.user, obj)
@@ -623,9 +624,19 @@ class LibreNMSAPIMixin:
                 librenms_id = coerce_librenms_id(stored_librenms_id(obj, self.librenms_api.server_key))
                 return librenms_id, NotLinkedError(NOT_LINKED_MESSAGE) if librenms_id is None else None
         try:
-            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store)), None
+            return coerce_librenms_id(self.librenms_api.get_librenms_id(obj, store=store, merged=merged)), None
         except LibreNMSIDConflictError as exc:
             return None, LibreNMSLookupError(str(exc), conflict=exc.conflict, named_message=exc.named_message)
+
+    def snapshot_subject_refusal(self, obj):
+        """Return why a writer cannot use the cached snapshot of *obj*, or None; it resolves the ID as a refresh does."""
+        # The claim of a stored ID refuses another owner; only a cached ID can get one after the refresh.
+        if can_store_device_mapping(obj):
+            return None
+        librenms_id, lookup_error = self.resolve_librenms_id(obj)
+        if librenms_id is not None:
+            return None
+        return self.scoped_lookup_message(lookup_error) if lookup_error else "Device not found in LibreNMS."
 
     def live_host_row(self, obj, *, discovery=None):
         """

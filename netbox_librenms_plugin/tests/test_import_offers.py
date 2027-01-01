@@ -11,7 +11,7 @@ from itertools import product
 from urllib.parse import urlencode
 
 import pytest
-from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack
+from dcim.models import Device, DeviceType, Interface, Manufacturer, Platform, Rack, Site
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache
 from django.db import connection
@@ -23,8 +23,15 @@ from virtualization.models import VirtualMachine, VMInterface
 from netbox_librenms_plugin.identity_replacement import INTENT_FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.import_plan import parse_import_row_intent
-from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MERGE_MESSAGE
-from netbox_librenms_plugin.models import DeviceTypeMapping, IPAddressMapping, LibreNMSSettings, PlatformMapping
+from netbox_librenms_plugin.import_utils.device_operations import VALIDATION_ERROR_ISSUE_PREFIX
+from netbox_librenms_plugin.import_utils.disclosure import OUT_OF_SCOPE_MATCH_MESSAGE, OUT_OF_SCOPE_MERGE_MESSAGE
+from netbox_librenms_plugin.models import (
+    DeviceTypeMapping,
+    IPAddressMapping,
+    LibreNMSSettings,
+    NormalizationRule,
+    PlatformMapping,
+)
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.tests._html_helpers import element_text, open_tags
 from netbox_librenms_plugin.tests.conftest import (
@@ -220,6 +227,11 @@ def name_match_with_a_generic_controller_name(server):
 def serial_match_with_another_name(server):
     make_device("old-name", serial=SERIAL)
     serve(server, hostname="new-name.example.net", serial=SERIAL)
+
+
+def serial_match_of_a_controller_that_only_its_sysname_names(server, sysname="edge-oob"):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname="edge-mgmt.example.net", sysName=sysname, serial=SERIAL)
 
 
 def serial_match_with_the_same_name_in_a_chassis(server):
@@ -424,6 +436,15 @@ def merge_of_an_unlinked_name_match_and_its_controller(server):
     serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac", hardware="iDRAC9")
 
 
+def name_match_with_the_serial_of_an_unlinked_member_of_a_linked_chassis(server):
+    """Neither matched Device holds a link, so the row proves no pair."""
+    make_device("ambiguous.example.net")
+    master = seed_mapping(make_device("chassis-master"), SERVER, own=HOST_ID)
+    make_virtual_chassis("linked-chassis", master, make_device("serial-holder", serial=SERIAL))
+    serve(server, HOST_ID, hostname="chassis-master.example.net", ip="198.51.100.74")
+    serve(server, hostname="ambiguous.example.net", serial=SERIAL, os="idrac", hardware="iDRAC9")
+
+
 def name_match_with_the_serial_of_another_device(server):
     make_device("ambiguous.example.net")
     make_device("serial-holder", serial=SERIAL)
@@ -462,6 +483,7 @@ STATES = [
     name_match_of_the_controller_with_a_taken_slot,
     name_match_with_a_generic_controller_name,
     serial_match_with_another_name,
+    serial_match_of_a_controller_that_only_its_sysname_names,
     serial_match_with_the_same_name_in_a_chassis,
     address_match,
     address_match_at_the_oob_ip,
@@ -489,6 +511,7 @@ STATES = [
     merge_with_the_winner_link_on_a_sibling,
     merge_with_the_donor_link_on_a_sibling,
     merge_of_an_unlinked_name_match_and_its_controller,
+    name_match_with_the_serial_of_an_unlinked_member_of_a_linked_chassis,
     name_match_with_the_serial_of_another_device,
     serial_match_with_its_address_on_the_matched_member,
     legacy_vm_in_a_cluster,
@@ -607,6 +630,63 @@ def test_a_generic_controller_name_offers_both_roles(client, server):
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_a_generic_controller_name_keeps_the_type_confirmation_of_the_host_link(client, server):
+    """The row can still be the host, so a link must confirm that its hardware is another DeviceType."""
+    from dcim.models import DeviceType
+
+    host = make_device("same-name.example.net")
+    DeviceType.objects.create(
+        manufacturer=host.device_type.manufacturer, model="Other hardware", slug="other-hw", part_number="OTHER-HW"
+    )
+    serve(server, hostname="same-name-oob.example.net", sysName="same-name.example.net", hardware="OTHER-HW")
+
+    dialog = open_dialog(client)
+
+    link = dialog.form(LINK, action="link").fields
+    assert _written(client, LINK, {name: value for name, value in link.items() if name != "force"})[:2] == (False, None)
+    assert dialog.form(OOB) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("slot_taken", [False, True])
+@pytest.mark.parametrize("hostname", ["edge", "other-name.example.net"])
+def test_a_serial_match_at_the_own_oob_ip_compares_no_hardware(client, server, hostname, slot_taken):
+    """Neither the name nor the hardware shows a controller, only the address does."""
+    host = make_device("edge", serial=SERIAL)
+    if slot_taken:
+        seed_mapping(host, SERVER, own=HOST_ID, oob=DONOR_ID)
+    host.oob_ip = ip_on(host, f"{ADDRESS}/32", "mgmt0")
+    host.save()
+    _device_type("Row type")
+    serve(server, hostname=hostname, serial=SERIAL, hardware="Row type")
+
+    dialog = open_dialog(client)
+
+    assert (dialog.form(OOB) is None) is slot_taken
+    assert dialog.form(LINK) is None
+    assert "Type mismatch" not in dialog.html
+    assert "Device type mismatch" not in dialog.html
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_promotion_can_map_unknown_hardware_when_the_row_can_have_both_roles(client, server):
+    """The dialog preselects the controller, but the promotion takes a device type only from mapped hardware."""
+    seed_mapping(make_device("neutral-old-name", serial=SERIAL), SERVER, own=HOST_ID)
+    serve(server, HOST_ID, hostname="neutral-old-name", ip="198.51.100.72")
+    serve(server, hostname="neutral-new-name", serial=SERIAL, hardware="Unmapped hardware")
+
+    dialog = open_dialog(client)
+
+    assert dialog.form(OOB) is not None
+    assert dialog.form(PROMOTE) is not None
+    fields = dialog.form(MAP_TYPE).fields | {"device_type_id": str(_device_type("Row type").pk)}
+    assert read_dialog(post(client, MAP_TYPE, **fields)).form(PROMOTE) is not None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_controller_whose_raw_hostname_names_the_host_is_attached(client, server):
     """The import prefers the sysName, which names no Device; only the raw hostname matches."""
     host = make_device("raw-edge.example")
@@ -627,6 +707,7 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
     serve(server, hostname="platform-edge-oob", serial=SERIAL)
     dialog = open_dialog(client)
     assert dialog.form(OOB) is not None
+    assert "Map or create platform" not in dialog.html
 
     text = post(client, "create_platform_from_import", platform_name="Controller OS")
 
@@ -637,11 +718,69 @@ def test_a_serial_match_as_the_controller_gives_its_host_no_new_platform(client,
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+@pytest.mark.parametrize("oob_type", ["oob", "idrac"])
+def test_a_serial_match_with_an_oob_sysname_is_offered_only_as_the_controller(client, server, oob_type):
+    """LibreNMS often knows a device by its address, so the hostname says nothing about the role."""
+    serial_match_of_a_controller_that_only_its_sysname_names(server, f"edge-{oob_type}")
+    dialog = open_dialog(client)
+    assert dialog.form(LINK, action="update") is None
+
+    post(client, OOB, **dialog.form(OOB).fields)
+
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": oob_type}}}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_hardware_of_a_controller_is_not_compared_with_the_type_of_its_host(client, server):
+    _device_type("iDRAC9", "Dell")
+    case = AttachCase(server)
+    serve(server, **case.row, hardware="iDRAC9")
+
+    details = reverse("plugins:netbox_librenms_plugin:device_validation_details", args=[ROW_ID])
+    response = client.get(details, {"server_key": SERVER})
+    validation = response.context["validation"]
+    (type_cell,) = re.findall(r">Device Type</td>\s*<td>(.*?)</td>", response.content.decode(), flags=re.S)
+
+    assert validation["existing_device"] == case.target
+    assert validation["device_type_mismatch"] is False
+    assert str(case.target.device_type) in type_cell
+    assert "mdi-check-circle" not in type_cell
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_own_name_with_an_oob_domain_is_no_controller_name(client, server):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname=ADDRESS, sysName="edge.oob.example", serial=SERIAL)
+    naming = {"use-sysname-toggle": "on", "strip-domain-toggle": "off"}
+
+    dialog = open_dialog(client, **naming)
+
+    assert dialog.form(LINK, action="update") is not None
+    assert dialog.form(OOB) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_domain_of_the_own_name_gives_the_controller_no_type(client, server):
+    make_device("edge", serial=SERIAL)
+    serve(server, hostname="edge-oob", sysName="edge.ilo.example", serial=SERIAL)
+    naming = {"use-sysname-toggle": "on", "strip-domain-toggle": "off"}
+
+    post(client, OOB, **open_dialog(client, **naming).form(OOB).fields)
+
+    assert stored(Device.objects.get(name="edge")) == {SERVER: {"oob": {"id": ROW_ID, "type": "oob"}}}
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_a_host_at_a_shared_primary_and_oob_address_can_take_a_new_platform(client, server):
     """The address is also the primary one, and nothing else names a controller."""
     address_match_at_an_oob_ip_that_is_also_primary(server)
+    form = _window(client, open_dialog(client)).form("create_platform_from_import")
 
-    post(client, "create_platform_from_import", platform_name="Shared address OS")
+    post(client, "create_platform_from_import", **form.fields | {"platform_name": "Shared address OS"})
 
     assert Device.objects.get(name="by-address").platform.name == "Shared address OS"
 
@@ -656,6 +795,34 @@ def test_a_host_at_a_shared_primary_and_oob_address_keeps_its_field_actions(clie
     post(client, LINK, **form.fields)
 
     assert Device.objects.get(name="by-address").platform.name == "ios"
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_a_shared_name_with_a_broken_serial_rule_offers_no_action(client, server):
+    """The serial names the first Device, but the broken rule of another manufacturer leaves the match unproved."""
+    first = make_device("shared-name.example.net", serial=SERIAL)
+    site = Site.objects.create(name="Shared name site", slug="shared-name-site")
+    Device.objects.create(name=first.name, device_type=first.device_type, role=first.role, site=site, status="active")
+    rule = NormalizationRule.objects.create(
+        scope="serial",
+        match_pattern=r"^OTHER-(.+)$",
+        replacement=r"\1",
+        manufacturer=Manufacturer.objects.create(name="Broken rule maker", slug="broken-rule-maker"),
+    )
+    # A stored row from before the model check of the replacement.
+    NormalizationRule.objects.filter(pk=rule.pk).update(replacement=r"KEY-\1")
+    Platform.objects.create(name="ios", slug="ios")
+    serve(server, hostname=first.name, serial=SERIAL, os="ios")
+    dialog = open_dialog(client)
+
+    target = {"existing_device_id": str(first.pk), "existing_device_type": "device"}
+    text = post(client, LINK, **target, action="sync_platform")
+
+    assert dialog.forms == []
+    assert "Map or create platform" not in dialog.html
+    assert VALIDATION_ERROR_ISSUE_PREFIX in text
+    assert not Device.objects.exclude(platform=None).exists()
 
 
 def _drop_the_address(server):
@@ -874,19 +1041,62 @@ class TestAMergeWithACandidateThatTheViewerMayNotSee:
         assert _snapshot() == before
         assert not stored(matched)
 
-    def test_no_platform_goes_to_the_visible_candidate(self, client, dialog):
-        window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID])
-        before = _snapshot()
+    def test_the_hardware_mapping_form_stays(self, client, server):
+        """The mapping is global and binds the row to no Device, so the hidden serial match does not matter."""
+        matched = make_device("ambiguous.example.net")
+        seed_mapping(make_device("serial-holder", serial=SERIAL), SERVER, own=HOST_ID)
+        serve(server, HOST_ID, hostname="serial-holder.example.net", ip="198.51.100.74")
+        serve(server, hostname="ambiguous.example.net", serial=SERIAL, hardware="Unmapped hardware")
+        client.force_login(grant(_viewer_of_all_but("serial-holder"), "add", DeviceTypeMapping))
+        dialog = open_dialog(client)
+        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(dialog.html)
 
-        text = post(client, "create_platform_from_import", platform_name="new-platform")
-        shown = with_shown(client, ROW_ID, {"server_key": SERVER})
-        opened = client.get(window, shown, headers={"HX-Request": "true"}).content.decode()
+        post(client, MAP_TYPE, **dialog.form(MAP_TYPE).fields)
 
-        assert window not in dialog.html
-        assert OUT_OF_SCOPE_MERGE_MESSAGE in text
-        assert OUT_OF_SCOPE_MERGE_MESSAGE in unescape(opened)
-        assert _snapshot() == before
-        assert not Platform.objects.filter(name="new-platform").exists()
+        assert DeviceTypeMapping.objects.get().netbox_device_type == matched.device_type
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
+def test_the_hardware_of_a_member_beside_the_link_holder_can_be_mapped(client, server):
+    """The chassis has its link on another member, so this member gets none; the mapping is global and needs none."""
+    holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+    member = make_device("chassis-member")
+    make_virtual_chassis("offer-map-vc", holder, member)
+    serve(server, hostname="chassis-member", hardware="Unmapped hardware")
+    dialog = open_dialog(client)
+    assert dialog.reasons == {Reason.LINK_HELD_ELSEWHERE}
+
+    post(client, MAP_TYPE, **dialog.form(MAP_TYPE).fields)
+
+    assert DeviceTypeMapping.objects.get().netbox_device_type == member.device_type
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("build", "hidden", "message"),
+    [
+        (merge_of_an_unlinked_name_match_and_its_controller, "serial-holder", OUT_OF_SCOPE_MERGE_MESSAGE),
+        (_state_of(AttachCase), "attach-host", OUT_OF_SCOPE_MATCH_MESSAGE),
+    ],
+    ids=["merge candidate", "match"],
+)
+def test_a_row_with_a_hidden_match_creates_no_platform(client, server, build, hidden, message):
+    build(server)
+    client.force_login(_viewer_of_all_but(hidden))
+    dialog = open_dialog(client)
+    window = reverse("plugins:netbox_librenms_plugin:create_platform_from_import", args=[ROW_ID])
+    before = _snapshot()
+
+    text = post(client, "create_platform_from_import", platform_name="new-platform")
+    shown = with_shown(client, ROW_ID, {"server_key": SERVER})
+    opened = client.get(window, shown, headers={"HX-Request": "true"}).content.decode()
+
+    assert window not in dialog.html
+    # The dialog already says it, so the refusal tells the viewer nothing new.
+    assert all(message in answer for answer in (unescape(dialog.html), text, unescape(opened)))
+    assert _snapshot() == before
+    assert not Platform.objects.filter(name="new-platform").exists()
 
 
 @pytest.mark.django_db
@@ -1838,6 +2048,23 @@ def test_a_modelled_controller_with_the_serial_of_its_row_takes_its_own_link(cli
 
 @pytest.mark.django_db
 @pytest.mark.usefixtures("user")
+def test_a_modelled_controller_in_a_linked_chassis_takes_no_own_link(client, server):
+    """The chassis has another host ID, so its member cannot take the row as its own; the row is the controller."""
+    holder = seed_mapping(make_device("chassis-holder"), SERVER, own=HOST_ID)
+    member = _modelled_as_a_controller(make_device("chassis-bmc", serial=SERIAL), by_platform=True)
+    make_virtual_chassis("offer-vc", holder, member)
+    serve(server, hostname=member.name, serial=SERIAL, os="idrac")
+    dialog = open_dialog(client)
+
+    assert dialog.form(LINK) is None
+    post(client, OOB, **dialog.form(OOB).fields)
+
+    assert read_mapping(Device.objects.get(pk=holder.pk)).oob_id(SERVER) == ROW_ID
+    assert stored(member) is None
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("user")
 def test_the_dialog_offers_only_a_winner_that_keeps_each_link(client, server):
     merge_that_would_lose_a_controller(server)
     dialog = open_dialog(client)
@@ -1967,7 +2194,10 @@ def test_no_form_submits_a_field_twice(client, server, build, mode):
 
     dialog = open_dialog(client, **row)
 
-    windows = [dialog, _window(client, dialog)]
+    windows = [dialog]
+    # The row of a controller opens no platform window.
+    if build is not OPERATIONS["attach"][0] or mode == "virtualmachine":
+        windows.append(_window(client, dialog))
     link = dialog.form(LINK, action="link")
     if link is not None:
         windows.append(_confirmation(client, dialog))

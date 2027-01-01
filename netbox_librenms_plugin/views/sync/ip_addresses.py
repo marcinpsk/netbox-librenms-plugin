@@ -253,6 +253,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             messages.error(request, "Selected LibreNMS server is no longer configured.")
             return self.redirect_to_ip_tab(request, obj)
         self._post_server_key = post_server_key
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
+            return self.redirect_to_ip_tab(request, obj)
 
         cached_snapshot = self.get_cached_ip_snapshot(
             obj,
@@ -1477,6 +1481,10 @@ class CreateVRFFromIPRowView(SyncIPAddressesView):
         self._post_server_key = server_key
         if isinstance(obj, Device) and build_migrated_context(obj, server_key).get("migrated_to_marker"):
             messages.error(request, "This LibreNMS source has been migrated and is read-only.")
+            return self.redirect_to_ip_tab(request, obj)
+        # Another object can claim the ID of the snapshot after the refresh.
+        if (refusal := self.snapshot_subject_refusal(obj)) is not None:
+            messages.error(request, refusal)
             return self.redirect_to_ip_tab(request, obj)
         snapshot = self.get_cached_ip_snapshot(obj)
         if snapshot is None:
