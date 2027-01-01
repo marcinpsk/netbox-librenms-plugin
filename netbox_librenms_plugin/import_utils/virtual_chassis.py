@@ -12,13 +12,15 @@ from django.core.exceptions import ValidationError
 from django.db import DatabaseError, connection, transaction
 from redis.exceptions import RedisError
 
+from ..acquisition.responses import CONTAINMENT_REFUSALS, containment_refusal_reason
 from ..constants import (
     JUNOS_FPC_DESCR_PREFIX,
     JUNOS_FPC_MEMBER_DESCR_RE,
     JUNOS_VC_ROOT_DESCR_MARKER,
 )
-from ..inventory_tree import TRANSCEIVER_API_ROW_KEY, entity_index, entity_number, is_entity_index
+from ..inventory_tree import entity_index, entity_number, is_entity_index
 from ..librenms_api import LibreNMSAPI
+from ..inventory_identity import inventory_parents, physical_class, select_vc_parent_index
 from ..librenms_ids import coerce_librenms_id
 from ..models import RuleConfigurationError
 from ..module_grants import duplicate_inventory_indices
@@ -240,23 +242,11 @@ def prefetch_vc_data_for_devices(
     logger.debug(f"VC cache warming complete for {len(device_ids)} devices")
 
 
-def select_vc_parent_index(root_rows: list) -> int | None:
-    """Return the index of the root that holds the stack members: a stack root first, else a chassis root."""
-    for wanted in ("stack", "chassis"):
-        for row in root_rows:
-            if isinstance(row, dict) and row.get("entPhysicalClass") == wanted:
-                # A parent index 0 means no parent, so a root at index 0 holds no member.
-                index = entity_index(row.get("entPhysicalIndex"))
-                if index is not None:
-                    return index
-    return None
-
-
 def _is_junos_vc_chassis(row: dict) -> bool:
     """Return whether *row* is a chassis row whose description names a Junos Virtual Chassis."""
     descr = row.get("entPhysicalDescr")
     return (
-        row.get("entPhysicalClass") == "chassis"
+        physical_class(row) == "chassis"
         and isinstance(descr, str)
         and JUNOS_VC_ROOT_DESCR_MARKER.casefold() in descr.casefold()
     )
@@ -290,7 +280,7 @@ def _is_junos_fpc(row: dict) -> bool:
     # The anonymizer reads the trimmed description, so live inventory and replay agree.
     descr = librenms_text(row.get("entPhysicalDescr"))
     return (
-        row.get("entPhysicalClass") == "container"
+        physical_class(row) == "container"
         and descr.startswith(JUNOS_FPC_DESCR_PREFIX)
         and junos_fpc_named_slot(descr) is None
     )
@@ -621,11 +611,22 @@ def _is_root(row) -> bool:
 
 
 def _is_unreadable_stack_root(row) -> bool:
-    """Return whether *row* names a stack (a ``stack`` row or a Junos Virtual Chassis row) but no parent or root index."""
-    if not isinstance(row, dict) or not (row.get("entPhysicalClass") == "stack" or _is_junos_vc_chassis(row)):
-        return False
-    parent = entity_number(row.get("entPhysicalContainedIn"))
-    return parent is None or (parent == 0 and not is_entity_index(row.get("entPhysicalIndex")))
+    """Return whether *row* is a top-level row that names a stack (a ``stack`` or Junos Virtual Chassis row) but no index."""
+    return (
+        _is_root(row)
+        and (physical_class(row) == "stack" or _is_junos_vc_chassis(row))
+        and not is_entity_index(row.get("entPhysicalIndex"))
+    )
+
+
+def _stack_candidates(rows: list, root) -> list:
+    """Return the rows that can be the stack root or a member: a stack or chassis row, or a Junos FPC of a Junos root."""
+    junos = root is not None and _is_junos_vc_root(root)
+    return [
+        row
+        for row in rows
+        if isinstance(row, dict) and (physical_class(row) in ("stack", "chassis") or (junos and _is_junos_fpc(row)))
+    ]
 
 
 def _stack_roots(rows: list) -> list:
@@ -646,7 +647,7 @@ def _stack_shape_rows(rows: list) -> tuple:
     root = stack_roots[0]
     parent_index = entity_number(root.get("entPhysicalIndex"))
     children = [row for row in rows if entity_number(row.get("entPhysicalContainedIn")) == parent_index]
-    chassis = [row for row in children if row.get("entPhysicalClass") == "chassis"]
+    chassis = [row for row in children if physical_class(row) == "chassis"]
     if len(chassis) >= 2:
         return root, children, VC_MEMBER_SHAPE_CHASSIS, chassis
     if _is_junos_vc_root(root):
@@ -655,7 +656,12 @@ def _stack_shape_rows(rows: list) -> tuple:
 
 
 def _stack_member_rows_repeat(rows: list) -> bool:
-    """Return whether *rows* repeat an ENTITY index, or the stack root or a member row has none."""
+    """
+    Return whether *rows* prove no stack shape.
+
+    That is: a repeated ENTITY index, a stack root or member row without one, a root or root child without a
+    class, or a stack root or member candidate that the import containment rule refuses.
+    """
     # Any repeated index makes a parent lookup ambiguous, by the same rule as the Modules tab.
     if duplicate_inventory_indices(rows):
         return True
@@ -665,7 +671,14 @@ def _stack_member_rows_repeat(rows: list) -> bool:
     # The root selection skips such a row, so it would read the stack as a standalone device.
     if any(_is_unreadable_stack_root(row) for row in rows):
         return True
-    root, _children, _shape, candidates = _stack_shape_rows(rows)
+    root, children, _shape, candidates = _stack_shape_rows(rows)
+    # A root or root child without a class can be the stack root or a member, so the rows prove no stack shape.
+    if any(not physical_class(row) for row in (*filter(_is_root, rows), *children)):
+        return True
+    # A candidate without a readable parent in the rows drops out of the stack, as the import containment check refuses.
+    known = {0, *(entity_number(row.get("entPhysicalIndex")) for row in rows if isinstance(row, dict))}
+    if containment_refusal_reason(_stack_candidates(rows, root), (), known):
+        return True
     if root is None or not candidates:
         return False
     return None in [entity_index(row.get("entPhysicalIndex")) for row in (root, *candidates)]
@@ -926,6 +939,13 @@ def attribute_inventory(rows: list, vc_members: list, context, numbering_mode, m
     return [attribution.owner(row) for row in rows]
 
 
+def _failed_inventory_read(reason: str, request_failed: str) -> dict:
+    """Return the failed detection of an inventory read; an /all fallback that no containment reads is a stack refusal."""
+    if reason in CONTAINMENT_REFUSALS:
+        return _failed_virtual_chassis_data(VC_NUMBERING_UNRECOGNIZED)
+    return _failed_virtual_chassis_data(request_failed)
+
+
 def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, serial_rules=None) -> dict | None:
     """
     Detect a stack or Virtual Chassis from ENTITY-MIB inventory.
@@ -960,7 +980,7 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         )
         if not success:
             logger.warning(f"Could not read root inventory items for device {device_id}")
-            return _failed_virtual_chassis_data("LibreNMS root inventory request failed")
+            return _failed_inventory_read(root_items, "LibreNMS root inventory request failed")
 
         root_items = root_items or []
         # A repeated root row or a stack root without an index is no proof of a non-stack: refuse it, and cache nothing.
@@ -975,7 +995,7 @@ def detect_virtual_chassis_from_inventory(api: LibreNMSAPI, device_id: int, *, s
         )
         if not success:
             logger.warning(f"Could not read child inventory for device {device_id}")
-            return _failed_virtual_chassis_data("LibreNMS child inventory request failed")
+            return _failed_inventory_read(child_items, "LibreNMS child inventory request failed")
 
         # The DeviceType is not known yet, so every candidate context may explain the stack.
         # They are read lazily: only a Junos FPC shape compares serials, so a broken rule refuses only that decision.
@@ -1213,38 +1233,6 @@ def update_vc_member_suggested_names(vc_data: dict, master_name: str, *, serial_
         )
 
     return vc_data
-
-
-class InventoryParents(dict):
-    """
-    ``{index: row}`` of the inventory rows that can hold another row; ``children`` lists the rows below each one.
-
-    ENTITY-MIB indexes start at 1, so a parent index 0 means no parent. A transceiver API row holds
-    no row: its index comes from the transceiver API, so an ENTITY-MIB row that names it names
-    another, missing row. An index that two rows report names no row: it is in ``repeated``, not in
-    the map. ``children`` keeps every row that names a parent of the map, also a row without a valid
-    index of its own.
-    """
-
-    def __init__(self, rows):
-        rows = list(rows)
-        self.repeated = duplicate_inventory_indices(rows)
-        super().__init__(
-            (index, row)
-            for row in rows
-            if (index := entity_index(row.get("entPhysicalIndex"))) is not None
-            and index not in self.repeated
-            and not row.get(TRANSCEIVER_API_ROW_KEY)
-        )
-        self.children = {}
-        for row in rows:
-            if (parent := entity_index(row.get("entPhysicalContainedIn"))) in self:
-                self.children.setdefault(parent, []).append(row)
-
-
-def inventory_parents(rows) -> InventoryParents:
-    """Return the :class:`InventoryParents` of *rows*: the one parent lookup of every inventory walk."""
-    return InventoryParents(rows)
 
 
 # A presentation copy of a row keeps the key of the row it copies in this field.

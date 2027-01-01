@@ -1,5 +1,13 @@
 """Real ORM, cache, and view tests for module synchronization."""
 
+from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin.acquisition.registry import Resource
+from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_modules_snapshot
+
+from netbox_librenms_plugin.tests.source_snapshot_helpers import transceiver_row
+
+from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_mapped_modules
+
 import json
 import re
 
@@ -199,14 +207,28 @@ def _rendered_post(view_class, device, rows, librenms_id, live_librenms, path_pa
     """Seed *rows*, then return the bound view and the post of the *path_part* form the tab renders for *ent_index*."""
     user = options.pop("user", None) or make_superuser()
     extra = options.pop("extra", {})
+    source_facts = {
+        name: options.pop(name) for name in ("ports", "transceivers", "oob_inventory", "oob_id") if name in options
+    }
     assert not options, options
     view = view_class()
     view._librenms_api = live_librenms.api
-    seed_inventory(view, device, rows, librenms_id=librenms_id)
+    seed_inventory(device, rows, librenms_id=librenms_id, **source_facts)
     _action, fields = rendered_module_form(render_module_tab(device, user=user), path_part, ent_index)
     request = make_request("post", {**fields, **extra}, user=user, path="/modules/")
     view.setup(request)
     return view, request
+
+
+def _assessed_oob_indices(device):
+    """Return the entPhysicalIndex of each OOB row that the module assessment of *device* reports."""
+    from netbox_librenms_plugin.assessment.modules import assess
+    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
+
+    snapshot = source_cache.read(device, Resource.MODULES, "default")
+    assessed = assess(snapshot, subject=device, serial_context=module_serial_context(device))["inventory"]
+    return {row["entPhysicalIndex"] for row in assessed if row["_source"] == OOB_INVENTORY_SOURCE}
 
 
 def _without_grants(user, *names):
@@ -226,14 +248,21 @@ def _rendered_fields(device, path_part, ent_index=None, *, user=None, server_key
     return rendered_module_form(content, path_part, ent_index)[1]
 
 
+@pytest.mark.django_db
 def test_module_inventory_snapshot_digest_is_canonical_and_content_sensitive():
     """Equivalent snapshots share a digest, while changed inventory content does not."""
+    device = make_device("canonical-digest", librenms_cf={"default": 41})
+    source = seed_modules_snapshot(device, [])
     first = [{"entPhysicalIndex": 17, "nested": {"b": 2, "a": 1}}]
     reordered = [{"nested": {"a": 1, "b": 2}, "entPhysicalIndex": 17}]
     replacement = [{"entPhysicalIndex": 18, "nested": {"b": 2, "a": 1}}]
 
-    assert module_inventory_snapshot_digest(first) == module_inventory_snapshot_digest(reordered)
-    assert module_inventory_snapshot_digest(first) != module_inventory_snapshot_digest(replacement)
+    assert module_inventory_snapshot_digest(first, source=source) == module_inventory_snapshot_digest(
+        reordered, source=source
+    )
+    assert module_inventory_snapshot_digest(first, source=source) != module_inventory_snapshot_digest(
+        replacement, source=source
+    )
 
 
 def _inventory_item(index, model, name, *, parent=0, serial="", phys_class="module", **extra):
@@ -293,43 +322,25 @@ def _run_install_single(device, item, index_map, module_types):
 class TestInventoryCacheContract:
     """Module actions accept only current, per-device inventory snapshots."""
 
-    @pytest.mark.parametrize(
-        ("payload", "expected"),
-        [
-            ({"inventory": []}, []),
-            ({"inventory": [{"entPhysicalIndex": 1}]}, [{"entPhysicalIndex": 1}]),
-            (None, None),
-            ([], None),
-            ({"inventory": "bad"}, None),
-            ({"inventory": ["bad"]}, None),
-        ],
-    )
-    def test_inventory_container_validation(self, payload, expected):
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
-
-        assert cached_module_inventory(payload) == expected
-
     def test_current_fingerprint_returns_the_real_cached_rows(self, live_librenms):
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
-        from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
         device = make_device("module-current-cache", librenms_cf={"default": 41})
-        view = _view(_cache_view_class(), _post_request({}), live_librenms)
+        _view(_cache_view_class(), _post_request({}), live_librenms)
         rows = [_inventory_item(1, "CARD", "Slot 1")]
-        key = seed_inventory(view, device, rows, librenms_id=41)
+        key = seed_inventory(device, rows, librenms_id=41)
 
-        assert cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key)) == rows
-        assert cache.get(key)["librenms_id"] == 41
+        assert module_inventory(device) == [{**row, "_source": "main"} for row in rows]
+        assert cache.get(key)["resources"][0]["host"]["librenms_id"] == 41
 
     def test_stale_fingerprint_is_rejected(self, live_librenms):
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
-        from netbox_librenms_plugin.views.sync.modules import _get_cached_module_snapshot
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
 
         device = make_device("module-stale-cache", librenms_cf={"default": 42})
-        view = _view(_cache_view_class(), _post_request({}), live_librenms)
-        seed_inventory(view, device, [_inventory_item(1, "CARD", "Slot 1")], librenms_id=99)
+        _view(_cache_view_class(), _post_request({}), live_librenms)
+        seed_inventory(device, [_inventory_item(1, "CARD", "Slot 1")], librenms_id=99)
 
-        assert cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key)) is None
+        assert module_inventory(device) is None
 
     def test_an_authorized_grant_hands_back_the_cached_row_itself(self, live_librenms):
         """The writer reads the row from the authenticated snapshot it checked the grant against."""
@@ -337,13 +348,19 @@ class TestInventoryCacheContract:
         from netbox_librenms_plugin.views.sync.modules import _authorize_module_grant
 
         device = make_device("resolve-row-hit", librenms_cf={"default": 771})
-        view = _view(_cache_view_class(), _post_request({}), live_librenms)
+        _view(_cache_view_class(), _post_request({}), live_librenms)
         module = install_module(device, make_module_bay(device, "Slot 1").name, "CARD", serial="OLD")
-        item = _inventory_item(77, "CARD", "Slot 1", serial="NEW", _librenms_port_id=42, _librenms_ifname="Te1/1/1")
-        seed_inventory(view, device, [item], librenms_id=771)
+        item = _inventory_item(77, "CARD", "Slot 1", serial="NEW")
+        seed_inventory(
+            device,
+            [item],
+            librenms_id=771,
+            ports=[{"port_id": 42, "ifName": "Te1/1/1"}],
+            transceivers=[transceiver_row(77, port_id=42, model="CARD", serial="NEW")],
+        )
         token = _rendered_fields(device, "update-module-serial", 77)["inventory_binding"]
 
-        granted = _authorize_module_grant(view, device, "default", ACTION_UPDATE_SERIAL, token)
+        granted = _authorize_module_grant(device, "default", ACTION_UPDATE_SERIAL, token, user=make_request().user)
         row = granted.grant.require(
             device_id=device.pk, ent_index="77", action_target=installed_module_target(module.pk, module.module_bay_id)
         )
@@ -351,7 +368,8 @@ class TestInventoryCacheContract:
 
         assert row["_librenms_port_id"] == 42
         assert row["_librenms_ifname"] == "Te1/1/1"
-        assert granted.inventory == [item]
+        assert len(granted.inventory) == 1
+        assert granted.inventory[0]["entPhysicalSerialNum"] == "NEW"
         assert any(entry is row for entry in granted.inventory)
 
     def test_a_grant_posted_without_its_index_is_stale(self, live_librenms):
@@ -365,12 +383,12 @@ class TestInventoryCacheContract:
         from netbox_librenms_plugin.views.sync.modules import _authorize_module_grant
 
         device = make_device("resolve-row-no-index", librenms_cf={"default": 772})
-        view = _view(_cache_view_class(), _post_request({}), live_librenms)
+        _view(_cache_view_class(), _post_request({}), live_librenms)
         module = install_module(device, make_module_bay(device, "Slot 1").name, "CARD", serial="OLD")
         item = _inventory_item(77, "CARD", "Slot 1", serial="NEW")
-        seed_inventory(view, device, [item], librenms_id=772)
+        seed_inventory(device, [item], librenms_id=772)
         token = _rendered_fields(device, "update-module-serial", 77)["inventory_binding"]
-        granted = _authorize_module_grant(view, device, "default", ACTION_UPDATE_SERIAL, token)
+        granted = _authorize_module_grant(device, "default", ACTION_UPDATE_SERIAL, token, user=make_request().user)
 
         with pytest.raises(GrantRefused) as excinfo:
             granted.grant.require(
@@ -387,11 +405,11 @@ class TestInventoryCacheContract:
         from netbox_librenms_plugin.views.sync.modules import _authorize_module_grant
 
         device = make_device("resolve-row-stale", librenms_cf={"default": 999})
-        view = _view(_cache_view_class(), _post_request({}), live_librenms)
-        seed_inventory(view, device, [_inventory_item(77, "CARD", "Te1/1/1")], librenms_id=555)
+        _view(_cache_view_class(), _post_request({}), live_librenms)
+        seed_inventory(device, [_inventory_item(77, "CARD", "Te1/1/1")], librenms_id=555)
 
         with pytest.raises(GrantRefused) as excinfo:
-            _authorize_module_grant(view, device, "default", ACTION_UPDATE_SERIAL, "any-token")
+            _authorize_module_grant(device, "default", ACTION_UPDATE_SERIAL, "any-token", user=make_request().user)
 
         assert excinfo.value.refusal is GrantRefusal.CACHE_MISSING
 
@@ -927,8 +945,8 @@ class TestInstallAndUpdateViews:
 
         from netbox_librenms_plugin.inventory_policy import load_inventory_policy
         from netbox_librenms_plugin.module_grants import ACTION_INSTALL_MODULE, RENDER_ATTRIBUTED, sign_module_grant
-        from netbox_librenms_plugin.sync_cache import cached_module_inventory
-        from netbox_librenms_plugin.views.sync.modules import InstallModuleView, _get_cached_module_snapshot
+        from netbox_librenms_plugin.tests.source_snapshot_helpers import module_inventory
+        from netbox_librenms_plugin.views.sync.modules import InstallModuleView
 
         device = make_device(f"view-install-holder-{phys_class}", librenms_cf={"default": 52})
         bay = make_module_bay(device, "Holder Bay")
@@ -936,14 +954,16 @@ class TestInstallAndUpdateViews:
         holder = _inventory_item(520, model, bay.name, phys_class=phys_class)
         view = InstallModuleView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, [holder], librenms_id=52)
-        inventory = cached_module_inventory(_get_cached_module_snapshot(device, "default", view.get_cache_key))
+        seed_inventory(device, [holder], librenms_id=52)
+        inventory = module_inventory(device)
         grant = sign_module_grant(
             page_device_id=device.pk,
             device_id=device.pk,
             server_key="default",
             action=ACTION_INSTALL_MODULE,
-            inventory_digest=module_inventory_snapshot_digest(inventory),
+            inventory_digest=module_inventory_snapshot_digest(
+                inventory, source=source_cache.read(device, Resource.MODULES, "default")
+            ),
             policy_fingerprint=load_inventory_policy(device.pk).fingerprint,
             render_mode=RENDER_ATTRIBUTED,
             ent_index=520,
@@ -976,10 +996,18 @@ class TestInstallAndUpdateViews:
         bay = make_module_bay(device, "Bind Error Bay")
         module_type = make_module_type("BIND-ERROR-CARD")
         interface = make_interface(device, "Ethernet68")
-        item = _inventory_item(
-            680, module_type.model, bay.name, _librenms_port_id=6680, _librenms_ifname=interface.name
+        item = _inventory_item(680, module_type.model, bay.name)
+        view, request = _rendered_post(
+            InstallModuleView,
+            device,
+            [item],
+            68,
+            live_librenms,
+            "install-module",
+            680,
+            ports=[{"port_id": 6680, "ifName": interface.name}],
+            transceivers=[transceiver_row(680, port_id=6680, model=module_type.model, serial="")],
         )
-        view, request = _rendered_post(InstallModuleView, device, [item], 68, live_librenms, "install-module", 680)
 
         with aborting_statement(lambda sql, params: sql.startswith('UPDATE "dcim_interface"')) as failed:
             response = view_post(view, request, pk=device.pk)
@@ -1005,7 +1033,7 @@ class TestInstallAndUpdateViews:
         view, request = _rendered_post(
             InstallModuleView, device, [rendered_item], 64, live_librenms, "install-module", 640
         )
-        seed_inventory(view, device, [replacement_item], librenms_id=64)
+        seed_inventory(device, [replacement_item], librenms_id=64)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1049,14 +1077,7 @@ class TestInstallAndUpdateViews:
         bay = make_module_bay(device, "Unresolved Install Bay")
         module_type = make_module_type("UNRESOLVED-INSTALL-CARD")
         interface = make_interface(device, "Ethernet55")
-        item = _inventory_item(
-            550,
-            module_type.model,
-            interface.name,
-            serial="LNMS-SN",
-            _librenms_port_id=5550,
-            _librenms_ifname=interface.name,
-        )
+        item = _inventory_item(550, module_type.model, interface.name, serial="LNMS-SN")
         # A crafted post: an index the snapshot does not carry, plus the identity and serial the
         # deleted form fallback used to read.
         request = _post_request(
@@ -1071,7 +1092,13 @@ class TestInstallAndUpdateViews:
             }
         )
         view = _view(InstallModuleView, request, live_librenms)
-        seed_inventory(view, device, [item], librenms_id=55)
+        seed_inventory(
+            device,
+            [item],
+            librenms_id=55,
+            ports=[{"port_id": 5550, "ifName": interface.name}],
+            transceivers=[transceiver_row(550, port_id=5550, model=module_type.model, serial="LNMS-SN")],
+        )
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1162,7 +1189,7 @@ class TestInstallAndUpdateViews:
         view, request = _rendered_post(
             UpdateModuleSerialView, device, [rendered_item], 65, live_librenms, "update-module-serial", 650
         )
-        seed_inventory(view, device, [replacement_item], librenms_id=65)
+        seed_inventory(device, [replacement_item], librenms_id=65)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1219,17 +1246,21 @@ class TestInstallAndUpdateViews:
         bay = make_module_bay(device, "OOB Serial Bay")
         module = install_module(device, bay.name, "OOB-SERIAL-CARD", serial="OLD-SN")
         host = _inventory_item(571, module.module_type.model, bay.name, serial="HOST-SN")
-        oob = _inventory_item(570, module.module_type.model, bay.name, serial="OOB-SN", _source="oob")
+        oob = _inventory_item(570, module.module_type.model, bay.name, serial="OOB-SN")
         view, request = _rendered_post(
             UpdateModuleSerialView,
             device,
-            [host, oob],
+            [host],
             57,
             live_librenms,
             "update-module-serial",
             571,
-            extra={"ent_index": "570"},
+            # The assessment offsets the OOB row 570 past host index 571.
+            extra={"ent_index": "1570"},
+            oob_inventory=[oob],
+            oob_id=10001,
         )
+        assert _assessed_oob_indices(device) == {1570}
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1248,7 +1279,7 @@ class TestInstallAndUpdateViews:
         item = _inventory_item(580, module.module_type.model, bay.name, serial="LNMS-SN")
         request = _post_request({"module_id": module.pk, "ent_index": 581, "server_key": "default"})
         view = _view(UpdateModuleSerialView, request, live_librenms)
-        seed_inventory(view, device, [item], librenms_id=58)
+        seed_inventory(device, [item], librenms_id=58)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1264,16 +1295,17 @@ class TestInstallAndUpdateViews:
         bay = make_module_bay(device, "Interface Bay")
         module = install_module(device, bay.name, "INTERFACE-CARD", serial="SN-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet54")
-        item = _inventory_item(
-            540,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=5540,
-            _librenms_ifname=interface.name,
-        )
+        item = _inventory_item(540, module.module_type.model, bay.name, serial=module.serial)
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 54, live_librenms, "update-module-interface", 540
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            54,
+            live_librenms,
+            "update-module-interface",
+            540,
+            ports=[{"port_id": 5540, "ifName": interface.name}],
+            transceivers=[transceiver_row(540, port_id=5540, model=module.module_type.model, serial="")],
         )
 
         with queued_events(request.user) as queued:
@@ -1297,23 +1329,26 @@ class TestInstallAndUpdateViews:
         module = install_module(device, bay.name, "STALE-INTERFACE-CARD", serial="SN-STALE-INTERFACE-CARD")
         original = make_interface(device, "Ethernet66")
         replacement = make_interface(device, "Ethernet67")
-        rendered_item = _inventory_item(
-            660,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=5660,
-            _librenms_ifname=original.name,
-        )
-        replacement_item = {
-            **rendered_item,
-            "_librenms_port_id": 5670,
-            "_librenms_ifname": replacement.name,
-        }
+        rendered_item = _inventory_item(660, module.module_type.model, bay.name, serial=module.serial)
+        replacement_item = {**rendered_item}
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [rendered_item], 66, live_librenms, "update-module-interface", 660
+            UpdateModuleInterfaceView,
+            device,
+            [rendered_item],
+            66,
+            live_librenms,
+            "update-module-interface",
+            660,
+            ports=[{"port_id": 5660, "ifName": original.name}],
+            transceivers=[transceiver_row(660, port_id=5660, model=module.module_type.model, serial="")],
         )
-        seed_inventory(view, device, [replacement_item], librenms_id=66)
+        seed_inventory(
+            device,
+            [replacement_item],
+            librenms_id=66,
+            ports=[{"port_id": 5670, "ifName": replacement.name}],
+            transceivers=[transceiver_row(660, port_id=5670, model=module.module_type.model, serial="")],
+        )
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1343,14 +1378,7 @@ class TestInstallAndUpdateViews:
             status="active",
         )
         interface = make_interface(device, "Ethernet63")
-        item = _inventory_item(
-            630,
-            expected.module_type.model,
-            expected_bay.name,
-            serial=expected.serial,
-            _librenms_port_id=5630,
-            _librenms_ifname=interface.name,
-        )
+        item = _inventory_item(630, expected.module_type.model, expected_bay.name, serial=expected.serial)
         # The rendered form names the expected module; the tampered post names the other one.
         view, request = _rendered_post(
             UpdateModuleInterfaceView,
@@ -1361,6 +1389,8 @@ class TestInstallAndUpdateViews:
             "update-module-interface",
             630,
             extra={"module_id": str(forged.pk)},
+            ports=[{"port_id": 5630, "ifName": interface.name}],
+            transceivers=[transceiver_row(630, port_id=5630, model=expected.module_type.model, serial="")],
         )
 
         response = view_post(view, request, pk=device.pk)
@@ -1383,14 +1413,7 @@ class TestInstallAndUpdateViews:
         module = install_module(device, bay.name, "UNRESOLVED-INTERFACE-CARD")
         interface = make_interface(device, "Ethernet61")
         # The one cached row is OOB, so no index at all makes this identity bindable.
-        item = _inventory_item(
-            610,
-            module.module_type.model,
-            interface.name,
-            _librenms_port_id=5610,
-            _librenms_ifname=interface.name,
-            _source="oob",
-        )
+        item = _inventory_item(610, module.module_type.model, interface.name)
         request = _post_request(
             {
                 "module_id": module.pk,
@@ -1401,7 +1424,7 @@ class TestInstallAndUpdateViews:
             }
         )
         view = _view(UpdateModuleInterfaceView, request, live_librenms)
-        seed_inventory(view, device, [item], librenms_id=61)
+        seed_inventory(device, [], librenms_id=61, oob_inventory=[item], oob_id=10001)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1427,33 +1450,25 @@ class TestInstallAndUpdateViews:
             [("view", Device), ("view", Module), ("view", ModuleBay), ("view", Interface), ("change", Interface)],
         )
         # The host row renders the update; the OOB row carries everything a successful bind needs.
-        host = _inventory_item(
-            591,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=5591,
-            _librenms_ifname=interface.name,
-        )
-        oob = _inventory_item(
-            590,
-            module.module_type.model,
-            interface.name,
-            _librenms_port_id=5590,
-            _librenms_ifname=interface.name,
-            _source="oob",
-        )
+        host = _inventory_item(591, module.module_type.model, bay.name, serial=module.serial)
+        oob = _inventory_item(590, module.module_type.model, interface.name)
         view, request = _rendered_post(
             UpdateModuleInterfaceView,
             device,
-            [host, oob],
+            [host],
             59,
             live_librenms,
             "update-module-interface",
             591,
             user=user,
-            extra={"ent_index": "590"},
+            # The assessment offsets the OOB row 590 past host index 591.
+            extra={"ent_index": "1590"},
+            ports=[{"port_id": 5591, "ifName": interface.name}],
+            transceivers=[transceiver_row(591, port_id=5591, model=module.module_type.model, serial="")],
+            oob_inventory=[oob],
+            oob_id=10001,
         )
+        assert _assessed_oob_indices(device) == {1590}
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1631,7 +1646,7 @@ class TestInstallAndUpdateViews:
         view, request = _rendered_post(
             view_class, device, rendered_inventory, 66, live_librenms, form, ent_index, extra=extra
         )
-        seed_inventory(view, device, changed_inventory, librenms_id=66)
+        seed_inventory(device, changed_inventory, librenms_id=66)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1664,7 +1679,7 @@ class TestInstallAndUpdateViews:
         request = _post_request(request_data)
         view_class = InstallBranchView if action == "install_branch" else InstallSelectedView
         view = _view(view_class, request, live_librenms)
-        seed_inventory(view, device, inventory, librenms_id=67)
+        seed_inventory(device, inventory, librenms_id=67)
 
         response = view_post(view, request, pk=device.pk)
 
@@ -1765,17 +1780,19 @@ class TestInstallAndUpdateViews:
         )
         user = grant(user, "change", Interface, constraints={"pk": allowed.pk})
         user = grant(user, "change", Interface, name="module-interface-scope-wide")
-        item = _inventory_item(
-            77,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=42,
-            _librenms_ifname=hidden.name,
-        )
+        item = _inventory_item(77, module.module_type.model, bay.name, serial=module.serial)
         # The page renders while the wide grant reaches the holder; the grant then narrows before the click.
         _view_unused, rendered = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 2, live_librenms, "update-module-interface", 77, user=user
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            2,
+            live_librenms,
+            "update-module-interface",
+            77,
+            user=user,
+            ports=[{"port_id": 42, "ifName": hidden.name}],
+            transceivers=[transceiver_row(77, port_id=42, model=module.module_type.model, serial="")],
         )
         user = _without_grants(user, "module-interface-scope-wide")
         request = make_request("post", rendered.POST.dict(), user=user, path="/modules/update-interface/")
@@ -1797,7 +1814,7 @@ class TestInstallAndUpdateViews:
         from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
         from netbox_librenms_plugin.views.sync.modules import UpdateModuleInterfaceView
 
-        device = make_device("module-port-holder-scope", librenms_cf={"default": 3})
+        device = seed_mapping(make_device("module-port-holder-scope"), own=3)
         bay = make_module_bay(device, "Port Holder Bay")
         module = install_module(device, bay.name, "PORT-HOLDER-CARD", serial="SN-PORT-HOLDER-CARD")
         own = make_interface(device, "Te1/1/3")
@@ -1808,16 +1825,18 @@ class TestInstallAndUpdateViews:
             [("view", Module), ("view", ModuleBay), ("view", Interface), ("change", Interface)],
         )
         user = grant(user, "view", Device, constraints={"pk": device.pk})
-        item = _inventory_item(
-            78,
-            module.module_type.model,
-            bay.name,
-            serial=module.serial,
-            _librenms_port_id=43,
-            _librenms_ifname=own.name,
-        )
+        item = _inventory_item(78, module.module_type.model, bay.name, serial=module.serial)
         _view_unused, rendered = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 3, live_librenms, "update-module-interface", 78, user=user
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            3,
+            live_librenms,
+            "update-module-interface",
+            78,
+            user=user,
+            ports=[{"port_id": 43, "ifName": own.name}],
+            transceivers=[transceiver_row(78, port_id=43, model=module.module_type.model, serial="")],
         )
         # The page offers no write for a port that is held, so the other device takes the port after the render.
         seed_mapping(held, own=43)
@@ -1840,17 +1859,6 @@ class TestModuleBindLockConflicts:
     The busy claim is real: a second connection holds the claim on the port in its open transaction.
     """
 
-    @staticmethod
-    def _bound_item(index, module_type, bay, interface, port_id, serial=""):
-        return _inventory_item(
-            index,
-            module_type.model,
-            bay.name,
-            serial=serial,
-            _librenms_port_id=port_id,
-            _librenms_ifname=interface.name,
-        )
-
     def test_the_install_rolls_back_when_the_bind_meets_a_busy_port_claim(self, live_librenms):
         from dcim.models import Module
 
@@ -1860,8 +1868,18 @@ class TestModuleBindLockConflicts:
         bay = make_module_bay(device, "Busy Install Bay")
         module_type = make_module_type("BUSY-INSTALL-CARD")
         interface = make_interface(device, "Ethernet81")
-        item = self._bound_item(810, module_type, bay, interface, 8101)
-        view, request = _rendered_post(InstallModuleView, device, [item], 81, live_librenms, "install-module", 810)
+        item = _inventory_item(810, module_type.model, bay.name)
+        view, request = _rendered_post(
+            InstallModuleView,
+            device,
+            [item],
+            81,
+            live_librenms,
+            "install-module",
+            810,
+            ports=[{"port_id": 8101, "ifName": interface.name}],
+            transceivers=[transceiver_row(810, port_id=8101, model=module_type.model)],
+        )
 
         with second_connection() as other:
             hold_port_claim(other, 8101, "default")
@@ -1882,10 +1900,16 @@ class TestModuleBindLockConflicts:
         installed = install_module(device, bay.name, "BUSY-REPLACE-OLD")
         new_type = make_module_type("BUSY-REPLACE-NEW")
         interface = make_interface(device, "Ethernet82")
-        item = self._bound_item(820, new_type, bay, interface, 8201)
+        item = _inventory_item(820, new_type.model, bay.name)
         view = ReplaceModuleView()
         view._librenms_api = live_librenms.api
-        seed_inventory(view, device, [item], librenms_id=82)
+        seed_inventory(
+            device,
+            [item],
+            librenms_id=82,
+            ports=[{"port_id": 8201, "ifName": interface.name}],
+            transceivers=[transceiver_row(820, port_id=8201, model=new_type.model)],
+        )
         _action, fields = rendered_modal_form(device, 820, "replace-module")
         request = _post_request(fields)
         view.setup(request)
@@ -1906,9 +1930,17 @@ class TestModuleBindLockConflicts:
         bay = make_module_bay(device, "Busy Update Bay")
         module = install_module(device, bay.name, "BUSY-UPDATE-CARD", serial="SN-BUSY-UPDATE-CARD")
         interface = make_interface(device, "Ethernet83")
-        item = self._bound_item(830, module.module_type, bay, interface, 8301, serial=module.serial)
+        item = _inventory_item(830, module.module_type.model, bay.name, serial=module.serial)
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 83, live_librenms, "update-module-interface", 830
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            83,
+            live_librenms,
+            "update-module-interface",
+            830,
+            ports=[{"port_id": 8301, "ifName": interface.name}],
+            transceivers=[transceiver_row(830, port_id=8301, model=module.module_type.model)],
         )
 
         with second_connection() as other:
@@ -1934,9 +1966,17 @@ class TestModuleBindLockConflicts:
         InterfaceTemplate.objects.create(module_type=module.module_type, name="c2/1", type="other")
         primary = make_interface(device, "Ethernet84")
         standalone = make_interface(device, "c2/1")
-        item = self._bound_item(840, module.module_type, bay, primary, 8401, serial=module.serial)
+        item = _inventory_item(840, module.module_type.model, bay.name, serial=module.serial)
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 84, live_librenms, "update-module-interface", 840
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            84,
+            live_librenms,
+            "update-module-interface",
+            840,
+            ports=[{"port_id": 8401, "ifName": primary.name}],
+            transceivers=[transceiver_row(840, port_id=8401, model=module.module_type.model)],
         )
 
         before_adoption = []
@@ -1978,9 +2018,17 @@ class TestModuleBindLockConflicts:
             InterfaceTemplate.objects.create(module_type=module.module_type, name=name, type="other")
         primary = make_interface(device, "Ethernet85")
         standalone_pks = {make_interface(device, name).pk for name in ("c2/1", "c2/2")}
-        item = self._bound_item(850, module.module_type, bay, primary, 8501, serial=module.serial)
+        item = _inventory_item(850, module.module_type.model, bay.name, serial=module.serial)
         view, request = _rendered_post(
-            UpdateModuleInterfaceView, device, [item], 85, live_librenms, "update-module-interface", 850
+            UpdateModuleInterfaceView,
+            device,
+            [item],
+            85,
+            live_librenms,
+            "update-module-interface",
+            850,
+            ports=[{"port_id": 8501, "ifName": primary.name}],
+            transceivers=[transceiver_row(850, port_id=8501, model=module.module_type.model)],
         )
         adoptions = []
 
@@ -2094,13 +2142,12 @@ class TestModulesActionResponse:
             "entPhysicalName": bay.name,
             "entPhysicalSerialNum": serial,
         }
-        payload = trusted_module_inventory_payload(
+        seed_mapped_modules(
             device,
             [inventory_item],
             server_key=self.SERVER_KEY,
             librenms_id=librenms_id,
         )
-        cache.set(self._cache_key(device), payload, 300)
         return inventory_item
 
     def test_htmx_install_swaps_the_module_tab_in_place(self, client, settings, django_capture_on_commit_callbacks):
@@ -2136,61 +2183,6 @@ class TestModulesActionResponse:
         assert '<span class="badge bg-success text-white">Installed</span>' in body
         assert Module.objects.filter(device=device, module_bay=bay, module_type=module_type).exists()
 
-    def test_legacy_binding_source_metadata_does_not_render_a_warning(
-        self,
-        client,
-        settings,
-        django_capture_on_commit_callbacks,
-    ):
-        """Obsolete cached binding metadata must not add a warning to a successful install."""
-        from django.core.cache import cache
-        from django.urls import reverse
-
-        from netbox_librenms_plugin.tests.conftest import (
-            make_device,
-            make_module_bay,
-            make_module_type,
-            make_superuser,
-        )
-        from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
-
-        self._configure_server(settings)
-        device = make_device("modules-action-legacy-binding-source")
-        bay = make_module_bay(device, "Legacy Bay")
-        module_type = make_module_type("LEGACY-CARD")
-        # Current producers cannot write this marker. A cache from an older process can still carry it
-        # during deployment, so the consumer must ignore it instead of reviving the removed warning.
-        inventory_item = {
-            "entPhysicalIndex": 8201,
-            "entPhysicalClass": "module",
-            "entPhysicalModelName": module_type.model,
-            "entPhysicalContainedIn": 0,
-            "entPhysicalName": bay.name,
-            "entPhysicalSerialNum": "LEGACY-ACTION-1",
-            "_binding_source": "post_fallback",
-        }
-        payload = trusted_module_inventory_payload(
-            device,
-            [inventory_item],
-            server_key=self.SERVER_KEY,
-            librenms_id=9205,
-        )
-        cache_key = DeviceModuleTableView().get_cache_key(device, "inventory", server_key=self.SERVER_KEY)
-        cache.set(cache_key, payload, 300)
-        user = make_superuser("modules-action-legacy-binding-source-user")
-        client.force_login(user)
-        fields = _rendered_fields(device, "install-module", 8201, user=user, server_key=self.SERVER_KEY)
-
-        with django_capture_on_commit_callbacks(execute=True):
-            response = client.post(
-                reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": device.pk}),
-                fields,
-                HTTP_HX_REQUEST="true",
-            )
-
-        assert response.status_code == 200
-        assert "Interface identity fallback used" not in response.content.decode()
-
     def test_htmx_action_keeps_the_page_and_sort_of_the_current_url(self, client, settings):
         """The re-rendered table honours the page's own query (page, per_page), not the action URL's empty one."""
         from django.urls import reverse
@@ -2200,7 +2192,7 @@ class TestModulesActionResponse:
         module_type = make_module_type("PAGED-CARD")
         # NetBox's EnhancedPaginator folds up to 5 orphans into the last page, so 7 rows make a real page 2.
         bays = [make_module_bay(device, f"Bay {number:02d}") for number in range(1, 8)]
-        payload = trusted_module_inventory_payload(
+        seed_mapped_modules(
             device,
             [
                 {
@@ -2216,7 +2208,6 @@ class TestModulesActionResponse:
             server_key=self.SERVER_KEY,
             librenms_id=9204,
         )
-        cache.set(self._cache_key(device), payload, 300)
         client.force_login(make_superuser())
         sync_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": device.pk})
         url = reverse("plugins:netbox_librenms_plugin:install_module", kwargs={"pk": device.pk})
@@ -2848,12 +2839,11 @@ def test_unmatched_inventory_offers_existing_bay_mapping_on_the_sync_page(client
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     TestModulesActionResponse()._configure_server(settings)
     device = make_device_with_module_bays("unmatched-existing-bay", ["RE0", "RE1"])
     module_type = make_module_type("ROUTING-CARD", manufacturer=device.device_type.manufacturer)
-    payload = trusted_module_inventory_payload(
+    seed_mapped_modules(
         device,
         [
             {
@@ -2877,7 +2867,6 @@ def test_unmatched_inventory_offers_existing_bay_mapping_on_the_sync_page(client
         server_key="prod",
         librenms_id=9201,
     )
-    cache.set(DeviceModuleTableView().get_cache_key(device, "inventory", server_key="prod"), payload, 300)
     cache.set("librenms_device_info_prod_9201", (True, {"device_id": 9201, "hostname": device.name}), 300)
     client.force_login(make_superuser("unmatched-existing-bay-user"))
     response = client.get(
@@ -3072,7 +3061,7 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
     TestModulesActionResponse()._configure_server(settings)
     device = make_device_with_module_bays("map-existing-view-perms", ["RE0"])
     module_type = make_module_type("VIEWPERM-CARD", manufacturer=device.device_type.manufacturer)
-    payload = trusted_module_inventory_payload(
+    seed_mapped_modules(
         device,
         [
             {
@@ -3099,7 +3088,6 @@ def test_the_map_existing_bay_button_needs_the_modals_view_permissions(client, s
     }
 
     try:
-        cache.set(snapshot_key, payload, 300)
         cache.set(device_info_key, (True, {"device_id": 9203, "hostname": device.name}), 300)
 
         # Positive control: with every permission _map_existing_bay requires, the modal opens and
@@ -3200,7 +3188,6 @@ def test_existing_bay_mapping_rejects_unavailable_targets(client, target):
 def test_preview_and_replace_compare_under_the_rules_and_store_the_librenms_text(client):
     """A legacy stored rule output names the hardware of the cached serial; the replacement stores the LibreNMS text."""
     from dcim.models import Module
-    from django.core.cache import cache
 
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.conftest import make_device, make_module_bay, make_module_type, make_superuser
@@ -3213,21 +3200,18 @@ def test_preview_and_replace_compare_under_the_rules_and_store_the_librenms_text
     module_type = make_module_type("serial-card", manufacturer=device.device_type.manufacturer)
     bay = make_module_bay(device, "Slot 1")
     installed = Module.objects.create(device=device, module_bay=bay, module_type=module_type, serial="OLD")
-    key = CacheMixin().get_cache_key(device, "inventory", server_key="default")
-    cache.set(
-        key,
-        trusted_module_inventory_payload(
-            device,
-            [
-                {
-                    "entPhysicalIndex": 100,
-                    "entPhysicalClass": "module",
-                    "entPhysicalName": "Slot 1",
-                    "entPhysicalModelName": module_type.model,
-                    "entPhysicalSerialNum": raw_serial,
-                }
-            ],
-        ),
+    CacheMixin().get_cache_key(device, "inventory", server_key="default")
+    seed_mapped_modules(
+        device,
+        [
+            {
+                "entPhysicalIndex": 100,
+                "entPhysicalClass": "module",
+                "entPhysicalName": "Slot 1",
+                "entPhysicalModelName": module_type.model,
+                "entPhysicalSerialNum": raw_serial,
+            }
+        ],
     )
     user = make_superuser()
     client.force_login(user)
@@ -3243,7 +3227,10 @@ def test_preview_and_replace_compare_under_the_rules_and_store_the_librenms_text
     assert response.status_code == 302
     assert not Module.objects.filter(pk=installed.pk).exists()
     assert Module.objects.get(module_bay=bay).serial == raw_serial
-    assert cache.get(key)["inventory"][0]["entPhysicalSerialNum"] == raw_serial
+    from netbox_librenms_plugin.tests.source_snapshot_helpers import stored_source_value
+    from netbox_librenms_plugin.acquisition.registry import Resource
+
+    assert stored_source_value(device, Resource.MODULES, "inventory")[0]["entPhysicalSerialNum"] == raw_serial
 
 
 @pytest.mark.django_db
@@ -3254,14 +3241,12 @@ def test_preview_and_replace_compare_under_the_rules_and_store_the_librenms_text
 def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint, mixed_manufacturers):
     """A batch compares every serial without querying rules for every item, and stores the LibreNMS text."""
     from dcim.models import Manufacturer, Module, VirtualChassis
-    from django.core.cache import cache
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
     from django.urls import reverse
 
     from netbox_librenms_plugin.models import NormalizationRule
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays, make_module_type, make_superuser
-    from netbox_librenms_plugin.views.mixins import CacheMixin
 
     device = make_device_with_module_bays("serial-rule-batch", ["Slot 1", "Slot 2", "Slot 3"], serial="BATCH-PAGE")
     module_type = make_module_type("Batch Card", manufacturer=device.device_type.manufacturer)
@@ -3324,9 +3309,7 @@ def test_bulk_install_reads_serial_rules_once_per_policy_phase(client, endpoint,
         )
         for row, chassis_index in zip(rows[1:4], (10, 11, 10), strict=True):
             row["entPhysicalContainedIn"] = chassis_index
-    cache.set(
-        CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, rows)
-    )
+    seed_mapped_modules(device, rows)
     user = make_superuser("serial-rule-batch-user")
     if endpoint == "install_branch":
         data = _rendered_fields(device, "install-branch", 1, user=user)
@@ -3358,11 +3341,10 @@ def _install_selected(client, device, rows, select):
     from django.urls import reverse
 
     from netbox_librenms_plugin.tests.conftest import make_superuser
-    from netbox_librenms_plugin.views.mixins import CacheMixin
 
-    cache.set(
-        CacheMixin().get_cache_key(device, "inventory", "default"), trusted_module_inventory_payload(device, rows)
-    )
+    # The snapshot answers only for the LibreNMS device that the stored mapping names.
+    seed_stored_mapping(device, {"default": {"id": 4601}}, save=True)
+    seed_inventory(device, rows, librenms_id=4601)
     user = make_superuser(f"{device.name}-user")
     data = {**_rendered_fields(device, "install-selected", user=user), "select": select}
     client.force_login(user)
@@ -3484,8 +3466,7 @@ def test_integrated_module_badge_tracks_the_active_theme():
 @pytest.mark.django_db
 @pytest.mark.parametrize("oob_index,oob_parent", [(-500, 0), (1, -500)])
 def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_parent):
-    """Negative OOB index fields prevent the refresh from caching an inventory snapshot."""
-    from django.core.cache import cache
+    """Negative OOB index fields block only the OOB scope: the host snapshot is cached and its row renders."""
 
     from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
@@ -3521,9 +3502,16 @@ def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_p
     response = view_post(view, request, pk=device.pk)
 
     assert response.status_code == 200
-    # The refused OOB payload makes the refresh incomplete, so it must cache no snapshot.
-    assert cache.get(view.get_cache_key(device, "inventory", server_key="default")) is None
-    assert b"OOB controller inventory fetch failed" in response.content
+    from netbox_librenms_plugin import source_cache
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.acquisition.resources import blocked_scopes
+
+    snapshot = source_cache.read(device, Resource.MODULES, "default")
+    assert snapshot is not None
+    assert set(blocked_scopes(snapshot, Resource.MODULES)) == {"oob"}
+    assert b"inventory/999/all" in response.content
+    assert b"Main card" in response.content
+    assert b"OOB card" not in response.content
 
 
 @pytest.mark.django_db
@@ -3558,7 +3546,7 @@ def test_refresh_rejects_a_negative_main_inventory_index(live_librenms):
 
     assert response.status_code == 200
     assert cache.get(view.get_cache_key(device, "inventory", server_key="default")) is None
-    assert b"Failed to fetch inventory from LibreNMS" in response.content
+    assert b"inventory/778/all" in response.content
 
 
 @pytest.mark.django_db
@@ -3624,7 +3612,7 @@ def test_a_selected_install_uses_each_members_destination_and_ignore_policy(clie
     )
     assert contexts[("index", 2)]["selected_device"].pk == member.pk
     cache_key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(cache_key, trusted_module_inventory_payload(page, rows))
+    seed_mapped_modules(page, rows)
     if member_visible:
         user = make_superuser("branch-owner-user")
     else:
@@ -3699,7 +3687,7 @@ def test_branch_install_refreshes_page_serial_after_waiting_for_its_lock(client)
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    seed_mapped_modules(page, rows)
     user = make_superuser("branch-fresh-page-user")
     fields = _rendered_fields(page, "install-branch", 1, user=user)
     changed = []
@@ -3810,7 +3798,7 @@ def test_branch_install_cuts_parent_bay_lookup_at_a_member_boundary(client, tran
             require_serial_match_parent=False,
         )
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
+    seed_mapped_modules(page, stack_inventory(rows, [page, member]))
     user = make_superuser("branch-boundary-user")
     client.force_login(user)
     try:
@@ -3878,7 +3866,7 @@ def _member_card_under_page_carrier(*, card_on_member):
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
+    seed_mapped_modules(page, stack_inventory(rows, [page, member]))
     return page, member, unrelated, card_type, key
 
 
@@ -3984,7 +3972,7 @@ def test_table_counts_a_bay_position_only_under_a_module_of_the_target_member(an
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
+    seed_mapped_modules(page, stack_inventory(rows, [page, member]))
     request = make_request("get", {"server_key": "default"}, user=make_superuser("position-boundary-user"), path="/m/")
     view = DeviceModuleTableView()
     view.setup(request, pk=page.pk)
@@ -4113,7 +4101,7 @@ def test_branch_install_runs_onto_the_signed_member_until_it_leaves_the_chassis(
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, member])))
+    seed_mapped_modules(page, stack_inventory(rows, [page, member]))
     user = make_superuser("branch-moved-user")
     fields = _rendered_fields(page, "install-branch", 2, user=user)
     assert fields["selected_device_id"] == str(member.pk)
@@ -4164,7 +4152,7 @@ def test_branch_install_releases_its_lock_before_rendering(client, valid_binding
         },
     ]
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    seed_mapped_modules(page, rows)
     user = make_superuser("branch-render-user")
     fields = _rendered_fields(page, "install-branch", 1, user=user)
     if not valid_binding:
@@ -4215,7 +4203,7 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
         "entPhysicalSerialNum": "RENDER-CARD",
     }
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, [row]))
+    seed_mapped_modules(page, [row])
     user = make_superuser("single-render-user")
     fields = _rendered_fields(page, "install-module", 1, user=user)
     if refusal != "missing":
@@ -4227,7 +4215,7 @@ def test_single_module_refusal_releases_its_lock_before_rendering(client, refusa
             serial="RENDER-CARD",
         )
         # The install drops the snapshot; a refresh caches the same rows, so the rendered grant still holds.
-        cache.set(key, trusted_module_inventory_payload(page, [row]))
+        seed_mapped_modules(page, [row])
     observed = []
     acquired = []
 
@@ -4675,9 +4663,7 @@ def test_selected_install_refreshes_target_serial_after_waiting_for_its_lock(
         )
         selected_index = 2
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(
-        key, trusted_module_inventory_payload(page, stack_inventory(rows, [page, target]) if selected_member else rows)
-    )
+    seed_mapped_modules(page, stack_inventory(rows, [page, target]) if selected_member else rows)
     user = make_superuser("selected-fresh-page-user")
     fields = _rendered_fields(page, "install-selected", user=user)
     client.force_login(user)
@@ -4803,7 +4789,7 @@ def test_a_writer_waiting_for_its_write_locks_refuses_a_change_committed_during_
         )
     before = tuple(Module.objects.filter(device=page).values_list("pk", "serial"))
     key = CacheMixin().get_cache_key(page, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(page, rows))
+    seed_mapped_modules(page, rows)
     content = render_module_tab(page)
     if writer == "install":
         action, fields = rendered_module_form(content, "install-module", 2)
@@ -4877,7 +4863,6 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         make_virtual_chassis,
     )
     from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
-    from netbox_librenms_plugin.views.mixins import CacheMixin
     from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
 
     page = make_device_with_module_bays("chassis-lock-page", ["Slot 1"], serial="CHASSIS-LOCK-PAGE")
@@ -4902,8 +4887,8 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
             "entPhysicalSerialNum": "SN-CHASSIS-LOCK",
         },
     ]
-    key = CacheMixin().get_cache_key(member, "inventory", "default")
-    cache.set(key, trusted_module_inventory_payload(member, stack_inventory(rows, [page, member])))
+    seed_mapping(member, "default", own=4602)
+    key = seed_inventory(member, stack_inventory(rows, [page, member]), librenms_id=4602)
     action, fields = rendered_module_form(render_module_tab(member), "install-module", 2)
     assert (action, fields["selected_device_id"]) == (
         reverse("plugins:netbox_librenms_plugin:install_module", args=[member.pk]),
@@ -5064,7 +5049,7 @@ class TestGenericModuleTypeFallback:
             "entPhysicalClass": "module",
             "entPhysicalSerialNum": "SN-GENERIC-REPLACE",
         }
-        seed_inventory(ReplaceModuleView(), device, [item], librenms_id=92)
+        seed_inventory(device, [item], librenms_id=92)
         _action, fields = rendered_modal_form(device, 920, "replace-module")
         request = _post_request(fields)
         view = _view(ReplaceModuleView, request, live_librenms)
@@ -5087,7 +5072,7 @@ class TestGenericModuleTypeFallback:
             "entPhysicalClass": "module",
             "entPhysicalSerialNum": "SN-GENERIC-PREVIEW",
         }
-        seed_inventory(ModuleMismatchPreviewView(), device, [item], librenms_id=93)
+        seed_inventory(device, [item], librenms_id=93)
         user = make_superuser()
         request = make_request("get", rendered_preview_query(device, 930, user=user), user=user)
         view = _view(ModuleMismatchPreviewView, request, live_librenms)
@@ -5169,7 +5154,6 @@ def test_the_modules_tab_refuses_only_a_chassis_inventory_that_is_not_a_stack(cl
 @pytest.mark.parametrize("in_chassis", [True, False], ids=["virtual-chassis", "standalone"])
 def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_tab(settings, in_chassis):
     """The linked controller reports one index twice; on a virtual chassis that hides the member of a row too."""
-    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.import_utils.virtual_chassis import VC_NUMBERING_UNRECOGNIZED
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
@@ -5181,13 +5165,15 @@ def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_
         "entPhysicalClass": "module",
         "entPhysicalName": "Controller card",
         "entPhysicalModelName": "CONTROLLER-CARD",
-        "_source": OOB_INVENTORY_SOURCE,
     }
     rows = stack_inventory([row], [page, member], on_member={2: 1}) if in_chassis else [row]
-    rows += [{**controller, "entPhysicalSerialNum": "CTRL-A"}, {**controller, "entPhysicalSerialNum": "CTRL-B"}]
+    controller_rows = [
+        {**controller, "entPhysicalSerialNum": "CTRL-A"},
+        {**controller, "entPhysicalSerialNum": "CTRL-B"},
+    ]
     cache.set(
         DeviceModuleTableView().get_cache_key(page, "inventory", server_key="default"),
-        trusted_module_inventory_payload(page, rows),
+        trusted_module_inventory_payload(page, rows, oob_inventory=controller_rows),
         300,
     )
 
@@ -5197,14 +5183,14 @@ def test_a_controller_index_that_two_rows_report_refuses_only_a_virtual_chassis_
     assert ("data-ent-index" in html) is (not in_chassis)
 
 
-def _module_tab_rows(device, rows, tag):
-    """Cache *rows* for *device*, build its Modules tab context as a page load does, and return the table rows."""
+def _module_tab_rows(device, rows, tag, *, oob_rows=None):
+    """Cache *rows* (and the OOB controller's *oob_rows*) for *device*; return the Modules tab rows of a page load."""
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     cache.set(
         DeviceModuleTableView().get_cache_key(device, "inventory", server_key="default"),
-        trusted_module_inventory_payload(device, rows),
+        trusted_module_inventory_payload(device, rows, oob_inventory=oob_rows),
         300,
     )
     view = DeviceModuleTableView()
@@ -5252,7 +5238,6 @@ def test_a_child_at_index_0_that_repeats_its_trays_serial_offers_no_conflict(set
 @pytest.mark.django_db
 def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(settings):
     """The include rule copies the row to mark it; the copy keeps the row's key, so its context is found."""
-    from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
     from netbox_librenms_plugin.models import InventoryIgnoreRule
     from netbox_librenms_plugin.tests.conftest import make_device_with_module_bays
 
@@ -5268,11 +5253,12 @@ def test_an_indexless_controller_row_that_a_rule_names_by_description_renders(se
         require_serial_match_parent=False,
         prefer_description=True,
     )
-    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD", _source=OOB_INVENTORY_SOURCE)
+    board = _entity(None, 0, "board", entity_class="other", model="CTRL-BOARD")
     board["entPhysicalDescr"] = "Controller management board"
-    rows = [_entity(1, 0, "Chassis", entity_class="chassis"), board]
 
-    shown = _module_tab_rows(device, rows, "controller-description")
+    shown = _module_tab_rows(
+        device, [_entity(1, 0, "Chassis", entity_class="chassis")], "controller-description", oob_rows=[board]
+    )
 
     assert "Controller management board" in [row["name"] for row in shown]
 

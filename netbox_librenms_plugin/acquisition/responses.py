@@ -1,6 +1,7 @@
 """One request builder and one contract per LibreNMS endpoint that acquisition reads."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Callable
 
 from netbox_librenms_plugin.acquisition.snapshot import Outcome, SourceRequest
@@ -12,11 +13,35 @@ from netbox_librenms_plugin.constants import (
     LIBRENMS_PORTS_COLUMNS,
 )
 from netbox_librenms_plugin.ip_addressing import parse_librenms_ip_entry
+from netbox_librenms_plugin.inventory_tree import entity_number
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
+from netbox_librenms_plugin.module_grants import duplicate_inventory_indices
 from netbox_librenms_plugin.utils import is_list_of_dicts
 
 HTTP_NOT_FOUND = 404
-_DEVICE_FIELDS = ("device_id", "ip", "os")
+_DEVICE_FIELDS = ("device_id", "ip", "os", "serial", "poller_group")
+INVENTORY_INDEX_REPEATED = (
+    "The LibreNMS inventory repeats an ENTITY index, so the rows of a containment query are unknown."
+)
+INVENTORY_PARENT_UNREADABLE = (
+    "A LibreNMS inventory row has no readable entPhysicalContainedIn, so the rows of a containment query are unknown."
+)
+INVENTORY_PARENT_CONTRADICTED = (
+    "A LibreNMS containment query or inventory row names a parent that the query or the inventory does not have, "
+    "so the rows of a containment query are unknown."
+)
+INVENTORY_PARENT_CYCLE = (
+    "A LibreNMS inventory row is its own parent or ancestor, so the rows of a containment query are unknown."
+)
+INVENTORY_CLASS_CONTRADICTED = (
+    "A LibreNMS inventory row has a class that its query does not ask for, so the rows of the query are unknown."
+)
+CONTAINMENT_REFUSALS = (
+    INVENTORY_INDEX_REPEATED,
+    INVENTORY_PARENT_UNREADABLE,
+    INVENTORY_PARENT_CONTRADICTED,
+    INVENTORY_PARENT_CYCLE,
+)
 
 
 @dataclass(frozen=True)
@@ -118,9 +143,24 @@ def _optional_text(row, fields):
     return all(row.get(field) is None or isinstance(row[field], str) for field in fields)
 
 
+def _optional_index(value):
+    return value is None or (type(value) in (int, str) and (value in (0, "0") or coerce_librenms_id(value) is not None))
+
+
+def _optional_scalar(row, fields):
+    return all(row.get(field) is None or type(row[field]) in (str, int, float) for field in fields)
+
+
+def _optional_serial(value):
+    # LibreNMS can report a JSON bool serial, which proves no part; a list or an object is malformed.
+    return value is None or type(value) in (str, int, float, bool)
+
+
 def _is_usable_port_row(port):
-    return coerce_librenms_id(port.get("port_id")) is not None and _optional_text(
-        port, ("ifName", "ifDescr", "ifAlias")
+    return (
+        coerce_librenms_id(port.get("port_id")) is not None
+        and _optional_text(port, ("ifName", "ifDescr", "ifAlias"))
+        and _optional_index(port.get("ifIndex"))
     )
 
 
@@ -235,6 +275,191 @@ def links(device_id):
         return decoded
 
     return Endpoint(SourceRequest(f"devices/{device_id}/links"), decode)
+
+
+# RFC 2737 PhysicalIndex is Integer32 1..2147483647, so the assessed OOB offset keeps every index small.
+_ENTITY_INDEX_MAX = 2**31 - 1
+
+
+def _is_non_negative_inventory_index(value):
+    if type(value) is int:
+        return 0 <= value <= _ENTITY_INDEX_MAX
+    if not (isinstance(value, str) and value.isascii() and value.isdigit()):
+        return False
+    number = entity_number(value)
+    return number is not None and number <= _ENTITY_INDEX_MAX
+
+
+def _inventory_contract(status, body, *, missing_is_empty=False):
+    if status == HTTP_NOT_FOUND and missing_is_empty:
+        return Decoded(Outcome.OBTAINED, value=[])
+    decoded = _rows_contract("inventory")(status, body)
+    if decoded.outcome is Outcome.OBTAINED and any(
+        value is not None and not _is_non_negative_inventory_index(value)
+        for row in decoded.value
+        for value in (row.get("entPhysicalIndex"), row.get("entPhysicalContainedIn"))
+    ):
+        return Decoded(
+            Outcome.FAILED,
+            reason="Inventory indices must be integers or ASCII digit strings from 0 to 2147483647, or absent.",
+        )
+    text_fields = ("entPhysicalName", "entPhysicalModelName", "entPhysicalDescr", "entPhysicalClass")
+    if decoded.outcome is Outcome.OBTAINED and not all(
+        _optional_index(row.get("ifIndex"))
+        and _optional_scalar(row, text_fields)
+        and _optional_serial(row.get("entPhysicalSerialNum"))
+        for row in decoded.value
+    ):
+        return Decoded(Outcome.FAILED, reason="Inventory rows contain an invalid index or text field.")
+    if decoded.outcome is Outcome.OBTAINED:
+        rows = librenms_inventory_rows(decoded.value)
+        # The kept body is what a capture exports, so it gets the same rows.
+        return Decoded(Outcome.OBTAINED, value=rows, body={**body, "inventory": rows})
+    return decoded
+
+
+def librenms_inventory_rows(inventory: list[dict]) -> list[dict]:
+    """
+    Return the inventory rows without any field whose name starts with an underscore.
+
+    The plugin marks its own inventory row fields with a leading underscore (for example the row key, the
+    transceiver API marker and the LibreNMS port id). LibreNMS reports no such field, so a response cannot set one.
+    """
+    return [{key: value for key, value in item.items() if not key.startswith("_")} for item in inventory]
+
+
+def inventory(device_id, *, missing_is_empty=False):
+    """Return physical inventory; a known device can opt into an empty 404 answer."""
+    return Endpoint(
+        SourceRequest(f"inventory/{device_id}/all"),
+        partial(_inventory_contract, missing_is_empty=missing_is_empty),
+    )
+
+
+def inventory_filtered(device_id, contained_in=None, *, physical_class=None, missing_is_empty=False):
+    """Return one inventory query without deriving its fallback rows."""
+    params = []
+    if physical_class is not None:
+        params.append(("entPhysicalClass", physical_class))
+    if contained_in is not None:
+        params.append(("entPhysicalContainedIn", str(contained_in)))
+    return Endpoint(
+        SourceRequest(f"inventory/{device_id}", tuple(params)),
+        partial(_inventory_contract, missing_is_empty=missing_is_empty),
+    )
+
+
+def inventory_fallback_required(filtered, params, http_status):
+    """Use full inventory only after a valid empty filtered success response."""
+    return _is_success(http_status) and filtered.outcome is Outcome.OBTAINED and not filtered.value and bool(params)
+
+
+def containment_refusal_reason(rows, queried, known) -> str:
+    """
+    Return why *rows* give no containment answer for the *queried* parents, else ""; import and every stack reader use it.
+
+    A repeated index, a row without a readable parent, a row or queried parent outside the *known* indices, or a
+    parent cycle makes the answer ambiguous: for example a stack root or a stack member drops out of the stack, so
+    the stack reads as a standalone device.
+    """
+    if duplicate_inventory_indices(rows):
+        return INVENTORY_INDEX_REPEATED
+    parents = [entity_number(row.get("entPhysicalContainedIn")) for row in rows]
+    if None in parents:
+        return INVENTORY_PARENT_UNREADABLE
+    if not {*parents, *queried} <= known:
+        return INVENTORY_PARENT_CONTRADICTED
+    indices = [entity_number(row.get("entPhysicalIndex")) for row in rows]
+    if _has_parent_cycle(dict(zip(indices, parents, strict=True))):
+        return INVENTORY_PARENT_CYCLE
+    return ""
+
+
+def _containment_refusal(rows, params, *, full_inventory):
+    """
+    Return a failure when the rows cannot answer a containment query, else None.
+
+    A filtered answer must hold only children of the queried parent. A full inventory must hold the queried
+    parent and the parent of each row, or the root 0.
+    """
+    queried = [entity_number(value) for field, value in params if field == "entPhysicalContainedIn"]
+    if not queried:
+        return None
+    known = {0, *(entity_number(row.get("entPhysicalIndex")) for row in rows)} if full_inventory else set(queried)
+    reason = containment_refusal_reason(rows, queried, known)
+    return Decoded(Outcome.FAILED, reason=reason) if reason else None
+
+
+def _has_parent_cycle(parent_of):
+    """Return whether the parent chain of an index comes back to an index of that chain."""
+    rooted = set()
+    for start in parent_of:
+        chain, node = set(), start
+        while node in parent_of and node not in rooted:
+            if node in chain:
+                return True
+            chain.add(node)
+            node = parent_of[node]
+        rooted |= chain
+    return False
+
+
+def _class_refusal(rows, params):
+    """Return a failure when a row of a class query answer reports another class, else None."""
+    for field, value in params:
+        if field == "entPhysicalClass" and any(row.get(field) not in (None, value) for row in rows):
+            return Decoded(Outcome.FAILED, reason=INVENTORY_CLASS_CONTRADICTED)
+    return None
+
+
+def effective_inventory(filtered, full, *, params, http_status) -> Decoded:
+    """Return the query rows, or the rows of an obtained full-inventory fallback under the same filters."""
+    if filtered.outcome is not Outcome.OBTAINED:
+        return Decoded(filtered.outcome, reason=filtered.reason)
+    if not inventory_fallback_required(filtered, params, http_status):
+        return (
+            _class_refusal(filtered.value, params)
+            or _containment_refusal(filtered.value, params, full_inventory=False)
+            or Decoded(Outcome.OBTAINED, value=filtered.value)
+        )
+    if full is None:
+        return Decoded(Outcome.NOT_REQUESTED, reason="The full inventory was not requested.")
+    if full.outcome is not Outcome.OBTAINED:
+        return Decoded(full.outcome, reason=full.reason)
+    rows = full.value
+    if refusal := _containment_refusal(rows, params, full_inventory=True):
+        return refusal
+    for field, value in params:
+        if field == "entPhysicalContainedIn":
+            parent = entity_number(value)
+            rows = [row for row in rows if parent is not None and entity_number(row.get(field)) == parent]
+        else:
+            rows = [row for row in rows if row.get(field) == value]
+    return Decoded(Outcome.OBTAINED, value=rows)
+
+
+def transceivers(device_id):
+    """Return the transceiver endpoint."""
+    contract = _rows_contract("transceivers")
+
+    def decode(status, body):
+        # A LibreNMS release without this route answers 404; inventory and ports still build the rows.
+        if status == HTTP_NOT_FOUND:
+            return Decoded(Outcome.NOT_APPLICABLE, reason="LibreNMS has no transceiver route.")
+        if not isinstance(body, dict) or body.get("status") != "ok":
+            return _failed_status(status, body)
+        decoded = contract(status, body)
+        if decoded.outcome is Outcome.OBTAINED and not all(
+            coerce_librenms_id(row.get("entity_physical_index")) is not None
+            and _optional_index(row.get("port_id"))
+            and _optional_scalar(row, ("model", "type"))
+            and _optional_serial(row.get("serial"))
+            for row in decoded.value
+        ):
+            return Decoded(Outcome.FAILED, reason="Transceiver rows contain an invalid identity or text field.")
+        return decoded
+
+    return Endpoint(SourceRequest(f"devices/{device_id}/transceivers"), decode)
 
 
 def _optional_link_id(value):
