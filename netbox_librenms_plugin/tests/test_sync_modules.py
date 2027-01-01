@@ -7199,7 +7199,7 @@ def test_a_name_conflict_names_no_module_type_outside_the_view_scope(settings, m
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("vendor_grant", ["view", "change", None])
-def test_the_carrier_rule_link_names_a_manufacturer_only_when_the_add_form_lists_it(settings, vendor_grant):
+def test_the_carrier_rule_link_requires_a_manufacturer_listed_by_the_add_form(settings, vendor_grant):
     """The NetBox form lists only the objects in the view scope."""
     from html import unescape
 
@@ -7221,10 +7221,15 @@ def test_the_carrier_rule_link_names_a_manufacturer_only_when_the_add_form_lists
 
     _html, rows = _render_rows(device, [_placement_row(4, 0, "Mystery Card", card.model, "CARRIER-LINK-SN")], user)
 
-    assert 'data-action="add-carrier-rule"' in rows[4]
-    assert (f"manufacturer={vendor.pk}&" in unescape(rows[4])) is (vendor_grant == "view")
-    # Without a manufacturer the rule applies to each vendor, so the link must not promise one.
-    assert ("with this device's manufacturer" in unescape(rows[4])) is (vendor_grant == "view")
+    row = unescape(rows[4])
+    if vendor_grant == "view":
+        assert 'data-action="add-carrier-rule"' in row
+        assert f"manufacturer={vendor.pk}&" in row
+        assert "with this device's manufacturer" in row
+    else:
+        assert 'data-action="add-carrier-rule"' not in row
+        assert f"manufacturer={vendor.pk}&" not in row
+        assert "with this device's manufacturer" not in row
 
 
 @pytest.mark.django_db
