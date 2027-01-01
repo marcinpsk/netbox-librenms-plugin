@@ -17,7 +17,6 @@ from core.models import ObjectChange
 from dcim.models import Device, Interface, MACAddress
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.urls import reverse
 from extras import events
 from ipam.models import VLAN, VRF, IPAddress, VLANGroup
 from utilities.ordering import naturalize_interface
@@ -53,7 +52,13 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     seed_mapping,
 )
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_vlans, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    grant,
+    ip_tab,
+    make_user_with_perms,
+    messages_on,
+    submit_ip_selection,
+)
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
@@ -589,18 +594,14 @@ def seed_ip_rows(device, rows):
 
 
 def post_ip_sync(client, device, addresses, *, extra=None):
-    """Post the IP sync of *device* for *addresses*, with the missing interfaces created; *extra* adds fields."""
-    data = {
-        "server_key": SERVER_KEY,
-        "create-missing-interfaces-toggle": "on",
-        "select": [f"{address}/24" for address in addresses],
-        **{f"vrf_{address}/24": "" for address in addresses},
-        **(extra or {}),
-    }
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_device_ip_addresses", kwargs={"object_type": "device", "pk": device.pk}
+    """Select *addresses* in the tab's draft, then post the IP sync that creates missing interfaces; *extra* adds fields."""
+    return submit_ip_selection(
+        client,
+        device,
+        [f"{address}/24" for address in addresses],
+        server_key=SERVER_KEY,
+        **{"create-missing-interfaces-toggle": "on", **(extra or {})},
     )
-    return client.post(url, data)
 
 
 def commit_when_the_ip_tab_writes(monkeypatch, pk, commit):
@@ -632,36 +633,28 @@ def _ip_tab_chassis(tag, names):
     return page, [make_interface(member, name, iface_type="1000base-t") for name in names]
 
 
-@transactional_db_with_all_apps()
-def test_a_stale_row_in_the_ip_tab_retries_the_batch_and_every_row_syncs(client, monkeypatch):
-    device, (stale, fine) = _ip_tab_chassis("late-write-ip", ["Ethernet2/1", "Ethernet2/2"])
+@pytest.mark.django_db
+def test_the_ip_tab_adopts_the_member_interfaces_that_its_rows_show(client):
+    """The name alone is ambiguous, but each row links the member-2 interface that the port name means."""
+    device, (first, second) = _ip_tab_chassis("late-write-ip", ["Ethernet2/1", "Ethernet2/2"])
     seed_ip_rows(device, [("198.18.20.10", 7020, "Ethernet2/1"), ("198.18.21.10", 7021, "Ethernet2/2")])
     client.force_login(make_superuser("late-write-ip-user"))
+    page = ip_tab(client, device, server_key=SERVER_KEY).html
+    assert all(f'href="{interface.get_absolute_url()}"' in page for interface in (first, second))
 
-    with second_connection() as other:
-        commits = commit_at_the_fresh_read(
-            monkeypatch,
-            stale.pk,
-            lambda: commit_row_change(other, Interface, stale.pk, {"label": "set by another operation"}),
-        )
-        response = post_ip_sync(client, device, ["198.18.20.10", "198.18.21.10"])
+    response = post_ip_sync(client, device, ["198.18.20.10", "198.18.21.10"])
 
-    assert commits.commits == 1
     assert response.status_code == 302
-    assert messages_on(response.wsgi_request) == [("success", "Created IP addresses: 198.18.20.10/24, 198.18.21.10/24")]
-    stale.refresh_from_db()
-    assert (stale.label, stale.description) == ("set by another operation", "Ethernet2/1 uplink")
-    assert read_mapping(stale).own_id(SERVER_KEY) == 7020
-    assert IPAddress.objects.get(address="198.18.20.10/24").assigned_object == stale
-    fine.refresh_from_db()
-    assert fine.description == "Ethernet2/2 uplink"
-    assert IPAddress.objects.get(address="198.18.21.10/24").assigned_object == fine
+    for address, port_id, interface in (("198.18.20.10/24", 7020, first), ("198.18.21.10/24", 7021, second)):
+        interface.refresh_from_db()
+        assert read_mapping(interface).own_id(SERVER_KEY) == port_id
+        assert IPAddress.objects.get(address=address).assigned_object == interface
 
 
 @transactional_db_with_all_apps()
 @COMMIT_POINTS
 def test_a_row_that_leaves_the_change_scope_in_the_ip_tab_is_never_written(client, monkeypatch, commit_point):
-    """The retry finds no interface of the port's name, so it creates one; the renamed row keeps its values."""
+    """The user approved the interface that then lost the port's name, so the retry writes nothing at all."""
     device, (interface,) = _ip_tab_chassis(f"late-write-ip-scope-{commit_point}", ["eth2/1"])
     seed_ip_rows(device, [("198.18.22.10", 7022, "eth2/1")])
     client.force_login(
@@ -681,13 +674,13 @@ def test_a_row_that_leaves_the_change_scope_in_the_ip_tab_is_never_written(clien
 
     assert commits.commits == 1
     assert response.status_code == 302
-    assert messages_on(response.wsgi_request) == [("success", "Created IP addresses: 198.18.22.10/24")]
+    ((level, text),) = messages_on(response.wsgi_request)
+    assert level == "warning" and "198.18.22.10/24" in text and "assumptions.taken_interface" in text
     interface.refresh_from_db()
     assert (interface.name, interface.description) == ("private-link", "")
     assert read_mapping(interface).own_id(SERVER_KEY) is None
-    created = Interface.objects.get(device=interface.device, name="eth2/1")
-    assert read_mapping(created).own_id(SERVER_KEY) == 7022
-    assert IPAddress.objects.get(address="198.18.22.10/24").assigned_object == created
+    assert not Interface.objects.filter(device=interface.device, name="eth2/1").exists()
+    assert not IPAddress.objects.filter(address="198.18.22.10/24").exists()
 
 
 # ---------------------------------------------------------------------------

@@ -5,9 +5,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from ipaddress import ip_interface
 
+from dcim.models import Device
 from django.contrib.contenttypes.models import ContentType
 from ipam.models import VRF
 
+from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.acquisition.resources import port_vrf_id
 from netbox_librenms_plugin.acquisition.snapshot import Outcome
@@ -42,17 +44,242 @@ def row_view_block(state, target=None):
     return ViewBlock.INTERFACE if target is WITHHELD else None
 
 
-def first_shown_vrf_id(enriched_ip, visible_vrf_ids):
-    """Return the VRF that the row's select shows first: its NetBox VRF or its suggested VRF when viewable, else Global."""
-    shown = (enriched_ip["vrf_id"], enriched_ip.get("suggested_vrf_id"))
-    return next((pk for pk in shown if pk is not None and pk in visible_vrf_ids), None)
+def shown_vrf_id(row):
+    """Return the VRF that the row's select shows: its NetBox VRF, else its suggested VRF, when offered; None is Global."""
+    offered = {vrf.pk for vrf in row.get("vrfs") or ()}
+    # The assessment sets vrf_id or suggested_vrf_id, never both.
+    return next(
+        (pk for pk in (row.get("vrf_id"), row.get("suggested_vrf_id")) if pk is not None and pk in offered), None
+    )
+
+
+def apply_vrf_choices(rows, choices, scope):
+    """
+    Return the assessed rows, each row of *choices* decided in the VRF that the user chose for it.
+
+    A choice of a VRF that the row no longer offers, or of the VRF that the row shows anyway, leaves
+    the row as the assessment decided it. A row that a hidden object blocks keeps its block.
+
+    Args:
+        rows (list[dict]): The rows of :func:`assess`, before the web readers convert their objects to URLs.
+        choices (dict[str, int | None]): The chosen VRF pk of each row ID; None is Global.
+        scope (SyncViewScope): The actor's view scope on the subject.
+
+    Returns:
+        list[dict]: The rows; a decided row is a new dict.
+
+    """
+    rules = IPRuleMatcher.load()
+    decided = []
+    for row in rows:
+        vrf_id = choices.get(row.get("row_id"), shown_vrf_id(row))
+        offered = vrf_id is None or any(vrf.pk == vrf_id for vrf in row.get("vrfs") or ())
+        if row.get("view_block") is not None or not offered or vrf_id == shown_vrf_id(row):
+            decided.append(row)
+        else:
+            decided.append(_row_in_vrf(row, vrf_id, scope, rules))
+    return decided
+
+
+def vrf_address_ids(addresses, vrf_id):
+    """
+    Return the pks of the NetBox addresses equal to a row's address that are in *vrf_id*, in pk order.
+
+    The row's operation and the writer, under its row locks, both name the addresses that the row acts
+    on here, so the writer can refuse a row whose addresses are not the ones the user approved.
+
+    Args:
+        addresses (Iterable[IPAddress]): The viewable NetBox addresses equal to the row's address.
+        vrf_id (int | None): The VRF of the row; None is Global.
+
+    """
+    return sorted(ip.pk for ip in addresses if ip.vrf_id == vrf_id)
+
+
+def offers_selection(record):
+    """Return whether the writer can take the row: an IP mapping or a hidden object refuses it."""
+    return not (record.get("ip_rule_block") or record.get("view_block") or record.get("host_block"))
+
+
+def address_ids_text(address_ids):
+    """Return the address pks of :func:`vrf_address_ids` as the text that an IP row operation signs."""
+    return ",".join(str(pk) for pk in address_ids)
+
+
+@dataclass(frozen=True)
+class IPRowIdentity:
+    """The source row that one IP row operation synchronizes: its canonical row ID."""
+
+    row: str
+
+
+@dataclass(frozen=True)
+class IPRowChoices:
+    """The VRF that the row shows, which the user chose or kept; None is Global."""
+
+    vrf: int | None
+
+
+@dataclass(frozen=True)
+class IPRowAssumptions:
+    """
+    The state that the user saw: the row status, its NetBox addresses in the VRF (pks), and its interface.
+
+    ``port`` is the LibreNMS port of the row and ``interface_name`` the name that the row shows: an
+    interface that the sync creates takes that name and binds that port. ``owner`` is the chassis member
+    of the interface, or the member that a created interface gets; None on a standalone subject.
+    ``taken_interface`` is the unbound interface of that member that the sync binds instead of creating one.
+    """
+
+    status: str
+    addresses: str
+    interface: int | None
+    port: int | None
+    interface_name: str | None
+    owner: int | None
+    taken_interface: int | None
+
+
+@dataclass(frozen=True)
+class IPRowEffects:
+    """The address that the sync writes in the chosen VRF."""
+
+    address: str
+
+
+@intent.register
+@dataclass(frozen=True)
+class IPRowSync:
+    """Synchronize one IP row in the VRF it shows, from the state that the user selected it in."""
+
+    RESOURCE = intent.Resource.IP_ADDRESS
+    ACTION = "sync_row"
+
+    identity: IPRowIdentity
+    choices: IPRowChoices
+    assumptions: IPRowAssumptions
+    effects: IPRowEffects
+
+    def claims(self):
+        """Claim only the row: the writer takes the host, interface and owner locks itself, row by row."""
+        return ()
+
+
+def ip_row_operation(row):
+    """
+    Return the operation that selecting one IP row of the web table approves, or None when the row offers none.
+
+    Args:
+        row (dict): A row of the web reader, with ``row_id``, ``vrf_address_ids`` and ``interface_id``.
+
+    Returns:
+        IPRowSync | None: The operation, or None for a row without an identity or one the writer refuses.
+
+    """
+    if row.get("row_id") is None or not offers_selection(row):
+        return None
+    return IPRowSync(
+        IPRowIdentity(row["row_id"]),
+        IPRowChoices(shown_vrf_id(row)),
+        IPRowAssumptions(
+            str(row.get("status") or ""),
+            address_ids_text(row["vrf_address_ids"]),
+            row.get("interface_id"),
+            normalize_librenms_port_id(row.get("port_id")),
+            row["interface_name"] if isinstance(row.get("interface_name"), str) else None,
+            row.get("owner_id"),
+            row.get("taken_interface_id"),
+        ),
+        IPRowEffects(row["ip_with_mask"]),
+    )
+
+
+def offer_ip_rows(rows, context):
+    """
+    Give each web row the operation that selecting it approves and the confirmation-intent token of that operation.
+
+    Args:
+        rows (list[dict]): The rows of the web reader, with ``row_id``, ``vrf_address_ids`` and ``interface_id``.
+        context (IntentContext | None): The user, subject and server that the tokens belong to. None offers nothing.
+
+    """
+    for row in rows:
+        operation = ip_row_operation(row) if context is not None else None
+        row["operation"] = operation
+        row["evidence_token"] = intent.offer(operation, context).token if operation is not None else ""
+
+
+# The keys that name a NetBox object or a decision on one; a view-blocked row carries none of them.
+_NETBOX_IDENTITY = frozenset(
+    {
+        "netbox_ip",
+        "netbox_ip_id",
+        "original_vrf_id",
+        "vrf",
+        "exists",
+        "netbox_addresses",
+        "netbox_interface",
+        "librenms_vrf",
+        "can_create_vrf",
+        "suggested_vrf_id",
+        "vrf_suggested_from",
+        "rule_block",
+        "ip_rule_block",
+        "host_block",
+    }
+)
+
+
+def _row_in_vrf(row, vrf_id, scope, rules):
+    """
+    Return *row* decided in *vrf_id*: the address exists when a viewable NetBox address equals it, and is Synced in *vrf_id*.
+
+    ``netbox_ip`` becomes the one viewable address in *vrf_id*, else the only viewable address, else None.
+    As in the table, the row is Synced only when that one address is on the row's interface.
+    """
+    key = row["ip_with_mask"]
+    state = scope.address_states([key])[key]
+    # A block that another request made after the assessment refuses the row, as an assessed block does.
+    if (view_block := row_view_block(state)) is not None:
+        blocked = {name: value for name, value in row.items() if name not in _NETBOX_IDENTITY}
+        blocked.update(vrf_id=None, status="blocked", view_block=view_block)
+        return blocked
+    visible = sorted(state.visible, key=lambda ip: ip.pk)
+    in_vrf = [ip for ip in visible if ip.vrf_id == vrf_id]
+    decided = {
+        name: value
+        for name, value in row.items()
+        if name not in ("vrf_id", "suggested_vrf_id", "status", "ip_rule_block", "host_block", "exists")
+    }
+    decided.update(vrf_id=vrf_id, exists=bool(visible), netbox_addresses=visible)
+    if visible:
+        interface = row.get("netbox_interface")
+        on_interface = len(in_vrf) == 1 and interface is not None and in_vrf[0].assigned_object == interface
+        decided["status"] = "matched" if on_interface else "update"
+        decided["netbox_ip"] = in_vrf[0] if len(in_vrf) == 1 else visible[0] if len(visible) == 1 else None
+    else:
+        # The address left NetBox; the VRF it had there still counts as its own.
+        decided["status"] = "matched" if row["vrf_id"] is not None and row["vrf_id"] == vrf_id else "sync"
+    rule, held = decide_ip_row_rule(rules, key, vrf_id, row.get("netbox_interface"), visible)
+    if rule is not None:
+        decided["ip_rule_block"] = row_ip_rule_block(rule)
+        if held:
+            decided["status"] = "matched"
+        elif decided["status"] == "matched":
+            decided["status"] = "update"
+    else:
+        # The writer decides the IP mapping first, then refuses a host that a hidden address holds in the VRF.
+        host = (host_key(row["ip_address"]), vrf_id)
+        if (host_block := row_view_block(scope.host_states([host])[host])) is not None:
+            decided["host_block"] = host_block
+    return decided
 
 
 def decide_ip_row_rule(rules, ip_with_mask, vrf_id, interface, netbox_addresses):
     """
     Return the IP mapping that ignores a row in *vrf_id*, and whether the ignored row shows Synced.
 
-    The table and the VRF verify both decide a row here. An ignored row shows Synced when NetBox
+    The table and a VRF choice both decide a row here. An ignored row shows Synced when NetBox
     holds the address in *vrf_id* on the row's interface, also when another interface holds it too.
 
     Args:
@@ -81,8 +308,13 @@ def decide_ip_row_rule(rules, ip_with_mask, vrf_id, interface, netbox_addresses)
 
 
 def _port_key(port_id):
-    """Return the one key form the port map uses; LibreNMS types an id as int here and str there."""
-    return str(port_id)
+    """
+    Return the one key form the port map uses: the canonical LibreNMS port ID, or None for an ID that is not one.
+
+    LibreNMS types an ID as int here and as text there ("007" is port 7). A row whose port ID is not a
+    clean positive integer names no port, so it shows no interface name and creates no interface.
+    """
+    return normalize_librenms_port_id(port_id)
 
 
 def ip_assignment_ports(ports_by_id, bound_ports_by_id, source_port_id, interface, server_key, owner):
@@ -127,7 +359,7 @@ def _management_ip(device_record):
     return ip_value.strip() if isinstance(ip_value, str) else ""
 
 
-def _index_snapshot_ports(ports, ip_data, bound_port_keys):
+def _index_snapshot_ports(ports, row_port_keys, bound_port_keys):
     """
     Index the snapshot's ports for the IP rows and for the interface rules.
 
@@ -137,21 +369,21 @@ def _index_snapshot_ports(ports, ip_data, bound_port_keys):
 
     Args:
         ports (list[dict]): The snapshot's port rows.
-        ip_data (list[dict]): The snapshot's IP rows.
-        bound_port_keys (set[str]): The :func:`_port_key` of each port bound to an interface in scope.
+        row_port_keys (list[int | None]): The :func:`_port_key` of each IP row of the snapshot.
+        bound_port_keys (set[int]): The :func:`_port_key` of each port bound to an interface in scope.
 
     Returns:
         tuple[dict, dict]: The records of the ports the rows name, and the records of the ports bound
             to interfaces in scope, both keyed by :func:`_port_key`.
 
     """
-    wanted = {_port_key(row["port_id"]) for row in ip_data}
+    wanted = set(row_port_keys) - {None}
     ports_by_id = {}
     bound_ports_by_id = {}
     for port in ports:
-        if port.get("port_id") is None:
+        key = _port_key(port.get("port_id"))
+        if key is None:
             continue
-        key = _port_key(port["port_id"])
         if key in wanted:
             ports_by_id.setdefault(key, port)
         elif key in bound_port_keys:
@@ -161,13 +393,13 @@ def _index_snapshot_ports(ports, ip_data, bound_port_keys):
     return ports_by_id, bound_ports_by_id
 
 
-def _vrf_identities(ports_by_id, ip_data, vrf_rows):
+def _vrf_identities(ports_by_id, row_port_keys, vrf_rows):
     """
     Return the LibreNMS VRF identity of each port the rows name and that LibreNMS tags with a VRF.
 
     Args:
         ports_by_id (dict): The records of the ports the rows name, keyed by :func:`_port_key`.
-        ip_data (list[dict]): The snapshot's IP rows.
+        row_port_keys (list[int | None]): The :func:`_port_key` of each IP row of the snapshot.
         vrf_rows (list[dict] | None): The snapshot's VRF rows; None when no port names a VRF.
 
     Returns:
@@ -175,8 +407,7 @@ def _vrf_identities(ports_by_id, ip_data, vrf_rows):
 
     """
     tagged_ports = {}
-    for row in ip_data:
-        port_key = _port_key(row["port_id"])
+    for port_key in row_port_keys:
         port = ports_by_id.get(port_key)
         if port is None:
             continue
@@ -205,6 +436,8 @@ class IPAssessment:
     """The IP rows of one source snapshot, assessed against NetBox for one user."""
 
     rows: list
+    # The snapshot's port records: every reader of the row IDs passes them to identify_ip_sync_rows.
+    ports: list
     # The records of the ports the rows name; None for a port the snapshot lacks.
     ports_by_id: dict
     # The records of the ports bound to interfaces in scope: evidence for the interface rules only.
@@ -224,7 +457,7 @@ class _Assessment:
         """
         Assess the snapshot's IP rows against current NetBox state, as the request user may see it.
 
-        The table, the verify and the sync all read the rows through this method, so they agree.
+        The table, the row read and the sync all read the rows through this method, so they agree.
         It reads the snapshot and NetBox only.
 
         Args:
@@ -254,9 +487,10 @@ class _Assessment:
             for interface in prefetch_mappings(scope.interfaces())
             if (port_id := read_mapping(interface).own_id(server_key)) is not None
         }
-        ports_by_id, bound_ports_by_id = _index_snapshot_ports(
-            snapshot.value(resource, "ports"), ip_data, bound_port_keys
-        )
+        # One conversion per row: every reader of the rows' ports takes these keys.
+        row_port_keys = [_port_key(ip_entry["port_id"]) for ip_entry in ip_data]
+        ports = snapshot.value(resource, "ports")
+        ports_by_id, bound_ports_by_id = _index_snapshot_ports(ports, row_port_keys, bound_port_keys)
         # The dropdown lists only VRFs the user may view; identity matching is scoped separately.
         vrfs = list(visible_to(VRF.objects.all(), self.actor))
         rows = self._enrich_rows(
@@ -268,16 +502,18 @@ class _Assessment:
             vrfs,
             source_address_counts,
             ports_by_id,
-            _vrf_identities(ports_by_id, ip_data, vrf_rows),
+            _vrf_identities(ports_by_id, row_port_keys, vrf_rows),
+            row_port_keys,
         )
         assignments = [(row, target) for row, target in rows if target is not None]
         self._add_rule_blocks(assignments, (ports_by_id, bound_ports_by_id), server_key)
         enriched_data = [row for row, _target in rows]
-        self._add_ip_rule_blocks(rows, address_states, {vrf.pk for vrf in vrfs})
-        self._add_host_blocks(scope, enriched_data, {vrf.pk for vrf in vrfs})
+        self._add_ip_rule_blocks(rows, address_states)
+        self._add_host_blocks(scope, enriched_data)
         self._flag_management_ip(enriched_data, mgmt_ip)
         return IPAssessment(
-            rows=identify_ip_sync_rows(enriched_data),
+            rows=identify_ip_sync_rows(enriched_data, ports),
+            ports=ports,
             ports_by_id=ports_by_id,
             bound_ports_by_id=bound_ports_by_id,
             mgmt_ip=mgmt_ip,
@@ -295,6 +531,7 @@ class _Assessment:
         source_address_counts,
         ports_by_id,
         vrf_identities,
+        row_port_keys,
     ):
         """
         Enrich each IP row with its NetBox address, interface and VRF suggestion.
@@ -308,8 +545,8 @@ class _Assessment:
         """
         vrf_matches = scope.vrf_matches(vrf_identities)
         bases = []
-        for ip_entry in ip_data:
-            port_info = ports_by_id.get(_port_key(ip_entry["port_id"]))
+        for ip_entry, port_key in zip(ip_data, row_port_keys, strict=True):
+            port_info = ports_by_id.get(port_key)
             enriched_ip = self._create_base_ip_entry(ip_entry, obj, vrfs)
             if port_info:
                 enriched_ip["interface_name"] = port_info.get(interface_name_field)
@@ -319,7 +556,7 @@ class _Assessment:
         )
 
         enriched = []
-        for enriched_ip, target in zip(bases, targets, strict=True):
+        for enriched_ip, target, port_key in zip(bases, targets, row_port_keys, strict=True):
             state = address_states[enriched_ip["ip_with_mask"]]
             view_block = row_view_block(state, target)
             if view_block is not None:
@@ -328,15 +565,46 @@ class _Assessment:
                 enriched.append((enriched_ip, None))
                 continue
             interface = target.interface if isinstance(target, VisibleInterface) else None
+            enriched_ip["netbox_addresses"] = state.visible
             ip_address = self._matching_netbox_ip(enriched_ip, source_address_counts, state.visible, interface)
             if ip_address:
                 self._enrich_existing_ip(enriched_ip, ip_address, interface)
             if interface is not None:
                 enriched_ip["interface_name"] = interface.name
                 enriched_ip["netbox_interface"] = interface
-            self._add_vrf_suggestion(enriched_ip, vrf_identities.get(_port_key(enriched_ip["port_id"])), vrf_matches)
+            self._add_vrf_suggestion(enriched_ip, vrf_identities.get(port_key), vrf_matches, port_key)
             enriched.append((enriched_ip, target if interface is not None else None))
+        self._add_owners(scope, enriched, row_port_keys, ports_by_id, interface_name_field)
         return enriched
+
+    @staticmethod
+    def _add_owners(scope, enriched, row_port_keys, ports_by_id, interface_name_field):
+        """
+        Stamp ``owner_id`` on each row of a chassis: the member of its interface, or the member that a created interface gets.
+
+        The writer resolves the member of a created interface the same way, so the row signs that member,
+        and in ``taken_interface_id`` the unbound interface of that member that the writer takes instead.
+        A member that the actor cannot view, or no member, signs None. A standalone subject signs None: the
+        token's context names it.
+        """
+        subject = scope.subject
+        if not isinstance(subject, Device) or subject.virtual_chassis_id is None:
+            return
+        open_rows = [
+            (row, port_key)
+            for (row, target), port_key in zip(enriched, row_port_keys, strict=True)
+            if row.get("view_block") is None and target is None
+        ]
+        targets = scope.created_interface_targets(
+            (ports_by_id.get(port_key) for _row, port_key in open_rows), interface_name_field
+        )
+        for (row, _port_key_value), (owner_id, interface_id) in zip(open_rows, targets, strict=True):
+            row["owner_id"] = owner_id
+            row["taken_interface_id"] = interface_id
+        visible_ids = scope.chassis.visible_ids
+        for row, target in enriched:
+            if target is not None:
+                row["owner_id"] = target.owner.pk if target.owner.pk in visible_ids else None
 
     def _matching_netbox_ip(self, enriched_ip, source_address_counts, ip_matches, interface):
         """
@@ -381,7 +649,7 @@ class _Assessment:
                 break
 
     @staticmethod
-    def _add_vrf_suggestion(enriched_ip, librenms_vrf, vrf_matches):
+    def _add_vrf_suggestion(enriched_ip, librenms_vrf, vrf_matches, port_key):
         """
         Carry the source identity, and suggest or offer a create only for an address NetBox does not hold.
 
@@ -395,12 +663,12 @@ class _Assessment:
         # and preselecting a VRF on it contradicts the "Synced" status the row renders.
         if enriched_ip.get("vrf_id") is not None or enriched_ip.get("exists"):
             return
-        match = vrf_matches[_port_key(enriched_ip["port_id"])]
+        match = vrf_matches[port_key]
         if not match.blocks_create:
             enriched_ip["can_create_vrf"] = True
         elif match.suggested is not None:
-            # Its own key, never vrf_id: that one means "the VRF NetBox has for this row", and the
-            # verify path reads it to decide whether an address is already synced.
+            # Its own key, never vrf_id: that one means "the VRF NetBox has for this row", and a
+            # VRF choice reads it to decide whether an address is already synced.
             enriched_ip["suggested_vrf_id"] = match.suggested.pk
             enriched_ip["vrf_suggested_from"] = {"name": librenms_vrf["name"], "matched_by": match.matched_by}
 
@@ -472,25 +740,24 @@ class _Assessment:
             if (blocked := rules.first_blocked_port(ports, disclose)) is not None:
                 enriched_ip["rule_block"] = row_rule_block(*blocked)
 
-    def _add_ip_rule_blocks(self, row_targets, address_states, visible_vrf_ids):
+    def _add_ip_rule_blocks(self, row_targets, address_states):
         """
         Stamp each row whose address an IP mapping ignores in the VRF the row selects first.
 
-        The VRF select shows the row's NetBox VRF or its suggested VRF when the user may view it,
-        else Global. A VRF change re-decides the row in ``SingleIPAddressVerifyView``, with the same
-        :func:`decide_ip_row_rule`. A view-blocked row is not decided: the block wins.
+        The VRF select shows :func:`shown_vrf_id`. A VRF choice decides the row again in
+        :func:`apply_vrf_choices`, with the same :func:`decide_ip_row_rule`. A view-blocked row is not
+        decided: the block wins.
 
         Args:
             row_targets (list[tuple[dict, VisibleInterface | None]]): Each row and its interface.
             address_states (dict): The :class:`AddressState` of each ``address/prefix``.
-            visible_vrf_ids (set[int]): The VRFs the select lists.
 
         """
         rules = IPRuleMatcher.load()
         for enriched_ip, target in row_targets:
             if enriched_ip.get("view_block") is not None:
                 continue
-            vrf_id = first_shown_vrf_id(enriched_ip, visible_vrf_ids)
+            vrf_id = shown_vrf_id(enriched_ip)
             ip_with_mask = enriched_ip["ip_with_mask"]
             interface = target.interface if target is not None else None
             rule, held = decide_ip_row_rule(
@@ -506,22 +773,21 @@ class _Assessment:
                 enriched_ip["status"] = "update"
 
     @staticmethod
-    def _add_host_blocks(scope, rows, visible_vrf_ids):
+    def _add_host_blocks(scope, rows):
         """
         Stamp ``host_block`` on each row whose host a hidden address holds in the VRF the row selects first.
 
         The writer refuses such a row in that VRF, so the row offers no selection. The VRF select stays
-        open: ``SingleIPAddressVerifyView`` decides another VRF with :meth:`SyncViewScope.host_conflicts`.
+        open: :func:`apply_vrf_choices` decides another VRF the same way.
         A row that a view block or an IP mapping refuses first is not decided.
 
         Args:
             scope (SyncViewScope): The actor's view scope.
             rows (list[dict]): The enriched rows.
-            visible_vrf_ids (set[int]): The VRFs the select lists.
 
         """
         decided = [
-            (row, (row["ip_address"], first_shown_vrf_id(row, visible_vrf_ids)))
+            (row, (row["ip_address"], shown_vrf_id(row)))
             for row in rows
             if row.get("view_block") is None and not row.get("ip_rule_block")
         ]

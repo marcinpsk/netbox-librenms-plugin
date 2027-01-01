@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 import pytest
 from playwright.sync_api import expect
 
-from test_sync_cache_browser import STYLE_PATH, TEMPLATE_DIR, _add_page_scripts
+from test_sync_cache_browser import STYLE_PATH, TEMPLATE_DIR, _add_page_scripts, _navigation_loader
 from test_sync_page_layout_browser import NETBOX_PAGE_CSS
 
 
@@ -149,7 +149,7 @@ def render_tab(
 def load_tab(page, tab, key, **kwargs):
     page.clock.install(time=NOW)
     page.set_content(
-        f"<style>{CSS}</style><div id='librenms-sync-tabs'>"
+        f"<style>{CSS}</style>{_navigation_loader()}<div id='librenms-sync-tabs'>"
         f"<div class='tab-pane' data-tab-id='{tab}s'>{render_tab(tab, key, **kwargs)}</div></div>"
     )
     page.add_style_tag(path=str(STYLE_PATH))
@@ -655,6 +655,7 @@ def test_a_filter_answer_without_a_snapshot_shows_only_its_own_errors(page, tab,
     page.set_content(f"""<style>{CSS}</style><div id="librenms-sync-cache-state"></div>
         <script id="librenms-sync-cache-initial" type="application/json">{json.dumps({tab_id: _state("ready")})}</script>
         <script id="librenms-sync-cache-contract" type="application/json">{json.dumps(contract)}</script>
+        {_navigation_loader()}
         <div id="librenms-sync-tabs" data-active-tab="{tab_id}"><div class="tab-pane" data-tab-id="{tab_id}">
         {render_tab(tab, key, filter_errors=() if invalid else ["Old error."])}</div></div>""")
     _add_page_scripts(page)

@@ -474,7 +474,7 @@ class TestIPAddressHTTPAndORM:
     def _assessed(self, view, device):
         snapshot = source_cache.read(device, Resource.IP_ADDRESSES, "default")
         assert snapshot is not None
-        from netbox_librenms_plugin.views.base.ip_addresses_view import read_ip_assessment
+        from netbox_librenms_plugin.sync_rows import read_ip_assessment
 
         return read_ip_assessment(view.request, device, snapshot, "default")
 
@@ -588,8 +588,8 @@ class TestIPAddressHTTPAndORM:
         assert response.status_code == 200
         assert len(list(context["table"].data)) == 2
         assert live_librenms.server.requests == []
-        assert assessment.ports_by_id["101"]["ifName"] == "Ethernet1"
-        assert assessment.ports_by_id["202"] is None
+        assert assessment.ports_by_id[101]["ifName"] == "Ethernet1"
+        assert assessment.ports_by_id[202] is None
 
     @pytest.mark.parametrize(
         "body",
