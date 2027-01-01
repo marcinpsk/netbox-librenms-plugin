@@ -200,6 +200,25 @@ def module_device(netbox_api: NetBoxAPI, placement: dict) -> Iterator[Callable[.
         netbox_api.delete(path)
 
 
+def refresh_tab(page: Page, tab: str, button: str) -> None:
+    """
+    Refresh the data of a sync tab with its button, and wait until the page shows the new data for good.
+
+    The status check after a refresh reads the tab once more. That swap replaces the rows, so a click before it is lost.
+    """
+    page.evaluate(
+        """tab => {
+            window.tabReadAgain = false;
+            document.addEventListener('htmx:afterSettle', event => {
+                if (event.detail.xhr.responseURL.includes(`/sync-cache-fragment/${tab}/`)) window.tabReadAgain = true;
+            });
+        }""",
+        tab,
+    )
+    page.get_by_role("button", name=button).click()
+    page.wait_for_function("window.tabReadAgain", timeout=60_000)
+
+
 @pytest.fixture(scope="session")
 def browser_type_launch_args(browser_type_launch_args: dict) -> dict:
     # The browser talks only to the local stack, so a proxy from the environment must not apply.

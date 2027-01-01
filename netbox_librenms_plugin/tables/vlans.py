@@ -1,10 +1,14 @@
+from itertools import repeat
+
 import django_tables2 as tables
 from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 from netbox.tables.columns import ToggleColumn
 
+from netbox_librenms_plugin.assessment.vlans import GLOBAL, VLANState, scope_choice
 from netbox_librenms_plugin.constants import LIBRENMS_VLAN_STATE_ACTIVE
 from netbox_librenms_plugin.sync_filters import EMPTY_CELL_VALUES, FilterColumn, FilterSpec, cell_text
+from netbox_librenms_plugin.tables.draft_rows import draft_row_attrs, with_problem_marker
 from netbox_librenms_plugin.utils import (
     get_vlan_sync_css_class,
     note_icon,
@@ -16,6 +20,24 @@ from netbox_librenms_plugin.utils import (
 
 # The label of the group option that selects no group.
 _NO_GROUP_LABEL = "-- No Group (Global) --"
+# The option of a row without a usable scope; the user cannot select it.
+_SELECT_GROUP_LABEL = "-- Select a group --"
+# The status text and the hint of a row whose VID has no single scope or VLAN, so the row offers no operation.
+_GROUP_TIE = (
+    "Select a VLAN group",
+    "VID exists in multiple groups at the same scope level. Please select the target group.",
+)
+_GROUP_UNAVAILABLE = ("Select a VLAN group", "The chosen VLAN group is not available. Please select another group.")
+_GLOBAL_TIE = ("Several global VLANs", "NetBox has several global VLANs with this VID. Please select a group.")
+
+
+def _unresolved(record):
+    """Return the status text and the hint of a row that resolves to no single VLAN, or None."""
+    if record.get("resolution") == VLANState.UNAVAILABLE:
+        return _GROUP_UNAVAILABLE
+    if record.get("resolution") == VLANState.AMBIGUOUS:
+        return _GLOBAL_TIE if record["scope"] == GLOBAL else _GROUP_TIE
+    return None
 
 
 class _VLANSelectionColumn(ToggleColumn):
@@ -24,7 +46,11 @@ class _VLANSelectionColumn(ToggleColumn):
     def render(self, value, bound_column, record):
         if record.get("vid_error"):
             return ""
-        return super().render(value, bound_column, record)
+        checkbox = with_problem_marker(super().render(value, bound_column, record), record)
+        if _unresolved(record) is None:
+            return checkbox
+        # Without JavaScript the review step takes the row with the group that the user selected in it.
+        return format_html('{}<noscript><input type="checkbox" name="select" value="{}"></noscript>', checkbox, value)
 
 
 class LibreNMSVLANTable(tables.Table):
@@ -51,21 +77,33 @@ class LibreNMSVLANTable(tables.Table):
         }
         row_attrs = {
             "data-vlan-id": lambda record: None if record.get("vid_error") else record.get("vlan_id"),
+            **draft_row_attrs(lambda record: record.get("row_key")),
         }
 
     def __init__(self, *args, vlan_groups=None, **kwargs):
         super().__init__(*args, **kwargs)
+        # A row renders the same on every page and in a row read: no position-dependent even/odd class.
+        self._counter = repeat(0)
         self.tab = "vlans"
         self.prefix = "vlans_"
-        self.vlan_groups = vlan_groups or []
+        # The value and the label of each option of the group select.
+        self._scope_options = [
+            ("", _SELECT_GROUP_LABEL),
+            (GLOBAL, _NO_GROUP_LABEL),
+            *((scope_choice(group.pk), self._group_label(group)) for group in vlan_groups or ()),
+        ]
         # Donor "migrated mode" renders no form, so per-row submit buttons must become status text.
         self.migrated_to_marker = False
 
     selection = _VLANSelectionColumn(
         orderable=False,
         visible=True,
-        attrs={"td": {"data-col": "selection"}, "input": {"name": "select"}},
+        attrs={
+            "td": {"data-col": "selection"},
+            "input": {"name": "select", "disabled": lambda record: None if record.get("operation") else "disabled"},
+        },
         accessor="vlan_id",
+        checked=lambda value, record: record.get("selected"),
     )
 
     vlan_id = tables.Column(
@@ -154,8 +192,7 @@ class LibreNMSVLANTable(tables.Table):
         """Return the visible text of the group cell: the option its select shows."""
         if record.get("vid_error"):
             return ""
-        group = self._selected_group(record)
-        return self._group_label(group) if group is not None else _NO_GROUP_LABEL
+        return dict(self._scope_options)[self._shown_scope(record)]
 
     def text_type(self, record):
         """Return the visible text of the type cell."""
@@ -172,6 +209,8 @@ class LibreNMSVLANTable(tables.Table):
         """Return the visible text of the status cell: the row action or the row state."""
         if record.get("vid_error"):
             return ""
+        if (unresolved := _unresolved(record)) is not None:
+            return unresolved[0]
         return vlan_sync_action_label(
             record.get("vlan_id"),
             record.get("exists_in_netbox", False),
@@ -184,19 +223,14 @@ class LibreNMSVLANTable(tables.Table):
         """Return whether a LibreNMS VLAN state is active."""
         return value == LIBRENMS_VLAN_STATE_ACTIVE or value == "active"
 
-    def _selected_group(self, record):
-        """
-        Return the VLAN group the row's dropdown selects, or None for no group.
-
-        The dropdown selects the group the row's operation synchronizes into. A group that is not in
-        the dropdown selects no option, so the dropdown shows no group.
-        """
-        selected_group_id = record.get("group_choice_id")
-        return next((group for group in self.vlan_groups if group.pk == selected_group_id), None)
+    def _shown_scope(self, record):
+        """Return the value of the option that the row's select shows: the scope that its operation writes to, or ""."""
+        scope = record.get("scope")
+        return scope if any(scope == value for value, _label in self._scope_options) else ""
 
     def _actions_enabled(self, record):
         """Return whether the row offers an operation that a row control can submit."""
-        return not self.migrated_to_marker and bool(record.get("confirmation_intent"))
+        return not self.migrated_to_marker and record.get("operation") is not None
 
     @staticmethod
     def _group_label(group):
@@ -244,61 +278,38 @@ class LibreNMSVLANTable(tables.Table):
 
         return format_html('<span class="{}">{}</span>{}', css_class, text, rule_note)
 
-    def name_cell(self, record):
-        """Return the markup of the name cell, as the rendered table shows it."""
-        name = record.get("name")
-        return self.default if name in EMPTY_CELL_VALUES else self.render_name(name, record)
-
     def render_vlan_group_selection(self, value, record):
         """
         Render per-row VLAN group dropdown.
 
-        Auto-selects based on matching priority:
-        1. Existing NetBox VLAN's group (if exists_in_netbox)
-        2. Unique VID match (if VID exists in exactly one group)
-        3. No selection (with warning icon if ambiguous)
+        It selects the scope that the row's operation synchronizes into. A row without a single scope or
+        VLAN gets a hint.
         """
         if record.get("vid_error"):
             return ""
-        vlan_id = record.get("vlan_id")
-        selected_group = self._selected_group(record)
-        selected_pk = selected_group.pk if selected_group is not None else None
-
-        # Build the select element using format_html_join to prevent XSS
+        shown = self._shown_scope(record)
         options_html = format_html_join(
             "",
-            '<option value="{}" data-scope="{}"{}>{}</option>',
-            [("", "", "", _NO_GROUP_LABEL)]
-            + [
-                (
-                    group.pk,
-                    group.scope_id if group.scope_id else "",
-                    " selected" if group.pk == selected_pk else "",
-                    self._group_label(group),
-                )
-                for group in self.vlan_groups
+            '<option value="{}"{}{}>{}</option>',
+            [
+                (value, " selected" if value == shown else "", "" if value else " disabled", label)
+                for value, label in self._scope_options
+                # The row offers the empty option only while it shows no scope.
+                if value or not shown
             ],
         )
-
-        # The token travels only with a submitted row, so it stays disabled until the script posts it.
+        # sync_draft.js sends a new scope as the row's draft choice; a page without JavaScript posts it for its review.
+        # A required select gets no clear button; without a scope, "required" would stop the submit of the form.
         select_html = format_html(
-            '<input type="hidden" name="confirmation_intent" value="{}" disabled>'
             '<select name="vlan_group_{}" class="form-select form-select-sm vlan-sync-group-select"'
-            ' data-vlan-id="{}" data-vlan-name="{}">{}</select>',
-            record.get("confirmation_intent") or "",
-            vlan_id,
-            vlan_id,
-            record.get("name", ""),
+            ' data-draft-choice="group"{}>{}</select>',
+            record.get("vlan_id"),
+            " required" if shown else "",
             options_html,
         )
 
-        # Add warning icon if ambiguous (VID exists in multiple groups at same priority level)
-        if record.get("is_ambiguous") and not record.get("exists_in_netbox"):
-            warning_html = note_icon(
-                "mdi-alert text-warning ms-1",
-                "VID exists in multiple groups at the same scope level. Please select the target group.",
-            )
-            return format_html("{}{}", select_html, warning_html)
+        if (unresolved := _unresolved(record)) is not None:
+            return format_html("{}{}", select_html, note_icon("mdi-alert text-warning ms-1", unresolved[1]))
 
         return select_html
 
@@ -312,6 +323,8 @@ class LibreNMSVLANTable(tables.Table):
         """Render the action or state for one VLAN synchronization row."""
         if record.get("vid_error"):
             return ""
+        if (unresolved := _unresolved(record)) is not None:
+            return format_html('<span class="text-danger">{}</span>', unresolved[0])
         return render_vlan_sync_action(
             record.get("vlan_id"),
             record.get("exists_in_netbox", False),

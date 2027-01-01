@@ -35,6 +35,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     ip_tab,
     make_user_with_perms,
     read_ip_row,
+    draft_state,
     select_ip_rows,
     submit_ip_selection,
     write_ip_rows,
@@ -117,12 +118,11 @@ def _actions(row_html):
 
 def _choose(client, subject, row_id, vrf_id, *, server_key=SERVER_KEY):
     """Post the VRF choice command of one row, as the row's VRF select does."""
-    table = ip_tab(client, subject, server_key=server_key).table
+    tab = ip_tab(client, subject, server_key=server_key)
     return client.post(
-        table["data-choice-url"],
+        tab.table["data-choice-url"],
         {
-            "draft_id": table["data-draft-id"],
-            "expected_revision": table["data-draft-revision"],
+            **draft_state(tab),
             "row": row_id,
             "value": vrf_id,
         },

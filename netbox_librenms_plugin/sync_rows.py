@@ -5,16 +5,20 @@ A converted tab builds its table from the whole assessed snapshot and the user's
 render and the row read call the same builder, and both render the rows through ``ROWS_TEMPLATE``, so a
 row read answers the row exactly as the table shows it. The eligibility, the checkbox state and the
 evidence of each row are computed at every render from the draft and the current assessment, never stored.
-A row's evidence is the confirmation-intent token of the operation that the row offers (``IPRowSync``):
-the draft keeps the token the user checked, and the submit verifies it against the current rows.
+A row's evidence is the confirmation-intent token of the operation that the row offers: the draft keeps
+the token the user checked, and the submit verifies it against the current rows. ``DraftTab`` holds what
+differs between the tabs.
 """
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from dcim.models import Interface
+from django.core.exceptions import BadRequest
 from django.template.loader import render_to_string
 from django.urls import reverse
+from django_tables2.utils import AttributeDict
 
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin import source_cache
@@ -27,27 +31,341 @@ from netbox_librenms_plugin.assessment.ip_addresses import (
     shown_vrf_id,
     vrf_address_ids,
 )
-from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent, SelectionDraft
+from netbox_librenms_plugin.selection_draft import (
+    Assignment,
+    DraftConflict,
+    Intent,
+    SelectionDraft,
+    hidden_selection,
+)
 from netbox_librenms_plugin.sync_cache import SyncTab
 from netbox_librenms_plugin.sync_filters import filter_sync_table, selection_scope
 from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.sync_view_scope import SyncViewScope, parse_vrf_id
 from netbox_librenms_plugin.tables.ipaddresses import IPAddressTable
-from netbox_librenms_plugin.utils import get_interface_name_field, resolve_set_primary_ip
+from netbox_librenms_plugin.utils import get_interface_name_field, normalize_ip_sync_row_id, resolve_set_primary_ip
 
-IP_TAB = SyncTab.IP_ADDRESSES
-# A device and a virtual machine show one IP table; the draft key names the subject's model.
-IP_TABLE_VARIANT = "ipaddresses"
 # The draft choice that holds a row's VRF: "" is Global, else the VRF pk.
 VRF_CHOICE = "vrf"
 ROWS_TEMPLATE = "netbox_librenms_plugin/inc/sync_table_rows.html"
+# The path that a submit names for a row that offers no operation now.
+ROW_UNAVAILABLE = "row.unavailable"
 # The header of every draft command answer: the draft revision after the command.
 REVISION_HEADER = "X-Draft-Revision"
+# The header of every draft command answer: the number of selected rows that the page does not show.
+HIDDEN_HEADER = "X-Draft-Hidden"
 # The HX-Trigger events that tell the page's draft writer to read one row, or the tab's results, again.
 ROW_STALE_EVENT = "lnms-row-stale"
 RESULTS_STALE_EVENT = "lnms-results-stale"
-# The IP tab's draft commands and submits accept only the IP row operation.
-IP_ROW_POLICY = intent.RoutePolicy(frozenset({(intent.Resource.IP_ADDRESS, IPRowSync.ACTION, intent.Role.PRIMARY)}))
+
+
+@dataclass(frozen=True)
+class RowVerification:
+    """The outcome of verifying selected row tokens: the approved operations, and what refused."""
+
+    # The verified operation of each approved row, by row key.
+    approved: dict
+    # Each refused group: its row keys and the changed facts (``confirmation_intent`` paths).
+    stale: tuple = ()
+    # The tokens that refused before any comparison: invalid, expired, foreign or missing.
+    invalid: int = 0
+
+
+@dataclass(frozen=True)
+class Disclosure:
+    """What the page of a bulk submit showed: its rows, the rows it showed as selected, and its count of hidden ones."""
+
+    shown: frozenset
+    checked: frozenset
+    hidden: int
+
+    def covers(self, entries, live):
+        """
+        Return whether the page disclosed every row that the submit would write.
+
+        Args:
+            entries (Mapping[str, Entry]): The claimed draft entries.
+            live (Iterable[str]): The keys of the selected rows that the submit would write.
+
+        """
+        shown_live = {key for key in live if key in self.shown}
+        return shown_live <= self.checked and hidden_selection(entries, self.shown) <= self.hidden
+
+
+@dataclass(frozen=True)
+class DraftTab:
+    """One sync tab that keeps its selection in the user's draft: what the shared draft code must know of it."""
+
+    tab: SyncTab
+    # The draft key names the subject's model, so a device and a virtual machine can share one variant.
+    variant: str
+    # The snapshot resource of the rows.
+    resource: Resource
+    # The row operations that the draft commands and the submits of the tab accept.
+    policy: intent.RoutePolicy
+    # Returns whether a posted value is a canonical row key.
+    is_row_key: Callable[[object], bool]
+    # Returns the row key of a row operation.
+    operation_key: Callable[[object], str]
+    # The field of an assessed row that holds its row key, or None for a row without an identity.
+    key_field: str
+    # Returns the name of a row in a message, by its row key.
+    row_label: Callable[[str], str]
+    # The route name of each draft command, by the table attribute that carries its URL.
+    command_routes: dict[str, str]
+    # The route name of the row read.
+    row_route: str
+
+    def _identity(self, request, obj, server_key, snapshot):
+        scope = selection_scope(request, obj, server_key, self.tab.value)
+        return (request.user, obj, self.tab, self.variant, server_key, scope, snapshot.snapshot_id)
+
+    def _published_generation(self, obj, server_key):
+        snapshot = source_cache.read(obj, self.resource, server_key)
+        return snapshot.snapshot_id if snapshot is not None else None
+
+    def open(self, request, obj, server_key, snapshot):
+        """Return the request user's draft for a presentation of the snapshot; only the published snapshot starts one."""
+        return SelectionDraft.open(
+            *self._identity(request, obj, server_key, snapshot),
+            published=lambda: self._published_generation(obj, server_key),
+        )
+
+    def peek(self, request, obj, server_key, snapshot):
+        """Return the request user's draft for a read of a part of the tab, or an empty one that is never stored."""
+        # No published generation: `open` starts no draft then.
+        return SelectionDraft.open(*self._identity(request, obj, server_key, snapshot), published=lambda: None)
+
+    def find(self, request, obj, server_key, snapshot):
+        """Return the request user's stored draft of the snapshot that a command read, or None."""
+        return SelectionDraft.find(*self._identity(request, obj, server_key, snapshot))
+
+    def authentic_operation(self, request, obj, server_key, token):
+        """
+        Return the row operation that *token* signs for this user, subject and server, or None.
+
+        A selection approves no write, so it compares no state: ``confirmation_intent.verify`` checks only the
+        token itself (authentic, not expired, of this context), and the submit verifies the state.
+        """
+        context = intent.context_for(request.user, obj, server_key)
+        if context is None or not isinstance(token, str) or not token:
+            return None
+        verification = intent.verify(
+            [token],
+            policy=self.policy,
+            context=context,
+            rebuild=lambda approved: [(operation, operation) for operation in approved],
+        )
+        verified = [
+            offer.operation
+            for result in verification.results
+            if isinstance(result, intent.Verified)
+            for offer in result.members
+        ]
+        return verified[0] if len(verified) == 1 else None
+
+    def offered(self, rows):
+        """Return the operation that each assessed row offers now, or None, by row key."""
+        return {row[self.key_field]: row.get("operation") for row in rows if row[self.key_field] is not None}
+
+    def verify_tokens(self, request, obj, server_key, tokens, offered):
+        """
+        Verify *tokens* against the operations that the rows offer now.
+
+        ``confirmation_intent.verify`` authenticates each token for this user, subject and server, and
+        compares its operation with the one that the row offers now. A token whose row is gone, changed or
+        refused, and an expired or foreign token, approve nothing; the writer checks again under its locks.
+
+        Args:
+            request (HttpRequest): The request; its user is the actor.
+            obj (Device | VirtualMachine): The subject of the sync page.
+            server_key (str): The LibreNMS server of the tab.
+            tokens (Iterable[str]): The tokens of the selected rows.
+            offered (dict): What each row offers now, from :meth:`offered`.
+
+        Returns:
+            RowVerification: The approved operations by row key, and the refusals.
+
+        """
+        context = intent.context_for(request.user, obj, server_key)
+        tokens = [token for token in tokens if token]
+        if context is None or not tokens:
+            return RowVerification({})
+
+        def rebuild(approved):
+            return [
+                (operation, offered.get(self.operation_key(operation)) or intent.Unavailable(ROW_UNAVAILABLE))
+                for operation in approved
+            ]
+
+        verification = intent.verify(tokens, policy=self.policy, context=context, rebuild=rebuild)
+        approved, stale, invalid = {}, [], 0
+        for result in verification.results:
+            if isinstance(result, intent.Verified):
+                approved.update((self.operation_key(offer.operation), offer.operation) for offer in result.members)
+            elif result.members:
+                stale.append((tuple(self.operation_key(operation) for operation in result.members), result.paths))
+            else:
+                invalid += 1
+        return RowVerification(approved, tuple(stale), invalid)
+
+    def selection_problem(self, request, obj, server_key, entry, operation):
+        """
+        Return why a selected draft entry cannot be submitted as approved, or None when it can.
+
+        The submit verifies the token in the same way, so the tab shows a row as selected only while the submit
+        takes it.
+
+        Args:
+            request (HttpRequest): The request; its user is the actor.
+            obj (Device | VirtualMachine): The subject of the sync page.
+            server_key (str): The LibreNMS server of the tab.
+            entry (Entry): The draft entry of a selected row.
+            operation (object): The operation that the row offers now, or None.
+
+        Returns:
+            str | None: ``"pending"`` when the entry approves no evidence, ``"expired"`` when its token is too old,
+                ``"changed"`` when its token signs another operation than the one the row offers, ``"withdrawn"``
+                when the row offers none.
+
+        """
+        if operation is None:
+            return "withdrawn"
+        if entry.evidence is None:
+            return "pending"
+        signed = self.authentic_operation(request, obj, server_key, entry.evidence)
+        if signed is None:
+            return "expired"
+        return None if signed == operation else "changed"
+
+    def row_url(self, query, obj, server_key, row_key):
+        """Return the row read URL of one row: the page query and the server on the row route."""
+        path = reverse(
+            f"plugins:netbox_librenms_plugin:{self.row_route}",
+            kwargs={"object_type": obj._meta.model_name, "pk": obj.pk, "row_key": row_key},
+        )
+        return query.url(path, {"server_key": server_key})
+
+    def row_keys(self, raw):
+        """
+        Return the row keys that a page states as a JSON list.
+
+        Raises:
+            ValueError: *raw* is not a JSON list of canonical row keys.
+
+        """
+        keys = json.loads(raw) if isinstance(raw, str) else None
+        if not isinstance(keys, list) or not all(isinstance(key, str) and self.is_row_key(key) for key in keys):
+            raise ValueError("The request states no list of row keys.")
+        return frozenset(keys)
+
+    def disclosure(self, data):
+        """
+        Return the :class:`Disclosure` that a submit posts.
+
+        Raises:
+            BadRequest: The submit does not state what its page shows.
+
+        """
+        try:
+            hidden = int(data["hidden"])
+            if hidden < 0:
+                raise ValueError("A page hides no negative number of rows.")
+            return Disclosure(self.row_keys(data["shown"]), self.row_keys(data["checked"]), hidden)
+        except (KeyError, ValueError):
+            raise BadRequest("A submit states the rows that its page shows.") from None
+
+    def show_selection(self, request, obj, server_key, rows, entries):
+        """Add to each assessed row its checkbox state, its selection problem and its row read URL."""
+        query = SyncQuery.from_request(request)
+        for row in rows:
+            key = row[self.key_field]
+            entry = entries.get(key)
+            on = entry is not None and entry.intent == Intent.ON
+            row["selection_problem"] = (
+                self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
+            )
+            row["selected"] = on and row["selection_problem"] is None
+            row["row_read_url"] = self.row_url(query, obj, server_key, key) if key else ""
+
+    def bind(self, table, request, obj, server_key, draft, filters):
+        """
+        Give *table* the *draft* it shows and the URLs of the draft commands, for the page's draft writer.
+
+        Args:
+            table (Table): The configured table of the tab.
+            request (HttpRequest): The request; its query goes into the command URLs.
+            obj (Device | VirtualMachine): The subject of the sync page.
+            server_key (str): The LibreNMS server of the tab.
+            draft (SelectionDraft): The draft the table shows.
+            filters (SyncFilters): The filters of the table; with an invalid filter the page shows no row.
+
+        """
+        query = SyncQuery.from_request(request)
+        kwargs = {"object_type": obj._meta.model_name, "pk": obj.pk}
+        for attribute, name in self.command_routes.items():
+            path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs=kwargs)
+            table.attrs[attribute] = query.url(path, {"server_key": server_key})
+        table.attrs["data-draft-id"] = draft.draft_id
+        table.attrs["data-draft-revision"] = str(draft.revision)
+        page = table.page.object_list if filters.is_valid else ()
+        table.attrs["data-draft-hidden"] = str(draft.hidden({bound.record[self.key_field] for bound in page}))
+
+
+def draft_context(table, draft):
+    """
+    Return the template context of the draft that a bound *table* shows.
+
+    Args:
+        table (Table): The table that ``DraftTab.bind`` bound.
+        draft (SelectionDraft): The draft that the table shows.
+
+    """
+    return {
+        # The page then says that the selection is gone, until the user's first command.
+        "selection_cleared": draft.cleared,
+        # The number of selected rows that the page does not show, which the submit takes too.
+        "hidden_selected": int(table.attrs["data-draft-hidden"]),
+        # The draft of the table without the table, for a page that shows no row (an invalid filter).
+        "draft_attrs": AttributeDict({name: value for name, value in table.attrs.items() if name.startswith("data-")}),
+    }
+
+
+def signed_operation(token, policy):
+    """
+    Return the row operation that an authentic token signs under *policy*, or None.
+
+    It checks neither the token's context nor current state, so it approves no write: the submit verifies.
+    """
+    operations = intent.signed_operations([token], policy=policy) if isinstance(token, str) else ()
+    return operations[0] if len(operations) == 1 else None
+
+
+def _is_ip_row_key(value):
+    """Return whether *value* is the canonical ID of an IP row."""
+    try:
+        return normalize_ip_sync_row_id(value) == value
+    except ValueError:
+        return False
+
+
+IP_DRAFT = DraftTab(
+    tab=SyncTab.IP_ADDRESSES,
+    variant="ipaddresses",
+    resource=Resource.IP_ADDRESSES,
+    policy=intent.RoutePolicy(frozenset({(intent.Resource.IP_ADDRESS, IPRowSync.ACTION, intent.Role.PRIMARY)})),
+    is_row_key=_is_ip_row_key,
+    operation_key=lambda operation: operation.identity.row,
+    key_field="row_id",
+    row_label=lambda key: f"IP address {key.partition('@')[0]}",
+    command_routes={
+        "data-selection-url": "ip_selection",
+        "data-choice-url": "ip_selection_choice",
+        "data-clear-url": "ip_selection_clear",
+        "data-management-url": "ip_selection_management",
+    },
+    row_route="ip_row",
+)
 
 
 def read_ip_assessment(request, obj, snapshot, server_key, vrf_choices=None):
@@ -92,35 +410,6 @@ def read_ip_assessment(request, obj, snapshot, server_key, vrf_choices=None):
     return replace(result, rows=rows)
 
 
-def _draft_identity(request, obj, server_key, snapshot):
-    scope = selection_scope(request, obj, server_key, IP_TAB.value)
-    return (request.user, obj, IP_TAB, IP_TABLE_VARIANT, server_key, scope, snapshot.snapshot_id)
-
-
-def _published_generation(obj, server_key):
-    snapshot = source_cache.read(obj, Resource.IP_ADDRESSES, server_key)
-    return snapshot.snapshot_id if snapshot is not None else None
-
-
-def open_ip_draft(request, obj, server_key, snapshot):
-    """Return the request user's IP draft for a presentation of the snapshot; only the published snapshot starts one."""
-    return SelectionDraft.open(
-        *_draft_identity(request, obj, server_key, snapshot),
-        published=lambda: _published_generation(obj, server_key),
-    )
-
-
-def peek_ip_draft(request, obj, server_key, snapshot):
-    """Return the request user's IP draft for a read of a part of the tab, or an empty one that is never stored."""
-    # No published generation: `open` starts no draft then.
-    return SelectionDraft.open(*_draft_identity(request, obj, server_key, snapshot), published=lambda: None)
-
-
-def find_ip_draft(request, obj, server_key, snapshot):
-    """Return the request user's stored IP draft of the snapshot that a command read, or None."""
-    return SelectionDraft.find(*_draft_identity(request, obj, server_key, snapshot))
-
-
 def draft_vrf_choices(entries):
     """Return the chosen VRF pk of each row of the draft *entries*; None is Global."""
     return {
@@ -142,113 +431,9 @@ def ip_rows(request, obj, server_key, snapshot, entries):
     return assessment
 
 
-def signed_operation(token):
-    """
-    Return the IP row operation that an authentic token signs, or None.
-
-    It checks neither the token's context nor current state, so it approves no write: the submit verifies.
-    """
-    operations = intent.signed_operations([token], policy=IP_ROW_POLICY) if isinstance(token, str) else ()
-    return operations[0] if len(operations) == 1 else None
-
-
-def authentic_operation(request, obj, server_key, token):
-    """
-    Return the IP row operation that *token* signs for this user, subject and server, or None.
-
-    A selection approves no write, so it compares no state: ``confirmation_intent.verify`` checks only the
-    token itself (authentic, not expired, of this context), and the submit verifies the state.
-    """
-    context = intent.context_for(request.user, obj, server_key)
-    if context is None or not isinstance(token, str) or not token:
-        return None
-    verification = intent.verify(
-        [token],
-        policy=IP_ROW_POLICY,
-        context=context,
-        rebuild=lambda approved: [(operation, operation) for operation in approved],
-    )
-    verified = [
-        offer.operation
-        for result in verification.results
-        if isinstance(result, intent.Verified)
-        for offer in result.members
-    ]
-    return verified[0] if len(verified) == 1 else None
-
-
-@dataclass(frozen=True)
-class IPVerification:
-    """The outcome of verifying selected IP row tokens: the approved operations, and what refused."""
-
-    # The verified operation of each approved row, by row ID.
-    approved: dict
-    # Each refused group: its row IDs and the changed facts (``confirmation_intent`` paths).
-    stale: tuple = ()
-    # The tokens that refused before any comparison: invalid, expired, foreign or missing.
-    invalid: int = 0
-
-
-def verified_operations(request, obj, server_key, tokens, rows):
-    """
-    Verify *tokens* against the operations that the current *rows* offer.
-
-    ``confirmation_intent.verify`` authenticates each token for this user, subject and server, and
-    compares its operation with the one that the row offers now. A token whose row is gone, changed or
-    refused, and an expired or foreign token, approve nothing; the writer checks again under its locks.
-
-    Returns:
-        IPVerification: The approved operations by row ID, and the refusals.
-
-    """
-    context = intent.context_for(request.user, obj, server_key)
-    tokens = [token for token in tokens if token]
-    if context is None or not tokens:
-        return IPVerification({})
-    current = {row["row_id"]: row.get("operation") for row in rows if row["row_id"] is not None}
-
-    def rebuild(approved):
-        return [
-            (operation, current.get(operation.identity.row) or intent.Unavailable("row.unavailable"))
-            for operation in approved
-        ]
-
-    verification = intent.verify(tokens, policy=IP_ROW_POLICY, context=context, rebuild=rebuild)
-    approved, stale, invalid = {}, [], 0
-    for result in verification.results:
-        if isinstance(result, intent.Verified):
-            approved.update((offer.operation.identity.row, offer.operation) for offer in result.members)
-        elif result.members:
-            stale.append((tuple(operation.identity.row for operation in result.members), result.paths))
-        else:
-            invalid += 1
-    return IPVerification(approved, tuple(stale), invalid)
-
-
 def selectable(row):
     """Return whether the user can select the row: it offers an operation."""
     return row.get("operation") is not None
-
-
-def selection_problem(request, obj, server_key, entry, row):
-    """
-    Return why a selected draft entry cannot be submitted as approved, or None when it can.
-
-    The submit verifies the token in the same way, so the tab shows a row as selected only while the submit
-    takes it.
-
-    Returns:
-        str | None: ``"pending"`` when the entry approves no evidence, ``"expired"`` when its token is too old,
-            ``"changed"`` when its token signs another operation than the one the row offers.
-
-    """
-    if entry.evidence is None:
-        return "pending"
-    if signed_operation(entry.evidence) != row["operation"]:
-        return "changed"
-    if authentic_operation(request, obj, server_key, entry.evidence) is None:
-        return "expired"
-    return None
 
 
 def management_assignments(rows, selected, shown_evidence):
@@ -281,18 +466,10 @@ def seed_management_rows(request, assessment, draft):
     # This request renders the tab, so it shows the tokens of these rows (in the table, for an off-page row).
     shown = {row["row_id"]: row["evidence_token"] or None for row in assessment.rows}
     try:
-        draft.assign(draft.draft_id, 0, management_assignments(assessment.rows, True, shown))
+        draft.seed(management_assignments(assessment.rows, True, shown))
     except DraftConflict:
         return False
     return True
-
-
-def _row_url(query, obj, server_key, row_key):
-    path = reverse(
-        "plugins:netbox_librenms_plugin:ip_row",
-        kwargs={"object_type": obj._meta.model_name, "pk": obj.pk, "row_key": row_key},
-    )
-    return query.url(path, {"server_key": server_key})
 
 
 def _show_selection(request, obj, server_key, rows, entries):
@@ -301,34 +478,7 @@ def _show_selection(request, obj, server_key, rows, entries):
     for row in rows:
         if row.get("vrf_create_url"):
             row["vrf_create_action"] = query.url(row["vrf_create_url"], {"server_key": server_key})
-        entry = entries.get(row["row_id"])
-        on = entry is not None and entry.intent == Intent.ON and selectable(row)
-        row["selection_problem"] = selection_problem(request, obj, server_key, entry, row) if on else None
-        row["selected"] = on and row["selection_problem"] is None
-        row["row_read_url"] = _row_url(query, obj, server_key, row["row_id"]) if row["row_id"] else ""
-
-
-def _bind_draft(table, request, obj, server_key, draft, rows):
-    """
-    Give the table the draft it shows and the URLs of the draft commands, for the page's draft writer.
-
-    The table also carries the evidence token of each management row of *rows*, also of a row that no page
-    of the table shows: Set Primary IP approves only that evidence.
-    """
-    query = SyncQuery.from_request(request)
-    kwargs = {"object_type": obj._meta.model_name, "pk": obj.pk}
-    for attribute, name in (
-        ("data-selection-url", "ip_selection"),
-        ("data-choice-url", "ip_selection_choice"),
-        ("data-management-url", "ip_selection_management"),
-    ):
-        path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs=kwargs)
-        table.attrs[attribute] = query.url(path, {"server_key": server_key})
-    table.attrs["data-draft-id"] = draft.draft_id
-    table.attrs["data-draft-revision"] = str(draft.revision)
-    table.attrs["data-management-evidence"] = json.dumps(
-        {row["row_id"]: row["evidence_token"] for row in rows if row.get("is_mgmt_ip") and selectable(row)}
-    )
+    IP_DRAFT.show_selection(request, obj, server_key, rows, entries)
 
 
 def ip_table(request, obj, server_key, assessment, draft):
@@ -348,36 +498,13 @@ def ip_table(request, obj, server_key, assessment, draft):
     """
     _show_selection(request, obj, server_key, assessment.rows, draft.entries())
     table, filters, filtered_from = filter_sync_table(request, assessment.rows, IPAddressTable)
-    _bind_draft(table, request, obj, server_key, draft, assessment.rows)
+    # Set Primary IP approves only these tokens, also of a management row that no page of the table shows.
+    table.attrs["data-management-evidence"] = json.dumps(
+        {row["row_id"]: row["evidence_token"] for row in assessment.rows if row.get("is_mgmt_ip") and selectable(row)}
+    )
     table.configure(request)
+    IP_DRAFT.bind(table, request, obj, server_key, draft, filters)
     return table, filters, filtered_from
-
-
-def offpage_selection(table, rows, filters, entries):
-    """
-    Return the keys of the selected draft entries that the shown page of *table* does not show.
-
-    The page states their number above the table, and its Clear removes them: the user cannot see them
-    (they are on another page, or the filter excludes them). An entry whose row changed or left the
-    snapshot counts too, because the submit refuses it and keeps it in the draft. An invalid filter shows
-    no row at all.
-
-    Args:
-        table (IPAddressTable): The configured table of :func:`ip_table`.
-        rows (list[dict]): Every row of the snapshot, as :func:`ip_table` showed them.
-        filters (SyncFilters): The filters of :func:`ip_table`.
-        entries (dict[str, Entry]): The draft entries that :func:`ip_table` showed.
-
-    Returns:
-        list[str]: The row keys, in snapshot order, then the keys of rows that left the snapshot.
-
-    """
-    shown = {bound.record["row_id"] for bound in table.page.object_list} if filters.is_valid else set()
-    selected = {row_key for row_key, entry in entries.items() if entry.intent == Intent.ON}
-    # Two equal source rows share one key, and the draft holds the key once.
-    in_snapshot = list(dict.fromkeys(row["row_id"] for row in rows if row["row_id"] in selected))
-    gone = sorted(selected - set(in_snapshot))
-    return [row_key for row_key in [*in_snapshot, *gone] if row_key not in shown]
 
 
 def ip_row_html(request, obj, server_key, snapshot, draft, row_key):

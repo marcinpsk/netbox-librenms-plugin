@@ -1,12 +1,13 @@
+import json
 from dataclasses import dataclass, field
 from functools import partial
 
 from dcim.models import Device
 from django.contrib import messages
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, transaction
 from django.db.models import Q
-from django.http import Http404, HttpResponse
+from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.views import View
@@ -16,40 +17,49 @@ from utilities.exceptions import PermissionsViolation
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.assessment.vlans import VLANCreate, VLANUpdate, assess, build_operation
+from netbox_librenms_plugin.assessment.vlans import (
+    GLOBAL,
+    VLANCreate,
+    VLANUpdate,
+    build_operation,
+    choice_group,
+    group_ranks,
+    resolve_vlan,
+    scope_choice,
+)
+from netbox_librenms_plugin.selection_draft import DraftConflict, Intent
 from netbox_librenms_plugin.sync_cache import (
     SyncTab,
     apply_request_cache_transition,
     schedule_request_cache_mutation,
 )
 from netbox_librenms_plugin.sync_query import page_query_url
+from netbox_librenms_plugin.sync_rows import RESULTS_STALE_EVENT
 from netbox_librenms_plugin.transactions import atomic_with_events, row_savepoint, saved_in_scope
 from netbox_librenms_plugin.utils import (
     acquire_advisory_transaction_lock,
-    coerce_model_pk,
     index_vlan_source_rows,
     normalize_vlan_vid,
     vlan_source_namer,
 )
+from netbox_librenms_plugin.views.base.draft_views import DraftSubmitMixin
+from netbox_librenms_plugin.views.base.vlan_table_view import VLAN_DRAFT, VLANRowsMixin, chosen_scopes
 from netbox_librenms_plugin.views.object_sync.devices import DeviceLibreNMSSyncView
 from netbox_librenms_plugin.views.mixins import (
     CacheMixin,
     LibreNMSAPIMixin,
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
-    VlanAssignmentMixin,
     relock_scoped_row,
 )
 
-VLAN_SYNC_POLICY = intent.RoutePolicy(
-    frozenset(
-        {
-            (intent.Resource.VLAN, VLANCreate.ACTION, intent.Role.PRIMARY),
-            (intent.Resource.VLAN, VLANUpdate.ACTION, intent.Role.PRIMARY),
-        }
-    )
-)
 _INVALID_CONFIRMATION = "VLAN confirmation is invalid or has expired. Refresh the VLAN data and try again."
+# The submit names another draft or revision than the user's draft has now.
+SELECTION_CHANGED = (
+    "The selection changed in another window, or the VLAN data was refreshed. Review the tab and sync again."
+)
+# A row action of a page that does not show the row as it is now.
+ROW_CHANGED = "The VLAN changed after the page showed it, so it was not synced. Review the row and sync it again."
 
 
 @dataclass
@@ -68,8 +78,16 @@ class _VLANSyncOutcome:
     rolled_back_count: int = 0
     conflicts: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # The row keys of the operations that hold now: written, or unchanged.
+    written: set[str] = field(default_factory=set)
+    # Whether the transaction of these writes committed.
+    committed: bool = False
 
     _SUCCESSES = ("created_count", "updated_count", "skipped_count")
+
+    def note_commit(self):
+        """Note that the writes of this request committed."""
+        self.committed = True
 
     def absorb(self, group, *, written):
         """Add the outcome of one dependency group; a group rolled back keeps only its failures."""
@@ -77,6 +95,8 @@ class _VLANSyncOutcome:
             if written or counter not in self._SUCCESSES:
                 setattr(self, counter, getattr(self, counter) + getattr(group, counter))
         self.errors.extend(group.errors)
+        if written:
+            self.written |= group.written
 
     def success_parts(self):
         """Return summary fragments for successful synchronization outcomes."""
@@ -120,11 +140,18 @@ def _acquire_global_vlan_locks(vids):
 
 
 class SyncVLANsView(
-    LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, VlanAssignmentMixin, LibreNMSAPIMixin, CacheMixin, View
+    DraftSubmitMixin,
+    LibreNMSPermissionMixin,
+    NetBoxObjectPermissionMixin,
+    VLANRowsMixin,
+    LibreNMSAPIMixin,
+    CacheMixin,
+    View,
 ):
     """Create or update NetBox VLANs from a LibreNMS source snapshot."""
 
-    confirmation_policy = VLAN_SYNC_POLICY
+    draft_tab = VLAN_DRAFT
+    confirmation_policy = VLAN_DRAFT.policy
     required_object_permissions = {
         "POST": [
             # The owner device is resolved through a restricted queryset (see get_object), so
@@ -135,12 +162,15 @@ class SyncVLANsView(
         ],
     }
 
-    def _required_post_permissions(self, request):
-        """Require VLANGroup access when a submitted confirmation, or a reviewed row, names a group."""
+    def _required_post_permissions(self, request, tokens=()):
+        """Require VLANGroup access when a token (posted, or in *tokens*), or a reviewed row, names a group."""
         permissions = list(type(self).required_object_permissions["POST"])
-        operations = intent.signed_operations(request.POST.getlist(intent.FIELD), policy=VLAN_SYNC_POLICY)
-        reviewed_groups = [request.POST.get(f"vlan_group_{vid}") for vid in self._reviewed_vids(request)[0]]
-        if any(operation.choices.group is not None for operation in operations) or any(reviewed_groups):
+        tokens = [*request.POST.getlist(intent.FIELD), *request.POST.getlist("evidence"), *tokens]
+        operations = intent.signed_operations(tokens, policy=VLAN_DRAFT.policy)
+        reviewed = [request.POST.get(f"vlan_group_{vid}") for vid in self._reviewed_vids(request)[0]]
+        if any(operation.choices.group is not None for operation in operations) or any(
+            choice not in (None, GLOBAL) for choice in reviewed
+        ):
             permissions.append(("view", VLANGroup))
         return permissions
 
@@ -164,8 +194,10 @@ class SyncVLANsView(
 
         Expected POST data:
         - action: 'create_vlans'
-        - confirmation_intent: The token of each selected VLAN row, repeated
-        - confirm_conflicts: '1' to apply the renames that a disclosure showed
+        - A bulk submit: draft_id and expected_revision, with what the page shows (shown, checked and hidden)
+        - A row action: sync_one with the row's VID, its token (evidence), draft_id and expected_revision
+        - The dialog of a disclosure or a review: confirmation_intent, the token of each checked change, and
+          confirm_conflicts: '1' to apply the renames that it showed
 
         Args:
             request (HttpRequest): The request that contains the VLAN synchronization data.
@@ -173,7 +205,7 @@ class SyncVLANsView(
             object_id (int): The target object's ID.
 
         Returns:
-            HttpResponse: A permission error, confirmation disclosure, or synchronization redirect.
+            HttpResponse: A permission error, a confirmation disclosure, or the answer of the tab.
 
         Raises:
             Http404: If the object type is invalid or no permitted device matches the object ID.
@@ -190,14 +222,11 @@ class SyncVLANsView(
         self._post_server_key = self.rebind_api_for_posted_server(request.POST)
         if self._post_server_key is None:
             messages.error(request, "Selected LibreNMS server is no longer configured.")
-            return self._redirect(object_type, object_id)
-        action = request.POST.get("action", "")
-
-        if action == "create_vlans":
-            return self._handle_create_vlans(request, obj, object_type, object_id)
-        else:
-            messages.error(request, "Invalid action specified.")
-            return self._redirect(object_type, object_id)
+            return self._tab_answer(obj)
+        if request.POST.get("action") == "create_vlans":
+            return self._handle_create_vlans(request, obj, object_type)
+        messages.error(request, "Invalid action specified.")
+        return self._tab_answer(obj)
 
     def get_object(self, object_type: str, object_id: int):
         """Get the target object (Device or VM)."""
@@ -205,27 +234,29 @@ class SyncVLANsView(
             return self.visible_object_or_404(Device, pk=object_id)
         raise Http404("Invalid object type.")
 
-    def _redirect(self, object_type: str, object_id: int):
-        """Redirect back to sync page with VLAN tab active."""
-        url = self.get_vlan_tab_url(object_type, object_id)
-        if self.request.htmx:
-            return HttpResponse("", headers={"HX-Redirect": url})
-        return redirect(url)
+    def _tab_answer(self, obj, draft=None):
+        """
+        Answer an action of the VLANs tab in place (see ``in_place_answer``); a plain POST is redirected to the tab.
 
-    def get_vlan_tab_url(self, object_type: str, object_id: int) -> str:
-        """Return the URL for the VLAN synchronization tab, with the page query the request carries."""
-        url_name = (
-            "dcim:device_librenms_sync"
-            if object_type == "device"
-            else "plugins:netbox_librenms_plugin:vm_librenms_sync"
+        A confirmation posts from the dialog, which its answer closes.
+        """
+        if not self.request.htmx:
+            return redirect(self.get_vlan_tab_url(obj))
+        return self.in_place_answer(
+            self.request, draft, closes_dialog=self.request.POST.get("confirm_conflicts") == "1"
         )
+
+    def get_vlan_tab_url(self, obj) -> str:
+        """Return the URL for the VLAN synchronization tab, with the page query the request carries."""
         server_key = getattr(self, "_post_server_key", None) or self.librenms_api.server_key
         # The action URL carries the page query, so the tab comes back with every tab's filters and page.
         return page_query_url(
-            self.request, reverse(url_name, kwargs={"pk": object_id}), {"tab": "vlans", "server_key": server_key}
+            self.request,
+            reverse("dcim:device_librenms_sync", kwargs={"pk": obj.pk}),
+            {"tab": "vlans", "server_key": server_key},
         )
 
-    def _render_conflicts(self, request, conflicts, obj, object_type, object_id, *, review=False):
+    def _render_conflicts(self, request, conflicts, obj, object_type, *, review=False):
         """Render VLAN rename disclosures, or a review of chosen operations, for an HTMX or native submission."""
         context = {
             "conflicts": conflicts,
@@ -233,7 +264,7 @@ class SyncVLANsView(
             "object_type": object_type,
             "object": obj,
             "server_key": self._post_server_key,
-            "cancel_url": self.get_vlan_tab_url(object_type, object_id),
+            "cancel_url": self.get_vlan_tab_url(obj),
         }
         if request.htmx:
             template_name = "netbox_librenms_plugin/htmx/vlan_conflicts.html"
@@ -265,7 +296,9 @@ class SyncVLANsView(
                 vid=operation.identity.vid, **({"group__isnull": True} if group is None else {"group_id": group})
             )
         # Unscoped on purpose: a VLAN the caller cannot see still holds the VID, and the writer must not miss it.
-        vlans = list(VLAN.objects.select_for_update().filter(scope).order_by("pk"))
+        vlans = {}
+        for vlan in VLAN.objects.select_for_update().filter(scope).order_by("pk"):
+            vlans.setdefault(vlan.vid, []).append(vlan)
         # The subject, the source rows and the name rules are read after the locks, so a change made while this waited
         # counts: the name rules apply by the manufacturer of the device's current type.
         subject = self.visible_queryset(Device).select_related("device_type__manufacturer").filter(pk=obj.pk).first()
@@ -273,21 +306,21 @@ class SyncVLANsView(
         snapshot = source_cache.read(subject, Resource.VLANS, self._post_server_key) if subject is not None else None
         source_by_vid = {} if snapshot is None else index_vlan_source_rows(snapshot.value(Resource.VLANS, "vlans"))[0]
         source_name = vlan_source_namer(subject) if subject is not None else None
+        in_scope = self.get_vlan_groups_for_device(subject, user=self.request.user) if subject is not None else []
+        ranks = group_ranks([group for group in in_scope if group.pk in locked_groups], subject)
         pairs = []
         for operation in approved:
-            vid, group = operation.identity.vid, operation.choices.group
+            vid = operation.identity.vid
             source_row = source_by_vid.get(vid)
             if subject is None:
                 rebuilt = intent.Unavailable("subject.available")
             elif snapshot is None:
                 rebuilt = intent.Unavailable("source.available")
-            elif group is not None and group not in locked_groups:
-                rebuilt = intent.Unavailable("target.group")
             elif source_row is None:
                 rebuilt = intent.Unavailable("source.row")
             else:
-                targets = [vlan for vlan in vlans if vlan.vid == vid and vlan.group_id == group]
-                rebuilt = build_operation(vid=vid, group=group, name=source_name(source_row, vid), targets=targets)
+                resolution = resolve_vlan(vid, scope_choice(operation.choices.group), ranks, vlans)
+                rebuilt = build_operation(vid=vid, name=source_name(source_row, vid), resolution=resolution)
             pairs.append((operation, rebuilt))
         # The verification orders each group by its claims: a rename frees a name before another member takes it.
         return pairs
@@ -299,13 +332,13 @@ class SyncVLANsView(
             outcome.errors.append(_INVALID_CONFIRMATION)
             outcome.confirmation_error_count += 1
             return
-        changed = ", ".join(result.paths)
-        for operation in result.members:
-            outcome.errors.append(
-                f"VLAN {operation.identity.vid}: the confirmed change is no longer current ({changed}). "
-                "Refresh the VLAN data and try again."
-            )
-            outcome.confirmation_error_count += 1
+        names = ", ".join(dict.fromkeys(f"VLAN {operation.identity.vid}" for operation in result.members))
+        # A group is refused as a whole, so the text says of no single row that it changed.
+        outcome.errors.append(
+            f"{names}: not synced, because what you confirmed together is no longer current "
+            f"({', '.join(result.paths)}). Refresh the VLAN data and try again."
+        )
+        outcome.confirmation_error_count += len(result.members)
 
     @staticmethod
     def _valid_name(operation, outcome):
@@ -441,6 +474,7 @@ class SyncVLANsView(
                 held = [m for m in members if self._write(request, m.operation, changeable_vlans, group)]
                 if len(held) != len(members):
                     raise _GroupRolledBack()
+                group.written = {VLAN_DRAFT.operation_key(member.operation) for member in members}
         except _GroupRolledBack:
             outcome.absorb(group, written=False)
             for member in held:
@@ -463,26 +497,9 @@ class SyncVLANsView(
         elif not outcome.conflicts:
             messages.warning(request, "No VLANs were created or updated.")
 
-    def _reviewed_choices(self, request, vids):
-        """Return the posted group choice of each reviewed VID that names a usable scope, and report the others."""
-        choices, groups = {}, {}
-        posted = {vid: request.POST.get(f"vlan_group_{vid}") for vid in vids}
-        group_pks = {coerce_model_pk(value) for value in posted.values() if value} - {None}
-        visible = {group.pk: group for group in self.restricted_queryset(VLANGroup).filter(pk__in=group_pks)}
-        for vid, value in posted.items():
-            if value is None:
-                messages.error(request, f"VLAN {vid}: the VLAN group selection is missing; nothing to review.")
-            elif value == "":
-                choices[vid] = None
-            elif (group := visible.get(coerce_model_pk(value))) is None:
-                messages.error(request, f"VLAN {vid}: the selected VLAN group is not available; nothing to review.")
-            else:
-                choices[vid], groups[group.pk] = group.pk, group
-        return choices, list(groups.values())
-
-    def _review(self, request, obj, object_type, object_id):
+    def _review(self, request, obj, object_type):
         """
-        Reassess the ticked rows for their posted group choices and show the resulting operations.
+        Assess the ticked rows with their posted scope choices and show the resulting operations.
 
         This is the first step of a page without JavaScript. It writes nothing; an explicit apply of the
         offered tokens follows in another request.
@@ -493,86 +510,155 @@ class SyncVLANsView(
         snapshot = source_cache.read(obj, Resource.VLANS, self._post_server_key)
         if snapshot is None:
             messages.error(request, "No cached VLAN data. Please refresh VLANs first.")
-            return self._redirect(object_type, object_id)
-        choices, groups = self._reviewed_choices(request, vids)
-        rows = assess(
-            snapshot,
-            subject=obj,
-            lookup_maps=self._build_vlan_lookup_maps(groups, user=request.user),
-            context=intent.IntentContext(request.user.pk, (obj._meta.label_lower, obj.pk), self._post_server_key),
-            choices=choices,
-            vids=set(choices),
-        ).rows
-        by_vid = {}
-        for row in rows:
-            by_vid.setdefault(normalize_vlan_vid(row["raw_vlan_id"]), []).append(row)
+            return self._tab_answer(obj)
+        choices = {}
+        for vid in vids:
+            choice = request.POST.get(f"vlan_group_{vid}")
+            try:
+                choice_group(choice)
+            except ValueError:
+                messages.error(request, f"VLAN {vid}: the VLAN group selection is missing; nothing to review.")
+            else:
+                choices[str(vid)] = choice
+        groups, vlans = self.vlan_scope(request, obj)
+        rows = self.vlan_rows(request, obj, self._post_server_key, snapshot, choices, (groups, vlans))
+        rows = {row["row_key"]: row for row in rows if row["row_key"] in choices}
         entries = []
-        for vid in choices:
-            matched = by_vid.get(vid, [])
-            if len(matched) != 1 or matched[0]["vid_error"] or not matched[0]["confirmation_intent"]:
+        for key in choices:
+            row = rows.get(key)
+            if row is None or row["operation"] is None:
                 messages.error(
-                    request, f"VLAN {vid}: the VLAN data offers no change for this choice; nothing to review."
+                    request, f"VLAN {key}: the VLAN data offers no change for this choice; nothing to review."
                 )
                 continue
-            operation = matched[0]["operation"]
+            operation = row["operation"]
             if isinstance(operation, VLANUpdate) and not operation.renames:
-                messages.info(request, f"VLAN {vid}: unchanged.")
+                messages.info(request, f"VLAN {key}: unchanged.")
                 continue
             group = next((group for group in groups if group.pk == operation.choices.group), None)
             entries.append(
                 {
-                    "vid": vid,
+                    "vid": operation.identity.vid,
                     "group": str(group) if group is not None else "Global",
                     "current_name": operation.assumptions.target.name if isinstance(operation, VLANUpdate) else None,
                     "proposed_name": operation.effects.name,
-                    "token": matched[0]["confirmation_intent"],
+                    "token": row["evidence_token"],
                 }
             )
         if not entries:
-            return self._redirect(object_type, object_id)
-        return self._render_conflicts(request, entries, obj, object_type, object_id, review=True)
+            return self._tab_answer(obj)
+        return self._render_conflicts(request, entries, obj, object_type, review=True)
 
-    def _handle_create_vlans(self, request, obj, object_type, object_id):
+    def _handle_create_vlans(self, request, obj, object_type):
         """
-        Apply the verified VLAN operations of the submitted tokens, and disclose unconfirmed renames.
+        Apply the operations that the user approved on the tab or in a dialog, and disclose unconfirmed renames.
+
+        A bulk submit claims the draft, applies the token of each selected row that still signs what the row
+        offers, and puts back every row that it did not write.
 
         Args:
             request (HttpRequest): The request that contains the selected VLAN data.
             obj (Device): The device that owns the synchronization request.
             object_type (str): The type of the target object.
-            object_id (int): The target object's ID.
 
         Returns:
-            HttpResponse: A confirmation disclosure or redirect to the VLAN synchronization page.
+            HttpResponse: A confirmation disclosure or the answer of the tab.
 
         """
         # A review reassesses only; one request never reassesses and applies.
         if request.POST.get("review_choices"):
-            return self._review(request, obj, object_type, object_id)
-        tokens = request.POST.getlist(intent.FIELD)
-        if not any(tokens):
-            # Without JavaScript the rows post no token, so a selection must go through the review step.
+            return self._review(request, obj, object_type)
+        tokens = [token for token in request.POST.getlist(intent.FIELD) if token]
+        if not tokens and request.POST.get("confirm_conflicts") == "1":
+            return self.nothing_checked_answer(request, self.get_vlan_tab_url(obj))
+        if not tokens and "draft_id" not in request.POST:
+            # Without JavaScript the page names no draft, so a selection must go through the review step.
             if any(request.POST.getlist("select")) or request.POST.get("sync_one"):
                 messages.error(
                     request, "The selected VLAN rows carry no confirmation. Select the rows, then use Review choices."
                 )
             else:
                 messages.error(request, "No VLAN changes selected.")
-            return self._redirect(object_type, object_id)
+            return self._tab_answer(obj)
 
-        # The rebuild reads the snapshot again under its locks; this read only refuses a request without one.
-        if source_cache.read(obj, Resource.VLANS, self._post_server_key) is None:
+        # The rebuild reads the snapshot again under its locks; this read gives the draft and the row check their rows.
+        snapshot = source_cache.read(obj, Resource.VLANS, self._post_server_key)
+        if snapshot is None:
             messages.error(request, "No cached VLAN data. Please refresh VLANs first.")
-            return self._redirect(object_type, object_id)
+            return self._tab_answer(obj)
 
+        draft = VLAN_DRAFT.find(request, obj, self._post_server_key, snapshot)
+        claim = disclosure = None
+        if not tokens and (sync_one := request.POST.get("sync_one")) is not None:
+            tokens = self._displayed_row(request, obj, snapshot, draft, sync_one)
+            if not tokens:
+                messages.error(request, ROW_CHANGED)
+                return self._tab_answer(obj)
+        elif not tokens:
+            try:
+                claim, disclosure = self.claim(request, draft)
+            except DraftConflict:
+                messages.error(request, SELECTION_CHANGED)
+                return self._tab_answer(obj)
+        return self._apply(request, obj, object_type, snapshot, draft, tokens, claim, disclosure)
+
+    def _apply(self, request, obj, object_type, snapshot, draft, tokens, claim, disclosure):
+        """Apply *tokens*, or the claimed selection, settle the draft, and answer with the outcome."""
+        outcome = _VLANSyncOutcome()
+        approval = None
+        try:
+            if claim is not None:
+                tokens, approval, refusal = self._claimed_tokens(request, obj, snapshot, draft, claim, disclosure)
+                if refusal is not None:
+                    return refusal
+            self._apply_tokens(request, obj, tokens, outcome)
+        except Exception:
+            # A failure before the commit wrote nothing; a commit callback that fails after it leaves the rows written.
+            self.settle(request, draft, claim, outcome.written if outcome.committed else frozenset())
+            if outcome.committed:
+                self._schedule_cache_mutation(request, obj, outcome)
+            raise
+        # A row that wrote nothing and a disclosed rename stay in the draft for the next submit.
+        consumed = outcome.written | (approval.withdrawn if approval is not None else frozenset())
+        self.settle(request, draft, claim, consumed)
+        self.report_refusals(request, approval)
+
+        for error in outcome.errors:
+            messages.error(request, error)
+        self._report_outcome(request, outcome)
+
+        self._schedule_cache_mutation(request, obj, outcome)
+        if outcome.conflicts:
+            response = self._render_conflicts(request, outcome.conflicts, obj, object_type)
+            if claim is not None and request.htmx:
+                # The claim changed the draft, so the tab behind the dialog reads its results again.
+                response["HX-Trigger"] = json.dumps({RESULTS_STALE_EVENT: None})
+                self.name_revision(response, draft)
+            return apply_request_cache_transition(request, response)
+        return apply_request_cache_transition(request, self._tab_answer(obj, draft))
+
+    def _schedule_cache_mutation(self, request, obj, outcome):
+        """Publish the change that the committed writes made to the VLANs tab and its dependent tabs."""
+        if outcome.created_count or outcome.updated_count:
+            schedule_request_cache_mutation(
+                request,
+                obj,
+                SyncTab.VLANS,
+                self._post_server_key,
+                source_fragment_required=bool(outcome.conflicts),
+            )
+
+    def _apply_tokens(self, request, obj, tokens, outcome):
+        """Verify *tokens* under the writer's locks and apply each verified dependency group, or disclose it."""
         context = intent.IntentContext(request.user.pk, (obj._meta.label_lower, obj.pk), self._post_server_key)
         confirm = request.POST.get("confirm_conflicts") == "1"
         changeable_vlans = self.restricted_queryset(VLAN, "change")
-        outcome = _VLANSyncOutcome()
         with atomic_with_events():
+            # Registered first, so it runs before a commit callback that can fail.
+            transaction.on_commit(outcome.note_commit)
             verification = intent.verify(
                 tokens,
-                policy=VLAN_SYNC_POLICY,
+                policy=VLAN_DRAFT.policy,
                 context=context,
                 rebuild=partial(self._rebuild, obj=obj),
             )
@@ -584,20 +670,51 @@ class SyncVLANsView(
                         request, result.members, confirm=confirm, changeable_vlans=changeable_vlans, outcome=outcome
                     )
 
-        for error in outcome.errors:
-            messages.error(request, error)
-        self._report_outcome(request, outcome)
+    def _displayed_row(self, request, obj, snapshot, draft, raw_vid):
+        """
+        Return the token of a row action whose page shows the row as it is now, in a list; else an empty list.
 
-        if outcome.created_count or outcome.updated_count:
-            schedule_request_cache_mutation(
-                request,
-                obj,
-                SyncTab.VLANS,
-                self._post_server_key,
-                source_fragment_required=bool(outcome.conflicts),
-            )
-        if outcome.conflicts:
-            return apply_request_cache_transition(
-                request, self._render_conflicts(request, outcome.conflicts, obj, object_type, object_id)
-            )
-        return apply_request_cache_transition(request, self._redirect(object_type, object_id))
+        The action posts the draft ID and revision of its page and the row's token. Another draft or
+        revision, or a token that does not sign the operation that the row offers now, applies nothing.
+        """
+        shown = (str(request.POST.get("draft_id")), self.posted_revision(request))
+        if draft is None or shown != (draft.draft_id, draft.revision):
+            return []
+        token = request.POST.get("evidence") or ""
+        offered = self._offered(request, obj, snapshot, draft.entries())
+        verification = VLAN_DRAFT.verify_tokens(request, obj, self._post_server_key, [token], offered)
+        return [token] if set(verification.approved) == {str(normalize_vlan_vid(raw_vid))} else []
+
+    def _offered(self, request, obj, snapshot, entries):
+        """Return the operation that each row of the tab offers with the draft *entries* (see ``DraftTab.offered``)."""
+        scope = self.vlan_scope(request, obj)
+        rows = self.vlan_rows(request, obj, self._post_server_key, snapshot, chosen_scopes(entries), scope)
+        return VLAN_DRAFT.offered(rows)
+
+    def _claimed_tokens(self, request, obj, snapshot, draft, claim, disclosure):
+        """
+        Return the token of each claimed selected row that still signs what the row offers.
+
+        Returns:
+            tuple[list, ApprovedRows | None, HttpResponse | None]: The tokens, what the submit does with each selected
+                row, and the refusal of the whole submit, which settled the claim.
+
+        """
+        selected = {key: entry.evidence for key, entry in claim.entries.items() if entry.intent is Intent.ON}
+        offered = self._offered(request, obj, snapshot, claim.entries)
+        verification = VLAN_DRAFT.verify_tokens(request, obj, self._post_server_key, selected.values(), offered)
+        if not disclosure.covers(claim.entries, verification.approved):
+            return [], None, self.undisclosed(draft, claim)
+        tokens = [token for key, token in selected.items() if key in verification.approved]
+        self.required_object_permissions = {"POST": self._required_post_permissions(request, tokens)}
+        if error := self.require_all_permissions("POST"):
+            draft.restore(claim, claim.entries)
+            return [], None, error
+        approval = self.approved_rows(request, obj, self._post_server_key, claim, offered, verification)
+        if tokens:
+            return tokens, approval, None
+        self.settle(request, draft, claim, approval.withdrawn)
+        self.report_refusals(request, approval)
+        if not selected:
+            messages.error(request, "No VLAN changes selected.")
+        return [], approval, self._tab_answer(obj, draft)

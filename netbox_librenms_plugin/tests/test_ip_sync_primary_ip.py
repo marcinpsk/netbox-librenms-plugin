@@ -24,6 +24,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_view,
     message_texts,
     missing_pk,
+    draft_state,
     select_ip_rows,
     write_ip_rows,
 )
@@ -358,13 +359,12 @@ class TestIPRowResolution:
         row = _row("198.18.44.10", 9206, interface.name)
         _seed(device, [row])
         _login(client, "ip-vrf-missing-user")
-        table = ip_tab(client, device).table
+        tab = ip_tab(client, device)
 
         choice = client.post(
-            table["data-choice-url"],
+            tab.table["data-choice-url"],
             {
-                "draft_id": table["data-draft-id"],
-                "expected_revision": table["data-draft-revision"],
+                **draft_state(tab),
                 "row": row["row_id"],
                 "value": missing_pk(VRF),
             },

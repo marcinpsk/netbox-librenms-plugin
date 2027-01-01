@@ -1408,16 +1408,15 @@ class TestCrossPageSelection:
             assert row.locator(f'[name="{name}"]').input_value() == expected
 
 
-def test_vlan_row_submit_keeps_another_page_selection_and_group(page):
-    """A per-row VLAN action must not consume the bulk selection stored on another page."""
+def test_a_row_submit_keeps_another_page_selection_and_member(page):
+    """A per-row action must not consume the bulk selection stored on another page."""
     page_one = f"""
         <input name="server_key" value="production">
         <form id="sync-form" method="post" action="{SELECTION_PAGE_URL}/submit">
-          <table id="librenms-vlan-table"><tbody><tr>
-            <td><input id="vlan-101" type="checkbox" name="select" value="101"></td>
-            <td><input type="hidden" name="confirmation_intent" value="vlan:token-101" disabled>
-              <select name="vlan_group_101">
-              <option value="1">Group A</option><option value="2">Group B</option>
+          <table id="librenms-interface-table"><tbody><tr>
+            <td><input id="row-101" type="checkbox" name="select" value="101"></td>
+            <td><select name="device_selection_101">
+              <option value="1">Member 1</option><option value="2">Member 2</option>
             </select></td>
           </tr></tbody></table>
         </form>
@@ -1425,9 +1424,8 @@ def test_vlan_row_submit_keeps_another_page_selection_and_group(page):
     page_two = f"""
         <input name="server_key" value="production">
         <form id="sync-form" method="post" action="{SELECTION_PAGE_URL}/submit">
-          <table id="librenms-vlan-table"><tbody><tr>
-            <td><input type="checkbox" name="select" value="201">
-              <input type="hidden" name="confirmation_intent" value="vlan:token-201" disabled></td>
+          <table id="librenms-interface-table"><tbody><tr>
+            <td><input type="checkbox" name="select" value="201"></td>
             <td><button id="sync-one" type="submit" name="sync_one" value="201">Create</button></td>
           </tr></tbody></table>
         </form>
@@ -1440,8 +1438,8 @@ def test_vlan_row_submit_keeps_another_page_selection_and_group(page):
     page.route(f"{SELECTION_PAGE_URL}**", serve_page)
     page.goto(f"{SELECTION_PAGE_URL}?page=1")
     _add_page_scripts(page)
-    page.select_option('[name="vlan_group_101"]', "2")
-    page.check("#vlan-101")
+    page.select_option('[name="device_selection_101"]', "2")
+    page.check("#row-101")
 
     page.goto(f"{SELECTION_PAGE_URL}?page=2")
     _add_page_scripts(page)
@@ -1452,19 +1450,15 @@ def test_vlan_row_submit_keeps_another_page_selection_and_group(page):
     posted = page.locator("#sync-form").evaluate(
         """form => Array.from(new FormData(form, document.getElementById('sync-one')).entries())"""
     )
-    stored = page.evaluate("readStoredSelection(document.getElementById('librenms-vlan-table'))")
+    stored = page.evaluate("readStoredSelection(document.getElementById('librenms-interface-table'))")
     assert [pair for pair in posted if pair[0] == "sync_one"] == [["sync_one", "201"]]
     assert [pair for pair in posted if pair == ["select", "101"]] == []
-    assert [pair for pair in posted if pair[0] == "confirmation_intent"] == [["confirmation_intent", "vlan:token-201"]]
-    assert stored["101"]["inputs"]["vlan_group_101"] == "2"
-    assert stored["101"]["inputs"]["confirmation_intent"] == "vlan:token-101"
+    assert stored["101"]["inputs"]["device_selection_101"] == "2"
 
 
 @pytest.mark.parametrize(
     ("table_id", "field", "selected_value", "shown_value"),
     [
-        # The VLAN row was assessed again, so it offers another token.
-        ("librenms-vlan-table", "confirmation_intent", "vlan:selected-token", "vlan:shown-token"),
         # The far end of the cable now resolves to another NetBox interface.
         ("librenms-cable-table", "expected_remote_id_300", "100", "200"),
         ("librenms-cable-table-vc", "expected_remote_id_300", "100", "200"),
@@ -2906,215 +2900,6 @@ def test_the_search_line_shares_the_sync_row_and_clears_the_refresh_controls(pag
     assert page.evaluate("document.documentElement.scrollWidth") <= 390
 
 
-DEVICE_PAGE_URL = "https://plugin.example.com/dcim/devices/7/librenms-sync/"
-
-
-def _on_device_page(page):
-    """Open a device sync URL, so a reassessment can name its subject; set_content() keeps the URL."""
-    page.route(
-        DEVICE_PAGE_URL,
-        lambda route: route.fulfill(status=200, content_type="text/html", body="<html><body></body></html>"),
-    )
-    page.goto(DEVICE_PAGE_URL)
-
-
-def _row_token(page):
-    return page.locator('input[name="confirmation_intent"]').input_value()
-
-
-def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(page):
-    """A late group response must not replace the selected group's row state or token."""
-    _on_device_page(page)
-    page.set_content(
-        """
-        <input name="csrfmiddlewaretoken" value="test-token">
-        <form>
-          <table id="librenms-vlan-table"><tbody><tr>
-            <td data-col="vlan_id"><span class="text-danger">501</span><input type="hidden"
-              name="confirmation_intent" value="vlan:rendered" disabled></td>
-            <td data-col="name"><span class="text-danger">Users</span></td>
-            <td data-col="vlan_group_selection">
-              <select class="vlan-sync-group-select" name="vlan_group_501"
-                      data-vlan-id="501" data-vlan-name="Users">
-                <option value="" selected>Global</option>
-                <option value="1">Group A</option>
-                <option value="2">Group B</option>
-              </select>
-            </td>
-            <td data-col="status">Not in NetBox</td>
-          </tr></tbody></table>
-        </form>
-        """
-    )
-    held_routes = {}
-
-    def hold_verification(route):
-        group_id = json.loads(route.request.post_data)["vlan_group_id"]
-        held_routes[str(group_id)] = route
-
-    page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", hold_verification)
-    _add_page_scripts(page)
-    page.evaluate("initializeVlanSyncGroupSelects()")
-
-    with page.expect_request("**/plugins/librenms_plugin/verify-vlan-sync-group/"):
-        page.locator(".vlan-sync-group-select").select_option("1")
-    with page.expect_request("**/plugins/librenms_plugin/verify-vlan-sync-group/"):
-        page.locator(".vlan-sync-group-select").select_option("2")
-    for _attempt in range(40):
-        if held_routes.keys() >= {"1", "2"}:
-            break
-        page.wait_for_timeout(25)
-    assert held_routes.keys() >= {"1", "2"}
-
-    held_routes["2"].fulfill(
-        status=200,
-        content_type="application/json",
-        body=json.dumps(
-            {
-                "status": "success",
-                "vlan_group_id": 2,
-                "css_class": "text-warning",
-                "exists_in_netbox": True,
-                "name_matches": False,
-                "netbox_vlan_name": "Group B name",
-                "status_html": '<button id="group-b-action">Update B</button>',
-                "confirmation_intent": "vlan:group-b",
-            }
-        ),
-    )
-    page.locator("#group-b-action").wait_for()
-    held_routes["1"].fulfill(
-        status=200,
-        content_type="application/json",
-        body=json.dumps(
-            {
-                "status": "success",
-                "vlan_group_id": 1,
-                "css_class": "text-success",
-                "exists_in_netbox": True,
-                "name_matches": True,
-                "netbox_vlan_name": "Users",
-                "status_html": '<span id="group-a-status">Synced A</span>',
-                "confirmation_intent": "vlan:group-a",
-            }
-        ),
-    )
-    page.wait_for_timeout(100)
-
-    assert page.locator(".vlan-sync-group-select").input_value() == "2"
-    assert page.locator("#group-a-status").count() == 0
-    assert page.locator('td[data-col="status"]').inner_text() == "Update B"
-    assert page.locator('td[data-col="vlan_id"] span').get_attribute("class") == "text-warning"
-    assert _row_token(page) == "vlan:group-b"
-
-
-VLAN_GROUP_ROW_PAGE = """
-<input name="csrfmiddlewaretoken" value="test-token">
-<form>
-  <table id="librenms-vlan-table"><tbody><tr>
-    <td data-col="vlan_id"><span class="text-danger">501</span></td>
-    <td data-col="name"><span class="text-danger">Users</span></td>
-    <td data-col="vlan_group_selection">
-      <input type="hidden" name="confirmation_intent" value="vlan:rendered" disabled>
-      <select class="vlan-sync-group-select" name="vlan_group_501" data-vlan-id="501" data-vlan-name="Users">
-        <option value="" selected>Global</option>
-        <option value="1">Group A</option>
-        <option value="2">Group B</option>
-      </select>
-    </td>
-    <td data-col="status">Not in NetBox</td>
-  </tr></tbody></table>
-</form>
-"""
-
-
-@pytest.mark.parametrize("http_status", [500, 200], ids=["http-error", "rejected"])
-def test_a_failed_vlan_group_verification_restores_the_last_verified_group(page, http_status):
-    """The row shows the verdict of the last verified group, so a failed verify selects that group and its token again."""
-    _on_device_page(page)
-    page.set_content(VLAN_GROUP_ROW_PAGE)
-    in_a = {"status": "success", "vlan_group_id": 1, "css_class": "text-success", "confirmation_intent": "vlan:in-a"}
-    answers = [
-        (200, {**in_a, "status_html": '<span id="in-a">In A</span>'}),
-        (http_status, {"status": "error", "message": "x"}),
-    ]
-
-    def answer(route):
-        status, body = answers.pop(0)
-        route.fulfill(status=status, content_type="application/json", body=json.dumps(body))
-
-    page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", answer)
-    _add_page_scripts(page)
-    page.evaluate("initializeVlanSyncGroupSelects()")
-    select = page.locator(".vlan-sync-group-select")
-
-    select.select_option("1")
-    page.locator("#in-a").wait_for()
-    select.select_option("2")
-    page.wait_for_function("document.querySelector('.vlan-sync-group-select').value === '1'", timeout=5000)
-
-    assert not answers
-    assert page.locator("#in-a").count() == 1
-    assert _row_token(page) == "vlan:in-a"
-
-
-def test_a_failed_verification_of_a_superseded_group_neither_rolls_back_nor_hides_the_latest(page):
-    """A, then B, then A again: the first A request fails late, and the latest A request still decides the row."""
-    _on_device_page(page)
-    page.set_content(VLAN_GROUP_ROW_PAGE)
-    held = []
-    page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", lambda route: held.append(route))
-    _add_page_scripts(page)
-    page.evaluate("initializeVlanSyncGroupSelects()")
-    select = page.locator(".vlan-sync-group-select")
-
-    def answer(route, status, body):
-        route.fulfill(status=status, content_type="application/json", body=json.dumps(body))
-
-    def wait_for_requests(count):
-        for _attempt in range(200):
-            if len(held) == count:
-                return
-            page.wait_for_timeout(10)
-        raise AssertionError(f"expected {count} verify requests, got {len(held)}")
-
-    select.select_option("1")
-    wait_for_requests(1)
-    select.select_option("2")
-    wait_for_requests(2)
-    answer(
-        held[1],
-        200,
-        {
-            "status": "success",
-            "vlan_group_id": 2,
-            "css_class": "text-success",
-            "status_html": '<span id="in-b">B</span>',
-        },
-    )
-    page.locator("#in-b").wait_for()
-    select.select_option("1")
-    wait_for_requests(3)
-    # The first answer settles before the latest one, as a slow failure does.
-    answer(held[0], 500, {"status": "error", "message": "x"})
-    # The answer arrives, or the request was aborted; either way the page handles it before the next answer.
-    held[0].request.response()
-    page.evaluate("() => new Promise((resolve) => setTimeout(resolve))")
-    answer(
-        held[2],
-        200,
-        {
-            "status": "success",
-            "vlan_group_id": 1,
-            "css_class": "text-success",
-            "status_html": '<span id="in-a">A</span>',
-        },
-    )
-    page.locator("#in-a").wait_for(timeout=3000)
-
-    assert select.input_value() == "1"
-
-
 def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_selection(page):
     """A late modal response must not replace the selected group's saved row state."""
     page.set_content(
@@ -3175,90 +2960,6 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
     assert row.locator("td:first-child span").get_attribute("class") == "text-warning"
     assert button_vlans == [{"vid": 501, "css": "text-warning", "missing": True}]
     assert not page.locator("#saveVlanGroups").is_disabled()
-
-
-def test_restored_vlan_group_selection_reverifies_only_a_changed_group(page):
-    """A restored group must repaint its row without rechecking an unchanged row."""
-    _on_device_page(page)
-    page.set_content(
-        """
-        <input name="csrfmiddlewaretoken" value="test-token">
-        <input name="server_key" value="default">
-        <form>
-          <table id="librenms-vlan-table"><tbody>
-            <tr>
-              <td data-col="selection"><input type="checkbox" name="select" value="501"></td>
-              <td data-col="vlan_id"><span class="text-success">501</span></td>
-              <td data-col="name"><span class="text-success">Users</span></td>
-              <td data-col="vlan_group_selection">
-                <select class="vlan-sync-group-select" name="vlan_group_501"
-                        data-vlan-id="501" data-vlan-name="Users">
-                  <option value="1" selected>Group A</option>
-                  <option value="2">Group B</option>
-                </select>
-              </td>
-              <td data-col="status">Synced in A</td>
-            </tr>
-            <tr>
-              <td data-col="selection"><input type="checkbox" name="select" value="502"></td>
-              <td data-col="vlan_id"><span class="text-success">502</span></td>
-              <td data-col="name"><span class="text-success">Servers</span></td>
-              <td data-col="vlan_group_selection">
-                <select class="vlan-sync-group-select" name="vlan_group_502"
-                        data-vlan-id="502" data-vlan-name="Servers">
-                  <option value="1" selected>Group A</option>
-                  <option value="2">Group B</option>
-                </select>
-              </td>
-              <td data-col="status">Synced in A</td>
-            </tr>
-          </tbody></table>
-        </form>
-        """
-    )
-    requests = []
-
-    def answer_verification(route):
-        payload = json.loads(route.request.post_data)
-        requests.append((payload["vid"], str(payload["vlan_group_id"])))
-        route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "status": "success",
-                    "vlan_group_id": payload["vlan_group_id"],
-                    "css_class": "text-danger",
-                    "exists_in_netbox": False,
-                    "name_matches": False,
-                    "status_html": '<button id="restored-group-action">Create in B</button>',
-                }
-            ),
-        )
-
-    page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", answer_verification)
-    _add_page_scripts(page)
-    page.evaluate(
-        """() => {
-            const table = document.getElementById('librenms-vlan-table');
-            writeStoredSelection(table, {
-                '501': {inputs: {vlan_group_501: '2'}, auto: ''},
-                '502': {inputs: {vlan_group_502: '1'}, auto: ''}
-            });
-            restoreTableSelection(table);
-        }"""
-    )
-    for _attempt in range(40):
-        if requests:
-            break
-        page.wait_for_timeout(25)
-
-    assert requests == [("501", "2")]
-    page.locator("#restored-group-action").wait_for()
-    assert page.locator('[name="vlan_group_501"]').input_value() == "2"
-    assert page.locator('[name="vlan_group_502"]').input_value() == "1"
-    assert page.locator('tr:has([name="vlan_group_501"]) td[data-col="status"]').inner_text() == "Create in B"
-    assert page.locator('tr:has([name="vlan_group_502"]) td[data-col="status"]').inner_text() == "Synced in A"
 
 
 def test_filter_disclosure_state_survives_fragment_replacement(page):
@@ -5259,69 +4960,6 @@ def test_netbox_only_select_all_uses_only_the_current_rows_after_reinitializatio
 
     assert page.locator(".netbox-interface-checkbox").is_checked()
     assert page.evaluate("oldNetboxCheckbox.checked") is False
-
-
-DEVICE_SYNC_PAGE_URL = "https://plugin.example.com/dcim/devices/1/librenms-sync/"
-
-
-def _vlan_table(row_id):
-    return f"""<table id="librenms-vlan-table"><tbody><tr>
-      <td data-col="selection"><input type="checkbox" name="select" value="{row_id}"></td>
-      <td data-col="vlan_id"><span>501</span></td><td data-col="name"><span>Users</span></td>
-      <td data-col="vlan_group_selection"><select class="vlan-sync-group-select" name="vlan_group_{row_id}"
-          data-vlan-id="501" data-vlan-name="Users"><option value="" selected>Global</option>
-          <option value="2">Group B</option></select></td>
-      <td data-col="status">Not in NetBox</td></tr></tbody></table>"""
-
-
-@pytest.mark.parametrize(
-    ("table_of", "table_id", "select_name", "verify_route"),
-    [
-        (_vlan_table, "librenms-vlan-table", "vlan_group_row-1", "**/plugins/librenms_plugin/verify-vlan-sync-group/"),
-    ],
-    ids=["vlan-group"],
-)
-@pytest.mark.parametrize(
-    "answer",
-    [
-        (500, {"status": "error"}),
-        (200, {"status": "success", "formatted_row": {"status": "Create", "selectable": True}, "status_html": "x"}),
-    ],
-    ids=["failure", "success"],
-)
-def test_a_late_verify_answer_for_a_swapped_out_row_leaves_the_cleared_selection_alone(
-    page, table_of, table_id, select_name, verify_route, answer
-):
-    """The user pages away and clears the selection; the answer for the old page must not store its row again."""
-    held = []
-    page.route(verify_route, lambda route: held.append(route))
-    page.route("**/page-2", lambda route: route.fulfill(status=200, content_type="text/html", body=table_of("row-2")))
-    _serve_sync_page(
-        page,
-        '<input type="hidden" name="csrfmiddlewaretoken" value="test-csrf-token">'
-        f'<form><input type="hidden" name="server_key" value="default">{table_of("row-1")}</form>',
-        url=DEVICE_SYNC_PAGE_URL,
-    )
-    page.evaluate("initializeScripts()")
-    stored = f"() => Object.keys(readStoredSelection(document.getElementById('{table_id}')))"
-    page.check('input[value="row-1"]')
-    assert page.evaluate(stored) == ["row-1"]
-
-    page.wait_for_timeout(200)
-    page.select_option(f'select[name="{select_name}"]', "2")
-    for _attempt in range(200):
-        if held:
-            break
-        page.wait_for_timeout(10)
-    assert len(held) == 1
-    page.evaluate(f"() => htmxTest.ajax('GET', '/page-2', {{target: '#{table_id}', swap: 'outerHTML'}})")
-    page.wait_for_selector('input[value="row-2"]')
-    page.evaluate(f"() => writeStoredSelection(document.getElementById('{table_id}'), {{}})")
-    with page.expect_response(verify_route):
-        held[0].fulfill(status=answer[0], content_type="application/json", body=json.dumps(answer[1]))
-    page.evaluate("() => new Promise((resolve) => setTimeout(resolve))")
-
-    assert page.evaluate(stored) == []
 
 
 def test_vlan_modal_warning_icons_are_named_by_their_titles(page):

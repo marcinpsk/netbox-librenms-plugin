@@ -45,19 +45,6 @@ class TestLibreNMSVLANTableInit:
         table = _make_table()
         assert table.prefix == "vlans_"
 
-    def test_vlan_groups_default_to_empty_list(self):
-        table = _make_table()
-        assert table.vlan_groups == []
-
-    def test_vlan_groups_stored_when_provided(self):
-        group = _group(1, "Stored Group")
-        table = _make_table(vlan_groups=[group])
-        assert table.vlan_groups == [group]
-
-    def test_none_vlan_groups_normalised_to_empty_list(self):
-        table = _make_table(vlan_groups=None)
-        assert table.vlan_groups == []
-
 
 # ===========================================================================
 # render_vlan_id
@@ -176,14 +163,14 @@ class TestRenderVlanGroupSelection:
         assert "<select" in html
         assert 'name="vlan_group_10"' in html
 
-    def test_no_selection_by_default(self):
-        """When no auto-select criteria match, no option is pre-selected."""
+    def test_a_row_without_a_scope_selects_no_group(self):
+        """A row whose scope is not known selects neither Global nor a group, and the user cannot select that option."""
         group = self._make_group(1, "Global")
         table = _make_table(vlan_groups=[group])
         record = {"vlan_id": 5, "name": "TEST", "exists_in_netbox": False}
         html = str(table.render_vlan_group_selection(None, record))
-        # 'selected' should not appear for the group option
-        assert "selected" not in html
+        assert '<option value="" selected disabled>' in html
+        assert html.count(" selected") == 1
 
     def test_the_group_of_the_row_choice_is_preselected(self):
         """The dropdown selects the group that the row's operation synchronizes into."""
@@ -194,46 +181,36 @@ class TestRenderVlanGroupSelection:
             "vlan_id": 20,
             "name": "CHOSEN",
             "exists_in_netbox": False,
-            "auto_selected_group_id": other.pk,
-            "group_choice_id": group.pk,
+            "scope": f"group:{group.pk}",
         }
         html = str(table.render_vlan_group_selection(None, record))
-        assert f'<option value="{group.pk}" data-scope="" selected>' in html
-        assert f'<option value="{other.pk}" data-scope="">' in html
+        assert f'<option value="group:{group.pk}" selected>' in html
+        assert f'<option value="group:{other.pk}">' in html
 
     def test_warning_icon_when_ambiguous_and_not_in_netbox(self):
-        """is_ambiguous=True and exists_in_netbox=False shows a warning icon."""
+        """A VID that several groups match equally shows a warning icon, and its status offers no action."""
         table = _make_table(vlan_groups=[])
         record = {
             "vlan_id": 40,
             "name": "AMBIG",
             "exists_in_netbox": False,
-            "is_ambiguous": True,
+            "resolution": "ambiguous",
+            "scope": None,
+            "confirmation_intent": None,
         }
         html = str(table.render_vlan_group_selection(None, record))
         assert "mdi-alert" in html
+        assert "<button" not in str(table.render_status(None, record))
 
-    def test_no_warning_icon_when_ambiguous_but_in_netbox(self):
-        """Warning icon is NOT shown when exists_in_netbox=True even if is_ambiguous."""
-        table = _make_table(vlan_groups=[])
-        record = {
-            "vlan_id": 50,
-            "name": "IN_NB",
-            "exists_in_netbox": True,
-            "is_ambiguous": True,
-            "netbox_vlan_group_id": None,
-        }
-        html = str(table.render_vlan_group_selection(None, record))
-        assert "mdi-alert" not in html
-
-    def test_no_warning_icon_when_not_ambiguous(self):
-        """No warning icon when is_ambiguous is False."""
+    def test_no_warning_icon_when_the_vid_resolves(self):
+        """No warning icon when the scope of the row is known."""
         table = _make_table(vlan_groups=[])
         record = {
             "vlan_id": 60,
             "name": "CLEAR",
             "exists_in_netbox": False,
-            "is_ambiguous": False,
+            "resolution": "missing",
+            "scope": "global",
         }
         html = str(table.render_vlan_group_selection(None, record))
         assert "mdi-alert" not in html
@@ -262,13 +239,6 @@ class TestRenderVlanGroupSelection:
         # The option text should just be the group name without extra suffix
         assert "Global VLANs" in html
         assert "(None)" not in html
-
-    def test_vlan_id_and_name_embedded_in_select(self):
-        table = _make_table(vlan_groups=[])
-        record = {"vlan_id": 100, "name": "MY_VLAN", "exists_in_netbox": False}
-        html = str(table.render_vlan_group_selection(None, record))
-        assert 'data-vlan-id="100"' in html
-        assert 'data-vlan-name="MY_VLAN"' in html
 
 
 # ===========================================================================

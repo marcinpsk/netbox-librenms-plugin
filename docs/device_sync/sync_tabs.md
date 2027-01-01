@@ -20,9 +20,9 @@ The filters are part of the page URL. Paging, sorting, the page size, refreshing
 
 - A switch to another LibreNMS server removes the filters and pages of every tab. It keeps the page sizes and the sorts.
 - A change of the interface name field loads the page again with the same filters, at the first page of every tab.
-- A page load (paging, a filter change or a name field change) loses the changes in the table that you did not submit.
+- A page load (paging, a filter change or a name field change) loses the changes in the table that you did not submit. The IP Addresses and VLANs tabs keep the selected rows and the VRF or VLAN group of each row until the next refresh of the tab.
 
-A row that changes after the page loads, for example when you select another Virtual Chassis member, is marked **Changed since filtering**, because it can be outside the filter now. Change a filter or load the page again to filter again. A row selection belongs to the tab, so a filter change keeps the selected rows. Selected rows that the page does not show, on another page or outside the filter, stay selected: the notice above the table counts them, and **Sync Selected** includes them. A change of the interface name field or of the ignored toggle starts with no rows selected.
+A row that changes after the page loads, for example when you select another Virtual Chassis member, is marked **Changed since filtering**, because it can be outside the filter now. Change a filter or load the page again to filter again. A row selection belongs to the tab, so a filter change keeps the selected rows. Selected rows that the page does not show, on another page or outside the filter, stay selected: the notice above the table counts them, and **Sync Selected** includes them. On the IP Addresses and VLANs tabs, a selected row that changed must be selected again. If a selected row cannot be synced any more, the next sync names it and takes it off the selection. A change of the interface name field or of the ignored toggle starts with no rows selected.
 
 A filter that is not valid, for example text longer than 256 characters, shows its errors in place of the table of that tab. A tab with no loaded data shows the errors and a **Clear filters** link. The other tabs and the sync actions work as usual.
 
@@ -78,11 +78,11 @@ In the [filter](#filters), **Sync state** shows the synced addresses, the addres
 
 ## VLANs
 
-Available for Devices. This tab creates VLANs reported by LibreNMS. Each VLAN can use a suitable VLAN group based on NetBox scope, or remain global when no group is selected.
+Available for Devices. This tab creates VLANs reported by LibreNMS. Without a choice, a row uses the VLAN group with the most specific scope for the device among the groups that have the VID, or the global scope when no group has it. When several of these groups have an equally specific scope, the row offers no change until you select a group or **No Group (Global)**. When a row uses the global scope and several global VLANs have the VID, the row offers no change until you select a group.
 
 Interface VLAN assignments are handled by the Interfaces tab rather than this tab.
 
-A sync applies the change that the row showed. A changed group checks the row again, and Sync stays unavailable until the check answers. A rename of an existing VLAN asks for a confirmation first. When the VLAN, the group, the LibreNMS row or the proposed name changes after the page was shown, or the page is older than one hour, the row is not synced: the message names what changed, and a refresh shows the current state. Without JavaScript, **Review choices** shows the changes of the ticked rows with their groups first, and nothing changes until you apply them there.
+A sync applies the change that the row showed when you selected it. A changed group compares the row again and clears its checkbox, so select the row again. A synced row keeps its group until the next refresh. A rename of an existing VLAN asks for a confirmation first. When the VLAN, the group, the LibreNMS row or the proposed name changes after you selected the row, or the selection is older than one hour, the row is not synced: the message names it, and the row shows its current state to select again. Without JavaScript, **Review choices** shows the changes of the ticked rows with their groups first, and nothing changes until you apply them there.
 
 In the [filter](#filters), **Sync state** shows the VLANs that NetBox has with the same name, with another name, or does not have. A VLAN with an invalid or duplicate VID is in no state. On the Interfaces tab, the VLAN modal option that applies the groups to all interfaces saves them for the whole device, on every page and in every filter. If a group is outside the scope of an interface, that interface keeps its automatic selection.
 

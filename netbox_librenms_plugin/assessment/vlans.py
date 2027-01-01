@@ -1,14 +1,110 @@
 """Compare VLAN source facts with the NetBox VLANs visible to the caller, and offer the VLAN operations."""
 
 from dataclasses import dataclass
+from enum import StrEnum
 
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.constants import LIBRENMS_VLAN_STATE_ACTIVE
-from netbox_librenms_plugin.utils import index_vlan_source_rows, normalize_vlan_vid, vlan_source_namer
+from netbox_librenms_plugin.utils import (
+    coerce_model_pk,
+    index_vlan_source_rows,
+    normalize_vlan_vid,
+    vlan_source_namer,
+)
 
 # The status of every VLAN that a sync creates.
 CREATED_VLAN_STATUS = "active"
+
+# The choice of the global scope. A group choice is "group:<pk>"; no choice (None) takes the automatic rule.
+GLOBAL = "global"
+_GROUP_PREFIX = "group:"
+
+
+def scope_choice(group):
+    """Return the choice value that names the scope of the VLAN group pk *group*; None is the global scope."""
+    return GLOBAL if group is None else f"{_GROUP_PREFIX}{group}"
+
+
+def choice_group(choice):
+    """
+    Return the VLAN group pk that a choice value names, or None for the global scope.
+
+    Raises:
+        ValueError: *choice* is not a choice value.
+
+    """
+    if choice == GLOBAL:
+        return None
+    group = coerce_model_pk(choice.removeprefix(_GROUP_PREFIX)) if isinstance(choice, str) else None
+    if group is None or scope_choice(group) != choice:
+        raise ValueError(f"{choice!r} names no VLAN scope.")
+    return group
+
+
+class VLANState(StrEnum):
+    """How a VID resolves in NetBox."""
+
+    RESOLVED = "resolved"
+    # The scope is known, and no VLAN of it has the VID.
+    MISSING = "missing"
+    # Several groups match the VID equally well (no scope), or several VLANs of one scope have the VID.
+    AMBIGUOUS = "ambiguous"
+    # The chosen group is not in the scope of the owner, or the user cannot view it.
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class VLANResolution:
+    """The NetBox scope and VLAN of one VID: what a row shows is what its operation writes."""
+
+    state: VLANState
+    # The choice value of the scope, or None when the automatic rule finds no single scope.
+    scope: str | None
+    # The NetBox VLAN, only when the VID is resolved.
+    vlan: object = None
+
+
+def resolve_vlan(vid, choice, groups, vlans):
+    """
+    Resolve one VID in NetBox, for one choice of its scope.
+
+    Without a choice, the most specific group that has the VID wins, and a VID that no group has goes to the
+    global scope. A choice is final: the VID never resolves in another scope.
+
+    Args:
+        vid (int): The canonical VID.
+        choice (str | None): The choice value of the scope (:data:`GLOBAL` or ``group:<pk>``), or None.
+        groups (Mapping[int, float]): The specificity rank (:func:`group_ranks`) of each group that is in the
+            scope of the owner and in the view scope of the user, by pk.
+        vlans (Mapping[int, Iterable[VLAN]]): The NetBox VLANs by VID.
+
+    Returns:
+        VLANResolution: The state, the scope and the VLAN.
+
+    Raises:
+        ValueError: *choice* is not a choice value.
+
+    """
+    candidates = vlans.get(vid, ())
+    if choice is None:
+        holders = {vlan.group_id for vlan in candidates if vlan.group_id in groups}
+        best = min((groups[group] for group in holders), default=None)
+        nearest = [group for group in holders if groups[group] == best]
+        if len(nearest) > 1:
+            return VLANResolution(VLANState.AMBIGUOUS, None)
+        group = nearest[0] if nearest else None
+    else:
+        group = choice_group(choice)
+        if group is not None and group not in groups:
+            return VLANResolution(VLANState.UNAVAILABLE, choice)
+    scope = scope_choice(group)
+    targets = [vlan for vlan in candidates if vlan.group_id == group]
+    if len(targets) > 1:
+        return VLANResolution(VLANState.AMBIGUOUS, scope)
+    if not targets:
+        return VLANResolution(VLANState.MISSING, scope)
+    return VLANResolution(VLANState.RESOLVED, scope, targets[0])
 
 
 @dataclass(frozen=True)
@@ -60,13 +156,9 @@ class VLANUpdateEffects:
     name: str
 
 
-def _scope(group):
-    return "global" if group is None else str(group)
-
-
 def _vid_claim(group, vid, *, writes):
     """Claim the VID in a scope: NetBox keeps it unique in a group; only this writer's advisory lock guards a global VID."""
-    return intent.Claim(f"ipam.vlan.vid:{_scope(group)}:{vid}", writes)
+    return intent.Claim(f"ipam.vlan.vid:{scope_choice(group)}:{vid}", writes)
 
 
 def _name_claim(group, name, *, releases=False):
@@ -127,30 +219,34 @@ class VLANUpdate:
         )
 
 
-def build_operation(*, vid, group, name, targets):
+# The changed fact that each state without an operation names.
+_NO_OPERATION = {VLANState.AMBIGUOUS: "target.ambiguous", VLANState.UNAVAILABLE: "target.group"}
+
+
+def build_operation(*, vid, name, resolution):
     """
-    Return the operation that synchronizes one source VID into the chosen scope.
+    Return the operation that synchronizes one source VID into its resolved scope.
 
     Args:
         vid (int): The canonical source VID.
-        group (int | None): The chosen VLAN group pk, or None for the global scope.
         name: The name that the VLAN name rules propose for the source row.
-        targets: The NetBox VLANs that hold the VID in the chosen scope.
+        resolution (VLANResolution): Where the VID resolves in NetBox.
 
     Returns:
         VLANCreate | VLANUpdate | Unavailable: The operation, or the reason that no operation exists.
 
     """
-    if len(targets) > 1:
-        return intent.Unavailable("target.ambiguous")
+    if (reason := _NO_OPERATION.get(resolution.state)) is not None:
+        return intent.Unavailable(reason)
+    group = choice_group(resolution.scope)
     identity, choices = VLANIdentity(vid), VLANChoices(group)
     # A source name that is not text has no valid NetBox name, so the writer refuses it as invalid.
     proposed = name if isinstance(name, str) else ""
-    if not targets:
+    if resolution.state is VLANState.MISSING:
         return VLANCreate(
             identity, choices, VLANAssumptions(None), VLANCreateEffects(vid, group, proposed, CREATED_VLAN_STATUS)
         )
-    target = targets[0]
+    target = resolution.vlan
     return VLANUpdate(
         identity,
         choices,
@@ -168,17 +264,17 @@ class VLANAssessment:
     invalid_rows: list
 
 
-def assess(snapshot, *, subject, lookup_maps, context, choices=None, vids=None):
+def assess(snapshot, *, subject, groups, vlans, context, choices=None):
     """
     Assess VLAN rows and offer each row's operation, without HTTP, cache access or writes.
 
     Args:
         snapshot: The VLAN source snapshot.
         subject: The device that owns the snapshot.
-        lookup_maps: The VLAN lookup maps of the scope the caller may view.
+        groups (Iterable[VLANGroup]): The VLAN groups in the scope of the subject that the user may view.
+        vlans (Mapping[int, Iterable[VLAN]]): The NetBox VLANs that the user may view, by VID.
         context (IntentContext | None): The context the offers belong to. None offers nothing.
-        choices (dict | None): A chosen group pk (or None) by VID, in place of the automatic choice.
-        vids (set | None): Assess only these VIDs.
+        choices (dict[int, str] | None): The choice value of the scope by VID, in place of the automatic rule.
 
     Returns:
         VLANAssessment: Each row carries ``confirmation_intent``, its token or None.
@@ -186,7 +282,7 @@ def assess(snapshot, *, subject, lookup_maps, context, choices=None, vids=None):
     """
     source = snapshot.value(Resource.VLANS, "vlans")
     indexed, invalid = index_vlan_source_rows(source)
-    rows = compare_rows(source, lookup_maps=lookup_maps, subject=subject, choices=choices, vids=vids)
+    rows = compare_rows(source, groups=groups, vlans=vlans, subject=subject, choices=choices)
     for row in rows:
         operation = row["operation"]
         offered = context is not None and operation is not None and not isinstance(operation, intent.Unavailable)
@@ -195,7 +291,7 @@ def assess(snapshot, *, subject, lookup_maps, context, choices=None, vids=None):
 
 
 def compare_vlan(netbox_vlan, name):
-    """Return the existence and name comparison used by the tab and verify endpoint."""
+    """Return whether the VLAN exists in NetBox, and whether its name is *name*."""
     return {
         "exists_in_netbox": netbox_vlan is not None,
         "netbox_vlan_name": netbox_vlan.name if netbox_vlan is not None else None,
@@ -203,44 +299,28 @@ def compare_vlan(netbox_vlan, name):
     }
 
 
-def _auto_selected_group(vid, vid_to_groups, subject):
-    """Return the group the tab selects for a VID, and whether several groups tie for it."""
-    groups = vid_to_groups.get(vid, [])
-    if len(groups) == 1:
-        return groups[0], False
-    if len(groups) > 1:
-        most_specific = select_most_specific_group(groups, subject)
-        return most_specific, most_specific is None
-    return None, False
-
-
-def compare_rows(librenms_vlans, *, lookup_maps, subject, choices=None, vids=None):
+def compare_rows(librenms_vlans, *, groups, vlans, subject, choices=None):
     """
-    Compare LibreNMS VLANs against NetBox VLANs available to the device.
+    Compare LibreNMS VLANs against the NetBox VLANs available to the device.
 
     Args:
         librenms_vlans: List of VLAN dicts from LibreNMS
-        lookup_maps: Dict with vid_to_groups, vid_group_to_vlan, vid_to_vlans
-        subject: NetBox Device object for scope-based prioritization
-        choices: A chosen group pk (or None for global) by VID, in place of the automatic choice
-        vids: Compare only the rows of these VIDs
+        groups: The VLAN groups in the scope of the device that the user may view
+        vlans: The NetBox VLANs that the user may view, by VID
+        subject: NetBox Device object
+        choices: The choice value of the scope by VID, in place of the automatic rule
 
     Adds comparison flags:
+    - resolution: the ``VLANState`` of the VID, or None for a row without a usable VID
+    - scope: the choice value of the scope the row synchronizes into, or None when no single scope is known
     - exists_in_netbox: bool
-    - netbox_vlan: VLAN object or None
     - netbox_vlan_group: VLANGroup name or None
     - name_matches: bool
-    - group_choice_id: ID of the group the row synchronizes into, or None for global
-    - auto_selected_group_id: ID of auto-selected group or None
-    - auto_selected_group_name: Name of auto-selected group or None
-    - is_ambiguous: bool - True if VID exists in multiple groups with no clear priority
     - operation: the row's operation, an Unavailable reason, or None for a row without a usable VID
 
     """
-    lookup_maps = lookup_maps or {}
     choices = choices or {}
-    vid_to_groups = lookup_maps.get("vid_to_groups", {})
-    vid_to_vlans = lookup_maps.get("vid_to_vlans", {})
+    ranks = group_ranks(groups, subject)
 
     rows_by_vid, _invalid_rows = index_vlan_source_rows(librenms_vlans)
     source_name = vlan_source_namer(subject)
@@ -248,8 +328,6 @@ def compare_rows(librenms_vlans, *, lookup_maps, subject, choices=None, vids=Non
     for vlan in librenms_vlans:
         raw_vid = vlan.get("vlan_vlan")
         canonical_vid = normalize_vlan_vid(raw_vid)
-        if vids is not None and canonical_vid not in vids:
-            continue
         if canonical_vid is None:
             vid_error = "Invalid VID"
         elif canonical_vid not in rows_by_vid:
@@ -259,14 +337,8 @@ def compare_rows(librenms_vlans, *, lookup_maps, subject, choices=None, vids=Non
         vid = canonical_vid if vid_error is None else None
         name = source_name(vlan, vid)
 
-        auto_group, is_ambiguous = _auto_selected_group(vid, vid_to_groups, subject)
-        group_choice_id = choices[vid] if vid in choices else (auto_group.pk if auto_group else None)
-        # The row compares, and offers, the VLAN that holds the VID in the chosen scope.
-        targets = [v for v in vid_to_vlans.get(vid, []) if v.group_id == group_choice_id]
-        netbox_vlan = targets[0] if targets else None
-        operation = (
-            build_operation(vid=vid, group=group_choice_id, name=name, targets=targets) if vid is not None else None
-        )
+        resolution = resolve_vlan(vid, choices.get(vid), ranks, vlans) if vid is not None else None
+        netbox_vlan = resolution.vlan if resolution is not None else None
 
         compared.append(
             {
@@ -281,29 +353,52 @@ def compare_rows(librenms_vlans, *, lookup_maps, subject, choices=None, vids=Non
                 "netbox_vlan_id": netbox_vlan.pk if netbox_vlan else None,
                 "netbox_vlan_group": netbox_vlan.group.name if netbox_vlan and netbox_vlan.group else None,
                 "netbox_vlan_group_id": netbox_vlan.group.pk if netbox_vlan and netbox_vlan.group else None,
-                # Fields for per-row VLAN group selection
-                "group_choice_id": group_choice_id,
-                "auto_selected_group_id": auto_group.pk if auto_group else None,
-                "auto_selected_group_name": auto_group.name if auto_group else None,
-                "is_ambiguous": is_ambiguous,
-                "operation": operation,
+                "resolution": resolution.state if resolution is not None else None,
+                "scope": resolution.scope if resolution is not None else None,
+                "operation": build_operation(vid=vid, name=name, resolution=resolution) if resolution else None,
             }
         )
 
     return compared
 
 
+def group_ranks(groups, device):
+    """
+    Return the specificity rank of each VLAN group for *device*, by group pk; the lowest rank is the most specific.
+
+    The order: the rack, the location and its ancestors, the site, the site group and its ancestors, the
+    region and its ancestors, and then a group without a scope. A closer ancestor ranks before a farther one.
+    A group of another scope ranks last.
+    """
+    from dcim.models import Location, Rack, Region, Site, SiteGroup
+    from django.contrib.contenttypes.models import ContentType
+
+    site = getattr(device, "site", None)
+    scopes = (
+        (Rack, [getattr(device, "rack", None)]),
+        (Location, ancestors(getattr(device, "location", None))),
+        (Site, [site]),
+        (SiteGroup, ancestors(site.group if site else None)),
+        (Region, ancestors(site.region if site else None)),
+    )
+    ranks = {}
+    for model, objects in scopes:
+        content_type = ContentType.objects.get_for_model(model)
+        for obj in objects:
+            if obj is not None:
+                ranks[(content_type.pk, obj.pk)] = len(ranks)
+    unscoped = len(ranks)
+    return {
+        group.pk: unscoped
+        if group.scope_type_id is None
+        else ranks.get((group.scope_type_id, group.scope_id), float("inf"))
+        for group in groups
+    }
+
+
 def select_most_specific_group(groups, device):
     """
-    Select the most specific VLAN group based on device context.
-
-    Priority order (most specific to least specific):
-    1. Rack-scoped (device's rack)
-    2. Location-scoped (device's location, closer ancestors win)
-    3. Site-scoped (device's site)
-    4. Site Group-scoped (device's site's group, closer ancestors win)
-    5. Region-scoped (device's site's region, closer ancestors win)
-    6. Global (no scope)
+    Return the most specific of the VLAN *groups* for *device* (see :func:`group_ranks`), or None when several tie.
 
     Args:
         groups: List of VLANGroup objects that all contain the same VID
@@ -313,78 +408,12 @@ def select_most_specific_group(groups, device):
         VLANGroup or None if no clear winner (e.g., multiple groups at same priority level)
 
     """
-    from dcim.models import Location, Rack, Region, Site, SiteGroup
-    from django.contrib.contenttypes.models import ContentType
-
     if not device or not groups:
         return None
-
-    # Build scope priority lookup for this device
-    # Lower number = higher priority (more specific)
-    scope_priority = {}
-    priority = 0
-
-    # Priority 1: Rack (most specific)
-    if hasattr(device, "rack") and device.rack:
-        rack_ct = ContentType.objects.get_for_model(Rack)
-        scope_priority[(rack_ct.pk, device.rack.pk)] = priority
-        priority += 1
-
-    # Priority 2: Location hierarchy (device's location first, then ancestors)
-    if hasattr(device, "location") and device.location:
-        location_ct = ContentType.objects.get_for_model(Location)
-        for loc in ancestors(device.location):
-            scope_priority[(location_ct.pk, loc.pk)] = priority
-            priority += 1
-
-    # Priority 3: Site
-    if hasattr(device, "site") and device.site:
-        site_ct = ContentType.objects.get_for_model(Site)
-        scope_priority[(site_ct.pk, device.site.pk)] = priority
-        priority += 1
-
-        # Priority 4: Site Group hierarchy
-        if device.site.group:
-            site_group_ct = ContentType.objects.get_for_model(SiteGroup)
-            for sg in ancestors(device.site.group):
-                scope_priority[(site_group_ct.pk, sg.pk)] = priority
-                priority += 1
-
-        # Priority 5: Region hierarchy
-        if device.site.region:
-            region_ct = ContentType.objects.get_for_model(Region)
-            for reg in ancestors(device.site.region):
-                scope_priority[(region_ct.pk, reg.pk)] = priority
-                priority += 1
-
-    # Priority 6: Global (no scope) - lowest priority
-    global_priority = priority
-
-    # Find the group with the highest priority (lowest number)
-    best_group = None
-    best_priority = float("inf")
-    same_priority_count = 0
-
-    for group in groups:
-        if group.scope_type is None:
-            # Global scope
-            group_priority = global_priority
-        else:
-            scope_key = (group.scope_type.pk, group.scope_id)
-            group_priority = scope_priority.get(scope_key, float("inf"))
-
-        if group_priority < best_priority:
-            best_priority = group_priority
-            best_group = group
-            same_priority_count = 1
-        elif group_priority == best_priority:
-            same_priority_count += 1
-
-    # Only return a group if there's a single winner at the best priority level
-    if same_priority_count == 1 and best_group is not None:
-        return best_group
-
-    return None
+    ranks = group_ranks(groups, device)
+    best = min(ranks.values())
+    nearest = [group for group in groups if ranks[group.pk] == best]
+    return nearest[0] if len(nearest) == 1 else None
 
 
 def ancestors(obj):

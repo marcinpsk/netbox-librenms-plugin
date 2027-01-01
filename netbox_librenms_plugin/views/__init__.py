@@ -11,12 +11,19 @@ from .base.interfaces_view import BaseInterfaceTableView
 from .base.ip_addresses_view import (
     BaseIPAddressTableView,
     IPChoiceView,
+    IPClearView,
     IPManagementView,
     IPRowView,
     IPSelectionView,
 )
 from .base.librenms_sync_view import BaseLibreNMSSyncView
-from .base.vlan_table_view import BaseVLANTableView
+from .base.vlan_table_view import (
+    BaseVLANTableView,
+    VLANChoiceView,
+    VLANClearView,
+    VLANRowView,
+    VLANSelectionView,
+)
 from .data_shapes import CaptureDataShapeView
 from .imports import (
     BulkImportConfirmView,
@@ -171,7 +178,6 @@ from .object_sync import (
     SyncCacheFragmentView,
     SyncTabFilterView,
     SyncCacheStatusView,
-    VerifyVlanSyncGroupView,
     VMInterfaceTableView,
     VMIPAddressTableView,
     VMLibreNMSSyncView,

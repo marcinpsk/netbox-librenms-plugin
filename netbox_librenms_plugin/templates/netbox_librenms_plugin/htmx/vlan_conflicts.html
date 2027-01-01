@@ -13,7 +13,7 @@
 </div>
 {% url 'plugins:netbox_librenms_plugin:sync_selected_vlans' object_type=object_type object_id=object.pk as vlan_sync_url_path %}{% sync_tab_url vlan_sync_url_path as vlan_sync_url %}
 {# Each checkbox carries the token of one disclosed rename, so the selection is the set of checked tokens. #}
-<form method="post"
+<form method="post" data-draft-command="confirm"
       id="vlan-conflicts-selected-form"
       action="{{ vlan_sync_url }}"
       {% if not full_page %}
@@ -74,7 +74,7 @@
   </div>
 </form>
 {# Apply all posts every disclosed token through its own form, so no script decides the selection. #}
-<form method="post"
+<form method="post" data-draft-command="confirm"
       id="vlan-conflicts-all-form"
       action="{{ vlan_sync_url }}"
       {% if not full_page %}

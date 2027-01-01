@@ -7,14 +7,13 @@ fixture creates in NetBox, so each row can be created. The tab shows three rows 
 Each test refreshes the tab, which starts an empty draft.
 """
 
-import json
 import re
 from uuid import uuid4
 
 import pytest
 from playwright.sync_api import Page, expect
 
-from .conftest import SERVER_KEY, NetBoxAPI, recorded, recording_device_id
+from .conftest import SERVER_KEY, NetBoxAPI, recorded, recording_device_id, refresh_tab
 
 RECORDING = "iosxe-subinterfaces"
 LIBRENMS_ID = recording_device_id(RECORDING)
@@ -90,8 +89,12 @@ def _page_link(page: Page, number: int):
     return page.locator(f"{CONTENT} .pagination a.page-link", has_text=str(number)).first
 
 
+def _hidden_notice(page: Page):
+    return page.locator(f"{CONTENT} [data-hidden-selection]")
+
+
 def _is_selection_command(url: str) -> bool:
-    return "/ip-selection/" in url and "/choice/" not in url and "/management/" not in url
+    return url.partition("?")[0].endswith("/ip-selection/")
 
 
 @pytest.fixture
@@ -101,9 +104,8 @@ def ip_tab(logged_in_page: Page, netbox_url: str, netbox_api: NetBoxAPI, ip_devi
         netbox_api.delete(f"ipam/ip-addresses/{address['id']}")
     page = logged_in_page
     page.goto(_tab_url(netbox_url, ip_device["device"]))
-    with page.expect_response(lambda response: "/ipaddress-sync/" in response.url, timeout=60_000):
-        page.get_by_role("button", name="Refresh IP Addresses").click()
-    expect(_row(page, ROWS[0])).to_have_count(1, timeout=60_000)
+    refresh_tab(page, "ipaddresses", "Refresh IP Addresses")
+    expect(_row(page, ROWS[0])).to_have_count(1)
     page.wait_for_function("history.state && history.state.lnmsSync === true")
     return page
 
@@ -151,7 +153,7 @@ def test_the_selection_survives_pagination_filters_search_and_per_page(ip_tab: P
     _page_link(page, 2).click()
     expect(_row(page, ROWS[PER_PAGE])).to_have_count(1)
     # The page states the selected row that it does not show, which a submit takes too.
-    expect(page.locator(f"{CONTENT} [data-offpage-selection]")).to_be_visible()
+    expect(_hidden_notice(page)).to_be_visible()
     _box(page, ROWS[PER_PAGE]).click()
 
     page.go_back()
@@ -200,20 +202,17 @@ def test_an_invalid_filter_shows_the_hidden_selection_and_clear_empties_what_a_s
     # The search is longer than a filter takes: the tab shows no row, and says which selected rows a submit writes.
     page.locator("#id_ipaddresses_q").fill("x" * 300)
     expect(page.locator(f"{CONTENT} [data-filter-invalid]")).to_be_visible()
-    notice = page.locator(f"{CONTENT} [data-offpage-selection]")
-    expect(notice).to_be_visible()
-    clear = notice.locator("[data-clear-offpage]")
-    assert sorted(json.loads(clear.get_attribute("data-clear-offpage"))) == sorted(ROWS[:2])
+    expect(_hidden_notice(page).locator("[data-hidden-count]")).to_have_text("2")
 
-    clear.click()
-    expect(notice).to_have_count(0)
+    _hidden_notice(page).locator("[data-clear-hidden]").click()
+    expect(_hidden_notice(page)).to_be_hidden()
     with page.expect_response(lambda response: "/sync-ip-addresses/" in response.url):
         page.get_by_role("button", name="Sync Selected IP Addresses").click()
 
     assert netbox_api.list("ipam/ip-addresses", device_id=ip_device["device"]["id"]) == []
 
 
-def test_a_submit_with_an_invalid_filter_writes_the_rows_that_the_notice_names(
+def test_a_submit_with_an_invalid_filter_writes_the_rows_that_the_notice_counts(
     ip_tab: Page, netbox_api: NetBoxAPI, ip_device: dict
 ):
     page = ip_tab
@@ -221,9 +220,7 @@ def test_a_submit_with_an_invalid_filter_writes_the_rows_that_the_notice_names(
     _box(page, ROWS[1]).click()
     _settled(page)
     page.locator("#id_ipaddresses_q").fill("x" * 300)
-    clear = page.locator(f"{CONTENT} [data-offpage-selection] [data-clear-offpage]")
-    expect(clear).to_be_visible()
-    named = set(json.loads(clear.get_attribute("data-clear-offpage")))
+    expect(_hidden_notice(page).locator("[data-hidden-count]")).to_have_text("2")
 
     with page.expect_response(lambda response: "/sync-ip-addresses/" in response.url):
         page.get_by_role("button", name="Sync Selected IP Addresses").click()
@@ -231,7 +228,7 @@ def test_a_submit_with_an_invalid_filter_writes_the_rows_that_the_notice_names(
     created = {
         address["address"] for address in netbox_api.list("ipam/ip-addresses", device_id=ip_device["device"]["id"])
     }
-    assert created == named == set(ROWS[:2])
+    assert created == set(ROWS[:2])
 
 
 def test_a_vrf_choice_repaints_the_row_and_create_vrf_adds_the_missing_vrf(ip_tab: Page, ip_device: dict):

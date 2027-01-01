@@ -56,6 +56,7 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     make_user_with_perms,
     make_view,
     read_ip_row,
+    draft_state,
     select_ip_rows,
     submit_ip_selection,
     sync_ip_row,
@@ -1445,7 +1446,7 @@ def test_a_port_that_names_only_a_hidden_member_signs_no_owner(client, settings)
     """The name and the description both name member 2, which the user cannot view: the row signs no member."""
     from dcim.models import Device, Interface
 
-    from netbox_librenms_plugin.sync_rows import signed_operation
+    from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
     from netbox_librenms_plugin.tests.view_test_helpers import ip_tab
 
@@ -1463,7 +1464,7 @@ def test_a_port_that_names_only_a_hidden_member_signs_no_owner(client, settings)
 
     row = ip_tab(client, page).rows["198.18.32.10/24"]
 
-    operation = signed_operation(row["data-evidence"])
+    operation = signed_operation(row["data-evidence"], IP_DRAFT.policy)
     assert operation is not None
     assert operation.assumptions.owner is None
 
@@ -2819,20 +2820,19 @@ def test_a_vrf_choice_rejects_a_malformed_source_row_identity(client, settings, 
     device = seed_mapping(make_device("invalid-source-selector"), "default", own=42)
     client.force_login(make_superuser("invalid-source-selector-user"))
     _seed_ip_rows(device, [_ip_row("198.18.22.1", 7001, "Ethernet1")])
-    table = ip_tab(client, device).table
+    tab = ip_tab(client, device)
 
     response = client.post(
-        table["data-choice-url"],
+        tab.table["data-choice-url"],
         {
-            "draft_id": table["data-draft-id"],
-            "expected_revision": table["data-draft-revision"],
+            **draft_state(tab),
             "row": row_id,
             "value": "",
         },
     )
 
     assert response.status_code == 400
-    assert ip_tab(client, device).table["data-draft-revision"] == table["data-draft-revision"]
+    assert ip_tab(client, device).table["data-draft-revision"] == tab.table["data-draft-revision"]
 
 
 @pytest.mark.django_db

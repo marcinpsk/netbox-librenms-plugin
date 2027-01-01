@@ -21,18 +21,25 @@ from ipam.models import VLAN, VRF, IPAddress, VLANGroup
 from netbox_librenms_plugin import confirmation_intent as intent
 from netbox_librenms_plugin.tests import link_intent_helpers as links
 from netbox_librenms_plugin.tests.conftest import configure_librenms_servers, make_device, make_interface
-from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary, seed_mapping, seed_quarantined
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import domain_state, ip_tab, make_user_with_perms
-from netbox_librenms_plugin.tests.vlan_intent_helpers import message_texts, reassess, seed_vlans, sync, tab_tokens
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    acknowledged,
+    domain_state,
+    draft_state,
+    ip_tab,
+    make_user_with_perms,
+)
+from netbox_librenms_plugin.tests.vlan_intent_helpers import chosen_token, message_texts, seed_vlans, sync, tab_tokens
 
 SERVERS = {
     "default": {"librenms_url": "https://librenms.example.com", "api_token": "test-token"},
     "other": {"librenms_url": "https://other-librenms.example.com", "api_token": "test-token"},
 }
 VLAN_PERMISSIONS = [("view", Device), ("view", VLAN), ("view", VLANGroup), ("add", VLAN), ("change", VLAN)]
-_STALE = re.compile(r"^VLAN (\d+): .*\(([^)]*)\)")
+# One message names every VLAN of a refused group.
+_STALE = re.compile(r"^(VLAN \d+(?:, VLAN \d+)*): .*\(([^)]*)\)")
 _IP_STALE = re.compile(r"^IP address (\S+): .*\(([^)]*)\)")
 
 
@@ -134,7 +141,7 @@ class _VLANScenario:
 
 
 class _VLANCreateScenario(_VLANScenario):
-    """No VLAN holds VID 100; the operator chose the group, so the token comes from the reassessment."""
+    """No VLAN holds VID 100; the operator chose the group, so the token comes from the row with that choice."""
 
     action = "create"
     relevant = {
@@ -151,9 +158,7 @@ class _VLANCreateScenario(_VLANScenario):
         pass
 
     def mint(self):
-        response = reassess(self.client, self.device, self.vid, self.group)
-        assert response.status_code == 200, response.content
-        return response.json()["confirmation_intent"]
+        return chosen_token(self.client, self.device, self.vid, self.group)
 
     def applied(self):
         return VLAN.objects.filter(vid=self.vid, group_id=self.group_pk, name=self.source_name).exists()
@@ -531,23 +536,18 @@ class _IPRowScenario:
         tab = ip_tab(self.client, subject, server_key=server_key)
         assignments = {}
         for token in tokens:
-            operation = signed_operation(token)
+            operation = signed_operation(token, IP_DRAFT.policy)
             key = operation.identity.row if operation is not None else self.row
             # A repeated token goes to the other row, as a forged page could post it.
             assignments[self.other_row if key in assignments else key] = {"state": "on", "token": token}
-        revision = tab.table["data-draft-revision"]
+        state = draft_state(tab)
         if assignments:
             selected = self.client.post(
-                tab.table["data-selection-url"],
-                {
-                    "draft_id": tab.table["data-draft-id"],
-                    "expected_revision": revision,
-                    "assignments": json.dumps(assignments),
-                },
+                tab.table["data-selection-url"], {**state, "assignments": json.dumps(assignments)}
             )
             if selected.status_code != 204:
                 return selected
-            revision = selected["X-Draft-Revision"]
+            state = acknowledged(tab, selected, assignments)
         return self.client.post(
             reverse(
                 "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
@@ -555,8 +555,7 @@ class _IPRowScenario:
             ),
             {
                 "server_key": server_key,
-                "draft_id": tab.table["data-draft-id"],
-                "expected_revision": revision,
+                **state,
                 "create-missing-interfaces-toggle": "on",
             },
         )
@@ -604,9 +603,9 @@ class _IPRowScenario:
     def other_subject(self):
         other = self.linked(f"other-subject-{self.tag}")
         # The other subject offers the same operation for the row, so only the subject check can refuse the token.
-        assert signed_operation(ip_tab(self.client, other).rows[self.row]["data-evidence"]) == signed_operation(
-            self.mint()
-        )
+        assert signed_operation(
+            ip_tab(self.client, other).rows[self.row]["data-evidence"], IP_DRAFT.policy
+        ) == signed_operation(self.mint(), IP_DRAFT.policy)
         return other
 
     def prepare_server(self, server_key):
@@ -676,7 +675,7 @@ def _stale_paths(response, vid):
     return {
         path
         for text in message_texts(response)
-        if (match := _STALE.match(text)) and int(match.group(1)) == vid
+        if (match := _STALE.match(text)) and f"VLAN {vid}" in match.group(1).split(", ")
         for path in match.group(2).split(", ")
     }
 
@@ -870,7 +869,7 @@ def test_a_token_carries_only_what_the_viewer_may_see(client, settings):
 
     tokens = [
         tab_tokens(client, device)[100],
-        reassess(client, device, 100, hidden_group).json()["confirmation_intent"],
+        chosen_token(client, device, 100, hidden_group),
     ]
 
     for token in tokens:
@@ -904,8 +903,8 @@ def test_a_repeated_token_cannot_clear_the_way_for_another_token_of_its_vid(clie
     second = VLANGroup.objects.create(name="contract-repeat-b", slug="contract-repeat-b")
     seed_vlans(device, [{"vlan_vlan": 100, "vlan_name": "users"}, {"vlan_vlan": 200, "vlan_name": "printers"}])
     client.force_login(make_user_with_perms("contract-repeat", VLAN_PERMISSIONS))
-    in_first = reassess(client, device, 100, first).json()["confirmation_intent"]
-    in_second = reassess(client, device, 100, second).json()["confirmation_intent"]
+    in_first = chosen_token(client, device, 100, first)
+    in_second = chosen_token(client, device, 100, second)
 
     response = sync(client, device, [in_first, in_first, in_second, tab_tokens(client, device)[200]])
 
@@ -927,7 +926,7 @@ class _DependentRename:
         self.user = make_user_with_perms(f"dependent-{tag}", permissions)
         client.force_login(self.user)
         self.rename = tab_tokens(client, self.device)[100]
-        self.create = reassess(client, self.device, 200, self.group).json()["confirmation_intent"]
+        self.create = chosen_token(client, self.device, 200, self.group)
 
     def seed(self, name_of_200):
         seed_vlans(

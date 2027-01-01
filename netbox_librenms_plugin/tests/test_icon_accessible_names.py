@@ -36,7 +36,7 @@ def test_the_ambiguous_vlan_group_warning_is_named():
     from netbox_librenms_plugin.tables.vlans import LibreNMSVLANTable
 
     table = LibreNMSVLANTable(data=[], vlan_groups=[])
-    record = {"vlan_id": 40, "name": "AMBIG", "exists_in_netbox": False, "is_ambiguous": True}
+    record = {"vlan_id": 40, "name": "AMBIG", "exists_in_netbox": False, "resolution": "ambiguous", "scope": None}
 
     assert len(assert_titled_icons_are_named(table.render_vlan_group_selection(None, record))) == 1
 

@@ -1,21 +1,21 @@
 """End-to-end coverage for per-row VLAN synchronization."""
 
-from netbox_librenms_plugin.assessment.vlans import compare_rows
+from netbox_librenms_plugin.assessment.vlans import compare_rows, scope_choice
 
-import json
 from html.parser import HTMLParser
 
 import pytest
 
 from netbox_librenms_plugin.tests.vlan_intent_helpers import (
     assessed_tokens,
+    chosen_token,
     message_texts,
-    reassess,
     row_tokens,
     sync,
     tab_tokens,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.view_test_helpers import answers_in_place
 
 
 class _VLANControlParser(HTMLParser):
@@ -92,14 +92,9 @@ def test_usable_vlan_vid_spellings_round_trip_through_rendered_controls(client, 
     parser = _VLANControlParser()
     parser.feed(html)
     assert parser.selected_vids == ["501"]
-    assert parser.group_fields == {"vlan_group_501": str(group.pk)}
-    verify_response = reassess(client, device, source_vid, group)
+    assert parser.group_fields == {"vlan_group_501": scope_choice(group.pk)}
     response = sync(client, device, [row_tokens(html)[501]], htmx=False)
 
-    assert verify_response.status_code == 200
-    assert verify_response.json()["exists_in_netbox"] is True
-    assert verify_response.json()["name_matches"] is True
-    assert "Synced" in verify_response.json()["status_html"]
     assert response.status_code == 302
     assert "VLANs synced: 1 unchanged." in message_texts(response)
     assert VLAN.objects.filter(vid=501).count() == 1
@@ -144,7 +139,8 @@ def test_invalid_vlan_vid_rows_render_as_inert_escaped_diagnostics(source_vid, d
                 "vlan_state": "active",
             }
         ],
-        lookup_maps=comparison_view._build_vlan_lookup_maps([]),
+        groups=[],
+        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
         subject=None,
     )
     table = LibreNMSVLANTable(compared_rows)
@@ -187,7 +183,9 @@ def test_duplicate_canonical_vlan_vid_rows_are_blocked_on_render_and_post(client
         {"vlan_vlan": "0501", "vlan_name": "Second duplicate"},
     ]
     comparison_view = DeviceVLANTableView()
-    compared_rows = compare_rows(source_rows, lookup_maps=comparison_view._build_vlan_lookup_maps([]), subject=None)
+    compared_rows = compare_rows(
+        source_rows, groups=[], vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"], subject=None
+    )
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
@@ -278,11 +276,12 @@ def test_unsigned_selection_fields_write_nothing(client, settings, fields, names
 @pytest.mark.parametrize("confirm", [False, True], ids=["table", "confirmation"])
 def test_a_token_that_names_a_group_requires_vlan_group_view_permission(client, settings, confirm):
     """A signed group choice must reach the permission gate without a POST field."""
+    from core.models import ObjectType
     from dcim.models import Device
     from ipam.models import VLAN, VLANGroup
 
     from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device
-    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
     configure_default_librenms_server(settings)
     device = seed_mapping(make_device(f"group-permission-{confirm}"), "default", own=42)
@@ -293,7 +292,10 @@ def test_a_token_that_names_a_group_requires_vlan_group_view_permission(client, 
         f"group-permission-{confirm}-user",
         [("view", Device), ("view", VLAN), ("add", VLAN), ("change", VLAN)],
     )
+    user = grant(user, "view", VLANGroup)
     token = assessed_tokens(device, user, choices={101: group.pk})[101]
+    # The user approved the row while the group was visible, and then lost the permission to view groups.
+    user.object_permissions.get(object_types=ObjectType.objects.get_for_model(VLANGroup)).delete()
     client.force_login(user)
 
     response = sync(client, device, [token], confirm=confirm, htmx=False)
@@ -372,8 +374,7 @@ def test_per_row_update_keeps_one_row_through_confirmation(client, settings):
 
     confirmation = sync(client, device, row_tokens_of_disclosure(disclosure), confirm=True)
 
-    assert confirmation.status_code == 200
-    assert confirmation.headers["HX-Redirect"]
+    assert answers_in_place(confirmation)
     selected.refresh_from_db()
     ticked.refresh_from_db()
     assert selected.name == "Updated selected"
@@ -397,8 +398,6 @@ def test_vlan_table_renders_each_per_row_action_state():
 
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.assessment.vlans import assess
-    from netbox_librenms_plugin.confirmation_intent import IntentContext
     from netbox_librenms_plugin.tables.vlans import LibreNMSVLANTable
     from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
     from netbox_librenms_plugin.views.object_sync.devices import DeviceVLANTableView
@@ -415,12 +414,17 @@ def test_vlan_table_renders_each_per_row_action_state():
         ],
     )
     snapshot = source_cache.read(device, Resource.VLANS, "default")
-    lookup_maps = DeviceVLANTableView()._build_vlan_lookup_maps([])
-    context = IntentContext(make_superuser().pk, ("dcim.device", device.pk), "default")
-    request = RequestFactory().get("/")
-    request.user = AnonymousUser()
-    table = LibreNMSVLANTable(assess(snapshot, subject=device, lookup_maps=lookup_maps, context=context).rows)
-    unoffered = LibreNMSVLANTable(assess(snapshot, subject=device, lookup_maps=lookup_maps, context=None).rows)
+    view = DeviceVLANTableView()
+
+    def table_for(user):
+        request = RequestFactory().get("/")
+        request.user = user
+        rows = view.vlan_rows(request, device, "default", snapshot, {}, view.vlan_scope(request, device))
+        return LibreNMSVLANTable(rows), request
+
+    # An anonymous user gets no confirmation token, so no row offers an operation.
+    unoffered, request = table_for(AnonymousUser())
+    table, request = table_for(make_superuser())
 
     html = table.as_html(request)
 
@@ -456,7 +460,8 @@ def test_vlan_table_row_without_usable_vid_has_no_action(vid):
     comparison_view = DeviceVLANTableView()
     compared_row = compare_rows(
         [{"vlan_vlan": vid, "vlan_name": "Missing identity"}],
-        lookup_maps=comparison_view._build_vlan_lookup_maps([]),
+        groups=[],
+        vlans=comparison_view._build_vlan_lookup_maps([])["vid_to_vlans"],
         subject=None,
     )[0]
     table = LibreNMSVLANTable([compared_row])
@@ -480,7 +485,8 @@ def test_vlan_status_action_escapes_the_reported_vid():
     DeviceVLANTableView()
     compared_rows = compare_rows(
         [{"vlan_vlan": """"><script>alert(1)</script>""", "vlan_name": "Unsafe identity"}],
-        lookup_maps={"vid_to_groups": {}, "vid_to_vlans": {}},
+        groups=[],
+        vlans={},
         subject=None,
     )
     request = RequestFactory().get("/")
@@ -522,79 +528,6 @@ def test_vlan_status_action_uses_data_facts_when_css_class_is_widened(
 
     assert expected_action in html
     assert unexpected_action not in html
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize(
-    ("sync_actions", "expected_actions"),
-    [
-        pytest.param(True, True, id="actions-enabled"),
-        pytest.param(False, False, id="actions-disabled"),
-        pytest.param(None, True, id="actions-default-enabled"),
-        pytest.param(0, True, id="zero-default-enabled"),
-        pytest.param("", True, id="empty-string-default-enabled"),
-        pytest.param([], True, id="list-default-enabled"),
-        pytest.param({}, True, id="object-default-enabled"),
-        pytest.param("false", True, id="string-default-enabled"),
-    ],
-)
-def test_verify_vlan_group_returns_the_shared_status_cell(client, settings, sync_actions, expected_actions):
-    """The verify endpoint re-renders status through the shared server-side renderer."""
-    from ipam.models import VLAN, VLANGroup
-
-    from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server, make_device, make_superuser
-    from netbox_librenms_plugin.utils import render_vlan_sync_action
-
-    configure_default_librenms_server(settings)
-    tag = str(sync_actions).lower().replace("[]", "list").replace("{}", "object") or "empty"
-    device = seed_mapping(make_device(f"verify-per-row-{tag}"), "default", own=42)
-    group = VLANGroup.objects.create(name=f"Verify per-row {tag}", slug=f"verify-per-row-{tag}")
-    VLAN.objects.create(vid=501, group=group, name="Current name")
-    _seed_vlan_snapshot(device, [{"vlan_vlan": 501, "vlan_name": "Updated name"}])
-    client.force_login(make_superuser(f"verify-per-row-{tag}"))
-
-    fields = {} if sync_actions is None else {"sync_actions": sync_actions}
-    response = reassess(client, device, "501", group, **fields)
-
-    assert response.status_code == 200
-    assert response.json()["vlan_group_id"] == group.pk
-    assert response.json()["confirmation_intent"].startswith("vlan:")
-    assert response.json()["status_html"] == str(
-        render_vlan_sync_action(501, True, False, actions_enabled=expected_actions)
-    )
-
-
-@pytest.mark.django_db
-@pytest.mark.parametrize(
-    ("vid", "message"),
-    [
-        (None, "No VID provided"),
-        ("", "No VID provided"),
-        (" ", "Invalid VID"),
-        ("abc", "Invalid VID"),
-        (0, "Invalid VID"),
-        (5000, "Invalid VID"),
-        (501.0, "Invalid VID"),
-        (True, "Invalid VID"),
-    ],
-    ids=["missing", "empty", "whitespace", "text", "zero", "too-large", "float", "boolean"],
-)
-def test_verify_vlan_group_rejects_every_unusable_vlan_identity(client, vid, message):
-    """The verify endpoint must apply the same VLAN identity boundary as render and write paths."""
-    from django.urls import reverse
-
-    from netbox_librenms_plugin.tests.conftest import make_superuser
-
-    client.force_login(make_superuser(f"verify-invalid-vid-{str(vid).replace(' ', 'space')}"))
-
-    response = client.post(
-        reverse("plugins:netbox_librenms_plugin:verify_vlan_sync_group"),
-        data=json.dumps({"vid": vid, "name": "Unusable", "vlan_group_id": ""}),
-        content_type="application/json",
-    )
-
-    assert response.status_code == 400
-    assert response.json() == {"status": "error", "message": message}
 
 
 @pytest.mark.django_db
@@ -649,7 +582,7 @@ def test_an_oversized_token_is_not_echoed(client, settings):
 
 @pytest.mark.django_db
 def test_the_row_compares_and_offers_the_scope_its_dropdown_selects(client, settings):
-    """The status, the dropdown and the token of a row name one scope, also when two groups tie."""
+    """A tie of two groups offers nothing; the token of a Global choice then names the global VLAN."""
     from django.core import signing
     from ipam.models import VLAN, VLANGroup
 
@@ -666,10 +599,12 @@ def test_the_row_compares_and_offers_the_scope_its_dropdown_selects(client, sett
     _seed_vlan_snapshot(device, [{"vlan_vlan": 801, "vlan_name": "users"}])
     client.force_login(make_superuser("row-scope-agreement-user"))
 
-    token = tab_tokens(client, device)[801]
+    # Two groups tie, so no scope is approved for the user, also not the global one.
+    assert tab_tokens(client, device) == {801: ""}
+
+    token = chosen_token(client, device, 801, None)
     operation = signing.loads(token.partition(":")[2], salt=f"{SALT_NAMESPACE}:vlan")["operation"]
 
-    # Two groups tie, so the dropdown selects global, and the row compares the global VLAN.
     assert operation["choices"] == {"group": None}
     assert operation["assumptions"]["target"]["pk"] == global_vlan.pk
     assert operation["effects"] == {"vlan": global_vlan.pk, "name": "users"}

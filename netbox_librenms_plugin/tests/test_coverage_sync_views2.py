@@ -22,7 +22,7 @@ from netbox_librenms_plugin.tests.conftest import (
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot, seed_source_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, submit_ip_selection
-from netbox_librenms_plugin.tests.vlan_intent_helpers import reassess, sync, tab_tokens
+from netbox_librenms_plugin.tests.vlan_intent_helpers import chosen_token, sync, tab_tokens
 from netbox_librenms_plugin.utils import get_librenms_cable_tag
 
 
@@ -334,7 +334,7 @@ class TestVLANWriteFailures:
             device, Resource.VLANS, SERVER_KEY, vlans=[{"vlan_vlan": 3131, "vlan_name": "Application"}]
         )
         _login(client, "vlan-group-user")
-        token = reassess(client, device, 3131, group, server_key=SERVER_KEY).json()["confirmation_intent"]
+        token = chosen_token(client, device, 3131, group, server_key=SERVER_KEY)
 
         response = sync(client, device, [token], server_key=SERVER_KEY, htmx=False)
 
@@ -374,7 +374,7 @@ class TestVLANWriteFailures:
             device, Resource.VLANS, SERVER_KEY, vlans=[{"vlan_vlan": 3132, "vlan_name": "Application"}]
         )
         _login(client, "vlan-group-missing-user")
-        token = reassess(client, device, 3132, group, server_key=SERVER_KEY).json()["confirmation_intent"]
+        token = chosen_token(client, device, 3132, group, server_key=SERVER_KEY)
         group.delete()
 
         response = sync(client, device, [token], server_key=SERVER_KEY, htmx=False)

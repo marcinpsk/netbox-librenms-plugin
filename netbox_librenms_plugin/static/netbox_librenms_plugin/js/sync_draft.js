@@ -17,6 +17,10 @@
  * write with the draft revision of the last acknowledgement. A row's choice is a write too, after which
  * the row is read again (a row READ, which is not a navigation).
  *
+ * Every write states the rows that the page shows, and its answer names the number of selected rows that the
+ * page does not show: the notice above the table states it. A bulk submit states what the page showed when the
+ * user pressed it: the shown rows, the checked ones and that number.
+ *
  * Every element of a tab or its dialogs that posts carries data-draft-command, and that marker alone makes
  * its request a command of the writer. The value says what else the command does: "draft" names the user's
  * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
@@ -34,8 +38,10 @@
     const NAVIGATION_LINKS = '#librenms-sync-tabs [data-sync-nav], #librenms-sync-tabs thead th > a[href^="?"]';
     const DRAFT_TABLE = 'table[data-draft-id]';
     const COMMAND = '[data-draft-command]';
+    const DIALOG = '#htmx-modal';
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
+    const HIDDEN_HEADER = 'X-Draft-Hidden';
     const ROW_READ_EVENT = 'librenms:row-read';
     const ROW_STALE_EVENT = 'lnms-row-stale';
     const RESULTS_STALE_EVENT = 'lnms-results-stale';
@@ -84,6 +90,8 @@
         table: null,
         draftId: null,
         revision: null,
+        // The number of selected rows that the page does not show, as the last answer of the draft gave it.
+        hidden: 0,
         urls: {},
         // The operations that wait, in admission order; see admit().
         queue: [],
@@ -99,7 +107,15 @@
         refused: false,
         // The last choice this page sent per row, until a row READ shows the row again.
         choices: new Map(),
+        // The row that the user clicked last: its draft ID and row key, or null.
+        anchor: null,
     };
+    // The key of the row whose control opened the last dialog, or null.
+    let dialogOpener = null;
+    // A page READ waited when that dialog closed: its swap can remove the control that got the focus.
+    let returnsFocus = false;
+    // The number of times that the user left the shown page: a link click, or Back and Forward.
+    let departures = 0;
 
     function idle() {
         return !writer.queue.length && !writer.running;
@@ -309,10 +325,10 @@
         return read.url ?? xhr.getResponseHeader(PAGE_URL_HEADER);
     }
 
-    // The revision that an answer of the draft names, or null when it names none (for example a login page).
-    function revisionOf(value) {
-        const revision = /^\d+$/.test(value ?? '') ? Number(value) : null;
-        return Number.isSafeInteger(revision) ? revision : null;
+    // The number that a header of a draft answer names, or null when it names none (for example a login page).
+    function numberOf(value) {
+        const number = /^\d+$/.test(value ?? '') ? Number(value) : null;
+        return Number.isSafeInteger(number) ? number : null;
     }
 
     // NetBox bundles htmx without a global, so its config is set through the meta that htmx reads on DOMContentLoaded.
@@ -332,16 +348,91 @@
         document.body.removeEventListener('htmx:load', takeHistory);
         if (!document.getElementById(LOADER_ID)) return;
         // Replace htmx's handler and keep no reference to it, so no history snapshot is ever installed.
-        window.onpopstate = () => navigate(window.location.href, 'none');
+        window.onpopstate = () => {
+            leavePage();
+            closeDialog(() => navigate(window.location.href, 'none'));
+        };
         writeHistory(namedPageUrl(), 'replace');
+    }
+
+    /**
+     * Close the open dialog, which belongs to the page that Back or Forward leaves, and then continue.
+     *
+     * @param {function(): void} next - Runs when no dialog shows: Bootstrap closes one with a transition.
+     * @returns {void}
+     */
+    function closeDialog(next) {
+        // NetBox renders its own modal with the same ID after this one, so the dialog is the first.
+        const dialog = document.querySelector(DIALOG);
+        if (!dialog?.classList.contains('show')) {
+            next();
+            return;
+        }
+        // Bootstrap ignores a close while the dialog still opens.
+        dialog.addEventListener('shown.bs.modal', closeHtmxModal, { once: true });
+        dialog.addEventListener('hidden.bs.modal', () => {
+            dialog.removeEventListener('shown.bs.modal', closeHtmxModal);
+            next();
+        }, { once: true });
+        closeHtmxModal();
+    }
+
+    function leavePage() {
+        departures += 1;
+        returnsFocus = false;
+    }
+
+    // Give the focus that a closed dialog or a swap dropped to the row that opened the dialog, else to the active tab.
+    function returnFocus() {
+        const focused = document.activeElement;
+        // The browser takes the focus out of a closed dialog only at its next rendering.
+        const dropped = !focused || focused === document.body || Boolean(focused.closest(`${DIALOG}:not(.show)`));
+        if (!dropped) return;
+        const row = dialogOpener && rowByKey(dialogOpener);
+        const control = row?.querySelector('button[name="sync_one"]:not(:disabled)')
+            || row?.querySelector(`${ROW_CHECKBOX}:not(:disabled)`)
+            || document.querySelector('#librenms-sync-tabs .nav-link.active');
+        control?.focus();
     }
 
     // ============================================
     // THE DRAFT WRITER
     // ============================================
 
+    // The page holds the pane of every tab, so only the draft table of the active tab takes input.
     function draftTable() {
-        return document.querySelector(DRAFT_TABLE);
+        const activeTab = document.getElementById('librenms-sync-tabs')?.dataset.activeTab;
+        return (activeTab && document.getElementById(activeTab)?.querySelector(DRAFT_TABLE)) || null;
+    }
+
+    function rowKeys(boxes) {
+        return boxes.map((box) => box.closest('tr[data-row-key]')?.dataset.rowKey).filter(Boolean);
+    }
+
+    // The keys of the rows that the page shows, which each write states.
+    function shownKeys() {
+        const rows = draftTable()?.querySelectorAll('tbody tr[data-row-key]') || [];
+        return Array.from(rows).map((row) => row.dataset.rowKey).filter(Boolean);
+    }
+
+    // What the page shows now, as a bulk submit states it.
+    function disclosure() {
+        return {
+            shown: shownKeys(),
+            checked: rowKeys(selectableBoxes(draftTable()).filter((box) => box.checked)),
+            hidden: writer.hidden,
+        };
+    }
+
+    // The server renders both forms of the notice above the table; the page shows the one of the current number.
+    function showHidden(count) {
+        writer.hidden = count;
+        const notice = writer.table.closest('[data-sync-filter-tab]')?.querySelector('[data-hidden-selection]');
+        if (!notice) return;
+        notice.classList.toggle('d-none', count === 0);
+        notice.querySelector('[data-hidden-one]').classList.toggle('d-none', count !== 1);
+        notice.querySelector('[data-hidden-many]').classList.toggle('d-none', count === 1);
+        notice.querySelector('[data-hidden-count]').textContent = String(count);
     }
 
     function csrfToken() {
@@ -367,9 +458,11 @@
         writer.table = table;
         writer.draftId = table.dataset.draftId;
         writer.revision = older ? writer.revision : revision;
+        writer.hidden = Number(table.dataset.draftHidden);
         writer.urls = {
             selection: table.dataset.selectionUrl,
             choice: table.dataset.choiceUrl,
+            clear: table.dataset.clearUrl,
             management: table.dataset.managementUrl,
         };
         writer.stale = false;
@@ -478,6 +571,7 @@
         const body = new FormData();
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
+        body.set('shown', JSON.stringify(shownKeys()));
         Object.entries(fields).forEach(([name, value]) => body.set(name, value));
         fetch(op.kind === 'batch' ? writer.urls.selection : op.url, {
             method: 'POST',
@@ -486,11 +580,12 @@
             headers: { 'X-CSRFToken': csrfToken() },
         })
             .then((response) => {
-                const revision = response.ok ? revisionOf(response.headers.get(REVISION_HEADER)) : null;
-                if (revision !== null) {
-                    acknowledge(response, revision);
+                const revision = response.ok ? numberOf(response.headers.get(REVISION_HEADER)) : null;
+                const hidden = response.ok ? numberOf(response.headers.get(HIDDEN_HEADER)) : null;
+                if (revision !== null && hidden !== null) {
+                    acknowledge(response, revision, hidden);
                 } else if (response.ok) {
-                    // A success without a revision is no answer of the draft, for example a login page.
+                    // A success without these numbers is no answer of the draft, for example a login page.
                     failure(op);
                 } else if (response.status === 409) {
                     conflict();
@@ -503,8 +598,9 @@
             .finally(() => done(op));
     }
 
-    function acknowledge(response, revision) {
+    function acknowledge(response, revision, hidden) {
         writer.revision = revision;
+        showHidden(hidden);
         let events = {};
         try {
             events = JSON.parse(response.headers.get('HX-Trigger') || '{}');
@@ -702,14 +798,21 @@
             takeInput(boxes);
         } else if (table && control.matches(ROW_CHECKBOX)) {
             if (accepts(table)) takeInput([control]);
-        } else if (table && control.matches('select.vrf-select')) {
+        } else if (table && control.matches('select[data-draft-choice]')) {
             const row = control.closest('tr[data-row-key]');
             const key = row?.dataset.rowKey;
             if (!key) return;
             const shown = writer.choices.get(key)
                 ?? (Array.from(control.options).find((option) => option.defaultSelected) || control.options[0])?.value;
             // TomSelect can announce the value the row shows already; only a new value is a choice.
-            if (control.value === shown || !accepts(table)) return;
+            if (control.value === shown) return;
+            if (!control.value && control.dataset.draftChoice === 'group') {
+                // The Backspace key of TomSelect empties the select; an empty group is no choice.
+                if (control.tomselect) control.tomselect.setValue(shown, true);
+                else control.value = shown;
+                return;
+            }
+            if (!accepts(table)) return;
             writer.choices.set(key, control.value);
             enqueue({ url: writer.urls.choice, row: key, fields: { row: key, value: control.value } });
         } else if (control.matches('#set-primary-ip-toggle-cb') && draftTable()) {
@@ -720,14 +823,17 @@
     });
 
     // A shift-click sets every row from the last clicked row to this one to the state of the last clicked row.
+    // The last clicked row is a row key of the draft, so it stays also when a READ replaces the table.
     document.addEventListener('click', function (event) {
         const box = event.target;
         if (!(box instanceof HTMLInputElement) || !box.matches(ROW_CHECKBOX)) return;
         const table = box.closest(DRAFT_TABLE);
         if (!table) return;
-        const anchor = table._draftAnchor;
-        table._draftAnchor = box;
-        if (!event.shiftKey || !anchor || !anchor.isConnected || anchor === box) return;
+        const last = writer.anchor;
+        writer.anchor = { draftId: table.dataset.draftId, key: box.closest('tr[data-row-key]')?.dataset.rowKey };
+        if (!event.shiftKey || last?.draftId !== table.dataset.draftId) return;
+        const anchor = rowByKey(last.key)?.querySelector(ROW_CHECKBOX);
+        if (!anchor || anchor === box) return;
         const boxes = selectableBoxes(table);
         const [start, end] = [boxes.indexOf(anchor), boxes.indexOf(box)].sort((a, b) => a - b);
         if (start === -1) return;
@@ -738,15 +844,10 @@
         if (accepts(table)) takeInput(range);
     });
 
-    // Clear on the off-page notice clears the rows that the notice counts; the tab then shows the draft again.
+    // Clear clears every selected row that the page does not show; the answer gives the new number.
     document.addEventListener('click', function (event) {
-        const clear = event.target instanceof Element ? event.target.closest('[data-clear-offpage]') : null;
-        if (!clear || !accepts(draftTable())) return;
-        bumpInputEpoch();
-        const rows = tailBatch();
-        JSON.parse(clear.dataset.clearOffpage).forEach((key) => rows.set(key, { state: 'none', token: null }));
-        schedule();
-        readResults();
+        const clear = event.target instanceof Element ? event.target.closest('[data-clear-hidden]') : null;
+        if (clear && accepts(draftTable())) enqueue({ url: writer.urls.clear, fields: {} });
     });
 
     // The unload carries the row states that no batch carries yet; the server takes them only for the last
@@ -761,6 +862,7 @@
         body.set('csrfmiddlewaretoken', csrfToken());
         body.set('draft_id', writer.draftId);
         body.set('expected_revision', String(writer.revision));
+        body.set('shown', JSON.stringify(shownKeys()));
         body.set('assignments', JSON.stringify(Object.fromEntries(rows)));
         navigator.sendBeacon(writer.urls.selection, body);
         writer.queue = writer.queue.filter((op) => op.kind !== 'batch');
@@ -778,12 +880,17 @@
         return name !== 'sync_one' && name !== 'create_vrf';
     }
 
+    // Say that an action did not go, because the page replaced the control that the user pressed.
+    function reportNotSent() {
+        showMessage('The tab changed; the action was not sent. Check the row and try again.');
+    }
+
     /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
-     * The command keeps the path, the submit button and the form values of its start, and the evidence of the
-     * row that a row action syncs: the user approved what the page showed then, and htmx would post the form
-     * and the last clicked button as they are when the command runs.
+     * The command keeps the path, the submit button and the form values of its start, the evidence of the row
+     * that a row action syncs and the rows that a bulk submit showed: the user approved what the page showed
+     * then, and htmx would post the form and the last clicked button as they are when the command runs.
      *
      * @param {CustomEvent} event - The element's htmx:confirm event.
      * @param {string} command - The element's data-draft-command value.
@@ -797,17 +904,21 @@
         const submitter = event.detail.triggeringEvent?.submitter;
         const notSent = () => {
             refuse();
-            showMessage('The tab changed; the action was not sent. Check the row and try again.');
+            reportNotSent();
         };
+        const claims = command === 'draft' && isBulkSubmit(event);
         admit({
             kind: 'command',
             command,
             elt,
-            claims: command === 'draft' && isBulkSubmit(event),
+            claims,
+            disclosure: claims ? disclosure() : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
             values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
             // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
+            row: submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+            departures,
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
             run: (op) => {
@@ -821,6 +932,13 @@
                 if (command === 'draft' && writer.stale) {
                     // The page waits for the draft that another window changed, so it writes nothing.
                     refuse();
+                    done(op);
+                    return;
+                }
+                if (op.claims && writer.hidden > op.disclosure.hidden) {
+                    // The input before the submit selected rows that the page does not show: the user sees the number first.
+                    refuse();
+                    showMessage('More selected rows are not shown on this page. Check their number and submit again.');
                     done(op);
                     return;
                 }
@@ -905,7 +1023,7 @@
      */
     function finishCommand(op, xhr, succeeded) {
         if (writer.running !== op) return;
-        const revision = succeeded ? revisionOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
+        const revision = succeeded ? numberOf(xhr.getResponseHeader(REVISION_HEADER)) : null;
         if (revision !== null) {
             writer.revision = revision;
         } else if (op.claims && op.xhr) {
@@ -920,6 +1038,24 @@
 
     function isCommandAnswer(detail) {
         return writer.running?.kind === 'command' && writer.running.xhr === detail.xhr;
+    }
+
+    // Whether the request is a command that the user started on a page that they left since.
+    function isLeftCommand(detail) {
+        return isCommandAnswer(detail) && writer.running.departures !== departures;
+    }
+
+    /**
+     * Show the error of a command as a page message when the user left its page.
+     *
+     * @param {XMLHttpRequest} xhr - The failed request.
+     * @param {string} text - The error.
+     * @returns {boolean} Whether the user left the page; else the caller shows the error.
+     */
+    function reportLeftError(xhr, text) {
+        const left = isLeftCommand({ xhr });
+        if (left) showMessage(text);
+        return left;
     }
 
     document.addEventListener('htmx:afterRequest', function (event) {
@@ -945,6 +1081,7 @@
         const link = event.target instanceof Element ? event.target.closest(NAVIGATION_LINKS) : null;
         if (!link) return;
         event.preventDefault();
+        leavePage();
         navigate(link.href, 'push');
     });
 
@@ -964,6 +1101,11 @@
             op.values.forEach((value, name) => parameters.append(name, value));
             if (op.submitter) parameters.set(op.submitter.name, op.submitter.value);
             if (op.evidence !== null) parameters.set('evidence', op.evidence);
+            if (op.disclosure) {
+                parameters.set('shown', JSON.stringify(op.disclosure.shown));
+                parameters.set('checked', JSON.stringify(op.disclosure.checked));
+                parameters.set('hidden', String(op.disclosure.hidden));
+            }
         }
         if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {
             parameters.set('draft_id', writer.draftId);
@@ -1026,6 +1168,20 @@
     // htmx writes its history before the swap too, so the swapped content reads the new URL.
     document.addEventListener('htmx:beforeSwap', function (event) {
         const read = reads.get(event.detail.xhr);
+        const sender = event.detail.requestConfig.elt;
+        if (event.detail.target.closest(DIALOG) && !htmxSwapsNothing(event.detail.xhr)) {
+            if (isLeftCommand(event.detail)) {
+                if (event.detail.shouldSwap) {
+                    // The dialog stays as it is; the out-of-band messages of the answer still show.
+                    event.detail.target = document.createElement('div');
+                    showMessage('An action needs your confirmation, but you left its page. Go back and start it again.');
+                }
+            } else if (!sender.closest(DIALOG)) {
+                dialogOpener = isCommandAnswer(event.detail)
+                    ? writer.running.row
+                    : sender.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+            }
+        }
         if (read?.region) {
             // Decided here, not in beforeOnLoad: the fragment loader reads the request outcome, and only a swap is held.
             // A navigation or a search that started after the READ was sent replaces it; a draft region also
@@ -1066,6 +1222,12 @@
         if (pageSwap && event.detail.target.id !== MERGE_BANNER_ID) event.detail.shouldSwap = false;
     });
 
+    // htmx parses an answer as if no script ran, so the controls in a <noscript> become real ones. This runs before
+    // every other listener of the swap.
+    document.addEventListener('htmx:afterSwap', function () {
+        document.querySelectorAll('#librenms-sync-tabs noscript').forEach((fallback) => fallback.remove());
+    }, true);
+
     // A swap can bring a new draft table (a READ, a filter or a data refresh) or a new row (a row READ). The
     // writer takes it when htmx inserts it, in the same task, so no input on it comes before (htmx settles it later).
     document.addEventListener('htmx:afterSwap', function (event) {
@@ -1080,8 +1242,19 @@
 
     document.addEventListener('htmx:afterSettle', function (event) {
         const read = reads.get(event.detail.xhr);
-        if (!read?.accepted || !read.rowKey) return;
+        if (!read?.accepted) return;
+        if (!read.rowKey) {
+            if (returnsFocus) returnFocus();
+            returnsFocus = false;
+            return;
+        }
         rowByKey(read.rowKey)?.dispatchEvent(new CustomEvent('librenms:row-swapped', { bubbles: true }));
+    });
+
+    document.addEventListener('hidden.bs.modal', function (event) {
+        if (event.target !== document.querySelector(DIALOG) || !document.getElementById(LOADER_ID)) return;
+        returnsFocus = pendingNav !== null;
+        returnFocus();
     });
 
     // Back or Forward can restore this document from the browser's cache, with the draft as it showed it then.
@@ -1109,5 +1282,5 @@
         });
     });
 
-    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch });
+    window.librenmsSyncDraft = Object.freeze({ navigate, flush, bumpInputEpoch, reportLeftError, reportNotSent });
 })();

@@ -19,6 +19,7 @@ from netbox_librenms_plugin.confirmation_intent import FIELD
 from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
 from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 from netbox_librenms_plugin.tests.test_interface_sync_filters import CELL, _visible_text, serve_sync_page
+from netbox_librenms_plugin.tests.view_test_helpers import answers_in_place
 from netbox_librenms_plugin.tests.vlan_intent_helpers import tab_tokens
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
@@ -121,8 +122,6 @@ class TestMatching:
 
         html = _tab(client, device, vlans_per_page="25", vlans_q="VLAN-057")
         assert list(_rows(html)) == ["vlan-057"]
-        # The browser keys the selection on this text, so a selection never carries to another server.
-        assert re.search(r'data-sync-filter-tab="vlans" data-selection-scope="[^"]*server_key=default', html)
         assert re.search(r"Showing 1-1 of 1\s*\(filtered from 60\)", html)
 
         first_page = _tab(client, device, vlans_per_page="25", vlans_filter_name="vlan-0")
@@ -238,8 +237,6 @@ class TestInvalidFilters:
         assert _rows(html) == {}
         assert 'id="vlans_filter-errors"' in html
         assert 'data-filter-invalid="true"' in html
-        # The tab names its selection scope also with no table, so the browser can drop other scopes.
-        assert re.search(r'data-sync-filter-tab="vlans" data-selection-scope="[^"]*interface_name_field=', html)
         field = next(iter(params))
         if field in ("vlans_sync_state", "vlans_q"):
             assert re.search(rf'id="id_{field}"[^>]*aria-invalid="true"', html, re.S)
@@ -323,9 +320,8 @@ class TestInvalidFilters:
             HTTP_HX_REQUEST="true",
         )
 
-        assert response.status_code == 200
+        assert answers_in_place(response)
         assert VLAN.objects.filter(vid=30, name="voice", group__isnull=True).exists()
-        assert parse_qs(urlsplit(response.headers["HX-Redirect"]).query)["vlans_sync_state"] == ["bogus"]
 
 
 # The page query of the tests below: the VLAN tab's filters and page, and another tab's filter.
@@ -355,18 +351,17 @@ def _rendered_sync_action(client, device):
 class TestRedirectsKeepThePageQuery:
     """Every answer that sends the browser back to the sync page keeps every tab's filters and page."""
 
-    def test_hx_redirect_after_a_sync_keeps_the_filters_and_page(self, client, settings, librenms_server):
+    def test_the_redirect_of_a_plain_sync_keeps_the_filters_and_page(self, client, settings, librenms_server):
         device = serve_sync_page(client, settings, librenms_server, _mixed_device("redirect"))
         action = _rendered_sync_action(client, device)
 
         response = client.post(
             action,
             {"server_key": SERVER_KEY, "action": "create_vlans", FIELD: [tab_tokens(client, device)[30]]},
-            HTTP_HX_REQUEST="true",
         )
 
-        assert response.status_code == 200
-        target = response.headers["HX-Redirect"]
+        assert response.status_code == 302
+        target = response.headers["Location"]
         _assert_keeps_the_page_query(target, _vlan_tab_url(device))
         page = client.get(target)
         assert page.status_code == 200

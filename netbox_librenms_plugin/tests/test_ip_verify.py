@@ -14,7 +14,7 @@ from django.urls import reverse
 from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
-from netbox_librenms_plugin.tests.view_test_helpers import ip_tab, read_ip_row
+from netbox_librenms_plugin.tests.view_test_helpers import draft_state, ip_tab, read_ip_row
 
 pytestmark = pytest.mark.django_db
 
@@ -74,12 +74,11 @@ class TestTheChoiceRejectsAMalformedVrf:
 
     @staticmethod
     def _choose(client, device, value):
-        table = ip_tab(client, device).table
+        tab = ip_tab(client, device)
         return client.post(
-            table["data-choice-url"],
+            tab.table["data-choice-url"],
             {
-                "draft_id": table["data-draft-id"],
-                "expected_revision": table["data-draft-revision"],
+                **draft_state(tab),
                 "row": "10.0.0.1/24",
                 "value": value,
             },

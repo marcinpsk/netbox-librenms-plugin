@@ -170,9 +170,8 @@ class TestVlanSyncContentTemplateMigratedMode:
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("endpoint", ["verify_vlan_group", "verify_vlan_sync_group"])
 @pytest.mark.parametrize("group_id", [True, False, 1.5, 0, -1, 10**40, [], {}])
-def test_vlan_verification_rejects_malformed_group_ids(client, endpoint, group_id):
+def test_vlan_verification_rejects_malformed_group_ids(client, group_id):
     """JSON values must not become a different group or an implicit global selection."""
     from django.urls import reverse
     from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
@@ -180,7 +179,7 @@ def test_vlan_verification_rejects_malformed_group_ids(client, endpoint, group_i
     device = make_device("invalid-vlan-group")
     client.force_login(make_superuser())
     response = client.post(
-        reverse(f"plugins:netbox_librenms_plugin:{endpoint}"),
+        reverse("plugins:netbox_librenms_plugin:verify_vlan_group"),
         {
             "device_id": device.pk,
             "interface_name": "eth0",

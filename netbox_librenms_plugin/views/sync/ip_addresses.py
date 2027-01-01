@@ -43,12 +43,10 @@ from netbox_librenms_plugin.sync_cache import (
 )
 from netbox_librenms_plugin.sync_query import page_query_url
 from netbox_librenms_plugin.sync_rows import (
+    IP_DRAFT,
     RESULTS_STALE_EVENT,
-    REVISION_HEADER,
-    find_ip_draft,
     ip_rows,
     read_ip_assessment,
-    verified_operations,
 )
 from netbox_librenms_plugin.sync_view_scope import (
     DISPLAY_ACTIONS,
@@ -83,6 +81,7 @@ from netbox_librenms_plugin.utils import (
     syncable_interface_name,
     exception_text_for,
 )
+from netbox_librenms_plugin.views.base.draft_views import STALE_ROWS, DraftSubmitMixin
 from netbox_librenms_plugin.views.object_sync.devices import DeviceLibreNMSSyncView
 from netbox_librenms_plugin.views.object_sync.vms import VMLibreNMSSyncView
 from netbox_librenms_plugin.views.mixins import (
@@ -107,20 +106,8 @@ STALE_INTERFACE_REFUSAL = (
 SELECTION_CHANGED = (
     "The selection changed in another window, or the IP data was refreshed. Review the tab and sync again."
 )
-# Selected rows whose evidence is not the evidence that the user approved; they are put back to select again.
-CHANGED_ROWS = "These IP addresses changed after you selected them, so they were not synced. Select them again: {}."
-# A selected row whose confirmation no longer matches the row; the paths name the changed facts.
-STALE_ROW = "IP address {}: it changed after you selected it ({}), so it was not synced. Select the row again."
 # A row action of a page that does not show the row as it is now.
 ROW_CHANGED = "The IP address changed after the page showed it, so it was not synced. Review the row and sync it again."
-
-
-def _posted_revision(request):
-    """Return the draft revision that the page names, or None when it names none."""
-    try:
-        return int(request.POST.get("expected_revision"))
-    except (TypeError, ValueError):
-        return None
 
 
 def _ip_host_lock_identity(parsed, vrf) -> str:
@@ -183,9 +170,12 @@ def _primary_ip_interface_is_eligible(owner, interface):
     )
 
 
-class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View):
+class SyncIPAddressesView(
+    DraftSubmitMixin, LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, LibreNMSAPIMixin, CacheMixin, View
+):
     """Synchronize IP addresses from LibreNMS cache into NetBox."""
 
+    draft_tab = IP_DRAFT
     required_object_permissions = {
         "POST": [
             ("add", IPAddress),
@@ -288,36 +278,15 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         """Return whether the request posts the confirmation dialog, also with no change checked."""
         return any(request.POST.get(name) for name in ("force_all", "force_selected", "force_conflict"))
 
-    @staticmethod
-    def _release_written(request, draft, written):
-        """Take the rows that a row action or a confirmation wrote out of the user's draft, and return the draft."""
-        if draft is not None:
-            draft.release(_posted_revision(request), written)
-        return draft
-
     def tab_answer(self, request, obj, draft=None):
         """
-        Answer an action of the IP tab: the messages, and the event that makes the page read the tab again.
+        Answer an action of the IP tab in place (see ``in_place_answer``); a plain POST is redirected to the tab.
 
-        The answer names no URL: the page reads its current destination through its navigation scheduler,
-        so a late answer never takes the browser back over a newer navigation. After a change of *draft*,
-        ``X-Draft-Revision`` names the revision that the submit left, which the page's draft
-        writer sends with the input made during the submit; without one after a claim (another window
-        changed the draft meanwhile) the page's draft is stale. A plain POST is redirected to the tab.
+        A confirmation posts from the dialog, which its answer closes.
         """
         if not request.htmx:
             return redirect(self.get_ip_tab_url(obj))
-        response = render(request, "inc/messages.html")
-        # Only the out-of-band messages swap; the target of the posting form stays as it is.
-        response["HX-Reswap"] = "none"
-        trigger = {RESULTS_STALE_EVENT: None}
-        if self._is_confirmation(request):
-            # A confirmation posts from the dialog, which its answer closes.
-            trigger["closeModal"] = None
-        response["HX-Trigger"] = json.dumps(trigger)
-        if draft is not None and not draft.changed_since_claim:
-            response[REVISION_HEADER] = str(draft.revision)
-        return response
+        return self.in_place_answer(request, draft, closes_dialog=self._is_confirmation(request))
 
     def post(self, request, object_type, pk):  # noqa: C901
         """
@@ -357,36 +326,28 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             return self.tab_answer(request, obj)
 
         force_intents, intent_errors, intent_rows = self._load_force_intents(request, obj, object_type, post_server_key)
-        draft = claim = approved = None
+        draft = claim = approved = approval = None
         confirming = self._is_confirmation(request)
         if confirming and not request.POST.get("force_all") and not request.POST.getlist("force_conflict"):
-            messages.error(request, "No change is checked. Check each change that you want to confirm.")
-            if not request.htmx:
-                return redirect(self.get_ip_tab_url(obj))
-            response = render(request, "inc/messages.html")
-            # The dialog stays open, so the user can check a change.
-            response["HX-Reswap"] = "none"
-            return response
+            return self.nothing_checked_answer(request, self.get_ip_tab_url(obj))
         if not confirming:
             # A conflict intent applies only with its confirmation; a plain submit or a row action writes none.
             force_intents = {}
         if confirming:
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             assessment = read_ip_assessment(request, obj, snapshot, post_server_key)
             selected = dict.fromkeys(self._confirmed_rows(request, force_intents))
         elif sync_one := request.POST.get("sync_one"):
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             assessment, approved = self._displayed_row(request, obj, post_server_key, snapshot, sync_one, draft)
             if not approved:
                 messages.error(request, ROW_CHANGED)
                 return self.tab_answer(request, obj)
             selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
         else:
-            draft = find_ip_draft(request, obj, post_server_key, snapshot)
+            draft = IP_DRAFT.find(request, obj, post_server_key, snapshot)
             try:
-                if draft is None:
-                    raise DraftConflict("A newer snapshot replaced the draft.")
-                claim = draft.claim(str(request.POST.get("draft_id")), _posted_revision(request))
+                claim, disclosure = self.claim(request, draft)
             except DraftConflict:
                 messages.error(request, SELECTION_CHANGED)
                 return self.tab_answer(request, obj)
@@ -394,11 +355,18 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         try:
             if claim is not None:
                 assessment = ip_rows(request, obj, post_server_key, snapshot, claim.entries)
-                approved = self._approved_rows(request, obj, post_server_key, claim, assessment)
+                offered = IP_DRAFT.offered(assessment.rows)
+                tokens = [entry.evidence for entry in claim.entries.values() if entry.intent is Intent.ON]
+                verification = IP_DRAFT.verify_tokens(request, obj, post_server_key, tokens, offered)
+                if not disclosure.covers(claim.entries, verification.approved):
+                    return self.undisclosed(draft, claim)
+                approval = self.approved_rows(request, obj, post_server_key, claim, offered, verification)
+                approved = approval.operations
                 selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
             if not selected:
                 if claim is not None:
-                    draft.restore(claim, claim.entries)
+                    self.settle(request, draft, claim, approval.withdrawn)
+                    self.report_refusals(request, approval)
                     if not any(entry.intent is Intent.ON for entry in claim.entries.values()):
                         messages.error(request, "No IP addresses selected for synchronization.")
                     return self.tab_answer(request, obj, draft)
@@ -419,11 +387,8 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 ambiguity_rows=self._ambiguity_rows(request, claim, intent_rows),
             )
         except CommittedFollowUpError as exc:
-            if claim is not None:
-                # The written rows committed and stay consumed; every other claimed row goes back.
-                draft.restore(claim, set(claim.entries) - exc.result["written"])
-            else:
-                self._release_written(request, draft, exc.result["written"])
+            # The written rows committed, so they do not go back.
+            self.settle(request, draft, claim, exc.result["written"])
             if exc.result["mutated"]:
                 # The request claims its subject, so no write signal publishes the committed change.
                 self._schedule_cache_mutation(request, obj, post_server_key, exc.result)
@@ -433,11 +398,10 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             if claim is not None:
                 draft.restore(claim, claim.entries)
             raise
-        if claim is not None:
-            # A row that wrote nothing, a choice and an exclusion stay in the draft for the next submit.
-            draft.restore(claim, set(claim.entries) - results["written"])
-        else:
-            draft = self._release_written(request, draft, results["written"])
+        # A row that wrote nothing, a choice and an exclusion stay in the draft for the next submit.
+        consumed = results["written"] | (approval.withdrawn if approval is not None else frozenset())
+        self.settle(request, draft, claim, consumed)
+        self.report_refusals(request, approval)
         self.display_sync_results(request, results)
         for error in dict.fromkeys(intent_errors.values()):
             messages.error(request, error)
@@ -476,8 +440,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 if claim is not None:
                     # The claim changed the draft, so the tab behind the dialog reads its results again.
                     response["HX-Trigger"] = json.dumps({RESULTS_STALE_EVENT: None})
-                    if not draft.changed_since_claim:
-                        response[REVISION_HEADER] = str(draft.revision)
+                    self.name_revision(response, draft)
             return apply_request_cache_transition(request, response)
 
         return apply_request_cache_transition(request, self.tab_answer(request, obj, draft))
@@ -541,13 +504,12 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
             row_id = normalize_ip_sync_row_id(raw_row_id)
         except (TypeError, ValueError):
             return None, {}
-        shown = (str(request.POST.get("draft_id")), _posted_revision(request))
+        shown = (str(request.POST.get("draft_id")), SyncIPAddressesView.posted_revision(request))
         if draft is None or shown != (draft.draft_id, draft.revision):
             return None, {}
         assessment = ip_rows(request, obj, server_key, snapshot, draft.entries())
-        verification = verified_operations(
-            request, obj, server_key, [request.POST.get("evidence") or ""], assessment.rows
-        )
+        tokens = [request.POST.get("evidence") or ""]
+        verification = IP_DRAFT.verify_tokens(request, obj, server_key, tokens, IP_DRAFT.offered(assessment.rows))
         return assessment, {key: operation for key, operation in verification.approved.items() if key == row_id}
 
     @staticmethod
@@ -568,30 +530,6 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         signed_owner = owner.pk if owner is not None and owner.virtual_chassis_id is not None else None
         if signed_owner != approval.assumptions.owner:
             raise _ApprovedRowChanged("assumptions.owner")
-
-    @staticmethod
-    def _approved_rows(request, obj, server_key, claim, assessment):
-        """
-        Return the verified operation of each claimed selected row whose token still matches the row, by row ID.
-
-        A row that changed after the user selected it, or whose selection approves no token, is refused
-        with one message; the restore puts it back.
-        """
-        selected = {key: entry.evidence for key, entry in claim.entries.items() if entry.intent is Intent.ON}
-        verification = verified_operations(request, obj, server_key, list(selected.values()), assessment.rows)
-        approved = {
-            key: verification.approved[key] for key, token in selected.items() if token and key in verification.approved
-        }
-        named = set()
-        for row_ids, paths in verification.stale:
-            for row_id in row_ids:
-                named.add(row_id)
-                messages.warning(request, STALE_ROW.format(row_id.partition("@")[0], ", ".join(paths)))
-        # A row without a token, or with one that refused before any comparison, has no changed facts to name.
-        changed = [key.partition("@")[0] for key in selected if key not in approved and key not in named]
-        if changed:
-            messages.warning(request, CHANGED_ROWS.format(", ".join(changed)))
-        return approved
 
     @staticmethod
     def _interface_identity(interface):
@@ -1615,7 +1553,7 @@ class SyncIPAddressesView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         for warning in results["warnings"]:
             messages.warning(request, warning)
         for address, path in results["changed"]:
-            messages.warning(request, STALE_ROW.format(address, path))
+            messages.warning(request, STALE_ROWS.format(f"IP address {address}", path))
         if results["created"]:
             messages.success(request, f"Created IP addresses: {', '.join(results['created'])}")
         if results["updated"]:

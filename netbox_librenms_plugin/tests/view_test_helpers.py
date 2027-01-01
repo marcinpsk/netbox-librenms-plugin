@@ -559,35 +559,77 @@ def rendered_modal_form(device, ent_index, path_part, *, user=None, server_key="
 
 
 # =============================================================================
-# The IP tab's selection draft, through its real endpoints
+# The selection drafts of the sync tabs, through their real endpoints
 # =============================================================================
 
 
-def ip_tab(client, owner, *, server_key="default", **query):
+def draft_tab(client, owner, tab, *, server_key="default", **query):
     """
-    Render the IP tab as the user's page shows it, from the cached snapshot.
+    Render one sync tab on the selection draft as the user's page shows it, from the cached snapshot.
 
     Returns:
-        SimpleNamespace: ``html``, ``table`` (the table's attributes) and ``rows`` (each row's attributes by row key).
+        SimpleNamespace: ``html``, ``table`` (the draft table's attributes), ``rows`` (each row's attributes by
+            row key) and ``checked`` (the keys of the rows that show as selected).
 
     """
-    from types import SimpleNamespace
-
     from django.urls import reverse
-
-    from netbox_librenms_plugin.tests._html_helpers import open_tags
 
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_cache_fragment",
-        kwargs={"object_type": owner._meta.model_name, "pk": owner.pk, "tab": "ipaddresses"},
+        kwargs={"object_type": owner._meta.model_name, "pk": owner.pk, "tab": tab},
     )
-    response = client.get(url, {"server_key": server_key, "ipaddresses_per_page": "1000", **query})
+    response = client.get(url, {"server_key": server_key, f"{tab}_per_page": "1000", **query})
     assert response.status_code == 200, response.content
-    html = response.content.decode()
-    tables = [attrs for attrs in open_tags(html, "table") if attrs.get("id") == "librenms-ipaddress-table"]
-    assert len(tables) == 1, "the IP tab renders no table"
+    return shown_draft_tab(response.content.decode())
+
+
+def shown_draft_tab(html):
+    """Return the one tab on the selection draft that *html* shows, as :func:`draft_tab` does."""
+    from types import SimpleNamespace
+
+    from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+    tables = [attrs for attrs in open_tags(html, "table") if attrs.get("data-draft-id")]
+    assert len(tables) == 1, "the page shows no single draft table"
     rows = {attrs["data-row-key"]: attrs for attrs in open_tags(html, "tr") if attrs.get("data-row-key")}
-    return SimpleNamespace(html=html, table=tables[0], rows=rows)
+    boxes = [attrs for attrs in open_tags(html, "input") if attrs.get("name") == "select"]
+    checked = [attrs["value"] for attrs in boxes if "checked" in attrs]
+    return SimpleNamespace(html=html, table=tables[0], rows=rows, checked=checked)
+
+
+def ip_tab(client, owner, *, server_key="default", **query):
+    """Render the IP tab as the user's page shows it (see :func:`draft_tab`)."""
+    return draft_tab(client, owner, "ipaddresses", server_key=server_key, **query)
+
+
+def draft_state(tab, *, revision=None, checked=None, hidden=None):
+    """
+    Return what the page of *tab* states with each draft command and submit: the draft, and what it shows.
+
+    Args:
+        tab (SimpleNamespace): The tab of :func:`draft_tab`.
+        revision (int | str | None): The revision that a later answer gave the page, or None for the one of the tab.
+        checked (Iterable[str] | None): The rows that the page shows as selected, or None for those of the tab.
+        hidden (int | str | None): The count of hidden selected rows that a later answer gave, or None as the tab.
+
+    """
+    return {
+        "draft_id": tab.table["data-draft-id"],
+        "expected_revision": str(tab.table["data-draft-revision"] if revision is None else revision),
+        "shown": json.dumps(list(tab.rows)),
+        "checked": json.dumps(list(tab.checked if checked is None else checked)),
+        "hidden": str(tab.table["data-draft-hidden"] if hidden is None else hidden),
+    }
+
+
+def acknowledged(tab, response, checked=()):
+    """Return what the page of *tab* states after the draft command that *response* answered, with *checked* ticked too."""
+    return draft_state(
+        tab,
+        revision=response["X-Draft-Revision"],
+        checked=list(dict.fromkeys([*tab.checked, *checked])),
+        hidden=response["X-Draft-Hidden"],
+    )
 
 
 def answers_in_place(response):
@@ -606,71 +648,77 @@ def answers_in_place(response):
     )
 
 
-def switch_set_primary_ip(client, table, selected):
+def switch_set_primary_ip(client, tab, selected, *, evidence=None):
     """
     Post the Set Primary IP command of an IP tab as its page does, with the evidence of the management rows it shows.
 
     Args:
         client (Client): A signed-in client.
-        table (dict): The attributes of the tab's draft table (``ip_tab(...).table``).
+        tab (SimpleNamespace): The tab of :func:`ip_tab`.
         selected (str): ``"on"`` or ``"off"``.
+        evidence (str | None): The posted evidence instead of the one of the tab.
 
     Returns:
         HttpResponse: The command's response.
 
     """
+    evidence = tab.table["data-management-evidence"] if evidence is None else evidence
     return client.post(
-        table["data-management-url"],
-        {
-            "draft_id": table["data-draft-id"],
-            "expected_revision": table["data-draft-revision"],
-            "selected": selected,
-            "evidence": table["data-management-evidence"],
-        },
+        tab.table["data-management-url"], {**draft_state(tab), "selected": selected, "evidence": evidence}
     )
 
 
-def select_ip_rows(client, owner, row_ids, *, server_key="default", vrfs=None, **query):
+def select_rows(client, owner, tab_name, row_ids, *, server_key="default", choices=None, **query):
     """
-    Select *row_ids* in the user's IP draft as the tab does: each VRF of *vrfs* first, then one batch of checks.
+    Select *row_ids* in the user's draft of a tab as its page does: each choice first, then one batch of checks.
 
-    Each check carries the evidence token that the tab renders for the row with its chosen VRF.
+    Each check carries the evidence token that the tab renders for the row with its choice.
 
     Args:
         client (Client): A signed-in client.
         owner (Device | VirtualMachine): The subject of the sync page.
+        tab_name (str): The tab, for example ``ipaddresses`` or ``vlans``.
         row_ids (Iterable[str]): The row keys to select.
         server_key (str): The LibreNMS server of the tab.
-        vrfs (dict[str, str] | None): The VRF to choose per row key: "" is Global, else a VRF pk.
+        choices (dict[str, str] | None): The value to choose per row key.
         **query: More page query parameters, for example ``interface_name_field``.
 
     Returns:
-        dict[str, str]: The ``draft_id`` and ``expected_revision`` that a bulk submit posts.
+        dict[str, str]: What a bulk submit of the page posts of its draft (see :func:`draft_state`).
 
     """
-    tab = ip_tab(client, owner, server_key=server_key, **query)
-    draft_id, revision = tab.table["data-draft-id"], int(tab.table["data-draft-revision"])
-    for row_id, value in (vrfs or {}).items():
-        response = client.post(
-            tab.table["data-choice-url"],
-            {"draft_id": draft_id, "expected_revision": revision, "row": row_id, "value": value},
-        )
+    tab = draft_tab(client, owner, tab_name, server_key=server_key, **query)
+    state = draft_state(tab)
+    for row_id, value in (choices or {}).items():
+        response = client.post(tab.table["data-choice-url"], {**state, "row": row_id, "value": value})
         assert response.status_code == 204, (response.status_code, response.content)
-        revision = int(response["X-Draft-Revision"])
-    if vrfs:
-        tab = ip_tab(client, owner, server_key=server_key, **query)
+        state = acknowledged(tab, response)
+    if choices:
+        tab = draft_tab(client, owner, tab_name, server_key=server_key, **query)
+        state = draft_state(tab)
     row_ids = list(row_ids)
     if row_ids:
         missing = [row_id for row_id in row_ids if not tab.rows.get(row_id, {}).get("data-evidence")]
         assert not missing, f"the tab offers no selection of {missing}"
         assignments = {row_id: {"state": "on", "token": tab.rows[row_id]["data-evidence"]} for row_id in row_ids}
-        response = client.post(
-            tab.table["data-selection-url"],
-            {"draft_id": draft_id, "expected_revision": revision, "assignments": json.dumps(assignments)},
-        )
+        response = client.post(tab.table["data-selection-url"], {**state, "assignments": json.dumps(assignments)})
         assert response.status_code == 204, (response.status_code, response.content)
-        revision = int(response["X-Draft-Revision"])
-    return {"draft_id": draft_id, "expected_revision": str(revision)}
+        state = acknowledged(tab, response, row_ids)
+    return state
+
+
+def row_action_fields(tab, row_id):
+    """Return the fields that the row action of *row_id* posts: the draft of its page and the row's evidence."""
+    return {
+        "draft_id": tab.table["data-draft-id"],
+        "expected_revision": tab.table["data-draft-revision"],
+        "evidence": tab.rows.get(row_id, {}).get("data-evidence", ""),
+    }
+
+
+def select_ip_rows(client, owner, row_ids, *, server_key="default", vrfs=None, **query):
+    """Select rows of the IP tab (see :func:`select_rows`); *vrfs* chooses a VRF pk, or "" for Global, per row key."""
+    return select_rows(client, owner, "ipaddresses", row_ids, server_key=server_key, choices=vrfs, **query)
 
 
 def submit_ip_selection(client, owner, row_ids, *, server_key="default", vrfs=None, query=None, headers=None, **fields):
@@ -717,13 +765,7 @@ def sync_ip_row(client, owner, row_id, *, server_key="default", vrf=None, header
 
     if vrf is not None:
         select_ip_rows(client, owner, [], server_key=server_key, vrfs={row_id: vrf})
-    # The button posts what its page shows: the draft, its revision and the row's evidence.
-    tab = ip_tab(client, owner, server_key=server_key)
-    shown = {
-        "draft_id": tab.table["data-draft-id"],
-        "expected_revision": tab.table["data-draft-revision"],
-        "evidence": tab.rows.get(row_id, {}).get("data-evidence", ""),
-    }
+    shown = row_action_fields(ip_tab(client, owner, server_key=server_key), row_id)
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_device_ip_addresses",
         kwargs={"object_type": owner._meta.model_name, "pk": owner.pk},

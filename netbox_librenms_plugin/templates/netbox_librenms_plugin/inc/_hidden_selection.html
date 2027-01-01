@@ -1,0 +1,14 @@
+{% comment %}
+The selected rows of a tab on the selection draft that the page does not show: the submit takes them too, so the page
+states their number and offers to clear them. With an invalid filter the page shows no row, so every selected row counts.
+The page's draft writer updates the number from each draft answer, so both forms of the sentence are here.
+Takes: hidden (the number).
+{% endcomment %}
+<div class="alert alert-info py-1 px-2 small mx-2 my-1 d-flex align-items-baseline gap-2{% if not hidden %} d-none{% endif %}" role="status" data-hidden-selection>
+    <i class="mdi mdi-checkbox-multiple-marked-outline" aria-hidden="true"></i>
+    <span class="flex-grow-1">
+        <span data-hidden-one{% if hidden != 1 %} class="d-none"{% endif %}>1 selected row is not shown on this page (another page, or excluded by the filter).</span>
+        <span data-hidden-many{% if hidden == 1 %} class="d-none"{% endif %}><span data-hidden-count>{{ hidden }}</span> selected rows are not shown on this page (another page, or excluded by the filter).</span>
+    </span>
+    <button type="button" class="btn btn-link btn-sm p-0" data-clear-hidden>Clear</button>
+</div>

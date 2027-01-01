@@ -95,9 +95,9 @@ class SyncSomeResourceView(
 - Not wrapped in an IIFE — functions are global. Master initializer `initializeScripts()` runs on `DOMContentLoaded` and `htmx:afterSwap`.
 - **Key function groups:**
   - Checkbox management: `initializeTableCheckboxes()`, `updateBulkActionButton()`.
-  - TomSelect dropdowns: `initializeVCMemberSelect()`, `initializeVRFSelects()`, `initializeVlanGroupSelects()`, `initializeVlanSyncGroupSelects()`. Uses `TOMSELECT_INIT_DELAY_MS = 100` for delayed initialization after HTMX swaps.
-  - Verification: `handleInterfaceChange()`, `handleCableChange()`, `handleVRFChange()` — POST to single-item verify endpoints.
-  - VLAN modals: `openVlanDetailModal()`, `verifyVlanInGroup()`, `verifyVlanSyncGroup()` — per-interface VLAN detail editing.
+  - TomSelect dropdowns: `initializeVCMemberSelect()`, `initializeVRFSelects()`, `initializeVlanGroupSelects()`. Uses `TOMSELECT_INIT_DELAY_MS = 100` for delayed initialization after HTMX swaps.
+  - Verification: `handleInterfaceChange()`, `handleCableChange()` — POST to single-item verify endpoints.
+  - VLAN modals: `openVlanDetailModal()`, `verifyVlanInGroup()` — per-interface VLAN detail editing.
   - Bulk operations: `initializeBulkEditApply()`, `deleteSelectedInterfaces()`.
   - Table filters: the server filters each sync table (`sync_filters.py`, `sync_query.py`). The script keeps the
     filter panel state (`initializeFilterDisclosures()`) and marks a repainted row of a filtered table (`markFilterStaleRow()`).
@@ -110,7 +110,10 @@ class SyncSomeResourceView(
 IP rows are derived in `assessment/ip_addresses.py`. Pass the actor and the interface-name option.
 The tab, verify and sync readers use the same assessor. The web adapter adds URLs. A GET does not
 write an interface binding. VLAN source indexes and render comparisons are in `assessment/vlans.py`.
-The group verify endpoint uses the same VLAN name comparison for its posted values.
+`resolve_vlan()` there is the only rule that picks the VLAN of a VID in a chosen or automatic scope.
+
+The IP and VLANs tabs keep the selection and the row choices in the user's server draft. `sync_rows.DraftTab`
+holds what differs between them, and `views/base/draft_views.py` holds the shared commands and submit steps.
 
 Snapshot keys and tab-state keys use one versioned namespace. A failed refresh in another plugin
 version or NetBox release does not change the current version's tab state.

@@ -137,6 +137,7 @@ function hideModal(el) {
     }
 
     // Fallback: manual DOM cleanup
+    const shown = el.classList.contains('show');
     el.classList.remove('show');
     el.style.display = 'none';
     el.setAttribute('aria-hidden', 'true');
@@ -147,11 +148,14 @@ function hideModal(el) {
     if (el.contains(document.activeElement) && el._syncReturnFocus?.isConnected) el._syncReturnFocus.focus();
     el._syncReturnFocus = null;
     // A modal still open below keeps its backdrop and the scroll lock.
-    if (document.querySelector('.modal.show')) return;
-    document.querySelectorAll('.modal-backdrop').forEach((backdrop) => backdrop.remove());
-    document.body.classList.remove('modal-open');
-    document.body.style.removeProperty('padding-right');
-    document.body.style.removeProperty('overflow');
+    if (!document.querySelector('.modal.show')) {
+        document.querySelectorAll('.modal-backdrop').forEach((backdrop) => backdrop.remove());
+        document.body.classList.remove('modal-open');
+        document.body.style.removeProperty('padding-right');
+        document.body.style.removeProperty('overflow');
+    }
+    // As Bootstrap announces a closed modal.
+    if (shown) el.dispatchEvent(new CustomEvent('hidden.bs.modal', { bubbles: true }));
 }
 
 // Helper to read CSRF token from cookies
@@ -1468,8 +1472,6 @@ function initializeCheckboxes() {
     initializeTableCheckboxes('librenms-interface-table-vm');
     initializeTableCheckboxes('librenms-cable-table');
     initializeTableCheckboxes('librenms-cable-table-vc');
-    initializeTableCheckboxes('librenms-vlan-table');
-    initializeTableCheckboxes('librenms-port-vlan-table');
     initializeTableCheckboxes('librenms-module-table');
 }
 
@@ -1847,14 +1849,9 @@ const SELECTABLE_TABLE_TABS = {
     'librenms-interface-table-vm': 'interfaces',
     'librenms-cable-table': 'cables',
     'librenms-cable-table-vc': 'cables',
-    'librenms-vlan-table': 'vlans',
-    'librenms-port-vlan-table': 'vlans',
     'librenms-module-table': 'modules',
 };
 const SELECTABLE_TABLE_IDS = Object.keys(SELECTABLE_TABLE_TABS);
-
-// The repeated field that carries the confirmation token of each submitted row.
-const INTENT_FIELD = 'confirmation_intent';
 
 /**
  * Build the sessionStorage key for one table.
@@ -2038,7 +2035,6 @@ function _isShownStateName(name) {
         'expected_local_device_id_',
         'expected_remote_id_',
         'expected_remote_device_id_',
-        INTENT_FIELD,
     ].some((prefix) => name.startsWith(prefix));
 }
 
@@ -2064,7 +2060,6 @@ function persistTableSelection(table) {
                     : checkbox.dataset[MEMBER_MARKER]
                       ? 'member'
                       : '',
-                pending: Boolean(_rowIntentInput(row)?.dataset.intentPending),
             };
         } else {
             // Only the visible page can retract a row: an absent checkbox means "another page",
@@ -2112,11 +2107,6 @@ function restoreTableSelection(table) {
         }
         // A row the cascade added is re-derived by the closure; it is never restored onto a blocked row.
         if (entry.auto && blocked.has(row.dataset.portId)) return;
-        // A stored group that the row no longer offers would fall back to another one, so the row is cleared.
-        if (_storedChoiceIsGone(row, companionInputs)) {
-            cleared += 1;
-            return;
-        }
         if (reverify) _rememberRenderedModuleMember(reverify);
         row.querySelectorAll('select[name], input[type="hidden"][name]').forEach(function (input) {
             if (!_isSelectionCompanionName(input.name)) return;
@@ -2125,14 +2115,10 @@ function restoreTableSelection(table) {
             if (input.name.startsWith('selection_grant_')) return;
             // A rendered row posts the state it shows now; only an off-page row posts its stored state.
             if (_isShownStateName(input.name)) return;
-            const renderedValue = input.value;
             if (input.tomselect) {
                 input.tomselect.setValue(companionInputs[input.name], true);
             } else {
                 input.value = companionInputs[input.name];
-            }
-            if (input.matches('select.vlan-sync-group-select') && input.value !== renderedValue) {
-                verifyVlanSyncGroup(input, input.dataset.vlanId, input.value);
             }
         });
         checkbox.checked = true;
@@ -2164,28 +2150,6 @@ function _restoredModuleMemberSelect(table, row, rowKey, companionInputs) {
     const select = Array.from(row.querySelectorAll('select')).find((field) => field.name === name);
     if (!select || !Object.hasOwn(companionInputs, name) || companionInputs[name] === select.value) return null;
     return select;
-}
-
-/**
- * Return whether the row no longer offers a stored VLAN group.
- *
- * Setting a select to a value it does not offer selects its first option, so the row would post another
- * group than the user chose. The empty value is always offered.
- *
- * @param {HTMLTableRowElement} row - The rendered row.
- * @param {Object<string, string>} companionInputs - The stored companion values of the row.
- * @returns {boolean}
- */
-function _storedChoiceIsGone(row, companionInputs) {
-    return Array.from(row.querySelectorAll('select.vlan-sync-group-select[name]')).some(
-        (select) => {
-            if (!Object.hasOwn(companionInputs, select.name) || companionInputs[select.name] === '') return false;
-            const stored = companionInputs[select.name];
-            return select.tomselect
-                ? !Object.hasOwn(select.tomselect.options, stored)
-                : !Array.from(select.options).some((option) => option.value === stored);
-        }
-    );
 }
 
 /**
@@ -2473,23 +2437,8 @@ document.addEventListener('htmx:configRequest', function (e) {
     // The module table sits OUTSIDE its form and has its own configRequest injector.
     const tables = _selectableTablesIn(form);
     if (!tables.length) return;
-    // A row whose choice is being reassessed has no current token, so the submit waits for its answer.
-    if (hasPendingIntent(form)) {
-        cancelSyncSubmit(form, e);
-        return;
-    }
-    const singleName = SINGLE_ROW_SUBMITTERS.find((name) => e.detail.parameters.has(name));
-    if (!singleName && hasPendingOffPageIntent(tables)) {
-        cancelSyncSubmit(form, e, PENDING_OFF_PAGE_MESSAGE);
-        return;
-    }
-    e.detail.parameters.delete(INTENT_FIELD);
-    // A row action posts only its own row's token; a row action without its button posts none.
-    const tokens = singleName
-        ? _singleRowIntents(tables, form, singleName, e.detail.parameters, e.detail.triggeringEvent?.submitter)
-        : submittedRowIntents(tables, null);
-    tokens.forEach((token) => e.detail.parameters.append(INTENT_FIELD, token));
-    const consumed = singleName ? {} : consumeOffPageSelections(tables, e.detail.parameters);
+    const singleRow = SINGLE_ROW_SUBMITTERS.some((name) => e.detail.parameters.has(name));
+    const consumed = singleRow ? {} : consumeOffPageSelections(tables, e.detail.parameters);
     consumedOffPageSelections.set(form, consumed);
 });
 
@@ -2501,34 +2450,10 @@ document.addEventListener('submit', function (e) {
         injectModuleSelection(e.target);
         return;
     }
-    if (!injectRowIntents(e)) return;
     if (!SINGLE_ROW_SUBMITTERS.includes(e.submitter?.name)) {
         injectOffPageSelections(e.target);
     }
 });
-
-/**
- * Cancel a sync submit before it sends anything, and give the form its submit buttons back.
- *
- * The submit listener of the form starts its spinner, before or after this cancel, so the cancel takes
- * the failure path of a failed request once the submit event is done. It consumed no stored rows, so
- * the failure path gives none back.
- *
- * @param {HTMLFormElement} form - The submitted form.
- * @param {Event} e - The submit or htmx:configRequest event.
- * @param {string} [message] - The reason to show the user.
- * @returns {void}
- */
-function cancelSyncSubmit(form, e, message) {
-    e.preventDefault();
-    consumedOffPageSelections.set(form, {});
-    window.setTimeout(function () {
-        form.dispatchEvent(new CustomEvent('librenmsRequestFailed', {bubbles: true, detail: {elt: form}}));
-        // The failure path enables the buttons, so a row that still waits locks them again.
-        _syncIntentSubmitLock(form);
-    });
-    if (message) showErrorToast(message);
-}
 
 /**
  * Return the selectable tables inside a form.
@@ -2540,57 +2465,6 @@ function _selectableTablesIn(form) {
     return SELECTABLE_TABLE_IDS
         .map(function (tableId) { return document.getElementById(tableId); })
         .filter(function (table) { return table && form.contains(table); });
-}
-
-/**
- * Return the token of the row whose single-row action an htmx request carries.
- *
- * @param {HTMLElement[]} tables - The selectable tables inside the form.
- * @param {HTMLFormElement} form - The submitted form.
- * @param {string} name - The single-row action field that the request carries.
- * @param {FormData} params - The request parameters.
- * @param {HTMLElement|undefined} submitter - The submitter of the triggering event, when htmx knows it.
- * @returns {string[]} The row's token, or no token when the request names no button of the form.
- */
-function _singleRowIntents(tables, form, name, params, submitter) {
-    // Compare values instead of building a selector: no row key may reach a selector.
-    const button = submitter && submitter.name === name
-        ? submitter
-        : Array.from(form.querySelectorAll('button[name]')).find(
-            (candidate) => candidate.name === name && candidate.value === params.get(name)
-        );
-    return button ? submittedRowIntents(tables, button) : [];
-}
-
-/**
- * Add the tokens of the rows a native submit applies, or cancel a submit that waits for a reassessment.
- *
- * @param {SubmitEvent} e - The submit event.
- * @returns {boolean} Whether the submit goes on.
- */
-function injectRowIntents(e) {
-    const form = e.target;
-    const tables = _selectableTablesIn(form);
-    if (!tables.length) return true;
-    if (hasPendingIntent(form)) {
-        cancelSyncSubmit(form, e);
-        return false;
-    }
-    const single = SINGLE_ROW_SUBMITTERS.includes(e.submitter?.name) ? e.submitter : null;
-    if (!single && hasPendingOffPageIntent(tables)) {
-        cancelSyncSubmit(form, e, PENDING_OFF_PAGE_MESSAGE);
-        return false;
-    }
-    form.querySelectorAll('input[data-row-intent]').forEach((input) => input.remove());
-    submittedRowIntents(tables, single).forEach(function (token) {
-        const hidden = document.createElement('input');
-        hidden.type = 'hidden';
-        hidden.name = INTENT_FIELD;
-        hidden.value = token;
-        hidden.dataset.rowIntent = '1';
-        form.appendChild(hidden);
-    });
-    return true;
 }
 
 let pendingSyncConfirmAction = null;
@@ -2656,6 +2530,11 @@ document.addEventListener('click', function (e) {
     if (!button?.form) return;
     e.preventDefault();
     confirmSyncAction(button.dataset.confirm, () => {
+        // A READ can replace the button while the question is open, and a removed form submits nothing.
+        if (!button.isConnected) {
+            window.librenmsSyncDraft.reportNotSent();
+            return;
+        }
         // htmx posts the submitter it last saw focused, so focus the button before the resubmit.
         button.focus();
         button.form.requestSubmit(button);
@@ -3227,282 +3106,6 @@ function initializeVlanModalSave() {
             hideModal(modalEl);
         }
     });
-}
-
-// ============================================
-// CONFIRMATION INTENTS
-// ============================================
-
-/**
- * Return the confirmation token input of a row, or null when the row renders none.
- *
- * @param {HTMLTableRowElement|null} row - The row.
- * @returns {HTMLInputElement|null}
- */
-function _rowIntentInput(row) {
-    return row ? row.querySelector('input[name="' + INTENT_FIELD + '"]') : null;
-}
-
-/**
- * Return the tokens of the rows a submit applies: the submitter's row, or every checked row on the page.
- *
- * The token inputs are disabled, so a form never posts the token of a row that the user did not submit.
- *
- * @param {HTMLElement[]} tables - The selectable tables inside the submitted form.
- * @param {HTMLElement|null} singleRowSubmitter - The single-row button that submitted the form.
- * @returns {string[]} Tokens.
- */
-function submittedRowIntents(tables, singleRowSubmitter) {
-    const rows = singleRowSubmitter
-        ? [singleRowSubmitter.closest('tr')]
-        : tables.flatMap((table) =>
-            Array.from(table.querySelectorAll('td input[name="select"]'))
-                .filter((checkbox) => checkbox.checked)
-                .map((checkbox) => checkbox.closest('tr'))
-        );
-    return rows
-        .map(_rowIntentInput)
-        .filter((input) => input && input.value)
-        .map((input) => input.value);
-}
-
-/**
- * Return whether a form holds a row whose choice is being reassessed, so the row has no current token.
- *
- * @param {HTMLFormElement} form - The form.
- * @returns {boolean}
- */
-function hasPendingIntent(form) {
-    return Boolean(form.querySelector('input[name="' + INTENT_FIELD + '"][data-intent-pending]'));
-}
-
-/**
- * Mark the token of a row as waiting for a reassessment, or as settled.
- *
- * A changed choice drops the token of the earlier choice at once, and the form's submit buttons stay
- * disabled while any row waits.
- *
- * @param {HTMLTableRowElement} row - The row.
- * @param {boolean} pending - Whether a reassessment of the row is in flight.
- * @returns {void}
- */
-function setRowIntentPending(row, pending) {
-    const input = _rowIntentInput(row);
-    if (!input) return;
-    if (pending) {
-        input.value = '';
-        input.dataset.intentPending = 'true';
-    } else {
-        delete input.dataset.intentPending;
-    }
-    _syncIntentSubmitLock(row.closest('form'));
-}
-
-/**
- * Disable a form's submit buttons while a row waits for its token, and enable the ones this disabled.
- *
- * @param {HTMLFormElement|null} form - The form.
- * @returns {void}
- */
-function _syncIntentSubmitLock(form) {
-    if (!form) return;
-    const pending = hasPendingIntent(form);
-    // The toolbar button sits outside the form and names the form in its form attribute.
-    Array.from(document.querySelectorAll('button[type="submit"]'))
-        .filter((button) => button.form === form)
-        .forEach(function (button) {
-            if (pending && !button.disabled) {
-                button.disabled = true;
-                button.dataset.intentLock = 'true';
-            } else if (!pending && button.dataset.intentLock) {
-                button.disabled = false;
-                delete button.dataset.intentLock;
-            }
-        });
-}
-
-/**
- * Drop the stored token of a row whose choice changed, so another page cannot post the earlier approval.
- *
- * Only the row's own stored entry changes: a full store write here could run in the middle of a restore pass.
- *
- * @param {HTMLTableRowElement} row - The row.
- * @param {string} choiceName - The name of the choice field that changed.
- * @param {string} choice - The new value of the choice field.
- * @returns {void}
- */
-function _forgetStoredIntent(row, choiceName, choice) {
-    const table = row.closest('table');
-    const rowKey = row.querySelector('input[name="select"]')?.value;
-    if (!table || !rowKey || !SELECTABLE_TABLE_IDS.includes(table.id)) return;
-    const selection = readStoredSelection(table);
-    const entry = selection[rowKey];
-    if (!entry) return;
-    entry.inputs = Object.assign({}, entry.inputs, {[INTENT_FIELD]: '', [choiceName]: choice});
-    entry.pending = true;
-    writeStoredSelection(table, selection);
-}
-
-/**
- * Return whether a row selected on another page still waits for the reassessment of its choice.
- *
- * @param {HTMLElement[]} tables - The selectable tables inside the submitted form.
- * @returns {boolean}
- */
-function hasPendingOffPageIntent(tables) {
-    return tables.some((table) =>
-        Object.values(offPageRecords(table, readStoredSelection(table))).some((entry) => entry && entry.pending)
-    );
-}
-
-// A reassessment that a navigation cuts off keeps its row pending; it never rolls back to the earlier approval.
-let syncPageUnloading = false;
-['beforeunload', 'pagehide'].forEach((eventName) => window.addEventListener(eventName, () => {
-    syncPageUnloading = true;
-}));
-// A page restored from the back/forward cache is live again: each row cut off while pending is assessed again.
-window.addEventListener('pageshow', (event) => {
-    syncPageUnloading = false;
-    if (!event.persisted) return;
-    document.querySelectorAll('input[name="' + INTENT_FIELD + '"][data-intent-pending]').forEach(function (input) {
-        const select = input.closest('tr')?.querySelector('select.vlan-sync-group-select');
-        if (select) verifyVlanSyncGroup(select, select.dataset.vlanId, select.value);
-    });
-});
-
-const PENDING_OFF_PAGE_MESSAGE =
-    'A selected row on another page waits for the check of its new choice. Open its page, or clear the rows on other pages.';
-
-// ============================================
-// VLAN SYNC TABLE GROUP VERIFICATION
-// ============================================
-
-/**
- * Initialize change listeners on the VLAN sync table's per-row group dropdowns.
- * When the user changes the VLAN group for a row, the row is assessed again for that group.
- */
-function initializeVlanSyncGroupSelects() {
-    document.querySelectorAll('.vlan-sync-group-select').forEach(function (select) {
-        if (select.dataset.vlanSyncInitialized) return;
-        select.dataset.vlanSyncInitialized = 'true';
-
-        select.addEventListener('change', function () {
-            verifyVlanSyncGroup(this, this.dataset.vlanId, this.value);
-        });
-    });
-}
-
-/**
- * Assess a VLAN row again for the selected group, and update its preview and token together.
- *
- * @param {HTMLSelectElement} select - The group dropdown element
- * @param {string} vid - VLAN ID
- * @param {string} groupId - Selected VLAN group ID (empty string = global)
- */
-function verifyVlanSyncGroup(select, vid, groupId) {
-    const csrfToken = document.querySelector('[name=csrfmiddlewaretoken]');
-    const deviceInfo = getDeviceIdFromUrl();
-    const row = select.closest('tr');
-    const intentInput = _rowIntentInput(row);
-    // Only the latest group choice may repaint or roll back the row.
-    if (select._vlanGroupVerifyController) {
-        select._vlanGroupVerifyController.abort();
-    }
-    const controller = new AbortController();
-    select._vlanGroupVerifyController = controller;
-    // The row's colours, status and token show the verdict of the last verified group; the rendered group comes first.
-    if (typeof select._lastVerifiedGroup === 'undefined') {
-        const rendered = Array.from(select.options).find((option) => option.defaultSelected);
-        select._lastVerifiedGroup = rendered ? rendered.value : '';
-        select._lastVerifiedIntent = intentInput ? intentInput.value : '';
-    }
-    if (row) {
-        setRowIntentPending(row, true);
-        _forgetStoredIntent(row, select.name, groupId);
-    }
-    const rollbackToLastVerified = () => {
-        if (select.tomselect && typeof select.tomselect.setValue === 'function') {
-            select.tomselect.setValue(select._lastVerifiedGroup, true);
-        } else {
-            select.value = select._lastVerifiedGroup;
-        }
-        // The last verified group is shown again, so its token is the row's token again.
-        if (intentInput) intentInput.value = select._lastVerifiedIntent;
-        if (row) setRowIntentPending(row, false);
-        const table = select.closest('table');
-        if (table) commitSelectionChange(table);
-    };
-    // Without a subject the choice cannot be assessed, so the row keeps the group its token names.
-    if (!csrfToken || !deviceInfo) {
-        rollbackToLastVerified();
-        showErrorToast('The VLAN group check failed: the page names no device.');
-        return;
-    }
-
-    fetch('/plugins/librenms_plugin/verify-vlan-sync-group/', {
-        method: 'POST',
-        signal: controller.signal,
-        headers: {
-            'Content-Type': 'application/json',
-            'X-CSRFToken': csrfToken.value
-        },
-        body: JSON.stringify({
-            device_id: deviceInfo.id,
-            server_key: syncServerKey(),
-            vid: String(vid),
-            vlan_group_id: groupId || null,
-            sync_actions: !!select.closest('form')
-        })
-    })
-        .then(response => {
-            if (!response.ok) {
-                return rejectWithRefusal(response, 'HTTP');
-            }
-            return response.json();
-        })
-        .then(data => {
-            // A tab swap replaced this row, and its table no longer owns the stored selection.
-            if (controller.signal.aborted || !_isLiveRow(row)) return;
-            if (data.status !== 'success') {
-                rollbackToLastVerified();
-                return;
-            }
-            // Only the answer for the current choice may set the row's preview and token.
-            if (String(data.vlan_group_id ?? '') !== String(select.value || '')) return;
-            select._lastVerifiedGroup = groupId;
-            select._lastVerifiedIntent = data.confirmation_intent || '';
-            if (intentInput) intentInput.value = select._lastVerifiedIntent;
-
-            const cssClass = data.css_class || 'text-danger';
-
-            // Update the VLAN ID cell color
-            const vidCell = row.querySelector('td[data-col="vlan_id"] span');
-            if (vidCell) {
-                vidCell.className = cssClass;
-            }
-
-            // The name cell shows the name that the new token proposes, rendered by the server.
-            const nameCell = row.querySelector('td[data-col="name"]');
-            if (nameCell && typeof data.name_html === 'string') {
-                nameCell.innerHTML = data.name_html;
-            }
-            if ('name' in data) select.dataset.vlanName = data.name ?? '';
-
-            const statusCell = row.querySelector('td[data-col="status"]');
-            if (statusCell && data.status_html) {
-                statusCell.innerHTML = data.status_html;
-            }
-            setRowIntentPending(row, false);
-            const table = select.closest('table');
-            if (table) commitSelectionChange(table);
-            markFilterStaleRow(row);
-        })
-        .catch(error => {
-            if (error.name === 'AbortError' || controller.signal.aborted || syncPageUnloading || !_isLiveRow(row)) return;
-            console.error('VLAN sync group verification error:', error);
-            rollbackToLastVerified();
-            showErrorToast(withFullStop(`The VLAN group check failed: ${error.refusal || error.message}`));
-        });
 }
 
 /**
@@ -4941,12 +4544,17 @@ function initializeSyncFormSpinners() {
             spinner.style.height = '1rem';
             button.disabled = true;
         });
+        // The events of another element in the form, such as a row that reads itself again, bubble here too.
+        const restore = function (event) {
+            if (event.target !== form) return;
+            spinner.classList.add('d-none');
+            button.disabled = false;
+        };
         // A failed htmx submit swaps nothing, so the form stays and its button must work again.
-        HTMX_FAILURE_EVENTS.forEach(function (eventName) {
-            form.addEventListener(eventName, function () {
-                spinner.classList.add('d-none');
-                button.disabled = false;
-            });
+        HTMX_FAILURE_EVENTS.forEach((eventName) => form.addEventListener(eventName, restore));
+        // An answer that opens a dialog keeps the form too. A redirect leaves the page.
+        form.addEventListener('htmx:afterRequest', function (event) {
+            if (!event.detail.xhr.getResponseHeader('HX-Redirect')) restore(event);
         });
     });
 
@@ -5233,7 +4841,6 @@ function initializeScripts() {
     setInterfaceNameFieldFromURL();
     initializeNetBoxOnlyInterfaces();
     initializeSyncFormSpinners();
-    initializeVlanSyncGroupSelects();
     initializeVCReportButtons();
     initializeSyncCacheConsistency();
     initializeSyncTableFit();
@@ -5341,11 +4948,15 @@ function updateHtmxModalLabel() {
     }
 }
 
+// htmx fires its swap events on the target of an answer that swaps nothing too, and that answer can have closed the dialog.
+function htmxSwapsNothing(xhr) {
+    return xhr?.getResponseHeader('HX-Reswap') === 'none';
+}
+
 // Listen at document level so the handler fires regardless of which element
 // HTMX dispatches afterSettle on (swap target or ancestor).
 document.addEventListener('htmx:afterSettle', function (event) {
-    // htmx settles the target of an answer that swaps nothing too, and that answer can have closed the dialog.
-    if (event.detail.xhr?.getResponseHeader('HX-Reswap') === 'none') return;
+    if (htmxSwapsNothing(event.detail.xhr)) return;
     const htmxModal = document.getElementById('htmx-modal');
     if (htmxModal && (htmxModal === event.target || htmxModal.contains(event.target))) {
         updateHtmxModalLabel();
@@ -5413,27 +5024,27 @@ function showHtmxModalError(message) {
     showModal(document.getElementById('htmx-modal'));
 }
 
-function htmxModalErrorTarget(event) {
+// Show the error of a request for the dialog in it, or as a page message when the user left the page of the request.
+function reportHtmxModalError(event, message) {
     const modalContent = document.getElementById('htmx-modal-content');
-    return modalContent && event.detail.target === modalContent ? modalContent : null;
+    if (!modalContent || event.detail.target !== modalContent) return;
+    if (window.librenmsSyncDraft?.reportLeftError(event.detail.xhr, message)) return;
+    showHtmxModalError(message);
 }
 
 document.body.addEventListener('htmx:responseError', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError(xhrErrorMessage(event.detail.xhr));
+    reportHtmxModalError(event, xhrErrorMessage(event.detail.xhr));
 });
 
 // A request that never reaches the server (DNS, TLS, a redirect loop, a dropped connection) raises
 // sendError or timeout instead of responseError. Without these the click leaves no modal and no
 // message, so the button reads as dead.
 document.body.addEventListener('htmx:sendError', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError('Could not reach the server. The request failed before any response arrived.');
+    reportHtmxModalError(event, 'Could not reach the server. The request failed before any response arrived.');
 });
 
 document.body.addEventListener('htmx:timeout', function (event) {
-    if (!htmxModalErrorTarget(event)) return;
-    showHtmxModalError('The request timed out before the server answered.');
+    reportHtmxModalError(event, 'The request timed out before the server answered.');
 });
 
 // Event delegation for interface relationship sync buttons.

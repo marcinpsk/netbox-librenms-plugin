@@ -16,8 +16,9 @@ from django.urls import reverse
 from ipam.models import VRF, IPAddress
 from netaddr import IPNetwork
 
+from netbox_librenms_plugin.models import IPAddressMapping
 from netbox_librenms_plugin.selection_draft import Assignment, Intent
-from netbox_librenms_plugin.sync_rows import signed_operation
+from netbox_librenms_plugin.sync_rows import IP_DRAFT, signed_operation
 from netbox_librenms_plugin.tests._html_helpers import open_tags
 from netbox_librenms_plugin.tests.conftest import (
     make_device,
@@ -27,15 +28,17 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _ip_row, _serve_librenms_ip_rows
+from netbox_librenms_plugin.tests.test_ip_address_sync_safety import _ip_row, _seed_ip_rows, _serve_librenms_ip_rows
 from netbox_librenms_plugin.tests import test_ip_row_vrf_create
 from netbox_librenms_plugin.views.sync.ip_addresses import SELECTION_CHANGED
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     ip_tab,
     make_user_with_perms,
+    draft_state,
     select_ip_rows,
     submit_ip_selection,
+    acknowledged,
     answers_in_place,
     switch_set_primary_ip,
 )
@@ -104,8 +107,7 @@ def _select(client, state, rows, revision=None):
     return _command(
         client,
         state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=state.table["data-draft-revision"] if revision is None else revision,
+        **draft_state(state, revision=revision),
         assignments=json.dumps(assignments),
     )
 
@@ -114,8 +116,7 @@ def _choose(client, state, row, value, revision=None):
     return _command(
         client,
         state.table["data-choice-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=state.table["data-draft-revision"] if revision is None else revision,
+        **draft_state(state, revision=revision),
         row=row,
         value=value,
     )
@@ -129,7 +130,7 @@ def _normalized_row(html):
     """Return the row markup with its whitespace collapsed and its token replaced by the operation that it signs."""
 
     def payload(match):
-        return f'data-evidence="{signed_operation(unescape(match.group(1)))!r}"'
+        return f'data-evidence="{signed_operation(unescape(match.group(1)), IP_DRAFT.policy)!r}"'
 
     return re.sub(r"\s+", " ", re.sub(r'data-evidence="([^"]+)"', payload, html)).strip()
 
@@ -199,13 +200,10 @@ class TestTheSelectionCommand:
     def test_a_token_of_another_row_or_no_token_is_refused(self, client, tab):
         state = ip_tab(client, tab)
         other_token = state.rows[NO_INTERFACE_ROW]["data-evidence"]
-        url, draft = state.table["data-selection-url"], state.table["data-draft-id"]
-        revision = state.table["data-draft-revision"]
+        url, revision = state.table["data-selection-url"], state.table["data-draft-revision"]
 
         for value in ({"state": "on", "token": other_token}, {"state": "on"}, {"state": "maybe"}, "on"):
-            response = _command(
-                client, url, draft_id=draft, expected_revision=revision, assignments=json.dumps({CREATE_ROW: value})
-            )
+            response = _command(client, url, **draft_state(state), assignments=json.dumps({CREATE_ROW: value}))
             assert response.status_code == 400, value
         assert ip_tab(client, tab).table["data-draft-revision"] == revision
 
@@ -216,8 +214,7 @@ class TestTheSelectionCommand:
         state = ip_tab(browser, tab)
         assignments = json.dumps({CREATE_ROW: {"state": "on", "token": state.rows[CREATE_ROW]["data-evidence"]}})
         fields = {
-            "draft_id": state.table["data-draft-id"],
-            "expected_revision": state.table["data-draft-revision"],
+            **draft_state(state),
             "assignments": assignments,
         }
 
@@ -320,7 +317,6 @@ class TestTheBulkSubmit:
         assert ip_tab(client, tab).rows[CREATE_ROW]["data-evidence-changed"] == "true"
 
     def test_a_selection_without_evidence_is_refused(self, client, tab):
-        from netbox_librenms_plugin.sync_rows import open_ip_draft
 
         state = ip_tab(client, tab)
         request = client.get(unescape(state.rows[CREATE_ROW]["hx-get"])).wsgi_request
@@ -328,12 +324,12 @@ class TestTheBulkSubmit:
         from netbox_librenms_plugin.acquisition.registry import Resource
 
         snapshot = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
-        draft = open_ip_draft(request, tab, SERVER_KEY, snapshot)
+        draft = IP_DRAFT.open(request, tab, SERVER_KEY, snapshot)
         revision = draft.assign(draft.draft_id, draft.revision, {CREATE_ROW: Assignment(Intent.ON)})
 
         client.post(
             reverse("plugins:netbox_librenms_plugin:sync_device_ip_addresses", args=["device", tab.pk]),
-            {"server_key": SERVER_KEY, "draft_id": draft.draft_id, "expected_revision": revision},
+            {"server_key": SERVER_KEY, **draft_state(state, revision=revision, checked=[CREATE_ROW])},
             **HTMX,
         )
 
@@ -384,8 +380,7 @@ def _row_action(client, owner, state, row_key):
         {
             "server_key": SERVER_KEY,
             "sync_one": row_key,
-            "draft_id": state.table["data-draft-id"],
-            "expected_revision": state.table["data-draft-revision"],
+            **draft_state(state),
             "evidence": state.rows[row_key]["data-evidence"],
         },
         **HTMX,
@@ -462,24 +457,42 @@ class TestSetPrimaryIp:
         _command(
             client,
             state.table["data-selection-url"],
-            draft_id=state.table["data-draft-id"],
-            expected_revision=state.table["data-draft-revision"],
+            **draft_state(state),
             assignments=json.dumps(cleared),
         )
 
         assert not _checked(ip_tab(client, tab), MANAGEMENT_ROW)
 
+    def test_a_refresh_of_a_draft_that_only_the_page_seeded_gives_no_notice(self, client, tab):
+        self._enable(client)
+        assert _checked(ip_tab(client, tab), MANAGEMENT_ROW)
+
+        _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+
+        assert "data-selection-cleared" not in ip_tab(client, tab).html
+
+    def test_a_choice_on_another_row_does_not_make_the_seeded_row_a_row_of_the_user(self, client, tab):
+        self._enable(client)
+        vrf = VRF.objects.create(name="ip-draft-seeded-vrf")
+        response = _choose(client, ip_tab(client, tab), CREATE_ROW, str(vrf.pk))
+        assert response.status_code == 204
+        assert _checked(ip_tab(client, tab), MANAGEMENT_ROW)
+
+        _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+
+        assert "data-selection-cleared" not in ip_tab(client, tab).html
+
     def test_the_switch_selects_and_clears_the_management_row(self, client, tab):
         state = ip_tab(client, tab)
         assert not _checked(state, MANAGEMENT_ROW)
 
-        on = switch_set_primary_ip(client, state.table, "on")
+        on = switch_set_primary_ip(client, state, "on")
         assert on.status_code == 204
         assert json.loads(on["HX-Trigger"]) == {"lnms-results-stale": None}
         after = ip_tab(client, tab)
         assert _checked(after, MANAGEMENT_ROW)
 
-        off = switch_set_primary_ip(client, after.table, "off")
+        off = switch_set_primary_ip(client, after, "off")
         assert off.status_code == 204
         assert not _checked(ip_tab(client, tab), MANAGEMENT_ROW)
 
@@ -491,10 +504,10 @@ class TestSetPrimaryIp:
         shown.delete()
         replacement = IPAddress.objects.create(address=MANAGEMENT_ROW, assigned_object=interface)
 
-        switched = switch_set_primary_ip(client, state.table, "on")
+        switched = switch_set_primary_ip(client, state, "on")
         assert switched.status_code == 204
         # The page submits before its read of the tab after the switch.
-        draft = {"draft_id": state.table["data-draft-id"], "expected_revision": switched["X-Draft-Revision"]}
+        draft = acknowledged(state, switched, [MANAGEMENT_ROW])
         response = _submit(client, tab, draft, **{"set-primary-ip-toggle": "on"})
 
         tab.refresh_from_db()
@@ -505,13 +518,13 @@ class TestSetPrimaryIp:
     def test_the_switch_leaves_a_management_row_without_shown_evidence_unapproved(self, client, tab):
         state = ip_tab(client, tab)
 
-        switched = switch_set_primary_ip(client, {**state.table, "data-management-evidence": "{}"}, "on")
+        switched = switch_set_primary_ip(client, state, "on", evidence="{}")
 
         assert switched.status_code == 204
         after = ip_tab(client, tab)
         assert not _checked(after, MANAGEMENT_ROW)
         assert after.rows[MANAGEMENT_ROW]["data-evidence-changed"] == "true"
-        draft = {"draft_id": after.table["data-draft-id"], "expected_revision": after.table["data-draft-revision"]}
+        draft = draft_state(after)
         _submit(client, tab, draft, **{"set-primary-ip-toggle": "on"})
         tab.refresh_from_db()
         assert tab.primary_ip4_id is None
@@ -521,7 +534,7 @@ class TestSetPrimaryIp:
         state = ip_tab(client, tab)
         foreign = json.dumps({MANAGEMENT_ROW: state.rows[CREATE_ROW]["data-evidence"]})
 
-        switched = switch_set_primary_ip(client, {**state.table, "data-management-evidence": foreign}, "on")
+        switched = switch_set_primary_ip(client, state, "on", evidence=foreign)
 
         assert switched.status_code == 400
 
@@ -536,9 +549,48 @@ def test_a_data_refresh_clears_the_selection_and_says_so(client, live_librenms, 
     )
 
     assert "data-selection-cleared" in refreshed.content.decode()
+    # The page reads the tab again after its own refresh, and an answer can be lost: a read keeps the notice.
     after = ip_tab(client, tab)
     assert not _checked(after, CREATE_ROW)
-    assert "data-selection-cleared" not in after.html
+    assert "data-selection-cleared" in after.html
+
+    assert _select(client, after, [CREATE_ROW]).status_code == 204
+    assert "data-selection-cleared" not in ip_tab(client, tab).html
+
+
+def test_a_page_of_another_tab_keeps_the_cleared_notice_of_the_ip_tab(client, tab):
+    select_ip_rows(client, tab, [CREATE_ROW])
+    _seed_ip_rows(tab, [_ip_row("198.18.60.10", 7610, "eth10")])
+    page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[tab.pk])
+
+    other, shown = [
+        client.get(page, {"tab": name, "server_key": SERVER_KEY}).content.decode()
+        for name in ("interfaces", "ipaddresses")
+    ]
+
+    # The other page renders the pane of the IP tab too.
+    assert 'id="librenms-ipaddress-table"' in other
+    assert "data-selection-cleared" in shown
+
+
+def test_a_selected_row_that_offers_nothing_now_is_marked_and_leaves_the_selection_with_a_submit(client, tab):
+    blue = VRF.objects.create(name="withdrawn-blue")
+    draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW], vrfs={CREATE_ROW: str(blue.pk)})
+    # The writer refuses an address that an IP mapping ignores.
+    IPAddressMapping.objects.create(prefix="198.18.60.10/32", vrf=blue)
+    shown = ip_tab(client, tab)
+    assert "data-evidence" not in shown.rows[CREATE_ROW]
+    assert not _checked(shown, CREATE_ROW)
+    assert shown.rows[CREATE_ROW]["data-evidence-changed"] == "true"
+
+    response = _submit(client, tab, {**draft, "checked": json.dumps([NO_INTERFACE_ROW])})
+
+    assert any(CREATE_ROW.partition("/")[0] in text for text in _messages(response))
+    after = ip_tab(client, tab)
+    assert "data-evidence-changed" not in after.rows[CREATE_ROW]
+    assert f'value="{blue.pk}" selected' in _row_html(after.html, CREATE_ROW)
+    # The other row wrote nothing, because its interface is missing, so it stays selected.
+    assert after.checked == [NO_INTERFACE_ROW]
 
 
 def test_a_filter_keeps_the_draft_and_another_name_field_has_its_own(client, tab):
@@ -569,14 +621,14 @@ def test_a_row_read_keeps_the_draft_of_another_name_field(client, tab):
 def test_a_return_to_an_earlier_name_field_does_not_bring_back_its_selection(client, tab):
     select_ip_rows(client, tab, [CREATE_ROW], interface_name_field="ifName")
     first = ip_tab(client, tab, interface_name_field="ifName")
-    stale = {"draft_id": first.table["data-draft-id"], "expected_revision": first.table["data-draft-revision"]}
+    stale = draft_state(first)
     ip_tab(client, tab, interface_name_field="ifDescr")
 
     # Back on ifName, with a filter that does not show the row selected before.
     back = ip_tab(client, tab, interface_name_field="ifName", ipaddresses_q=MANAGEMENT_ROW.partition("/")[0])
     assert CREATE_ROW not in back.rows
     assert back.table["data-draft-id"] != stale["draft_id"]
-    draft = {"draft_id": back.table["data-draft-id"], "expected_revision": back.table["data-draft-revision"]}
+    draft = draft_state(back)
     # A submit of the page from before the change conflicts, and the page's own submit has no rows.
     _submit(client, tab, stale, interface_name_field="ifName")
     _submit(client, tab, draft, interface_name_field="ifName")
@@ -585,123 +637,210 @@ def test_a_return_to_an_earlier_name_field_does_not_bring_back_its_selection(cli
     assert not _checked(ip_tab(client, tab, interface_name_field="ifName"), CREATE_ROW)
 
 
-def test_the_selected_rows_that_the_page_does_not_show_are_counted_above_the_table(client, tab):
-    select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
-
-    # The filter shows only the management row, so both selected rows are on no shown page.
-    filtered = ip_tab(client, tab, ipaddresses_q=MANAGEMENT_ROW.partition("/")[0])
-
-    assert [attrs for attrs in open_tags(filtered.html, "div") if "data-offpage-selection" in attrs]
-    (clear,) = [attrs for attrs in open_tags(filtered.html, "button") if "data-clear-offpage" in attrs]
-    assert sorted(json.loads(clear["data-clear-offpage"])) == sorted([CREATE_ROW, NO_INTERFACE_ROW])
-    # A page that shows every selected row has no such notice.
-    assert "data-offpage-selection" not in ip_tab(client, tab).html
+def _notice_count(tab_state):
+    """Return the count of the hidden-selection notice, or None while the page does not show the notice."""
+    (notice,) = [attrs for attrs in open_tags(tab_state.html, "div") if "data-hidden-selection" in attrs]
+    if "d-none" in notice["class"].split():
+        return None
+    return int(tab_state.table["data-draft-hidden"])
 
 
-def test_a_selected_row_that_changed_on_another_page_is_counted_and_cleared_too(client, tab):
-    select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
-    # NetBox now holds the address, so the row's evidence is not the one that the user approved.
-    make_ip(CREATE_ROW)
+def _clear_hidden(client, state, **fields):
+    """Post Clear as the page of *state* does."""
+    return _command(client, state.table["data-clear-url"], **{**draft_state(state), **fields})
 
-    filtered = ip_tab(client, tab, ipaddresses_q=MANAGEMENT_ROW.partition("/")[0])
 
-    (clear,) = [attrs for attrs in open_tags(filtered.html, "button") if "data-clear-offpage" in attrs]
-    assert sorted(json.loads(clear["data-clear-offpage"])) == sorted([CREATE_ROW, NO_INTERFACE_ROW])
-    assignments = {key: {"state": "none", "token": None} for key in json.loads(clear["data-clear-offpage"])}
-    response = client.post(
-        filtered.table["data-selection-url"],
-        {
-            "draft_id": filtered.table["data-draft-id"],
-            "expected_revision": filtered.table["data-draft-revision"],
-            "assignments": json.dumps(assignments),
-        },
+OTHER_FILTER = {"ipaddresses_q": MANAGEMENT_ROW.partition("/")[0]}
+
+
+class TestTheHiddenSelection:
+    """The page counts the selected rows that it does not show, and Clear empties what a submit would take of them."""
+
+    def test_the_page_counts_the_selected_rows_that_it_does_not_show(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+
+        # The filter shows only the management row, so both selected rows are on no shown page.
+        assert _notice_count(ip_tab(client, tab, **OTHER_FILTER)) == 2
+        assert _notice_count(ip_tab(client, tab)) is None
+
+    def test_each_command_answers_with_the_count_for_the_rows_that_the_page_shows(self, client, tab):
+        blue = VRF.objects.create(name="hidden-count-blue")
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+        state = ip_tab(client, tab, **OTHER_FILTER)
+
+        selected = _select(client, state, [MANAGEMENT_ROW])
+        chosen = _choose(client, state, MANAGEMENT_ROW, str(blue.pk), revision=selected["X-Draft-Revision"])
+
+        assert (selected["X-Draft-Hidden"], chosen["X-Draft-Hidden"]) == ("2", "2")
+        everything = ip_tab(client, tab)
+        assert _select(client, everything, [CREATE_ROW])["X-Draft-Hidden"] == "0"
+
+    def test_set_primary_ip_counts_the_management_row_that_the_page_does_not_show(self, client, tab):
+        state = ip_tab(client, tab, ipaddresses_q=CREATE_ROW.partition("/")[0])
+
+        switched = switch_set_primary_ip(client, state, "on")
+
+        assert switched["X-Draft-Hidden"] == "1"
+
+    def test_clear_drops_the_hidden_selection_and_keeps_the_shown_one_and_every_choice(self, client, tab):
+        blue = VRF.objects.create(name="hidden-clear-blue")
+        select_ip_rows(client, tab, [CREATE_ROW, MANAGEMENT_ROW], vrfs={CREATE_ROW: str(blue.pk)})
+
+        cleared = _clear_hidden(client, ip_tab(client, tab, **OTHER_FILTER))
+
+        assert (cleared.status_code, cleared["X-Draft-Hidden"]) == (204, "0")
+        after = ip_tab(client, tab)
+        assert after.checked == [MANAGEMENT_ROW]
+        assert after.table["data-draft-revision"] == cleared["X-Draft-Revision"]
+        assert re.search(rf'<option value="{blue.pk}"\s+selected>', _row_html(after.html, CREATE_ROW))
+
+    def test_a_submit_after_clear_writes_no_row_that_the_page_does_not_show(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, MANAGEMENT_ROW])
+        state = ip_tab(client, tab, **OTHER_FILTER)
+        cleared = _clear_hidden(client, state)
+
+        _submit(client, tab, acknowledged(state, cleared))
+
+        assert IPAddress.objects.filter(address=MANAGEMENT_ROW).exists()
+        assert not IPAddress.objects.filter(address=CREATE_ROW).exists()
+
+    def test_a_selected_row_that_changed_is_counted_and_cleared_too(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+        # NetBox now holds the address, so the row's evidence is not the one that the user approved.
+        make_ip(CREATE_ROW)
+        filtered = ip_tab(client, tab, **OTHER_FILTER)
+
+        assert _notice_count(filtered) == 2
+        assert _clear_hidden(client, filtered)["X-Draft-Hidden"] == "0"
+        assert "data-evidence-changed" not in ip_tab(client, tab).rows[CREATE_ROW]
+
+    def test_a_selected_row_that_left_the_snapshot_is_counted_and_cleared(self, client, tab):
+        from django.contrib.auth import get_user_model
+
+        from netbox_librenms_plugin import source_cache
+        from netbox_librenms_plugin.acquisition.registry import Resource
+        from netbox_librenms_plugin.tests.view_test_helpers import make_request
+
+        ip_tab(client, tab)
+        gone = "198.18.60.99/24"
+        user = get_user_model().objects.get(username="ip-draft-user")
+        request = make_request("get", {"server_key": SERVER_KEY}, user=user)
+        stored = IP_DRAFT.find(request, tab, SERVER_KEY, source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY))
+        # An approval of a row that the current snapshot does not have, as an evidence token of an older one gives.
+        stored.assign(
+            stored.draft_id, stored.revision, {gone: Assignment(Intent.ON, "ip_address:token-of-an-older-snapshot")}
+        )
+        state = ip_tab(client, tab)
+
+        assert _notice_count(state) == 1
+        assert _clear_hidden(client, state)["X-Draft-Hidden"] == "0"
+        assert gone not in _stored_draft_record(user, tab)["entries"]
+
+    def test_an_invalid_filter_hides_every_selected_row_and_keeps_the_draft_on_the_page(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+
+        # The search is longer than a filter takes, so the tab shows no row.
+        state = ip_tab(client, tab, ipaddresses_q="x" * 300)
+
+        assert "data-filter-invalid" in state.html
+        assert not state.rows
+        assert _notice_count(state) == 2
+        assert _clear_hidden(client, state)["X-Draft-Hidden"] == "0"
+        assert ip_tab(client, tab).checked == []
+
+    def test_a_command_states_the_rows_that_the_page_shows(self, client, tab):
+        state = ip_tab(client, tab)
+
+        for shown in ("", "{}", "[1]", '["198.18.60.10"]'):
+            assert _clear_hidden(client, state, shown=shown).status_code == 400, shown
+        assert ip_tab(client, tab).table["data-draft-revision"] == state.table["data-draft-revision"]
+
+
+class TestTheDisclosureOfASubmit:
+    """A submit states what the page disclosed; the server writes nothing when its selection is not covered."""
+
+    def _refused(self, client, owner, draft, **fields):
+        response = _submit(client, owner, {**draft, **fields})
+        assert response.status_code == 409, response.content
+        assert response.content
+        assert not IPAddress.objects.exists()
+
+    def test_a_hidden_row_that_the_page_did_not_count_refuses_the_submit(self, client, tab):
+        draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+        shown = json.dumps([MANAGEMENT_ROW])
+
+        self._refused(client, tab, draft, shown=shown, checked="[]", hidden="1")
+
+        # The claim was put back, so the user finds the selection and can submit it.
+        after = ip_tab(client, tab)
+        assert set(after.checked) == {CREATE_ROW, NO_INTERFACE_ROW}
+        assert _submit(client, tab, draft_state(after)).status_code == 200
+        assert IPAddress.objects.filter(address=CREATE_ROW).exists()
+
+    def test_a_shown_row_that_the_page_did_not_show_as_selected_refuses_the_submit(self, client, tab):
+        draft = select_ip_rows(client, tab, [CREATE_ROW, MANAGEMENT_ROW])
+
+        self._refused(client, tab, draft, checked=json.dumps([CREATE_ROW]))
+
+        assert set(ip_tab(client, tab).checked) == {CREATE_ROW, MANAGEMENT_ROW}
+
+    def test_a_changed_row_that_the_page_shows_unchecked_refuses_nothing(self, client, tab):
+        select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW, MANAGEMENT_ROW])
+        make_ip(CREATE_ROW)
+        state = ip_tab(client, tab)
+        assert CREATE_ROW not in state.checked
+
+        response = _submit(client, tab, draft_state(state))
+
+        assert response.status_code == 200
+        assert IPAddress.objects.get(address=MANAGEMENT_ROW).assigned_object.name == "eth12"
+        assert IPAddress.objects.get(address=CREATE_ROW).assigned_object is None
+
+    @pytest.mark.parametrize(
+        "malformed", [{"shown": ""}, {"checked": "{}"}, {"hidden": ""}, {"hidden": "-1"}, {"hidden": "many"}]
     )
-    assert response.status_code == 204
-    assert "data-offpage-selection" not in ip_tab(client, tab, ipaddresses_q=MANAGEMENT_ROW.partition("/")[0]).html
+    def test_a_submit_without_a_disclosure_writes_nothing_and_keeps_the_draft(self, client, tab, malformed):
+        draft = select_ip_rows(client, tab, [CREATE_ROW])
+
+        response = _submit(client, tab, {**draft, **malformed})
+
+        assert response.status_code == 400
+        assert not IPAddress.objects.exists()
+        after = ip_tab(client, tab)
+        assert after.checked == [CREATE_ROW]
+        assert after.table["data-draft-revision"] == draft["expected_revision"]
 
 
-def test_a_selected_entry_whose_row_left_the_snapshot_is_counted_and_cleared(client, tab):
-    from django.contrib.auth import get_user_model
+class TestAWrittenRowKeepsItsChoice:
+    """A written row leaves the selection and keeps the VRF that the user chose for it."""
 
-    from netbox_librenms_plugin import source_cache
-    from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
+    @staticmethod
+    def _shown_vrf(client, owner):
+        """Return the VRF that the written row shows once no NetBox address suggests one, and assert it is not selected."""
+        IPAddress.objects.filter(address=CREATE_ROW).delete()
+        after = ip_tab(client, owner)
+        assert CREATE_ROW not in after.checked
+        assert "data-evidence-changed" not in after.rows[CREATE_ROW]
+        (chosen,) = re.findall(r'<option value="(\d*)"\s+selected>', _row_html(after.html, CREATE_ROW))
+        return chosen
 
-    ip_tab(client, tab)
-    gone = "198.18.60.99/24"
-    request = make_request(
-        "get", {"server_key": SERVER_KEY}, user=get_user_model().objects.get(username="ip-draft-user")
-    )
-    stored = find_ip_draft(request, tab, SERVER_KEY, source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY))
-    # An approval of a row that the current snapshot does not have, as an evidence token of an older one gives.
-    stored.assign(
-        stored.draft_id, stored.revision, {gone: Assignment(Intent.ON, "ip_address:token-of-an-older-snapshot")}
-    )
+    def test_after_a_bulk_submit(self, client, tab):
+        blue = VRF.objects.create(name="kept-blue")
 
-    state = ip_tab(client, tab)
+        response = submit_ip_selection(client, tab, [CREATE_ROW], vrfs={CREATE_ROW: str(blue.pk)}, headers=HTMX)
 
-    (clear,) = [attrs for attrs in open_tags(state.html, "button") if "data-clear-offpage" in attrs]
-    assert json.loads(clear["data-clear-offpage"]) == [gone]
-    response = _command(
-        client,
-        state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=state.table["data-draft-revision"],
-        assignments=json.dumps({gone: {"state": "none", "token": None}}),
-    )
-    assert response.status_code == 204
-    assert gone not in _stored_draft_record(get_user_model().objects.get(username="ip-draft-user"), tab)["entries"]
-    assert "data-offpage-selection" not in ip_tab(client, tab).html
+        assert IPAddress.objects.get(address=CREATE_ROW).vrf == blue
+        assert response["X-Draft-Revision"] == ip_tab(client, tab).table["data-draft-revision"]
+        assert self._shown_vrf(client, tab) == str(blue.pk)
 
+    def test_after_the_sync_button_of_the_row(self, client, tab):
+        blue = VRF.objects.create(name="kept-one-blue")
+        select_ip_rows(client, tab, [CREATE_ROW], vrfs={CREATE_ROW: str(blue.pk)})
 
-def test_a_selected_key_of_two_equal_source_rows_is_counted_once(client):
-    from netbox_librenms_plugin import source_cache
-    from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
-    from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, seed_ip_snapshot
-    from netbox_librenms_plugin.tests.view_test_helpers import make_request
+        _row_action(client, tab, ip_tab(client, tab), CREATE_ROW)
 
-    user = make_superuser("ip-draft-equal-rows-user")
-    client.force_login(user)
-    device = seed_mapping(make_device("ip-draft-equal-rows"), SERVER_KEY, own=61)
-    make_interface(device, "Ethernet31")
-    rows = [ip_address_row("198.18.31.1", 31), ip_address_row("198.18.31.1", 31), ip_address_row("198.18.31.2", 32)]
-    seed_ip_snapshot(device, rows, [{"port_id": 31, "ifName": "Ethernet31"}, {"port_id": 32, "ifName": "Ethernet32"}])
-    key = "198.18.31.1/24@31"
-    ip_tab(client, device)
-    stored = find_ip_draft(
-        make_request("get", {"server_key": SERVER_KEY}, user=user),
-        device,
-        SERVER_KEY,
-        source_cache.read(device, Resource.IP_ADDRESSES, SERVER_KEY),
-    )
-    stored.assign(stored.draft_id, stored.revision, {key: Assignment(Intent.ON, "ip_address:token-of-another-render")})
-
-    html = ip_tab(client, device, ipaddresses_q="198.18.31.2").html
-
-    (clear,) = [attrs for attrs in open_tags(html, "button") if "data-clear-offpage" in attrs]
-    assert json.loads(clear["data-clear-offpage"]) == [key]
-
-
-def test_an_invalid_filter_counts_every_selected_row_as_hidden_and_keeps_the_draft_on_the_page(client, tab):
-    select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
-    url = reverse(
-        "plugins:netbox_librenms_plugin:sync_cache_fragment",
-        kwargs={"object_type": "device", "pk": tab.pk, "tab": "ipaddresses"},
-    )
-
-    # The search is longer than a filter takes, so the tab shows no row.
-    html = client.get(url, {"server_key": SERVER_KEY, "ipaddresses_q": "x" * 300}).content.decode()
-
-    assert "data-filter-invalid" in html
-    assert not [attrs for attrs in open_tags(html, "tr") if attrs.get("data-row-key")]
-    (clear,) = [attrs for attrs in open_tags(html, "button") if "data-clear-offpage" in attrs]
-    assert sorted(json.loads(clear["data-clear-offpage"])) == sorted([CREATE_ROW, NO_INTERFACE_ROW])
-    # The page keeps the draft that Clear and the submit name.
-    (table,) = [attrs for attrs in open_tags(html, "table") if attrs.get("data-draft-id")]
-    assert table["data-draft-id"] == ip_tab(client, tab).table["data-draft-id"]
-    assert table["data-selection-url"]
+        assert IPAddress.objects.get(address=CREATE_ROW).vrf == blue
+        assert self._shown_vrf(client, tab) == str(blue.pk)
 
 
 def test_a_row_read_is_the_row_of_a_page_without_a_server_key(client, seeded):
@@ -745,15 +884,13 @@ def test_a_clear_of_rows_that_the_draft_does_not_hold_stores_nothing(client, tab
     cleared = _command(
         client,
         state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=revision,
+        **draft_state(state, revision=revision),
         assignments=json.dumps({**assignments, CREATE_ROW: {"state": "none", "token": None}}),
     )
     noop = _command(
         client,
         state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=revision + 1,
+        **draft_state(state, revision=revision + 1),
         assignments=json.dumps(assignments),
     )
 
@@ -776,7 +913,10 @@ def test_a_command_starts_no_draft(client, tab):
     assignments = json.dumps({CREATE_ROW: {"state": "none", "token": None}})
 
     response = _command(
-        other, state.table["data-selection-url"], draft_id="no-draft", expected_revision=0, assignments=assignments
+        other,
+        state.table["data-selection-url"],
+        **{**draft_state(state, revision=0), "draft_id": "no-draft"},
+        assignments=assignments,
     )
 
     assert response.status_code == 409
@@ -786,7 +926,6 @@ def test_a_command_starts_no_draft(client, tab):
 def test_a_presentation_of_an_older_snapshot_keeps_the_newer_draft(client, tab):
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import open_ip_draft
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
     older = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
@@ -801,7 +940,7 @@ def test_a_presentation_of_an_older_snapshot_keeps_the_newer_draft(client, tab):
     user = refreshed.wsgi_request.user
 
     # A page READ that read the snapshot before the refresh opens its draft after it.
-    open_ip_draft(make_request("get", {"server_key": SERVER_KEY}, user=user), tab, SERVER_KEY, older)
+    IP_DRAFT.open(make_request("get", {"server_key": SERVER_KEY}, user=user), tab, SERVER_KEY, older)
 
     assert _checked(ip_tab(client, tab), CREATE_ROW)
 
@@ -868,15 +1007,32 @@ def test_an_approval_of_one_interface_name_creates_no_interface_of_another(clien
     selected = _command(
         client,
         descr.table["data-selection-url"],
-        draft_id=descr.table["data-draft-id"],
-        expected_revision=descr.table["data-draft-revision"],
+        **draft_state(descr),
         assignments=json.dumps({row: {"state": "on", "token": token}}),
     )
-    draft = {"draft_id": descr.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+    draft = acknowledged(descr, selected, [row])
     _submit(client, device, draft, interface_name_field="ifDescr", **{"create-missing-interfaces-toggle": "on"})
 
     assert not Interface.objects.filter(device=device).exists()
     assert not IPAddress.objects.filter(address=row).exists()
+
+
+def test_a_write_that_fails_says_nothing_of_the_refused_rows(client, tab, before_the_writer):
+    """The whole claim goes back, so a text about a row that left the selection would be false."""
+    draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
+    IPAddressMapping.objects.create(prefix="198.18.60.10/32")
+
+    def broken():
+        raise RuntimeError("the database is gone")
+
+    before_the_writer.append(broken)
+    client.raise_request_exception = False
+    response = _submit(client, tab, {**draft, "checked": json.dumps([NO_INTERFACE_ROW])})
+
+    assert response.status_code == 500
+    assert _messages(response) == []
+    after = ip_tab(client, tab)
+    assert (after.checked, after.rows[CREATE_ROW]["data-evidence-changed"]) == ([NO_INTERFACE_ROW], "true")
 
 
 def test_an_approval_that_expired_in_the_draft_syncs_nothing(client, tab, monkeypatch):
@@ -943,8 +1099,7 @@ def test_an_expired_approval_still_counts_for_the_management_ambiguity(client, m
     selected = _command(
         client,
         state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=state.table["data-draft-revision"],
+        **draft_state(state),
         assignments=json.dumps(
             {
                 first: {"state": "on", "token": early},
@@ -959,7 +1114,7 @@ def test_an_expired_approval_still_counts_for_the_management_ambiguity(client, m
     _submit(
         client,
         device,
-        {"draft_id": state.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]},
+        acknowledged(state, selected, [first, second]),
         **{"set-primary-ip-toggle": "on"},
     )
 
@@ -986,11 +1141,10 @@ def test_an_approval_of_one_port_creates_no_interface_of_another(client):
     selected = _command(
         client,
         refreshed.table["data-selection-url"],
-        draft_id=refreshed.table["data-draft-id"],
-        expected_revision=refreshed.table["data-draft-revision"],
+        **draft_state(refreshed),
         assignments=json.dumps({row: {"state": "on", "token": token}}),
     )
-    draft = {"draft_id": refreshed.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+    draft = acknowledged(refreshed, selected, [row])
     _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
 
     assert not Interface.objects.filter(device=device).exists()
@@ -1027,8 +1181,7 @@ def test_the_selection_command_takes_no_token_of_another_user_or_age(client, tab
         response = _command(
             client,
             state.table["data-selection-url"],
-            draft_id=state.table["data-draft-id"],
-            expected_revision=state.table["data-draft-revision"],
+            **draft_state(state),
             assignments=json.dumps({CREATE_ROW: {"state": "on", "token": token}}),
         )
         assert response.status_code == 400
@@ -1041,12 +1194,11 @@ def _post_token_into(client, state, row, token):
     selected = _command(
         client,
         state.table["data-selection-url"],
-        draft_id=state.table["data-draft-id"],
-        expected_revision=state.table["data-draft-revision"],
+        **draft_state(state),
         assignments=json.dumps({row: {"state": "on", "token": token}}),
     )
     assert selected.status_code == 204, selected.content
-    return {"draft_id": state.table["data-draft-id"], "expected_revision": selected["X-Draft-Revision"]}
+    return acknowledged(state, selected, [row])
 
 
 def test_an_approval_of_one_chassis_member_creates_no_interface_on_another(client):
@@ -1062,7 +1214,7 @@ def test_an_approval_of_one_chassis_member_creates_no_interface_on_another(clien
     # The name names no member; the description names member 1.
     _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet1/1", ifType="ethernetCsmacd")])
     token = ip_tab(client, page).rows[row]["data-evidence"]
-    assert signed_operation(token).assumptions.owner == page.pk
+    assert signed_operation(token, IP_DRAFT.policy).assumptions.owner == page.pk
     # A refresh: the description now names member 2.
     _seed_ip_rows(page, [_ip_row("198.18.64.10", 7640, "uplink", ifDescr="Ethernet2/1", ifType="ethernetCsmacd")])
 
@@ -1139,7 +1291,7 @@ def test_a_row_shows_the_port_of_its_port_id_in_any_text_form(client):
 
     # "007" is port 7, so both rows show and sign the name of port 7, which a created interface takes.
     for row in ("198.18.65.10/24", "198.18.65.20/24"):
-        assert signed_operation(state.rows[row]["data-evidence"]).assumptions.interface_name == "eth65"
+        assert signed_operation(state.rows[row]["data-evidence"], IP_DRAFT.policy).assumptions.interface_name == "eth65"
     draft = _post_token_into(client, state, "198.18.65.10/24", state.rows["198.18.65.10/24"]["data-evidence"])
     response = _submit(client, device, draft, **{"create-missing-interfaces-toggle": "on"})
     created = Interface.objects.filter(device=device).first()
@@ -1375,7 +1527,6 @@ def test_a_submit_answer_names_no_revision_when_another_window_changed_the_draft
 ):
     from netbox_librenms_plugin import source_cache
     from netbox_librenms_plugin.acquisition.registry import Resource
-    from netbox_librenms_plugin.sync_rows import find_ip_draft
     from netbox_librenms_plugin.tests.view_test_helpers import make_request
 
     draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
@@ -1385,7 +1536,7 @@ def test_a_submit_answer_names_no_revision_when_another_window_changed_the_draft
     def other_window_selects():
         request = make_request("get", {"server_key": SERVER_KEY}, user=user)
         snapshot = source_cache.read(tab, Resource.IP_ADDRESSES, SERVER_KEY)
-        stored = find_ip_draft(request, tab, SERVER_KEY, snapshot)
+        stored = IP_DRAFT.find(request, tab, SERVER_KEY, snapshot)
         stored.assign(stored.draft_id, stored.revision, {MANAGEMENT_ROW: Assignment(Intent.ON, token)})
 
     before_the_writer.append(other_window_selects)
@@ -1438,8 +1589,7 @@ class TestTheConfirmation:
             {
                 "server_key": SERVER_KEY,
                 "conflict_intent": [conflict["intent"] for conflict in response.context["conflicts"]],
-                "draft_id": state.table["data-draft-id"],
-                "expected_revision": state.table["data-draft-revision"],
+                **draft_state(state),
                 **fields,
             },
             **HTMX,
