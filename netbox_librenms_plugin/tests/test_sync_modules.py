@@ -3468,14 +3468,10 @@ def test_integrated_module_badge_tracks_the_active_theme():
 def test_refresh_drops_out_of_spec_oob_inventory(live_librenms, oob_index, oob_parent):
     """Negative OOB index fields block only the OOB scope: the host snapshot is cached and its row renders."""
 
-    from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
-
-    from netbox_librenms_plugin.tests.mapping_fixtures import apply_mapping_change
     from netbox_librenms_plugin.views.object_sync.devices import DeviceModuleTableView
 
     device = seed_mapping(make_device("signed-inventory"), "default", own=777)
-    apply_mapping_change(device, oob_change(device, "default", 999, oob_type="idrac9"))
-    device.save(update_fields=["custom_field_data"])
+    seed_mapping(device, "default", oob=999, oob_type="idrac9")
     # RFC 2737 defines entPhysicalIndex as 1..2147483647.
     # The old offset would shift the negative OOB index onto main index 1500.
     for device_id, index, parent, name in ((777, 1500, 0, "Main card"), (999, oob_index, oob_parent, "OOB card")):
@@ -4848,7 +4844,7 @@ def test_a_writer_waiting_for_its_write_locks_refuses_a_change_committed_during_
 
 @pytest.mark.django_db(transaction=True)
 def test_an_install_waits_for_its_destination_owner_held_from_another_member_page(client):
-    """A writer on one member page may install onto another member, so both writers lock the actual destination."""
+    """A writer on the master page may install onto another member, so both writers lock the actual destination."""
     import time
     from threading import Event
 
@@ -4868,15 +4864,15 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
     page = make_device_with_module_bays("chassis-lock-page", ["Slot 1"], serial="CHASSIS-LOCK-PAGE")
     member = make_device_with_module_bays("chassis-lock-member", ["Slot 1"], serial="CHASSIS-LOCK-MEMBER")
     make_virtual_chassis("chassis-lock", page, member)
-    bay = page.modulebays.get(name="Slot 1")
+    bay = member.modulebays.get(name="Slot 1")
     card = make_module_type("Chassis Lock Card", manufacturer=page.device_type.manufacturer)
-    # The chassis serial attributes the card to the bay of page, although the tab renders for member.
+    # The chassis serial attributes the card to the bay of member, although the tab renders for the master page.
     rows = [
         {
             "entPhysicalIndex": 1,
             "entPhysicalContainedIn": 0,
             "entPhysicalClass": "chassis",
-            "entPhysicalSerialNum": page.serial,
+            "entPhysicalSerialNum": member.serial,
         },
         {
             "entPhysicalIndex": 2,
@@ -4887,12 +4883,13 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
             "entPhysicalSerialNum": "SN-CHASSIS-LOCK",
         },
     ]
-    seed_mapping(member, "default", own=4602)
-    key = seed_inventory(member, stack_inventory(rows, [page, member]), librenms_id=4602)
-    action, fields = rendered_module_form(render_module_tab(member), "install-module", 2)
+    # The chassis master owns the mapping and the source snapshot; the destination is the other member.
+    seed_mapping(page, "default", own=4602)
+    key = seed_inventory(page, stack_inventory(rows, [page, member]), librenms_id=4602)
+    action, fields = rendered_module_form(render_module_tab(page), "install-module", 2)
     assert (action, fields["selected_device_id"]) == (
-        reverse("plugins:netbox_librenms_plugin:install_module", args=[member.pk]),
-        str(page.pk),
+        reverse("plugins:netbox_librenms_plugin:install_module", args=[page.pk]),
+        str(member.pk),
     )
     user = make_superuser("chassis-lock-user")
     held, release, holder = Event(), Event(), {}
@@ -4901,7 +4898,7 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         close_old_connections()
         try:
             with transaction.atomic():
-                lock_module_write(observe_module_write(device_ids=[page.pk]))
+                lock_module_write(observe_module_write(device_ids=[member.pk]))
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT pg_backend_pid()")
                     holder["pid"] = cursor.fetchone()[0]
@@ -4910,7 +4907,7 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         finally:
             close_old_connections()
 
-    def install_from_the_member_page():
+    def install_from_the_master_page():
         close_old_connections()
         try:
             client.force_login(user)
@@ -4922,7 +4919,7 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         with second_connection() as observer, bounded_executor(2) as executor:
             holding = executor.submit(hold_the_destination_owner_lock)
             assert held.wait(5)
-            posted = executor.submit(install_from_the_member_page)
+            posted = executor.submit(install_from_the_master_page)
             deadline = time.monotonic() + 5
             try:
                 while not _backends_blocked_by(observer, holder["pid"]):
@@ -4941,8 +4938,8 @@ def test_an_install_waits_for_its_destination_owner_held_from_another_member_pag
         cache.delete(key)
 
     assert response.status_code == 302
-    assert list(Module.objects.filter(device=page).values_list("serial", flat=True)) == ["SN-CHASSIS-LOCK"]
-    assert not Module.objects.filter(device=member).exists()
+    assert list(Module.objects.filter(device=member).values_list("serial", flat=True)) == ["SN-CHASSIS-LOCK"]
+    assert not Module.objects.filter(device=page).exists()
 
 
 @pytest.mark.parametrize(

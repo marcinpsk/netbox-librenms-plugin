@@ -3017,7 +3017,7 @@ class TestBuildIdServerInfo:
     @staticmethod
     def _object(mapping):
         # Storage shape: a legacy, malformed or text-form stored value.
-        return make_device("build-id-server-info", librenms_cf=mapping)
+        return seed_stored_mapping(make_device("build-id-server-info"), mapping, save=True)
 
     @staticmethod
     def _mapped(**seed):
@@ -4306,11 +4306,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device(
-            "migrate-hostname-device",
-            serial="MIGRATE-SERIAL",
-            librenms_cf="+99",
-        )
+        device = seed_stored_mapping(make_device("migrate-hostname-device", serial="MIGRATE-SERIAL"), "+99", save=True)
         self._register_device(42, "migrate-hostname-device", serial="MIGRATE-SERIAL")
         request = make_view_request(
             "post",
@@ -4371,7 +4367,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device("migrate-success-device", serial="MIGRATE-SERIAL", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-success-device", serial="MIGRATE-SERIAL"), 42, save=True)
         self._register_device(42, "migrate-success-device", serial="MIGRATE-SERIAL")
         request = make_view_request(
             "post",
@@ -4537,7 +4533,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
             scope="serial", match_pattern=r"^S/N\s+(.+)$", manufacturer=None, defaults={"replacement": r"\1"}
         )
         view = self._make_view()
-        device = make_device("migrate-twin-target", serial="TWIN-MIGRATE", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-twin-target", serial="TWIN-MIGRATE"), 42, save=True)
         make_device("migrate-twin-hidden", serial="S/N TWIN-MIGRATE")
         self._register_device(42, "migrate-twin-target", serial="TWIN-MIGRATE")
         request = make_view_request(
@@ -4603,7 +4599,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device("migrate-deleted-device", serial="MIGRATE-SERIAL", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-deleted-device", serial="MIGRATE-SERIAL"), 42, save=True)
         device_pk = device.pk
         self._register_device(42, "migrate-deleted-device", serial="MIGRATE-SERIAL")
         request = make_view_request(
@@ -4634,7 +4630,9 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device("migrate-concurrent-json-device", serial="MIGRATE-SERIAL", librenms_cf=42)
+        device = seed_stored_mapping(
+            make_device("migrate-concurrent-json-device", serial="MIGRATE-SERIAL"), 42, save=True
+        )
         self._register_device(42, "migrate-concurrent-json-device", serial="MIGRATE-SERIAL")
         request = make_view_request(
             "post",
@@ -4664,7 +4662,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device("migrate-changed-id-device", serial="MIGRATE-SERIAL", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-changed-id-device", serial="MIGRATE-SERIAL"), 42, save=True)
         self._register_device(42, "migrate-changed-id-device", serial="MIGRATE-SERIAL")
         request = make_view_request(
             "post",
@@ -4694,7 +4692,7 @@ class TestDeviceConflictActionMigrateLibreNMSId:
         from dcim.models import Device
 
         view = self._make_view()
-        device = make_device("migrate-ambiguity-target", serial="MIGRATE-SERIAL", librenms_cf=42)
+        device = seed_stored_mapping(make_device("migrate-ambiguity-target", serial="MIGRATE-SERIAL"), 42, save=True)
         rival = seed_mapping(make_device("migrate-ambiguity-rival", serial="RIVAL-SERIAL"), self.server_key, own=99)
         self._register_device(42, "migrate-ambiguity-target", serial="MIGRATE-SERIAL")
         request = make_view_request(
@@ -4986,7 +4984,7 @@ class TestDeviceConflictActionBranches:
         from dcim.models import Device
 
         view = self._make_view()
-        target = make_device("branches-legacy-link-target", librenms_cf=41)
+        target = seed_stored_mapping(make_device("branches-legacy-link-target"), 41, save=True)
         self._register_device(42, target.name)
         request = self._request(
             "link",
@@ -6211,7 +6209,7 @@ class TestDeviceConflictActionBranches:
         self._assert_htmx_error(response, SERIAL_PLAN_CHANGED)
         reloaded = Device.objects.get(pk=target.pk)
         assert (reloaded.serial, reloaded.device_type_id) == ("BEFORE123", target.device_type_id)
-        assert stored_mapping_for_test(reloaded) is None
+        assert mapping_summary(reloaded) == {}
 
     def test_a_serial_match_as_the_controller_offers_no_write_on_the_host(self, client):
         """The controller reports the serial of its host in another form, and another hardware."""
@@ -7979,7 +7977,7 @@ class TestAddAsOOBViewGenericSentinel:
         """A bare ID is valid on every server, so the attach does not scope it to one: the user converts it first."""
         from netbox_librenms_plugin.tests.mapping_fixtures import oob_change
 
-        obj = make_device("legacy-oob-storage", librenms_cf=42)
+        obj = seed_stored_mapping(make_device("legacy-oob-storage"), 42, save=True)
 
         with pytest.raises(ValueError, match="convert the legacy"):
             oob_change(obj, "default", 55, oob_type="idrac")
@@ -8200,7 +8198,7 @@ class TestAddAsOOBViewPost:
         """Device with legacy bare-int librenms_id is rejected with convert-first message."""
         view = self._make_view()
         # Legacy bare-int librenms_id (not the expected per-server dict structure).
-        existing_device = make_device("oob-legacy", serial="OOB-LEGACY-SERIAL", librenms_cf=42)
+        existing_device = seed_stored_mapping(make_device("oob-legacy", serial="OOB-LEGACY-SERIAL"), 42, save=True)
         self._register_oob_device(77, "oob-legacy-controller", serial=existing_device.serial)
         request = make_view_request(
             "post",
@@ -8940,7 +8938,9 @@ class TestPromoteToHostViewPost:
     def test_legacy_librenms_id_returns_htmx_error(self):
         """A device with a legacy bare-int librenms_id is rejected with a convert-first message."""
         view = self._make_view()
-        existing_device = make_device("promote-legacy", serial="PROMOTE-LEGACY-SERIAL", librenms_cf=42)
+        existing_device = seed_stored_mapping(
+            make_device("promote-legacy", serial="PROMOTE-LEGACY-SERIAL"), 42, save=True
+        )
         self._register_host_device(17, "promote-legacy-host", serial=existing_device.serial)
         request = make_view_request(
             "post",
@@ -9136,7 +9136,7 @@ class TestPromoteToHostViewPost:
 
         tag = "promote-retype-moved-maker"
         view = self._make_view()
-        existing_device = make_device(tag, serial="X-ABC123", librenms_cf={self.server_key: {"id": 10}})
+        existing_device = seed_mapping(make_device(tag, serial="X-ABC123"), self.server_key, own=10)
         maker = existing_device.device_type.manufacturer
         NormalizationRule.objects.create(
             scope="serial", match_pattern=r"^X-(.+)$", replacement=r"\1", manufacturer=maker
@@ -9169,7 +9169,7 @@ class TestPromoteToHostViewPost:
         assert response["HX-Reswap"] == "none"
         assert SERIAL_MATCH_LOST.encode() in response.content
         assert reloaded.device_type_id == old_type_id
-        assert stored_mapping_for_test(reloaded) == {self.server_key: {"id": 10}}
+        assert mapping_summary(reloaded) == {self.server_key: {"own": 10}}
 
     def test_a_type_override_deleted_before_the_locked_type_read_refuses_with_no_write(self, client):
         """Another request deletes the override type after its lookup; the promotion refuses and writes nothing."""
@@ -9580,7 +9580,9 @@ def _two_member_vc(name, *, m1_cf=None):
     from dcim.models import VirtualChassis
 
     vc = VirtualChassis.objects.create(name=name)
-    m1 = make_device(f"{name}-m1", librenms_cf=m1_cf)
+    m1 = make_device(f"{name}-m1")
+    if m1_cf is not None:
+        seed_stored_mapping(m1, m1_cf)
     m1.virtual_chassis = vc
     m1.vc_position = 1
     m1.save()
@@ -9833,9 +9835,8 @@ class TestMergeNetBoxDevicesViewFailClosed(_MergeViewHarness):
         # Same host id (so the orphan guard doesn't fire) but a corrupt donor oob id. Because the
         # winner already holds an oob, the link merge skips validating the donor oob id; the
         # donor's migration marker is the one that rejects it, and that refusal must be guarded too.
-        donor = make_device(
-            "merge-f2-donor",
-            librenms_cf={self.server_key: {"id": 5, "oob": {"id": "abc"}}},
+        donor = seed_stored_mapping(
+            make_device("merge-f2-donor"), {self.server_key: {"id": 5, "oob": {"id": "abc"}}}, save=True
         )
 
         resp = self._post_merge(winner, donor)
