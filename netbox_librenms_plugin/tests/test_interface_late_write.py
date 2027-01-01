@@ -9,6 +9,7 @@ The patches only call through and commit; nothing replaces the database or the O
 
 import ast
 import inspect
+import re
 import textwrap
 from types import SimpleNamespace
 
@@ -18,10 +19,10 @@ from dcim.models import Device, Interface, MACAddress
 from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
 from extras import events
-from ipam.models import VLAN, VRF, IPAddress, VLANGroup
+from ipam.models import VLAN, VRF, IPAddress
 from utilities.ordering import naturalize_interface
 
-from netbox_librenms_plugin import interface_sync
+from netbox_librenms_plugin import interface_apply, interface_sync
 from netbox_librenms_plugin.interface_sync import InterfaceWrite, update_interface_from_port
 from netbox_librenms_plugin.middleware import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.models import InterfaceTypeMapping
@@ -51,7 +52,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_from_change_record,
     seed_mapping,
 )
-from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_vlans, seed_ip_snapshot
+from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_pair, port_vlans, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import (
     grant,
     ip_tab,
@@ -59,15 +60,11 @@ from netbox_librenms_plugin.tests.view_test_helpers import (
     messages_on,
     submit_ip_selection,
 )
-from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
-from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
 BEFORE_THE_FRESH_READ = "before_the_fresh_read"
 AFTER_THE_FRESH_READ = "after_the_fresh_read"
 COMMIT_POINTS = pytest.mark.parametrize("commit_point", [BEFORE_THE_FRESH_READ, AFTER_THE_FRESH_READ])
 PLAIN_AND_HTMX = pytest.mark.parametrize("htmx", [False, True], ids=["plain", "htmx"])
-ATTRIBUTE_WRITER = "update_interface_attributes"
-VLAN_WRITER = "_update_interface_vlan_assignment"
 
 
 @pytest.fixture(autouse=True)
@@ -96,27 +93,27 @@ def commit_at_the_fresh_read(monkeypatch, pk, commit, *, times=1, armed=lambda: 
     return state
 
 
-def commit_during_the_writer(monkeypatch, writer_name, pk, commit, *, point, times=1):
+def commit_during_the_writer(monkeypatch, pk, commit, *, point, times=1):
     """
-    Run *commit* while the sync runs its writer *writer_name* for interface *pk*, at most *times* times.
+    Run *commit* while the sync writes the attributes and the VLANs of interface *pk*, at most *times* times.
 
     ``BEFORE_THE_FRESH_READ`` commits when the writer starts: the sync has read the row, and the late
     write has not. ``AFTER_THE_FRESH_READ`` commits after the late write of that writer read the row.
     """
-    real_writer = getattr(SyncInterfacesView, writer_name)
+    real_writer = interface_apply._write_attributes
     state = SimpleNamespace(commits=0, in_writer=False)
 
-    def writer(self, interface, *args, **kwargs):
-        if point == BEFORE_THE_FRESH_READ and interface.pk == pk and state.commits < times:
+    def writer(plan, write, planned_state, target):
+        if point == BEFORE_THE_FRESH_READ and target.pk == pk and state.commits < times:
             state.commits += 1
             commit()
         state.in_writer = True
         try:
-            return real_writer(self, interface, *args, **kwargs)
+            return real_writer(plan, write, planned_state, target)
         finally:
             state.in_writer = False
 
-    monkeypatch.setattr(SyncInterfacesView, writer_name, writer)
+    monkeypatch.setattr(interface_apply, "_write_attributes", writer)
     if point == AFTER_THE_FRESH_READ:
         return commit_at_the_fresh_read(monkeypatch, pk, commit, times=times, armed=lambda: state.in_writer)
     return state
@@ -158,7 +155,6 @@ def test_a_concurrent_change_to_unowned_columns_survives_the_attribute_write(
     with second_connection() as other:
         commits = commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, concurrent),
             point=commit_point,
@@ -180,7 +176,7 @@ def test_a_concurrent_change_to_unowned_columns_survives_the_attribute_write(
 @transactional_db_with_all_apps()
 @COMMIT_POINTS
 def test_a_concurrent_change_to_unowned_columns_survives_the_vlan_write(client, attempts, monkeypatch, commit_point):
-    """Only the mode and the untagged VLAN change, so the attribute writer does not write and the VLAN helper does."""
+    """Only the mode and the untagged VLAN of the row change."""
     device = seed_mapping(make_device(f"late-write-vlan-{commit_point}"), SERVER_KEY, own=2)
     interface = synced_interface(device, "eth10", 10)
     vlan = VLAN.objects.create(vid=100, name=f"late-write-vlan-{commit_point}")
@@ -191,12 +187,18 @@ def test_a_concurrent_change_to_unowned_columns_survives_the_vlan_write(client, 
     with second_connection() as other:
         commits = commit_during_the_writer(
             monkeypatch,
-            VLAN_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, concurrent),
             point=commit_point,
         )
-        response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
+        response = post_interface_sync(
+            client,
+            device,
+            [10],
+            htmx=False,
+            exclude_columns=("mac_address",),
+            extra={"vlan_group_10_100": "global"},
+        )
 
     assert commits.commits == 1
     assert attempts.count == (2 if commit_point == AFTER_THE_FRESH_READ else 1)
@@ -223,15 +225,51 @@ def test_a_concurrent_lag_keeps_a_planned_virtual_type_from_being_stored(client,
     with second_connection() as other:
         commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, {"lag_id": lag.pk}),
             point=commit_point,
         )
         post_interface_sync(client, device, [10], htmx=False)
 
-    assert attempts.count == (2 if commit_point == AFTER_THE_FRESH_READ else 1)
+    assert attempts.count == 2, "the plan does not fit the links any more, so the sync plans again"
     assert _column_values(interface, ["type", "lag_id"]) == {"type": "other", "lag_id": lag.pk}
+
+
+@transactional_db_with_all_apps()
+@pytest.mark.parametrize("relation", ["lag", "parent", "bridge"])
+def test_a_link_that_another_operation_clears_is_not_written_again(client, attempts, monkeypatch, relation):
+    """A rule ignores the port at the other end: the plan keeps the present link, but a sync may not set it."""
+    device = seed_mapping(make_device(f"late-write-cleared-{relation}"), SERVER_KEY, own=4)
+    source_name, target_name, target_type, pairs = {
+        "lag": ("eth10", "bond0", "lag", [port_pair(10, 100)]),
+        "parent": ("eth9.10", "eth9", "1000base-t", []),
+        "bridge": ("eth10", "br0", "bridge", [port_pair(10, 100)]),
+    }[relation]
+    target = bound_interface(device, target_name, 100, iface_type=target_type)
+    source = bound_interface(device, source_name, 10, iface_type="virtual" if relation == "parent" else "other")
+    Interface.objects.filter(pk=source.pk).update(**{relation: target})
+    InterfaceTypeMapping.objects.create(name_pattern=f"^{target_name}$", action="ignore")
+    seed_ports(
+        device, [sync_port(10, source_name, alias="uplink"), sync_port(100, target_name)], pairs, device={"os": "linux"}
+    )
+    client.force_login(make_superuser("late-write-cleared-user"))
+
+    with second_connection() as other:
+        commit_during_the_writer(
+            monkeypatch,
+            source.pk,
+            lambda: commit_row_change(other, Interface, source.pk, {f"{relation}_id": None}),
+            point=BEFORE_THE_FRESH_READ,
+        )
+        response = post_interface_sync(client, device, [10], htmx=False)
+
+    assert _column_values(source, ["description", f"{relation}_id"]) == {
+        "description": "uplink",
+        f"{relation}_id": None,
+    }
+    assert attempts.count == 2, "the row is not the planned one any more, so the sync plans again"
+    [skipped] = [text for level, text in messages_on(response.wsgi_request) if level == "warning"]
+    assert target_name in skipped
 
 
 # ---------------------------------------------------------------------------
@@ -251,7 +289,6 @@ def test_a_written_row_keeps_its_ordering_name_timestamp_and_change_record(clien
     with second_connection() as other:
         commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, {"label": "set by another operation"}),
             point=BEFORE_THE_FRESH_READ,
@@ -300,7 +337,14 @@ def test_a_tagged_vlan_only_change_records_the_before_state(client, monkeypatch)
 
     monkeypatch.setattr(events, "get_snapshots", record_event_snapshots)
 
-    post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
+    post_interface_sync(
+        client,
+        device,
+        [10],
+        htmx=False,
+        exclude_columns=("mac_address",),
+        extra={"vlan_group_10_100": "global", "vlan_group_10_200": "global"},
+    )
 
     assert set(interface.tagged_vlans.values_list("pk", flat=True)) == {old_vlan.pk, new_vlan.pk}
     change = ObjectChange.objects.get(
@@ -340,38 +384,6 @@ def test_the_before_state_of_a_row_holds_the_old_mac_and_the_old_custom_field_da
     )
 
 
-@transactional_db_with_all_apps()
-def test_a_kept_name_warning_never_shows_a_name_that_a_concurrent_rename_put_out_of_view(client, monkeypatch):
-    """The renamed row stays in the change scope, so the sync writes it, but it leaves the view scope."""
-    device = seed_mapping(make_device("late-write-kept-name"), SERVER_KEY, own=5)
-    interface = bound_interface(device, "eth10", 10)
-    make_interface(device, "eth11")
-    user = make_user_with_perms(
-        "late-write-kept-name-user", [("view", Device), ("add", Interface), ("change", Interface)]
-    )
-    user = grant(user, "view", Interface, constraints={"name__startswith": "eth"})
-    client.force_login(user)
-    # LibreNMS reports a name that another interface holds, so the sync keeps the stored name.
-    seed_ports(device, [sync_port(10, "eth11", alias="uplink")])
-
-    with second_connection() as other:
-        state = commit_during_the_writer(
-            monkeypatch,
-            ATTRIBUTE_WRITER,
-            interface.pk,
-            lambda: commit_row_change(other, Interface, interface.pk, {"name": "private-link"}),
-            point=BEFORE_THE_FRESH_READ,
-        )
-        response = post_interface_sync(client, device, [10], htmx=False)
-
-    assert state.commits == 1
-    assert not Interface.objects.restrict(user, "view").filter(pk=interface.pk).exists()
-    shown = messages_on(response.wsgi_request)
-    assert any(level == "success" for level, _ in shown), shown
-    assert any(level == "warning" and "'eth10' kept its current name" in text for level, text in shown), shown
-    assert all("private-link" not in text for _, text in shown), shown
-
-
 # ---------------------------------------------------------------------------
 # A stale row version is a lock conflict of the whole attempt
 # ---------------------------------------------------------------------------
@@ -391,7 +403,6 @@ def test_a_row_that_is_stale_on_both_attempts_gives_the_try_again_answer_and_wri
     with second_connection() as other:
         commits = commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, {"label": next(labels)}),
             point=AFTER_THE_FRESH_READ,
@@ -414,22 +425,21 @@ def test_a_stale_row_version_that_a_broad_handler_swallows_is_still_retried(clie
     interface = bound_interface(device, "eth10", 10)
     seed_ports(device, [sync_port(10, "eth10", alias="uplink")])
     client.force_login(make_superuser("late-write-swallowed-user"))
-    real_writer = SyncInterfacesView.update_interface_attributes
+    real_writer = interface_apply._write_attributes
     swallowed = []
 
-    def writer_in_a_broad_row_handler(self, interface, *args, **kwargs):
+    def writer_in_a_broad_row_handler(plan, *args):
         try:
             with transaction.atomic():
-                return real_writer(self, interface, *args, **kwargs)
+                return real_writer(plan, *args)
         except Exception as exc:
             swallowed.append(type(exc).__name__)
-            return InterfaceWrite(interface, False)
+            return InterfaceWrite(plan.interface, False)
 
-    monkeypatch.setattr(SyncInterfacesView, ATTRIBUTE_WRITER, writer_in_a_broad_row_handler)
+    monkeypatch.setattr(interface_apply, "_write_attributes", writer_in_a_broad_row_handler)
     with second_connection() as other:
         commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, {"label": "set by another operation"}),
             point=AFTER_THE_FRESH_READ,
@@ -457,7 +467,6 @@ def test_a_row_that_left_its_owner_after_the_read_is_not_written(client, attempt
     with second_connection() as other:
         commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, {"device_id": elsewhere.pk}),
             point=BEFORE_THE_FRESH_READ,
@@ -477,10 +486,6 @@ def test_a_row_that_left_its_owner_after_the_read_is_not_written(client, attempt
 
 LEFT_THE_SCOPE = {"name": "private-link"}
 SKIPPED_OUT_OF_SCOPE = ("warning", "1 interface(s) skipped: eth10 (port already mapped elsewhere or ambiguous).")
-REFUSED_ETH10 = (
-    "error",
-    "Nothing was saved. These interfaces are outside the scope of your permissions after the sync: eth10 (change).",
-)
 
 
 def _user_who_may_change_only_eth_interfaces(username, *perm_specs):
@@ -492,23 +497,9 @@ def _user_who_may_change_only_eth_interfaces(username, *perm_specs):
 
 
 @transactional_db_with_all_apps()
-@pytest.mark.parametrize(
-    "commit_point, attempt_count, shown, columns",
-    [
-        # The fresh read finds the row by its pk and owner; the sync writes its name back, so the row is in the scope.
-        (
-            BEFORE_THE_FRESH_READ,
-            1,
-            [("success", SYNCED)],
-            {"name": "eth10", "description": "uplink", "speed": 1_000_000},
-        ),
-        # The row version moved after the fresh read: the retry resolves the port again, and the view skips the row.
-        (AFTER_THE_FRESH_READ, 2, [SKIPPED_OUT_OF_SCOPE], {"name": "private-link", "description": "", "speed": None}),
-    ],
-)
-def test_a_row_that_leaves_the_change_scope_during_the_attribute_write(
-    client, attempts, monkeypatch, commit_point, attempt_count, shown, columns
-):
+@COMMIT_POINTS
+def test_a_row_that_leaves_the_change_scope_during_the_write(client, attempts, monkeypatch, commit_point):
+    """The row is not the planned one any more: the retry plans it again and skips it, and no text has its new name."""
     device = seed_mapping(make_device(f"late-write-scope-attr-{commit_point}"), SERVER_KEY, own=8)
     interface = bound_interface(device, "eth10", 10)
     seed_ports(device, [sync_port(10, "eth10", alias="uplink")])
@@ -517,7 +508,6 @@ def test_a_row_that_leaves_the_change_scope_during_the_attribute_write(
     with second_connection() as other:
         commits = commit_during_the_writer(
             monkeypatch,
-            ATTRIBUTE_WRITER,
             interface.pk,
             lambda: commit_row_change(other, Interface, interface.pk, LEFT_THE_SCOPE),
             point=commit_point,
@@ -525,52 +515,12 @@ def test_a_row_that_leaves_the_change_scope_during_the_attribute_write(
         response = post_interface_sync(client, device, [10], htmx=False)
 
     assert commits.commits == 1
-    assert attempts.count == attempt_count
-    assert messages_on(response.wsgi_request) == shown
-    assert _column_values(interface, ["name", "description", "speed"]) == columns
-
-
-@transactional_db_with_all_apps()
-@pytest.mark.parametrize(
-    "commit_point, attempt_count, shown",
-    [
-        # The VLAN write does not write the name, so the row stays outside the scope and the final check refuses it.
-        (BEFORE_THE_FRESH_READ, 1, [REFUSED_ETH10]),
-        # The row version moved after the fresh read: the retry resolves the port again, and the view skips the row.
-        (AFTER_THE_FRESH_READ, 2, [SKIPPED_OUT_OF_SCOPE]),
-    ],
-)
-def test_a_row_that_leaves_the_change_scope_during_the_vlan_write(
-    client, attempts, monkeypatch, commit_point, attempt_count, shown
-):
-    """Only the mode and the untagged VLAN change, so the VLAN helper is the one writer of the row."""
-    device = seed_mapping(make_device(f"late-write-scope-vlan-{commit_point}"), SERVER_KEY, own=9)
-    interface = synced_interface(device, "eth10", 10)
-    VLAN.objects.create(vid=100, name=f"late-write-scope-vlan-{commit_point}")
-    seed_ports(device, [sync_port(10, "eth10", **port_vlans("access", 100, []))])
-    client.force_login(
-        _user_who_may_change_only_eth_interfaces(
-            f"late-write-scope-vlan-{commit_point}-user", ("view", VLAN), ("view", VLANGroup)
-        )
-    )
-
-    with second_connection() as other:
-        commits = commit_during_the_writer(
-            monkeypatch,
-            VLAN_WRITER,
-            interface.pk,
-            lambda: commit_row_change(other, Interface, interface.pk, LEFT_THE_SCOPE),
-            point=commit_point,
-        )
-        response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=("mac_address",))
-
-    assert commits.commits == 1
-    assert attempts.count == attempt_count
-    assert messages_on(response.wsgi_request) == shown
-    assert _column_values(interface, ["name", "mode", "untagged_vlan_id"]) == {
+    assert attempts.count == 2
+    assert messages_on(response.wsgi_request) == [SKIPPED_OUT_OF_SCOPE]
+    assert _column_values(interface, ["name", "description", "speed"]) == {
         "name": "private-link",
-        "mode": None,
-        "untagged_vlan_id": None,
+        "description": "",
+        "speed": None,
     }
 
 
@@ -690,8 +640,8 @@ def test_a_row_that_leaves_the_change_scope_in_the_ip_tab_is_never_written(clien
 
 @pytest.mark.parametrize(
     "writer",
-    [update_interface_from_port, VlanAssignmentMixin._update_interface_vlan_assignment],
-    ids=["attribute-writer", "vlan-helper"],
+    [update_interface_from_port, interface_apply._write_attributes],
+    ids=["one-port", "bulk"],
 )
 def test_the_writers_save_an_existing_interface_row_only_through_the_late_write(writer):
     tree = ast.parse(textwrap.dedent(inspect.getsource(writer)))
@@ -706,3 +656,27 @@ def test_the_writers_save_an_existing_interface_row_only_through_the_late_write(
 
     assert row_writes == []
     assert any(isinstance(call.func, ast.Name) and call.func.id == "write_interface_row" for call in calls)
+
+
+# A name that decides something of a row again, or that reads the request.
+_DECIDES = re.compile(r"resolve|request|match|infer|plan_|load_|^POST$|^GET$|get_or_create|update_or_create")
+
+
+def _names_that_decide(source):
+    """Return every imported, read or called name of *source* that the writer of planned rows may not use."""
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+    return {name for name in names if _DECIDES.search(name)}
+
+
+def test_the_writer_of_planned_rows_decides_nothing():
+    """The plan is the one decision: the writer imports no resolver, reads no request and looks up no interface to create."""
+    assert _names_that_decide(inspect.getsource(interface_apply)) == set()

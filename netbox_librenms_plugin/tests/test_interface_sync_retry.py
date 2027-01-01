@@ -16,6 +16,7 @@ from django.contrib.contenttypes.models import ContentType
 from django.db import OperationalError, connection, transaction
 from django.urls import reverse
 
+from netbox_librenms_plugin import interface_apply
 from netbox_librenms_plugin.middleware import FOLLOW_UP_FAILED_MESSAGE, TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.tests.conftest import (
     bounded_executor,
@@ -47,11 +48,7 @@ from netbox_librenms_plugin.tests.lock_conflict_helpers import (
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_pair
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms, messages_on
 from netbox_librenms_plugin.views.sync import interfaces as interfaces_view
-from netbox_librenms_plugin.views.sync.interfaces import (
-    DeleteNetBoxInterfacesView,
-    SyncInterfacesView,
-    _InterfaceSyncOutcome,
-)
+from netbox_librenms_plugin.views.sync.interfaces import DeleteNetBoxInterfacesView, _InterfaceSyncOutcome
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
 # Long enough for a blocked statement to be a real lock wait, short enough for two attempts.
@@ -293,14 +290,14 @@ def test_a_relationship_conflict_after_a_written_attribute_pass_leaves_one_sync_
     device = seed_mapping(make_device("sync-relationship-retry"), SERVER_KEY, own=98)
     aggregate, ports = _seed_relationship_sync(device, 2000, "00:11:22:33:44:01")
     skipped_before = list(Interface.objects.filter(device__in=[control, device], name="eth7").order_by("pk").values())
-    real_relationships = SyncInterfacesView._sync_interface_relationships
+    real_link_pass = interface_apply._write_links
     relationship_passes = []
 
-    def counting_relationships(self, *args, **kwargs):
-        relationship_passes.append(Interface.objects.filter(device=self.object, name="eth1").exists())
-        return real_relationships(self, *args, **kwargs)
+    def counting_link_pass(writes, state, *args):
+        relationship_passes.append(Interface.objects.filter(device=state.subject, name="eth1").exists())
+        return real_link_pass(writes, state, *args)
 
-    monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", counting_relationships)
+    monkeypatch.setattr(interface_apply, "_write_links", counting_link_pass)
     control_response = post_interface_sync(
         control_client, control, control_ports, htmx=False, exclude_columns=("vlans",)
     )
@@ -354,18 +351,18 @@ def test_a_follow_up_conflict_after_the_commit_is_reported_and_not_retried(clien
     locked = make_device(f"sync-follow-up-locked-{htmx}")
     seed_ports(device, [sync_port(10, "eth10")])
     client.force_login(make_superuser("sync-follow-up-user"))
-    real_relationships = SyncInterfacesView._sync_interface_relationships
+    real_link_pass = interface_apply._write_links
 
     def follow_up():
         # Like NetBox's rename callback, it runs its own transaction after the sync committed.
         with transaction.atomic():
             lock_row_nowait(Device, locked.pk)
 
-    def with_follow_up(self, *args, **kwargs):
+    def with_follow_up(*args):
         transaction.on_commit(follow_up)
-        return real_relationships(self, *args, **kwargs)
+        return real_link_pass(*args)
 
-    monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", with_follow_up)
+    monkeypatch.setattr(interface_apply, "_write_links", with_follow_up)
     with second_connection() as other:
         lock_row(other, Device, locked.pk)
         response = post_interface_sync(client, device, [10], htmx=htmx)
@@ -384,15 +381,15 @@ def test_an_integrity_error_after_a_swallowed_conflict_reaches_the_sync_handler(
     # Migrations committed this row, so the second connection can lock it in this non-transactional test.
     locked_pk = ContentType.objects.get_for_model(ContentType).pk
 
-    def swallow_then_violate(self, obj, *args, **kwargs):
+    def swallow_then_violate(*args):
         try:
             with transaction.atomic():
                 lock_row_nowait(ContentType, locked_pk)
         except OperationalError:
             pass  # a broad row handler in a savepoint swallows the lock conflict
-        Interface.objects.create(device=obj, name="eth10")
+        Interface.objects.create(device=device, name="eth10")
 
-    monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", swallow_then_violate)
+    monkeypatch.setattr(interface_apply, "_write_links", swallow_then_violate)
     with second_connection() as other:
         lock_row(other, ContentType, locked_pk)
         response = post_interface_sync(client, device, [10], htmx=False)
@@ -496,5 +493,5 @@ def test_only_the_steps_outside_the_transaction_add_messages():
         and node.func.value.id == "messages"
     }
 
-    # post() adds messages before run_transaction() and after it returns; the other two run before it.
-    assert adders == {"post", "get_selected_port_ids", "read_assessment"}
+    # post() adds messages before run_transaction(), and _publish() after it returns; the other two run before it.
+    assert adders == {"post", "_publish", "get_selected_port_ids", "read_assessment"}

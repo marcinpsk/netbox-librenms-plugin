@@ -490,11 +490,11 @@ class TestLoading:
 
 @pytest.mark.parametrize("missing", ["ifName", "ifDescr", "ifType", "ifSpeed"])
 def test_stamped_fixture_decision_rejects_the_same_incomplete_row_as_the_writer(missing):
-    from netbox_librenms_plugin.tests.conftest import stamp_rule_decision
+    from netbox_librenms_plugin.tests.conftest import stamp_row_plan
 
     matcher = InterfaceRuleMatcher(())
-    row = _port()
+    row = {**_port(), "port_id": 1}
     del row[missing]
-    stamped = stamp_rule_decision(row, rules=matcher)["rule_decision"]
+    stamped = stamp_row_plan(row, rules=matcher)["plan"].decision
     assert stamped.kind == RuleDecisionKind.INCOMPLETE
     assert stamped == matcher.check_interface_write(row, platform_id=None)

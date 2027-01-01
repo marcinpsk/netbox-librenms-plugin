@@ -277,23 +277,6 @@ class TestInterfaceViewWithRealObjects:
         assert list(view.get_interfaces(device)) == [interface]
         assert view.get_select_related_field(device) == "device"
 
-    def test_lookup_maps_drop_a_duplicate_librenms_port_id(self, live_librenms):
-        from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
-
-        device = _mapped_device("interface-duplicate-id")
-        first = make_interface(device, "Ethernet1")
-        second = make_interface(device, "Ethernet2")
-        _set_librenms_id(first, 101)
-        _set_librenms_id(second, 101)
-        view = _view(DeviceInterfaceTableView, live_librenms)
-
-        maps = view._build_interface_lookup_maps([device])[device.pk]
-
-        assert maps["by_name"] == {"Ethernet1": first, "Ethernet2": second}
-        assert 101 not in maps["by_librenms_id"]
-        assert maps["librenms_id_counts"][101] == 2
-        assert maps["by_librenms_id_matches"][101] == [first, second]
-
     def test_real_post_fetches_and_caches_port_snapshot(self, live_librenms):
         from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
 
@@ -651,70 +634,6 @@ class TestBaseClassContracts:
 
         with pytest.raises(NotImplementedError):
             view.get_table([], make_device("base-cable-contract"))
-
-
-class TestVlanGroupOverrideScope:
-    """Preserve the row-scope checks while the old mock-heavy suite is replaced."""
-
-    @staticmethod
-    def _fixtures(slug):
-        from dcim.models import Site
-        from django.contrib.contenttypes.models import ContentType
-        from ipam.models import VLANGroup
-
-        site = Site.objects.create(name=f"Override {slug}", slug=f"override-{slug}", status="active")
-        site_type = ContentType.objects.get_for_model(Site)
-        in_scope = VLANGroup.objects.create(
-            name=f"In scope {slug}", slug=f"in-scope-{slug}", scope_type=site_type, scope_id=site.pk
-        )
-        other_site = Site.objects.create(name=f"Other {slug}", slug=f"other-{slug}", status="active")
-        out_of_scope = VLANGroup.objects.create(
-            name=f"Out of scope {slug}", slug=f"out-of-scope-{slug}", scope_type=site_type, scope_id=other_site.pk
-        )
-        return in_scope, out_of_scope
-
-    @staticmethod
-    def _apply(port, overrides):
-        from netbox_librenms_plugin.views.base.interfaces_view import BaseInterfaceTableView
-
-        BaseInterfaceTableView()._add_vlan_group_selection(
-            port, {"vid_to_groups": {}, "vid_group_to_vlan": {}}, make_device("vlan-override-device"), overrides
-        )
-
-    def test_override_to_an_in_scope_group_without_the_vid_is_kept(self):
-        in_scope, _ = self._fixtures("keep")
-        port = {"untagged_vlan": 100, "tagged_vlans": [], "vlan_groups": [in_scope]}
-
-        self._apply(port, {"100": str(in_scope.pk)})
-
-        assert port["vlan_group_map"][100]["group_id"] == str(in_scope.pk)
-
-    def test_override_outside_the_row_scope_is_rejected(self):
-        in_scope, out_of_scope = self._fixtures("reject")
-        port = {"untagged_vlan": 100, "tagged_vlans": [], "vlan_groups": [in_scope]}
-
-        self._apply(port, {"100": str(out_of_scope.pk)})
-
-        assert port["vlan_group_map"][100]["group_id"] == ""
-
-    def test_multiple_overrides_read_the_row_scope_once(self):
-        in_scope, _ = self._fixtures("once")
-
-        class CountingGroups(list):
-            iterations = 0
-
-            def __iter__(self):
-                self.iterations += 1
-                return super().__iter__()
-
-        groups = CountingGroups([in_scope])
-        port = {"untagged_vlan": 100, "tagged_vlans": [101, 102], "vlan_groups": groups}
-        overrides = {str(vid): str(in_scope.pk) for vid in (100, 101, 102)}
-
-        self._apply(port, overrides)
-
-        assert {value["group_id"] for value in port["vlan_group_map"].values()} == {str(in_scope.pk)}
-        assert groups.iterations == 1
 
 
 @pytest.mark.parametrize("name", [["Ethernet1"], {"name": "Ethernet1"}])

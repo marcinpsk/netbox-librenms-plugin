@@ -9,7 +9,9 @@ from django.utils.safestring import mark_safe
 from netbox.tables.columns import BooleanColumn, ToggleColumn
 from utilities.templatetags.helpers import humanize_speed
 
-from netbox_librenms_plugin.constants import NAME_OWNER_STALE, OOB_INVENTORY_SOURCE
+from netbox_librenms_plugin.assessment.interfaces import row_notes
+from netbox_librenms_plugin.assessment.vlans import VLANState, choice_group, scope_choice
+from netbox_librenms_plugin.constants import OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_diff import (
     ABSENT,
     BLOCKED_ROW_STATES,
@@ -25,25 +27,20 @@ from netbox_librenms_plugin.interface_diff import (
     ROW_OWNER_UNRESOLVED,
     blocked_row_state,
     interface_enabled_from_port,
-    parse_vlan_group_id,
     row_sync_state,
-    vlan_row_context,
+    vlan_css_class,
 )
 from netbox_librenms_plugin.interface_rules import RuleDecisionKind, decision_reason, rule_names
-from netbox_librenms_plugin.librenms_ids import normalize_librenms_port_id
 from netbox_librenms_plugin.server_mappings import read_mapping
 from netbox_librenms_plugin.constants import MATCHING, MISMATCHED, NOT_IN_NETBOX
 from netbox_librenms_plugin.sync_filters import EMPTY_CELL_VALUES, FilterColumn, FilterSpec, cell_text
 from netbox_librenms_plugin.sync_query import SyncQuery
 from netbox_librenms_plugin.utils import (
     SYNC_TABLE_HEADER_ATTRS,
-    check_vlan_group_matches,
     convert_speed_to_kbps,
     format_mac_address,
     get_interface_name_field,
-    get_missing_vlan_warning,
-    get_tagged_vlan_css_class,
-    get_untagged_vlan_css_class,
+    interface_sync_options_menu,
     note_icon,
     paginate_sync_table,
     VC_MEMBER_PLACEHOLDER,
@@ -60,6 +57,9 @@ _RELATIONSHIP_STATUS_MAP = {
     "missing_nb": ("info", "mdi-plus-circle", "Not in NetBox"),
     "missing_lnms": ("secondary", "mdi-database-off", "Not in LibreNMS"),
 }
+
+# The statuses of a link that LibreNMS reports and NetBox does not have.
+_REPORTED_LINK = ("missing_nb", "mismatch")
 
 # (row key, mdi icon, singular, plural, device_only, tooltip prefix) per downward relationship
 # view. These describe what is attached to the row rather than what the row is attached to, so
@@ -158,23 +158,22 @@ class LibreNMSInterfaceTable(tables.Table):
             "th": SYNC_TABLE_HEADER_ATTRS,
         }
 
-    def __init__(
-        self, *args, device=None, interface_name_field=None, vlan_groups=None, server_key=None, user=None, **kwargs
-    ):
+    def __init__(self, *args, device=None, interface_name_field=None, server_key=None, user=None, **kwargs):
         """Initialize table with device context and interface name field."""
         self.device = device
         # The viewer decides whether a cell shows NetBox's refusal message (TypeRefusal.text_for); None never does.
         self.user = user
         self.interface_name_field = interface_name_field or get_interface_name_field()
-        self.vlan_groups = vlan_groups or []
         # Default the key so render_librenms_id's own_id(self.server_key) lookup
         # falls back to the "default" server entry; a None key would miss {"default": 42} values.
         self.server_key = server_key or "default"
+        # The columns that the sync form of the user excludes; bind_request() sets them.
+        self.excluded_columns = ()
         # Donor "migrated mode": when set, the bulk sync form is hidden and donors must
         # not mutate relationship state. Suppress the per-row relationship sync buttons too,
         # otherwise librenms_sync.js could still POST them and sync a migrated donor.
         self.migrated_to_marker = False
-        # The page query the Rebind button posts with; configure() sets it from the request.
+        # The page query the Rebind button posts with; bind_request() sets it.
         self.sync_query = None
 
         # Retarget the two columns per instance. ``base_columns`` and ``_meta`` are class
@@ -267,12 +266,12 @@ class LibreNMSInterfaceTable(tables.Table):
 
     def row_sync_state(self, record):
         """Return the row's cached sync state (``interface_diff.row_sync_state``)."""
-        return row_sync_state(record, interface_name_field=self.interface_name_field, server_key=self.server_key)
+        return row_sync_state(record, server_key=self.server_key)
 
     def _row_rule_state(self, record):
         """Return the blocked row state the browser reads (``data-rule-state``), or an empty string."""
         # The rule decision alone decides a blocked state, so this reads no NetBox interface.
-        return blocked_row_state(record["rule_decision"]) or ""
+        return blocked_row_state(record["plan"].decision) or ""
 
     def filter_spec(self):
         """Return the filter columns of this table variant, each with the text its cell shows."""
@@ -335,9 +334,11 @@ class LibreNMSInterfaceTable(tables.Table):
         all_vlans = self._collect_row_vlans(record)
         if not all_vlans:
             return "—"
-        parts = self._vlan_summary_parts(all_vlans, vlan_row_context(record))
-        # A missing-VLAN icon follows a space, so the visible text keeps that space before the comma.
-        text = ", ".join(f"{vid}({vlan_type})" + (" " if warning else "") for vlan_type, vid, _css, warning in parts)
+        # The icon of an unresolved VLAN follows a space, so the visible text keeps that space before the comma.
+        text = ", ".join(
+            f"{outcome.vid}({vlan_type})" + (" " if self._vlan_note(outcome) else "")
+            for vlan_type, outcome in all_vlans[: self._MAX_INLINE_VLANS]
+        )
         hidden = len(all_vlans) - self._MAX_INLINE_VLANS
         return f"{text} +{hidden} more" if hidden > 0 else text
 
@@ -364,7 +365,8 @@ class LibreNMSInterfaceTable(tables.Table):
         Format: "100(U), 200(T), 300(T)" or "100(U)" for access ports.
 
         Color logic:
-        - Red + warning icon: VLAN not in any NetBox group (cannot sync)
+        - Red + warning icon: VLAN not in its NetBox scope (cannot sync)
+        - Orange + warning icon: several VLAN groups match the VLAN (cannot sync until the user chooses one)
         - Red: Not present in NetBox (no VLAN assigned on interface)
         - Orange: Mismatched (different untagged VLAN assigned)
         - Green: Matching (VLAN matches NetBox assignment)
@@ -385,8 +387,7 @@ class LibreNMSInterfaceTable(tables.Table):
         if not all_vlans:
             return mark_safe("—")
 
-        context = vlan_row_context(record)
-        summary = self._render_vlan_summary(all_vlans, context)
+        summary = self._render_vlan_summary(all_vlans, record["netbox_interface"])
         inherited = self._render_vlan_inherited_badge(record)
 
         # Keep the LibreNMS VLAN summary visible, but do not expose or submit NetBox scope
@@ -399,11 +400,11 @@ class LibreNMSInterfaceTable(tables.Table):
         row_key = self._vlan_row_key(record)
         return format_html(
             '<span title="{}">{}</span>{}{}{}',
-            self._render_vlan_tooltip(all_vlans, context),
+            self._render_vlan_tooltip(all_vlans, record["plan"].vlan_groups),
             summary,
             inherited,
-            self._render_vlan_edit_button(record, all_vlans, context, interface_name, row_key),
-            self._render_vlan_hidden_inputs(all_vlans, context, interface_name, row_key),
+            self._render_vlan_edit_button(record, all_vlans, interface_name, row_key),
+            self._render_vlan_hidden_inputs(all_vlans, interface_name, row_key),
         )
 
     @staticmethod
@@ -417,60 +418,52 @@ class LibreNMSInterfaceTable(tables.Table):
 
     @staticmethod
     def _collect_row_vlans(record):
-        """Return the row's VLANs as ``(type, vid)`` pairs: untagged first, then tagged by vid."""
-        all_vlans = []
-        untagged = record.get("untagged_vlan")
-        if untagged:
-            all_vlans.append(("U", untagged))
-        all_vlans.extend(("T", vid) for vid in sorted(record.get("tagged_vlans", [])))
-        return all_vlans
+        """Return the planned VLANs of a row as ``(type, outcome)`` pairs: untagged first, then tagged by VID."""
+        vlans = record["plan"].vlans
+        untagged = [("U", vlans.untagged)] if vlans.untagged else []
+        return untagged + [("T", outcome) for outcome in sorted(vlans.tagged, key=lambda outcome: outcome.vid)]
 
     @staticmethod
     def _vlan_row_key(record):
         """Return the port id the sync view reads back out of the rendered form field names."""
-        # _sync_interface_vlans() reads vlan_group_<canonical port id>_<vid>, so a raw value such
-        # as "010" would render a key the view never looks up and the override would be dropped.
-        canonical_port_id = normalize_librenms_port_id(record.get("port_id"))
-        return str(canonical_port_id) if canonical_port_id is not None else str(record.get("port_id") or "")
+        # The sync view reads vlan_group_<canonical port id>_<vid>, so a raw value such as "010" would be dropped.
+        return str(record["plan"].port_id)
 
-    def _vlan_css_class(self, context, vlan_type, vid):
-        """Return one VLAN's colour class. The inline summary and the modal must agree on it."""
-        selected_gid = parse_vlan_group_id(context.group_map.get(vid, {}).get("group_id", ""))
-        group_matches = check_vlan_group_matches(
-            vlan_type,
-            vid,
-            selected_gid,
-            context.netbox_untagged_group_id,
-            context.netbox_tagged_group_ids,
-            context.netbox_untagged_vid,
-            context.netbox_tagged_vids,
-        )
-        if vlan_type == "U":
-            return get_untagged_vlan_css_class(
-                vid, context.netbox_untagged_vid, context.exists_in_netbox, context.missing, group_matches
-            )
-        return get_tagged_vlan_css_class(
-            vid, context.netbox_tagged_vids, context.exists_in_netbox, context.missing, group_matches
-        )
+    @staticmethod
+    def _vlan_note(outcome):
+        """Return the icon that says why one VLAN has no NetBox VLAN, or an empty string."""
+        state = outcome.resolution.state
+        if state is VLANState.RESOLVED:
+            return ""
+        if state is VLANState.AMBIGUOUS:
+            note = note_icon("mdi-alert text-warning", "Several NetBox VLANs match this VID\u2014choose a VLAN group")
+        else:
+            note = note_icon("mdi-alert text-danger", "VLAN not in NetBox\u2014use VLAN Sync first to create it")
+        return format_html(" {}", note)
 
-    def _vlan_summary_parts(self, all_vlans, context):
-        """Return ``(type, vid, colour class, warning)`` for each VLAN the summary shows inline."""
-        return [
-            (
-                vlan_type,
-                vid,
-                self._vlan_css_class(context, vlan_type, vid),
-                get_missing_vlan_warning(vid, context.missing),
-            )
-            for vlan_type, vid in all_vlans[: self._MAX_INLINE_VLANS]
-        ]
+    @staticmethod
+    def _vlan_scope_name(outcome, groups):
+        """Return what a text says of the scope of one VLAN: the group, Global, or why there is no VLAN."""
+        resolution = outcome.resolution
+        if resolution.state is VLANState.AMBIGUOUS:
+            return "Ambiguous"
+        if resolution.state is not VLANState.RESOLVED:
+            return "Not in NetBox"
+        group_id = choice_group(resolution.scope)
+        return "Global" if group_id is None else next(group.name for group in groups if group.pk == group_id)
 
-    def _render_vlan_summary(self, all_vlans, context):
+    def _render_vlan_summary(self, all_vlans, interface):
         """Render up to three coloured VLANs inline, then count the rest."""
-        # Escape the LibreNMS-sourced vid/vlan_type (XSS, issue #105 class); the warning is already safe.
+        # Escape the LibreNMS-sourced VID (XSS, issue #105 class); the note is already safe.
         inline_parts = [
-            format_html('<span class="{}">{}({}){}</span>', css, vid, vlan_type, warning)
-            for vlan_type, vid, css, warning in self._vlan_summary_parts(all_vlans, context)
+            format_html(
+                '<span class="{}">{}({}){}</span>',
+                vlan_css_class(vlan_type, outcome.resolution, interface),
+                outcome.vid,
+                vlan_type,
+                self._vlan_note(outcome),
+            )
+            for vlan_type, outcome in all_vlans[: self._MAX_INLINE_VLANS]
         ]
         # inline_parts are already escaped SafeStrings; join them and keep the result safe.
         summary = mark_safe(", ".join(str(part) for part in inline_parts))
@@ -480,74 +473,78 @@ class LibreNMSInterfaceTable(tables.Table):
             )
         return summary
 
-    @staticmethod
-    def _render_vlan_tooltip(all_vlans, context):
-        """Render the title attribute naming the group each VLAN resolved to."""
-        # Escape the LibreNMS-sourced vid/vlan_type and group_name; the "&#10;" separator is a
-        # literal newline entity for the title attribute, so join the escaped lines and mark the
-        # whole tooltip safe.
-        tooltip_lines = []
-        for vlan_type, vid in all_vlans:
-            if vid in context.missing:
-                tooltip_lines.append(format_html("VLAN {}({}) → ⚠ Not in NetBox", vid, vlan_type))
-            else:
-                group_name = context.group_map.get(vid, {}).get("group_name", "Global")
-                tooltip_lines.append(format_html("VLAN {}({}) → {}", vid, vlan_type, group_name))
+    def _render_vlan_tooltip(self, all_vlans, groups):
+        """Render the title attribute naming the scope each VLAN resolved to."""
+        # The "&#10;" separator is a literal newline entity for the title attribute, so join the
+        # escaped lines and mark the whole tooltip safe.
+        tooltip_lines = [
+            format_html(
+                "VLAN {}({}) → {}{}",
+                outcome.vid,
+                vlan_type,
+                "" if outcome.vlan is not None else "⚠ ",
+                self._vlan_scope_name(outcome, groups),
+            )
+            for vlan_type, outcome in all_vlans
+        ]
         return mark_safe("&#10;".join(str(line) for line in tooltip_lines))
 
     @staticmethod
-    def _render_vlan_hidden_inputs(all_vlans, context, interface_name, row_key):
-        """Render the per-VLAN group inputs the sync view reads on submit."""
+    def _render_vlan_hidden_inputs(all_vlans, interface_name, row_key):
+        """Render the choice of each VLAN that the sync view reads; a VID without one scope submits no choice."""
         hidden_inputs = [
             format_html(
                 '<input type="hidden" name="vlan_group_{}_{}" '
                 'value="{}" class="vlan-group-hidden" '
-                'data-interface="{}" data-vid="{}">',
+                'data-interface="{}" data-vid="{}"{}>',
                 row_key,
-                vid,
-                context.group_map.get(vid, {}).get("group_id", ""),
+                outcome.vid,
+                outcome.resolution.scope or "",
                 interface_name,
-                vid,
+                outcome.vid,
+                "" if outcome.resolution.scope else mark_safe(" disabled"),
             )
-            for _vlan_type, vid in all_vlans
+            for _vlan_type, outcome in all_vlans
         ]
         return mark_safe("".join(str(field) for field in hidden_inputs))
 
-    def _vlan_modal_json(self, all_vlans, context):
+    def _vlan_modal_json(self, record, all_vlans):
         """Serialize the per-VLAN state the edit modal renders."""
-        vlan_json_items = []
-        for vlan_type, vid in all_vlans:
-            group_info = context.group_map.get(vid, {})
-            is_missing = vid in context.missing
-            vlan_json_items.append(
+        groups = record["plan"].vlan_groups
+        return json_module.dumps(
+            [
                 {
-                    "vid": vid,
+                    "vid": outcome.vid,
                     "type": vlan_type,
-                    "group_id": group_info.get("group_id", ""),
-                    "group_name": "Not in NetBox" if is_missing else group_info.get("group_name", "Global"),
-                    "css": self._vlan_css_class(context, vlan_type, vid),
-                    "missing": is_missing,
+                    # The choice value of the scope, or an empty string while the user must choose one.
+                    "scope": outcome.resolution.scope or "",
+                    "group_name": self._vlan_scope_name(outcome, groups),
+                    "css": vlan_css_class(vlan_type, outcome.resolution, record["netbox_interface"]),
+                    "state": outcome.resolution.state,
                 }
-            )
-        return json_module.dumps(vlan_json_items)
+                for vlan_type, outcome in all_vlans
+            ]
+        )
 
-    def _vlan_group_options_json(self, record):
-        """Serialize the group dropdown options, global first."""
-        group_options = [{"id": "", "name": "-- No Group (Global) --", "scope": ""}]
-        for group in record.get("vlan_groups", self.vlan_groups):
-            scope_info = str(group.scope) if hasattr(group, "scope") and group.scope else ""
-            group_options.append({"id": str(group.pk), "name": group.name, "scope": scope_info})
-        return json_module.dumps(group_options)
+    @staticmethod
+    def _vlan_group_options_json(record):
+        """Serialize the scope dropdown options, global first."""
+        options = [{"id": scope_choice(None), "name": "-- No Group (Global) --", "scope": ""}]
+        options.extend(
+            {"id": scope_choice(group.pk), "name": group.name, "scope": str(group.scope) if group.scope else ""}
+            for group in record["plan"].vlan_groups
+        )
+        return json_module.dumps(options)
 
-    def _render_vlan_edit_button(self, record, all_vlans, context, interface_name, row_key):
-        """Render the button that opens the VLAN group modal for this row; a withheld row has none."""
-        if record.get("member_withheld"):
+    def _render_vlan_edit_button(self, record, all_vlans, interface_name, row_key):
+        """Render the button that opens the VLAN group modal for this row; a row that no choice can sync has none."""
+        if not record["sync_target_resolvable"]:
             return ""
-        device_id = record.get("selected_object_id") or (self.device.pk if self.device else "")
         return format_html(
             '<button type="button" class="btn btn-sm btn-link p-0 ms-1 vlan-edit-btn" '
             'data-interface="{}" '
             'data-row-key="{}" '
+            'data-object-type="{}" '
             'data-device-id="{}" '
             "data-vlans='{}' "
             "data-vlan-groups='{}' "
@@ -555,9 +552,10 @@ class LibreNMSInterfaceTable(tables.Table):
             '<i class="mdi mdi-pencil"></i></button>',
             interface_name,
             row_key,
-            device_id,
+            self.sync_object_type,
+            record["selected_object_id"],
             # Escape the JSON for safe embedding in the HTML attributes.
-            escape(self._vlan_modal_json(all_vlans, context)),
+            escape(self._vlan_modal_json(record, all_vlans)),
             escape(self._vlan_group_options_json(record)),
         )
 
@@ -659,26 +657,28 @@ class LibreNMSInterfaceTable(tables.Table):
             pills.append(
                 self._info_pill("warning", "mdi-content-duplicate", "Shared LOM", "Same MAC seen on both main and OOB")
             )
-        rejection_reason = record.get("synced_name_rejection_reason")
-        name_owner = record.get("reported_name_owner")
-        if rejection_reason and name_owner is not None:
-            pills.append(
-                self._info_pill(
-                    "danger", "mdi-alert-circle", f"Name held by port {name_owner.port_id}", name_owner.explanation()
+        plan = record["plan"]
+        notes = row_notes(plan, self.excluded_columns)
+        if notes.name_owner is not None:
+            label = f"Name held by port {notes.name_owner.port_id}"
+            pills.append(self._info_pill("danger", "mdi-alert-circle", label, notes.name_owner.explanation()))
+        elif notes.refusal is not None:
+            # The rule pill or the Shared LOM marker already says why, and a row in sync needs no sync.
+            told = self._row_rule_state(record) or record.get("_dedup_conflict")
+            if not told and self.row_sync_state(record).state != ROW_IN_SYNC:
+                label = "Name conflict" if notes.is_name_refusal else "Cannot sync"
+                pills.append(
+                    self._info_pill(
+                        "danger", "mdi-alert-circle", label, f"The interface is not synced: {notes.refusal}"
+                    )
                 )
-            )
-        elif rejection_reason:
-            label = "Name conflict" if record.get("synced_name_contested") else "Cannot sync"
-            pills.append(
-                self._info_pill("danger", "mdi-alert-circle", label, f"The interface is not synced: {rejection_reason}")
-            )
-        elif record.get("synced_name_is_derived") and not record.get("_dedup_conflict"):
-            synced_name = record.get("synced_name")
-            pills.append(
-                self._info_pill(
-                    "info", "mdi-form-textbox", f"Will sync as {synced_name}", f"Will sync as {synced_name}"
-                )
-            )
+        elif notes.new_name is not None:
+            label = f"Will sync as {notes.new_name}"
+            pills.append(self._info_pill("info", "mdi-form-textbox", label, label))
+        elif notes.kept_name is not None:
+            name, reported = plan.interface.name, notes.kept_name.reported
+            note = f"A sync leaves the name {name}, because another NetBox interface has the name {reported}"
+            pills.append(self._info_pill("warning", "mdi-form-textbox", f"Keeps name {name}", note))
 
         # LAG membership is device-only: VMInterface has no `lag` field and SyncInterfaceLagView
         # 404s virtualmachine, so never render a LAG line/button on a VM table (it could only
@@ -697,6 +697,7 @@ class LibreNMSInterfaceTable(tables.Table):
                     btn_class=f"{relation}-sync-btn",
                     data_related_key=f"data-{relation}-port-id",
                     target_resolvable=record.get(f"{relation}_target_resolvable", True),
+                    note=notes.links.get(relation, "") if sync_status in _REPORTED_LINK else "",
                 )
             )
 
@@ -716,13 +717,13 @@ class LibreNMSInterfaceTable(tables.Table):
         if not state:
             return None
         if state == ROW_IGNORED:
-            reason = decision_reason(record["rule_decision"])
+            reason = decision_reason(record["plan"].decision)
             return self._info_pill("secondary", "mdi-eye-off", "Ignored", f"Not synced: {reason}")
         if state == ROW_AMBIGUOUS:
-            reason = decision_reason(record["rule_decision"])
+            reason = decision_reason(record["plan"].decision)
             return self._info_pill("warning", "mdi-alert", "Ambiguous rules", f"Not synced: {reason}")
         if state == ROW_INCOMPLETE:
-            reason = decision_reason(record["rule_decision"])
+            reason = decision_reason(record["plan"].decision)
             return self._info_pill("warning", "mdi-refresh", "Refresh needed", f"Not synced: {reason}")
         # A short label on one line keeps the actions column narrow; the title gives the full hint.
         return self._info_pill("warning", "mdi-help-circle", "Select\u00a0member", _OWNER_UNRESOLVED_HINT)
@@ -834,6 +835,7 @@ class LibreNMSInterfaceTable(tables.Table):
         data_related_key,
         type_label="",
         target_resolvable=True,
+        note="",
     ):
         """
         Render one compact relationship pill.
@@ -857,6 +859,7 @@ class LibreNMSInterfaceTable(tables.Table):
             data_related_key (str): The data attribute carrying the related port_id.
             type_label (str): The short relationship label ("LAG" / "Parent").
             target_resolvable: Whether the relationship target can be resolved for synchronization.
+            note (str): What a sync of the row does with the link, for the title.
 
         Returns:
             SafeString: The pill markup (plus a sync button when applicable).
@@ -880,6 +883,8 @@ class LibreNMSInterfaceTable(tables.Table):
         else:
             badge_text = type_label  # may be "" (e.g. missing_lnms with no name) → icon-only pill
         title = f"{type_label}: {status_text}" if type_label else status_text
+        if note:
+            title = f"{title}. {note}"
         badge = format_html(
             '<span class="badge {} fw-normal d-inline-flex align-items-center gap-1 text-wrap text-start" title="{}">'
             '<i class="mdi {}"></i>{}</span>',
@@ -914,7 +919,7 @@ class LibreNMSInterfaceTable(tables.Table):
                 # No resolvable owner. reverse() would raise NoReverseMatch and take down the
                 # whole table render, so degrade this one cell the way target_resolvable does.
                 return format_html('<div class="lh-sm">{}</div>', badge)
-            object_type = record.get("selected_object_type") or self.sync_object_type
+            object_type = self.sync_object_type
             route_name = {
                 "lag-sync-btn": "sync_interface_lag",
                 "parent-sync-btn": "sync_interface_parent",
@@ -992,30 +997,20 @@ class LibreNMSInterfaceTable(tables.Table):
         # A migrated donor renders no form at all, so a submit button here would do nothing.
         if self.migrated_to_marker or not record.get("sync_target_resolvable", True):
             return None
-        if record.get("_source") == OOB_INVENTORY_SOURCE and (
-            record.get("host_name_collision") or record.get("_dedup_conflict")
-        ):
-            return None
-        port_id = normalize_librenms_port_id(record.get("port_id"))
+        plan = record["plan"]
+        notes = row_notes(plan, self.excluded_columns)
         # A Sync cannot claim a name that a stale port holds, so the row offers Rebind instead.
-        name_owner = record.get("reported_name_owner")
-        if (
-            name_owner is not None
-            and name_owner.status == NAME_OWNER_STALE
-            and record.get("reported_name_owner_changeable")
-            and record.get("netbox_interface") is None
-            and port_id is not None
-            and self.device is not None
-        ):
-            return _Pill("Rebind", lambda: self._render_rebind_button(port_id, name_owner))
-        if self.row_sync_state(record).state == ROW_IN_SYNC or port_id is None:
+        if notes.can_rebind and self.device is not None:
+            return _Pill("Rebind", lambda: self._render_rebind_button(plan.port_id, notes.name_owner))
+        # A refused row says why in its relationship cell.
+        if notes.refusal is not None or self.row_sync_state(record).state == ROW_IN_SYNC:
             return None
         return _Pill(
             "Sync",
             lambda: format_html(
                 '<button type="submit" class="btn btn-sm btn-primary" name="sync_one" value="{}"'
                 ' title="Sync only this interface">Sync</button>',
-                port_id,
+                plan.port_id,
             ),
         )
 
@@ -1070,7 +1065,7 @@ class LibreNMSInterfaceTable(tables.Table):
             tuple: The colour class, the text (the type a sync writes or keeps) and the note icon.
 
         """
-        decision = record["rule_decision"]
+        decision = record["plan"].decision
         if decision is None:
             return "text-muted", value, note_icon("mdi-help-circle-outline", _OWNER_UNRESOLVED_HINT)
         if decision.kind in (RuleDecisionKind.IGNORE, RuleDecisionKind.INCOMPLETE):
@@ -1105,25 +1100,9 @@ class LibreNMSInterfaceTable(tables.Table):
             return "text-danger", text, note
         return self._field_css_class(record, "type"), text, note
 
-    def format_interface_data(self, port_data, device):
-        """Format one interface row whose netbox_interface the caller resolved by port_id."""
+    def format_interface_data(self, port_data):
+        """Return the rendered cells of one interface row, for a repaint."""
         interface_name = port_data.get(self.interface_name_field)
-        # This row has just been re-resolved against a different member, so any verdict cached
-        # from the previous render is stale.
-        port_data.pop("_sync_state", None)
-
-        # Stamp the row's actual object so the relationship sync button targets it even when the
-        # row has no matching NetBox interface yet (missing_nb). This is set here, where the
-        # caller passes the row-selected device (e.g. the cross-page VC member switch), so the
-        # missing_nb branch in _render_relationship_column can prefer it over the
-        # name-based VC heuristic, which would otherwise post to the wrong device.
-        port_data["selected_object_id"] = getattr(device, "pk", None)
-        port_data["selected_object_type"] = self.sync_object_type
-
-        # Clear description if it matches interface name. A cached record can lack a key; the
-        # write check then blocks the row, and the repaint must still render it.
-        if port_data.get("ifAlias") in (port_data.get("ifName"), port_data.get("ifDescr")):
-            port_data["ifAlias"] = ""
 
         formatted_data = {
             # The member decides the rules, so the checkbox and the greyed state follow it.
@@ -1156,9 +1135,15 @@ class LibreNMSInterfaceTable(tables.Table):
 
         return formatted_data
 
+    def bind_request(self, request):
+        """Read what the cells need from the request: the page query, and the columns that the user excludes."""
+        self.sync_query = SyncQuery.from_request(request)
+        columns = interface_sync_options_menu(request)["exclude_columns"]
+        self.excluded_columns = tuple(column["value"] for column in columns if column["checked"])
+
     def configure(self, request):
         """Order and paginate the table from the page query, which every hop of the tab carries."""
-        self.sync_query = SyncQuery.from_request(request)
+        self.bind_request(request)
         paginate_sync_table(self, request)
 
 
@@ -1173,11 +1158,9 @@ class VCInterfaceTable(LibreNMSInterfaceTable):
         attrs={"td": {"class": "device-selection-col", "data-col": "device_selection"}},
     )
 
-    def __init__(self, *args, device=None, chassis, interface_name_field=None, vlan_groups=None, **kwargs):
+    def __init__(self, *args, device=None, chassis, interface_name_field=None, **kwargs):
         """Initialize VC interface table with device, its chassis scope and name field."""
-        super().__init__(
-            *args, device=device, interface_name_field=interface_name_field, vlan_groups=vlan_groups, **kwargs
-        )
+        super().__init__(*args, device=device, interface_name_field=interface_name_field, **kwargs)
         # The member dropdowns offer only the members the user may view.
         self._vc_members = list(chassis.visible)
         # Ensure device_selection column is visible
@@ -1235,7 +1218,7 @@ class VCInterfaceTable(LibreNMSInterfaceTable):
             int | None: The selected member's ID.
 
         """
-        if record.get("member_withheld") or blocked_row_state(record["rule_decision"]) == ROW_OWNER_UNRESOLVED:
+        if record.get("member_withheld") or blocked_row_state(record["plan"].decision) == ROW_OWNER_UNRESOLVED:
             return None
         return self._resolve_row_member_id(record) or self.device.id
 
@@ -1244,9 +1227,9 @@ class VCInterfaceTable(LibreNMSInterfaceTable):
         selected = selected_vc_member(self._vc_members, self._selected_member_id(record))
         return str(selected.name) if selected is not None else VC_MEMBER_PLACEHOLDER
 
-    def format_interface_data(self, port_data, device):
+    def format_interface_data(self, port_data):
         """Format interface data including VC device selection column."""
-        formatted_data = super().format_interface_data(port_data, device)
+        formatted_data = super().format_interface_data(port_data)
         formatted_data["device_selection"] = self.render_device_selection(None, port_data)
         return formatted_data
 

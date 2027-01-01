@@ -527,7 +527,7 @@ def test_verify_preserves_the_full_table_name_and_action_metadata(client, settin
     view.setup(request, pk=device.pk)
     context = view.get_context_data(request, device, "ifName", server_key=SERVER_KEY)
     record = next(row for row in context["table"].data if row["port_id"] == 8502)
-    expected = context["table"].format_interface_data(record, device)
+    expected = context["table"].format_interface_data(record)
     # The browser sends the verify request with the page query, as the table render had it.
     response = client.post(
         reverse("plugins:netbox_librenms_plugin:verify_interface") + f"?server_key={SERVER_KEY}",

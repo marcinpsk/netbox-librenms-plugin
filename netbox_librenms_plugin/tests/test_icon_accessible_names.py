@@ -27,9 +27,13 @@ def test_the_remote_port_badges_are_named():
 
 
 def test_the_missing_vlan_warning_is_named():
-    from netbox_librenms_plugin.utils import get_missing_vlan_warning
+    from netbox_librenms_plugin.assessment.interfaces import VLANOutcome
+    from netbox_librenms_plugin.assessment.vlans import VLANResolution, VLANState
+    from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
 
-    assert len(assert_titled_icons_are_named(get_missing_vlan_warning(10, [10]))) == 1
+    outcome = VLANOutcome(10, VLANResolution(VLANState.MISSING, None))
+
+    assert len(assert_titled_icons_are_named(LibreNMSInterfaceTable._vlan_note(outcome))) == 1
 
 
 def test_the_ambiguous_vlan_group_warning_is_named():
@@ -55,15 +59,14 @@ def test_the_inherited_vlan_badge_is_named():
 def test_the_interface_type_note_is_named():
     from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher
     from netbox_librenms_plugin.tables.interfaces import LibreNMSInterfaceTable
-    from netbox_librenms_plugin.tests.conftest import stamp_rule_decision
+    from netbox_librenms_plugin.tests.conftest import stamp_row_plan
 
     table = LibreNMSInterfaceTable(data=[], device=None, interface_name_field="ifName", server_key="default")
-    record = stamp_rule_decision(
+    record = stamp_row_plan(
         {
             "port_id": 42,
             "ifName": "Ethernet1",
             "ifDescr": "Ethernet1",
-            "synced_name": "Ethernet1",
             "ifType": MARKUP,
             "ifSpeed": 1_000_000_000,
             "exists_in_netbox": False,

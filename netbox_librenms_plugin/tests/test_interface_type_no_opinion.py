@@ -9,7 +9,7 @@ import pytest
 from dcim.choices import InterfaceTypeChoices
 
 from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher, RuleDecisionKind
-from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_rule_decision
+from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_row_plan
 
 
 def _port(**overrides):
@@ -190,7 +190,7 @@ class TestTableAgreesWithTheWriter:
         )
 
     def _type_cell(self, **port):
-        record = stamp_rule_decision({**_port(**port), "exists_in_netbox": False, "netbox_interface": None})
+        record = stamp_row_plan({**_port(**port), "exists_in_netbox": False, "netbox_interface": None})
         return str(self._table().render_type(record["ifType"], record))
 
     def test_the_table_applies_the_writers_speed_rule(self):
@@ -225,7 +225,7 @@ class TestTableAgreesWithTheWriter:
         _mapping("ethernetCsmacd", "1000base-t", speed=1_000_000)
         rules = InterfaceRuleMatcher.load()
         records = [
-            stamp_rule_decision({**_port(ifSpeed=speed), "exists_in_netbox": False}, rules=rules) for speed in range(5)
+            stamp_row_plan({**_port(ifSpeed=speed), "exists_in_netbox": False}, rules=rules) for speed in range(5)
         ]
         table = self._table()
 

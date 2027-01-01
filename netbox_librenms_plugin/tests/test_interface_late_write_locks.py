@@ -167,14 +167,21 @@ def _run_schedule(client, device, interface, hold_sql, *, exclude_columns):
         holder = executor.submit(hold_then_update)
         assert held.wait(5), "the other session did not take its lock"
         with raised_sqlstates() as sqlstates:
-            response = post_interface_sync(client, device, [10], htmx=False, exclude_columns=exclude_columns)
+            response = post_interface_sync(
+                client,
+                device,
+                [10],
+                htmx=False,
+                exclude_columns=exclude_columns,
+                extra={"vlan_group_10_200": "global"},
+            )
         holder.result(timeout=10)
     return response, sqlstates
 
 
 @transactional_db_with_all_apps()
-@pytest.mark.parametrize("writer", ["attribute-writer", "vlan-helper"])
-def test_the_tagged_vlan_clear_schedule_completes_without_a_deadlock(client, attempts, writer):
+@pytest.mark.parametrize("vlans_synced", [False, True], ids=["attributes-only", "with-vlans"])
+def test_the_tagged_vlan_clear_schedule_completes_without_a_deadlock(client, attempts, vlans_synced):
     """
     Finding 1.1: the other session holds the tagged-VLAN rows, then updates the interface.
 
@@ -182,12 +189,12 @@ def test_the_tagged_vlan_clear_schedule_completes_without_a_deadlock(client, att
     ``UPDATE``. A lock before ``save()`` would hold the interface while the clear waits for the
     tagged-VLAN rows, and the other session's update would close the cycle.
     """
-    device = seed_mapping(make_device(f"late-lock-clear-{writer}"), SERVER_KEY, own=12)
-    tagged = VLAN.objects.create(vid=100, name=f"late-lock-clear-{writer}-100")
-    if writer == "vlan-helper":
-        # The sync takes the row out of tagged mode; the attribute writer has nothing to write.
+    device = seed_mapping(make_device("late-lock-clear"), SERVER_KEY, own=12)
+    tagged = VLAN.objects.create(vid=100, name="late-lock-clear-100")
+    if vlans_synced:
+        # The sync takes the row out of tagged mode.
         interface = synced_interface(device, "eth10", 10, mode="tagged")
-        untagged = VLAN.objects.create(vid=200, name=f"late-lock-clear-{writer}-200")
+        untagged = VLAN.objects.create(vid=200, name="late-lock-clear-200")
         port = sync_port(10, "eth10", **port_vlans("access", 200, []))
         exclude_columns = ("mac_address",)
     else:
@@ -214,7 +221,7 @@ def test_the_tagged_vlan_clear_schedule_completes_without_a_deadlock(client, att
     interface.refresh_from_db()
     assert interface.label == "set by another operation"
     assert not interface.tagged_vlans.exists()
-    if writer == "vlan-helper":
+    if vlans_synced:
         assert (interface.mode, interface.untagged_vlan_id) == ("access", untagged.pk)
     else:
         assert interface.description == "uplink"

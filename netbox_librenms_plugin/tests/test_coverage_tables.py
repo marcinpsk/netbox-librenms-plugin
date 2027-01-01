@@ -18,7 +18,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_superuser,
     make_virtual_chassis,
     make_vm,
-    stamp_rule_decision,
+    stamp_row_plan,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import superuser_chassis
@@ -37,8 +37,11 @@ def _import_record(device_id=4101, **validation):
     }
 
 
-def _port(port_id=42, **overrides):
-    """Return one complete LibreNMS interface record."""
+NO_RULES = InterfaceRuleMatcher(())
+
+
+def _port(port_id=42, *, rules=NO_RULES, vlans=(), vlan_choices=None, **overrides):
+    """Return one complete LibreNMS interface record; no rule matches unless the test gives its rules."""
     record = {
         "port_id": port_id,
         "ifName": "Ethernet1",
@@ -51,13 +54,9 @@ def _port(port_id=42, **overrides):
         "ifAdminStatus": "up",
         "untagged_vlan": None,
         "tagged_vlans": [],
-        "missing_vlans": [],
-        "vlan_group_map": {},
     }
     record.update(overrides)
-    record.setdefault("synced_name", record["ifName"])
-    # No rule matches unless a test stamps the record again after it stores rules.
-    return stamp_rule_decision(record, rules=InterfaceRuleMatcher(()))
+    return stamp_row_plan(record, rules=rules, vlans=vlans, vlan_choices=vlan_choices)
 
 
 def _interface_table(device=None, *, data=None, server_key="default", interface_name_field="ifName"):
@@ -1016,7 +1015,7 @@ class TestInterfaceTableFields:
             librenms_speed=1_000_000,
             netbox_type="1000base-t",
         )
-        record = stamp_rule_decision(_port(exists_in_netbox=True, netbox_interface=interface))
+        record = _port(exists_in_netbox=True, netbox_interface=interface, rules=InterfaceRuleMatcher.load())
         table = _interface_table(device)
 
         assert "text-success" in str(table.render_name(record["ifName"], record))
@@ -1072,7 +1071,6 @@ class TestInterfaceTableFields:
             exists_in_netbox=False,
             ifName=xss,
             untagged_vlan=xss,
-            missing_vlans=[xss],
         )
 
         rendered = "".join(
@@ -1102,92 +1100,6 @@ class TestInterfaceTableFields:
         assert "badge" not in name_html, "the name column carries the name, not row markers"
         assert "From OOB controller" in relationships_html
         assert "Shared LOM" in relationships_html
-
-    def test_a_derived_oob_name_is_reported_in_the_relationships_column(self):
-        device = make_device("derived-name-pill-device")
-        table = _interface_table(device)
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9301,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name="eth0-oob",
-                    synced_name_is_derived=True,
-                    synced_name_contested=False,
-                    selected_object_id=device.pk,
-                    selected_object_type="device",
-                ),
-            )
-        )
-
-        assert "Will sync as eth0-oob" in html
-        assert "Name conflict" not in html
-        assert "<button" not in html, "the informational pill does not offer an action"
-
-    def test_a_contested_derived_name_is_reported_as_not_synced(self):
-        table = _interface_table(make_device("contested-name-pill-device"))
-        reason = "derived interface name is already used by another row"
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9302,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name="eth0-oob",
-                    synced_name_is_derived=True,
-                    synced_name_contested=True,
-                    synced_name_rejection_reason=reason,
-                ),
-            )
-        )
-
-        assert "Name conflict" in html
-        assert reason in html
-        assert "not synced" in html
-
-    def test_a_derived_oob_name_is_escaped_in_the_pill(self):
-        table = _interface_table(make_device("escaped-derived-name-pill-device"))
-        html = str(
-            table.render_parent(
-                None,
-                _port(
-                    ifName="eth0",
-                    port_id=9304,
-                    exists_in_netbox=False,
-                    _source="oob",
-                    synced_name='<img src=x onerror="alert(1)">-oob',
-                    synced_name_is_derived=True,
-                    synced_name_contested=False,
-                ),
-            )
-        )
-
-        assert "<img" not in html
-        assert "&lt;img" in html
-
-    def test_a_derived_name_that_matches_netbox_is_in_sync(self):
-        from netbox_librenms_plugin.interface_diff import MATCHES
-
-        device = make_device("derived-name-in-sync-device")
-        interface = make_interface(device, "eth0-oob")
-        record = _port(
-            ifName="eth0",
-            exists_in_netbox=True,
-            netbox_interface=interface,
-            _source="oob",
-            synced_name="eth0-oob",
-            synced_name_is_derived=True,
-            synced_name_contested=False,
-        )
-
-        state = _interface_table(device).row_sync_state(record)
-
-        assert state.verdict("name") == MATCHES
 
     def test_a_host_row_never_shows_a_name_collision(self):
         """The host owns the name, so it is never the row that has to move."""
@@ -1223,7 +1135,7 @@ class TestInterfaceTableFields:
 
         def _row(iface):
             # port_id is the column accessor, so the rendered value and the row carry the same id.
-            return _port(port_id=42, exists_in_netbox=True, netbox_interface=iface, synced_name="Ethernet1")
+            return _port(port_id=42, exists_in_netbox=True, netbox_interface=iface)
 
         missing = str(table.render_librenms_id(42, _row(interface)))
         seed_mapping(interface, own=99, save=False)
@@ -1253,7 +1165,7 @@ class TestInterfaceTypeMappings:
         table = _interface_table()
 
         def _type_cell(**port):
-            record = stamp_rule_decision(_port(exists_in_netbox=False, **port))
+            record = _port(exists_in_netbox=False, **port, rules=InterfaceRuleMatcher.load())
             return str(table.render_type(record["ifType"], record))
 
         assert "1000base-t" in _type_cell(ifSpeed=1_000_000_000)
@@ -1270,7 +1182,7 @@ class TestInterfaceTypeMappings:
         )
         table = _interface_table()
         rules = InterfaceRuleMatcher.load()
-        records = [stamp_rule_decision(_port(ifSpeed=speed), rules=rules) for speed in range(5)]
+        records = [_port(ifSpeed=speed, rules=rules) for speed in range(5)]
 
         with django_assert_num_queries(0):
             for record in records:
@@ -1285,8 +1197,8 @@ class TestInterfaceTypeMappings:
             netbox_type="1000base-t",
         )
         table = _interface_table()
-        mapped = stamp_rule_decision(_port(ifSpeed=1000))
-        unmapped = stamp_rule_decision(_port(ifType="other", ifSpeed=1000))
+        mapped = _port(ifSpeed=1000, rules=InterfaceRuleMatcher.load())
+        unmapped = _port(ifType="other", ifSpeed=1000, rules=InterfaceRuleMatcher.load())
 
         linked = str(table.render_type(mapped["ifType"], mapped))
         unlinked = str(table.render_type(unmapped["ifType"], unmapped))
@@ -1316,15 +1228,11 @@ class TestInterfaceVlans:
         table = _interface_table(device)
         record = _port(
             port_id="010",
+            vlans=[untagged, tagged],
             exists_in_netbox=True,
             netbox_interface=interface,
             untagged_vlan=100,
             tagged_vlans=[200],
-            vlan_group_map={
-                100: {"group_id": str(group.pk), "group_name": group.name},
-                200: {"group_id": str(group.pk), "group_name": group.name},
-            },
-            vlan_groups=[group],
         )
 
         html = str(table.render_vlans(None, record))
@@ -1333,8 +1241,8 @@ class TestInterfaceVlans:
         assert "200(T)" in html
         assert '<span class="text-success">100(U)' in html
         assert '<span class="text-success">200(T)' in html
-        assert 'name="vlan_group_10_100"' in html
-        assert 'name="vlan_group_10_200"' in html
+        assert f'name="vlan_group_10_100" value="group:{group.pk}"' in html
+        assert f'name="vlan_group_10_200" value="group:{group.pk}"' in html
         assert group.name in html
 
     def test_empty_and_long_vlan_sets_render_compactly(self):
@@ -1353,35 +1261,19 @@ class TestInterfaceVlans:
         )
         assert "+1 more" in html
 
-    def test_missing_vlan_warning_and_unresolvable_scope(self):
-        table = _interface_table()
-        record = _port(
-            exists_in_netbox=False,
-            untagged_vlan=100,
-            missing_vlans=[100],
-            sync_target_resolvable=False,
-        )
-
-        html = str(table.render_vlans(None, record))
-
-        assert "100(U)" in html
-        assert "vlan-edit-btn" not in html
-        assert "vlan-group-hidden" not in html
-
     def test_the_tooltip_names_the_group_of_each_vlan_and_flags_the_missing_ones(self):
         """The title attribute is the only place the per-VLAN group resolution is shown."""
         from html import unescape
 
-        from ipam.models import VLANGroup
+        from ipam.models import VLAN, VLANGroup
 
         group = VLANGroup.objects.create(name="vlan-tooltip-group", slug="vlan-tooltip-group")
+        vlan = VLAN.objects.create(vid=100, name="vlan-tooltip", group=group)
         table = _interface_table(make_device("vlan-tooltip-device"))
         record = _port(
             untagged_vlan=100,
             tagged_vlans=[200],
-            missing_vlans=[200],
-            vlan_group_map={100: {"group_id": str(group.pk), "group_name": group.name}},
-            vlan_groups=[group],
+            vlans=[vlan],
         )
 
         html = unescape(str(table.render_vlans(None, record)))
@@ -1389,31 +1281,36 @@ class TestInterfaceVlans:
         assert f"VLAN 100(U) \u2192 {group.name}" in html
         assert "VLAN 200(T) \u2192 \u26a0 Not in NetBox" in html
 
-    def test_a_vlan_with_no_group_entry_falls_back_to_global_in_the_tooltip(self):
-        from html import unescape
+    def test_a_global_vlan_and_a_vid_with_several_matches_are_named_in_the_tooltip(self):
+        from ipam.models import VLAN, VLANGroup
 
-        table = _interface_table(make_device("vlan-global-device"))
-        record = _port(untagged_vlan=100, vlan_group_map={})
+        groups = [VLANGroup.objects.create(name=f"vlan-same-{n}", slug=f"vlan-same-{n}") for n in (1, 2)]
+        vlans = [VLAN.objects.create(vid=100, name="vlan-global")]
+        vlans += [VLAN.objects.create(vid=200, name=f"vlan-{group.name}", group=group) for group in groups]
+        record = _port(untagged_vlan=100, tagged_vlans=[200], vlans=vlans)
 
-        html = unescape(str(table.render_vlans(None, record)))
+        html = unescape(str(_interface_table(make_device("vlan-global-device")).render_vlans(None, record)))
 
         assert "VLAN 100(U) \u2192 Global" in html
+        assert "VLAN 200(T) \u2192 \u26a0 Ambiguous" in html
+        assert re.search(r'name="vlan_group_42_100" value="global"[^>]*data-vid="100">', html)
+        # The user must choose a scope, so the row submits none.
+        assert re.search(r'name="vlan_group_42_200" value=""[^>]* disabled>', html)
 
     def test_the_modal_payload_carries_one_entry_per_vlan_with_its_css_and_group(self):
         """data-vlans drives the edit modal, so every field it reads must survive."""
         import json
         from html import unescape
 
-        from ipam.models import VLANGroup
+        from ipam.models import VLAN, VLANGroup
 
         group = VLANGroup.objects.create(name="vlan-modal-group", slug="vlan-modal-group")
+        vlan = VLAN.objects.create(vid=100, name="vlan-modal", group=group)
         table = _interface_table(make_device("vlan-modal-device"))
         record = _port(
             untagged_vlan=100,
             tagged_vlans=[200],
-            missing_vlans=[200],
-            vlan_group_map={100: {"group_id": str(group.pk), "group_name": group.name}},
-            vlan_groups=[group],
+            vlans=[vlan],
         )
 
         html = str(table.render_vlans(None, record))
@@ -1422,11 +1319,12 @@ class TestInterfaceVlans:
         assert [entry["vid"] for entry in payload] == [100, 200]
         assert [entry["type"] for entry in payload] == ["U", "T"]
         assert payload[0]["group_name"] == group.name
-        assert payload[0]["group_id"] == str(group.pk)
-        assert payload[0]["missing"] is False
+        assert payload[0]["scope"] == f"group:{group.pk}"
+        assert payload[0]["state"] == "resolved"
         # A missing VLAN is labelled in the modal, not silently shown as Global.
         assert payload[1]["group_name"] == "Not in NetBox"
-        assert payload[1]["missing"] is True
+        assert payload[1]["scope"] == "global"
+        assert payload[1]["state"] == "missing"
 
     def test_the_modal_css_matches_the_inline_css_for_the_same_vlan(self):
         """The inline summary and the modal derive the class separately; they must agree."""
@@ -1450,49 +1348,29 @@ class TestInterfaceVlans:
         import json
         from html import unescape
 
-        from ipam.models import VLANGroup
+        from ipam.models import VLAN, VLANGroup
 
         group = VLANGroup.objects.create(name="vlan-options-group", slug="vlan-options-group")
+        vlan = VLAN.objects.create(vid=100, name="vlan-options", group=group)
         table = _interface_table(make_device("vlan-options-device"))
-        record = _port(untagged_vlan=100, vlan_groups=[group])
+        record = _port(untagged_vlan=100, vlans=[vlan])
 
         html = str(table.render_vlans(None, record))
         options = json.loads(unescape(html.split("data-vlan-groups='")[1].split("'")[0]))
 
-        assert options[0] == {"id": "", "name": "-- No Group (Global) --", "scope": ""}
-        assert {"id": str(group.pk), "name": group.name, "scope": ""} in options
+        assert options[0] == {"id": "global", "name": "-- No Group (Global) --", "scope": ""}
+        assert {"id": f"group:{group.pk}", "name": group.name, "scope": ""} in options
 
     def test_the_edit_button_targets_the_row_selected_device_when_one_is_chosen(self):
         """A VC member override must not submit VLAN edits against the page device."""
         page = make_device("vlan-device-page")
         member = make_device("vlan-device-member")
         table = _interface_table(page)
-        record = _port(untagged_vlan=100, selected_object_id=member.pk)
+        record = _port(untagged_vlan=100, netbox_interface=make_interface(member, "Ethernet1"))
 
         html = str(table.render_vlans(None, record))
 
         assert f'data-device-id="{member.pk}"' in html
-
-    def test_the_edit_button_falls_back_to_the_page_device(self):
-        page = make_device("vlan-device-fallback")
-        table = _interface_table(page)
-        record = _port(untagged_vlan=100)
-
-        html = str(table.render_vlans(None, record))
-
-        assert f'data-device-id="{page.pk}"' in html
-
-    def test_missing_port_id_does_not_render_literal_none_form_keys(self):
-        table = _interface_table(make_device("vlan-missing-port-id"))
-        record = _port(
-            port_id=None,
-            untagged_vlan=100,
-        )
-
-        html = str(table.render_vlans(None, record))
-
-        assert "vlan_group_None_100" not in html
-        assert "vlan_group__100" in html
 
 
 @pytest.mark.django_db
@@ -1581,7 +1459,7 @@ class TestInterfaceFormatting:
         interface = make_interface(device, "Ethernet1")
         main = _port(netbox_interface=interface, exists_in_netbox=True, _source="main")
 
-        main_result = _interface_table(device).format_interface_data(main, device)
+        main_result = _interface_table(device).format_interface_data(main)
 
         assert main["netbox_interface"] == interface
         assert main["exists_in_netbox"] is True
@@ -1607,15 +1485,6 @@ class TestInterfaceFormatting:
             "librenms_bridge_name",
         }
 
-    def test_matching_alias_is_cleared_in_the_real_formatted_result(self):
-        device = make_device("format-alias")
-        record = _port(ifAlias="Ethernet1")
-
-        result = _interface_table(device).format_interface_data(record, device)
-
-        assert record["ifAlias"] == ""
-        assert ">Ethernet1<" not in str(result["description"])
-
     def test_constructor_state_is_per_instance(self):
         device = make_device("table-instance-state")
         first = _interface_table(device, interface_name_field="ifDescr", server_key="primary")
@@ -1635,11 +1504,6 @@ class TestInterfaceFormatting:
         table.configure(request)
 
         assert table.page.paginator.per_page == 1
-
-    def test_null_port_id_row_attr_stays_empty(self):
-        table = _interface_table(make_device("row-attr-empty-port-id"))
-
-        assert table.row_attrs["data-port-id"](_port(port_id=None)) == ""
 
     def test_real_port_id_row_attr_is_preserved(self):
         table = _interface_table(make_device("row-attr-real-port-id"))
@@ -1686,21 +1550,15 @@ class TestVirtualChassisInterfaceTable:
             assert "device-selection-col" in td.get("class", "").split(), table_class.__name__
             assert td["data-col"] == "device_selection"
 
-    def test_a_row_selects_the_owner_the_view_attributed_and_a_withheld_row_selects_none(self):
-        """The view attributes every row; the table never re-attributes one from its name."""
+    def test_a_row_selects_the_owner_of_its_plan(self):
+        """The plan attributes every row; the table never re-attributes one from its name."""
         first, second = self._members("vc-selection")
         table = self._table(first)
 
-        owned = str(table.render_device_selection(None, _port(ifName="Ethernet1", selected_object_id=second.pk)))
-        withheld = str(
-            table.render_device_selection(
-                None, _port(ifName="Ethernet2", selected_object_id=None, member_withheld=True)
-            )
-        )
+        interface = make_interface(second, "Ethernet1")
+        owned = str(table.render_device_selection(None, _port(netbox_interface=interface)))
 
         assert f'value="{second.pk}" selected' in owned
-        assert '<option value="" selected>' in withheld
-        assert " selected>" not in withheld.replace('<option value="" selected>', "")
 
     def test_real_matched_interface_keeps_button_and_dropdown_on_the_same_owner(self):
         first, second = self._members("vc-owner")
@@ -1726,12 +1584,12 @@ class TestVirtualChassisInterfaceTable:
         first, second = self._members("vc-query")
         table = self._table(first)
 
+        interfaces = [make_interface(member, "Ethernet1") for member in (first, second)]
+        records = [_port(netbox_interface=interface) for interface in interfaces * 2]
+
         with django_assert_num_queries(0):
-            owners = [
-                table._resolve_row_member_id(_port(ifName=f"Ethernet{position}", selected_object_id=member.pk))
-                for position, member in ((1, first), (2, second), (1, first), (2, second))
-            ]
-            table.render_device_selection(None, _port(ifName="Ethernet2", selected_object_id=second.pk))
+            owners = [table._resolve_row_member_id(record) for record in records]
+            table.render_device_selection(None, records[1])
 
         assert owners == [first.pk, second.pk, first.pk, second.pk]
 
@@ -1755,15 +1613,6 @@ class TestVirtualChassisInterfaceTable:
         assert 'name="device_selection_10"' in dropdowns[0]
         assert 'name="device_selection_11"' in dropdowns[1]
 
-    def test_missing_port_id_does_not_render_literal_none_dropdown_key(self):
-        first, _second = self._members("vc-missing-port-id")
-        table = self._table(first)
-
-        html = str(table.render_device_selection(None, _port(port_id=None)))
-
-        assert "device_selection_None" not in html
-        assert 'name="device_selection_"' in html
-
     def test_member_names_are_escaped_in_dropdown_options(self):
         first = make_device("vc-escape-first")
         hostile = make_device('<script>alert("xss")</script>')
@@ -1779,7 +1628,7 @@ class TestVirtualChassisInterfaceTable:
         first, _second = self._members("vc-format")
         table = self._table(first)
 
-        result = table.format_interface_data(_port(), first)
+        result = table.format_interface_data(_port())
 
         assert "vc-member-select" in str(result["device_selection"])
 
@@ -1842,10 +1691,9 @@ def test_import_summary_displays_stack_detection_failures(failure):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("refusal", ["host_name_collision", "_dedup_conflict"])
-def test_oob_rows_that_cannot_sync_have_no_row_sync_action(refusal):
+def test_only_the_host_row_of_a_shared_lom_has_a_row_sync_action():
     table = _interface_table(make_device("oob-row-action"))
-    row = _port(_source="oob", exists_in_netbox=False, **{refusal: True})
-    assert table.render_actions(None, row) == ""
-    row["_source"] = "main"
-    assert 'name="sync_one"' in str(table.render_actions(None, row))
+    host, oob = (_port(_source=source, exists_in_netbox=False, _dedup_conflict=True) for source in ("main", "oob"))
+
+    assert 'name="sync_one"' in str(table.render_actions(None, host))
+    assert table.render_actions(None, oob) == ""

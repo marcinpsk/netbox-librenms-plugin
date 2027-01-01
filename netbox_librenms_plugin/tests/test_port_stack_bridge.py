@@ -1,6 +1,9 @@
 """Integration coverage for bridge and parent relationships from LibreNMS port stacks."""
 
 import pytest
+from dcim.models import Interface
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 
@@ -11,10 +14,16 @@ from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
     make_interface,
-    stamp_rule_decision,
+    stamp_row_plan,
     typed_maps,
 )
-from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports
+from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
+    bound_interface,
+    post_interface_sync,
+    seed_ports,
+    sync_page,
+    sync_port,
+)
 from netbox_librenms_plugin.tests.source_snapshot_helpers import interface_rows, port_pair, seed_interfaces_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import make_request, make_superuser, post
 from netbox_librenms_plugin.utils import _get_netbox_version_tuple, normalize_relationship_maps
@@ -331,13 +340,13 @@ def test_inline_lag_sync_rejects_cross_member_parent_on_netbox_44(monkeypatch, s
 
 def test_parent_promotion_preserves_a_channel_sub_interface():
     """Keep channel subinterfaces unchanged across supported NetBox versions."""
-    from netbox_librenms_plugin.views.sync.interfaces import _parent_child_needs_promotion
+    from netbox_librenms_plugin.interface_relationships import parent_child_needs_promotion
 
     device = make_device("parent-channel-preservation")
     child = make_interface(device, "Ethernet1:1")
     child.channel_id = 1
 
-    assert not _parent_child_needs_promotion(child)
+    assert not parent_child_needs_promotion(child)
 
 
 def test_inline_bridge_sync_sets_the_bridge_relationship(settings):
@@ -647,20 +656,17 @@ def test_failed_parent_sync_restores_the_source_type_and_relationship():
     """Restore both source mutations when NetBox rejects the prepared parent edge."""
     from django.core.exceptions import ValidationError
 
-    from netbox_librenms_plugin.views.sync.interfaces import (
-        _apply_interface_relationship,
-        _promote_parent_child,
-    )
+    from netbox_librenms_plugin.interface_apply import apply_interface_relationship, promote_parent_child
 
     device = make_device("parent-source-restore")
     child = make_interface(device, "nic0", iface_type="1000base-t")
 
     with pytest.raises(ValidationError):
-        _apply_interface_relationship(
+        apply_interface_relationship(
             child,
             "parent",
             child,
-            prepare_source=lambda source: _promote_parent_child(source, with_restore=True),
+            prepare_source=lambda source: promote_parent_child(source, with_restore=True),
         )
 
     assert child.type == "1000base-t"
@@ -677,7 +683,7 @@ def test_relationship_column_renders_bridge_in_the_existing_column():
     html = str(
         table.render_parent(
             None,
-            stamp_rule_decision(
+            stamp_row_plan(
                 {
                     **_PORT_KEYS_UNSET,
                     "port_id": 103,
@@ -757,44 +763,39 @@ def test_interface_selection_and_inline_action_include_bridge_dependencies():
     assert "`${relation}_port_id`" in source
 
 
-def test_device_interface_lookup_prefetches_bridge(db, django_assert_num_queries, settings):
-    """Render device bridge state without a query for each matched interface."""
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-    from netbox_librenms_plugin.views.object_sync.devices import DeviceInterfaceTableView
-
-    device = make_device("device-bridge-prefetch")
-    bridge = make_interface(device, "vmbr0", iface_type="virtual")
-    member = make_interface(device, "nic0")
-    member.bridge = bridge
-    member.save(update_fields=["bridge"])
-    view = DeviceInterfaceTableView()
-    view.setup(make_request("get"))
+@pytest.mark.django_db
+def test_the_tab_reads_the_same_queries_for_more_linked_interfaces(client, settings):
+    """The rows plan their LAG, parent and bridge links against one state, so a link costs no query."""
     configure_default_librenms_server(settings)
-    view._librenms_api = LibreNMSAPI(server_key="default")
+    client.force_login(make_superuser("tab-linked-queries-user"))
 
-    maps = view._build_interface_lookup_maps([device])[device.pk]
+    def page_queries(count, first_port):
+        """Return the queries of the tab with *count* members of a LAG, sub-interfaces and bridge members."""
+        device = seed_mapping(make_device(f"tab-linked-queries-{count}"), "default", own=first_port)
+        # A port ID that two samples share has two holders, so no link would have a target.
+        lag_port, bridge_port, member, child = (first_port + offset for offset in (1, 2, 100, 200))
+        aggregate = bound_interface(device, "Po1", lag_port, iface_type="lag")
+        bridge = bound_interface(device, "vmbr0", bridge_port)
+        Interface.objects.filter(pk=bridge.pk).update(type="bridge")
+        ports = [sync_port(lag_port, "Po1", if_type="ieee8023adLag"), sync_port(bridge_port, "vmbr0", if_type="bridge")]
+        stack = []
+        for index in range(count):
+            interface = bound_interface(device, f"eth{index}", member + index, iface_type="1000base-t")
+            sub = bound_interface(device, f"eth{index}.10", child + index, iface_type="virtual")
+            Interface.objects.filter(pk=interface.pk).update(lag=aggregate)
+            Interface.objects.filter(pk=sub.pk).update(parent=interface, bridge=bridge)
+            ports.append(sync_port(member + index, f"eth{index}"))
+            ports.append(sync_port(child + index, f"eth{index}.10", if_type="l2vlan"))
+            stack += [port_pair(member + index, lag_port), port_pair(child + index, bridge_port)]
+        # Only the name rules of the OS say that vmbr0 is a bridge.
+        seed_ports(device, ports, stack, device={"os": "linux"})
+        with CaptureQueriesContext(connection) as queries:
+            response = client.get(f"{sync_page(device)}&per_page=100")
+        assert response.status_code == 200
+        page = response.content.decode()
+        assert [page.count(f'title="{label}: Match"') for label in ("LAG", "Parent", "Bridge")] == [count] * 3
+        return [query["sql"] for query in queries.captured_queries if "core_configrevision" not in query["sql"]]
 
-    with django_assert_num_queries(0):
-        assert maps["by_name"]["nic0"].bridge.pk == bridge.pk
-
-
-def test_vm_interface_lookup_prefetches_bridge(db, django_assert_num_queries, settings):
-    """Render VM bridge state without a query for each matched interface."""
-    from virtualization.models import VMInterface
-
-    from netbox_librenms_plugin.librenms_api import LibreNMSAPI
-    from netbox_librenms_plugin.tests.conftest import make_vm
-    from netbox_librenms_plugin.views.object_sync.vms import VMInterfaceTableView
-
-    vm = make_vm("vm-bridge-prefetch")
-    bridge = VMInterface.objects.create(virtual_machine=vm, name="vmbr0")
-    VMInterface.objects.create(virtual_machine=vm, name="nic0", bridge=bridge)
-    view = VMInterfaceTableView()
-    view.setup(make_request("get"))
-    configure_default_librenms_server(settings)
-    view._librenms_api = LibreNMSAPI(server_key="default")
-
-    maps = view._build_interface_lookup_maps([vm])[vm.pk]
-
-    with django_assert_num_queries(0):
-        assert maps["by_name"]["nic0"].bridge.pk == bridge.pk
+    page_queries(1, 1000)
+    small, large = page_queries(2, 2000), page_queries(20, 3000)
+    assert len(small) == len(large)

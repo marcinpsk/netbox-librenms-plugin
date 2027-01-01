@@ -2000,7 +2000,8 @@ function writeStoredSelection(table, selection) {
 function _rowCompanionInputs(row) {
     const values = {};
     row.querySelectorAll('select[name], input[type="hidden"][name]').forEach(function (input) {
-        if (_isSelectionCompanionName(input.name)) {
+        // A disabled field submits nothing: the VLAN of the row has no choice yet.
+        if (_isSelectionCompanionName(input.name) && !input.disabled) {
             values[input.name] = input.value;
         }
     });
@@ -2055,6 +2056,8 @@ function persistTableSelection(table) {
         if (checkbox.checked) {
             selection[checkbox.value] = {
                 inputs: _rowCompanionInputs(row),
+                vlans: _chosenVlanScopes(row),
+                vlanOffer: _vlanOffer(row),
                 auto: checkbox.dataset[REQUIRED_MARKER]
                     ? 'required'
                     : checkbox.dataset[MEMBER_MARKER]
@@ -2114,13 +2117,14 @@ function restoreTableSelection(table) {
             // A grant names the render it was signed for: the row keeps its own, and a restored member gets one from its verify.
             if (input.name.startsWith('selection_grant_')) return;
             // A rendered row posts the state it shows now; only an off-page row posts its stored state.
-            if (_isShownStateName(input.name)) return;
+            if (_isShownStateName(input.name) || input.name.startsWith('vlan_group_')) return;
             if (input.tomselect) {
                 input.tomselect.setValue(companionInputs[input.name], true);
             } else {
                 input.value = companionInputs[input.name];
             }
         });
+        _restoreVlanScopes(row.querySelector('.vlan-edit-btn'), entry.vlans || {});
         checkbox.checked = true;
         _applySelectionMarker(checkbox, entry.auto);
         if (reverify) reverified.push(reverify);
@@ -2712,11 +2716,37 @@ function initializeVlanGroupSelects() {
     });
 }
 
-// The warning icons carry their text only in the title, so the same text is their accessible name.
-const VLAN_MISSING_ICON = ' <i class="mdi mdi-alert text-danger" role="img" title="VLAN not in NetBox" aria-label="VLAN not in NetBox"></i>';
-const VLAN_MISSING_IN_GROUP_ICON = ' <i class="mdi mdi-alert text-danger" role="img"'
-    + ' title="VLAN not in selected group—use VLAN Sync first to create it"'
-    + ' aria-label="VLAN not in selected group—use VLAN Sync first to create it"></i>';
+/** The look of a VLAN while no check has an answer for its scope. */
+const UNCHECKED_VLAN = {css: 'text-muted', state: 'unchecked'};
+
+/**
+ * Return the icon that says why a VLAN of the dialog has no NetBox VLAN, or an empty string.
+ *
+ * @param {string} state - The state of the VLAN in its scope: "unchecked", or as the server resolves it.
+ * @returns {string} The icon markup. Its text is only in the title, so the accessible name repeats it.
+ */
+function vlanStateIcon(state) {
+    if (state === 'resolved' || state === 'unchecked') return '';
+    const ambiguous = state === 'ambiguous';
+    const text = ambiguous
+        ? 'Several NetBox VLANs match this VID—choose a VLAN group'
+        : 'VLAN not in the selected scope—use VLAN Sync first to create it';
+    const color = ambiguous ? 'text-warning' : 'text-danger';
+    return ` <i class="mdi mdi-alert ${color}" role="img" title="${text}" aria-label="${text}"></i>`;
+}
+
+/**
+ * Return the scope name that the tooltip of a VLAN shows.
+ *
+ * @param {string} state - The state of the VLAN in its scope.
+ * @param {string} scopeName - The name of the chosen scope.
+ * @returns {string}
+ */
+function vlanScopeText(state, scopeName) {
+    if (state === 'resolved') return scopeName;
+    if (state === 'unchecked') return `${scopeName} (state not checked)`;
+    return state === 'ambiguous' ? '\u26A0 Ambiguous' : '\u26A0 Not in NetBox';
+}
 
 /**
  * Open the VLAN detail modal for a specific interface.
@@ -2727,7 +2757,7 @@ const VLAN_MISSING_IN_GROUP_ICON = ' <i class="mdi mdi-alert text-danger" role="
 function openVlanDetailModal(btn) {
     const interfaceName = btn.dataset.interface;
     const rowKey = btn.dataset.rowKey;
-    const deviceId = btn.dataset.deviceId;
+    const {objectType, deviceId} = btn.dataset;
     const vlans = JSON.parse(btn.dataset.vlans);
     const vlanGroups = JSON.parse(btn.dataset.vlanGroups);
 
@@ -2738,6 +2768,7 @@ function openVlanDetailModal(btn) {
     const modal = document.getElementById('vlanDetailModal');
     modal.dataset.currentInterface = interfaceName;
     modal.dataset.currentRowKey = rowKey;
+    modal.dataset.currentObjectType = objectType;
     modal.dataset.currentDeviceId = deviceId;
 
     // Clear any stale error from a previous save attempt
@@ -2753,14 +2784,9 @@ function openVlanDetailModal(btn) {
 
         // VID cell
         const tdVid = document.createElement('td');
-        const vidSpan = document.createElement('span');
-        vidSpan.className = vlan.css;
-        vidSpan.textContent = vlan.vid;
-        if (vlan.missing) {
-            vidSpan.innerHTML += VLAN_MISSING_ICON;
-        }
-        tdVid.appendChild(vidSpan);
+        tdVid.appendChild(document.createElement('span'));
         tr.appendChild(tdVid);
+        _showVlanState(tr, vlan.vid, vlan);
 
         // Type cell
         const tdType = document.createElement('td');
@@ -2777,22 +2803,27 @@ function openVlanDetailModal(btn) {
             select.dataset.interface = interfaceName;
             select.dataset.rowKey = rowKey;
 
+            if (!vlan.scope) {
+                // No scope is chosen: the user must pick one before the row submits a choice.
+                const placeholder = new Option('-- Choose a VLAN group --', '', true, true);
+                placeholder.disabled = true;
+                select.appendChild(placeholder);
+            }
             vlanGroups.forEach(group => {
                 const option = document.createElement('option');
                 option.value = group.id;
                 option.textContent = group.scope ? `${group.name} (${group.scope})` : group.name;
-                if (String(group.id) === String(vlan.group_id)) {
+                if (group.id === vlan.scope) {
                     option.selected = true;
                 }
                 select.appendChild(option);
             });
 
-            // On change, update the hidden input for this VLAN immediately
+            // The dialog shows the new state; only Save changes the row.
+            select.dataset.chosen = String(Boolean(vlan.chosen));
             select.addEventListener('change', function () {
-                updateHiddenVlanGroupInput(rowKey, vlan.vid, this.value);
-
-                // Re-verify VLAN colors after group change
-                verifyVlanInGroup(this, deviceId, vlan.vid, vlan.type, this.value);
+                this.dataset.chosen = 'true';
+                verifyVlanInGroup(this, objectType, deviceId, vlan.vid, vlan.type, this.value);
             });
 
             tdGroup.appendChild(select);
@@ -2812,31 +2843,180 @@ function openVlanDetailModal(btn) {
 }
 
 /**
- * Update the hidden input for a specific VLAN group assignment.
+ * Update the hidden input that submits the scope of one VLAN.
  *
  * @param {string} rowKey - Stable LibreNMS port ID
  * @param {number} vid - VLAN ID
- * @param {string} groupId - Selected group ID
+ * @param {string} scope - Selected scope: "global" or "group:<id>"
  */
-function updateHiddenVlanGroupInput(rowKey, vid, groupId) {
+function updateHiddenVlanGroupInput(rowKey, vid, scope) {
     const input = document.querySelector(
         `input.vlan-group-hidden[name="vlan_group_${rowKey}_${vid}"]`
     );
     if (input) {
-        input.value = groupId;
+        input.value = scope;
+        input.disabled = false;
     }
 }
 
 /**
- * Verify if a VLAN exists in the selected group and update the modal row status.
- * Also updates the css property in the edit button's data-vlans so that when
- * the modal is saved, the inline summary can be re-rendered with correct colors.
+ * Return the scopes that the user chose for one row in the dialog.
+ *
+ * A scope that the page rendered, or that the user applied to all rows, is not a choice for the row.
+ *
+ * @param {HTMLTableRowElement} row - The table row.
+ * @returns {Object<string, string>} The scope by VID.
+ */
+function _chosenVlanScopes(row) {
+    const button = row.querySelector('.vlan-edit-btn');
+    const chosen = button ? JSON.parse(button.dataset.vlans).filter((vlan) => vlan.chosen) : [];
+    return Object.fromEntries(chosen.map(({vid, scope}) => [String(vid), scope]));
+}
+
+/**
+ * Return the VIDs of a row and the scopes that its owner offers, or null for a row without a VLAN dialog.
+ *
+ * @param {HTMLTableRowElement} row - The table row.
+ * @returns {{vids: string[], scopes: string[]}|null}
+ */
+function _vlanOffer(row) {
+    const button = row.querySelector('.vlan-edit-btn');
+    if (!button) return null;
+    return {
+        vids: JSON.parse(button.dataset.vlans).map((vlan) => String(vlan.vid)),
+        scopes: JSON.parse(button.dataset.vlanGroups).map((group) => group.id),
+    };
+}
+
+/**
+ * Give the selected rows of other pages the scopes that the user applied to all rows.
+ *
+ * As on the page, a row takes a scope only for a VID that it has, and only when its owner offers the scope.
+ *
+ * @param {HTMLElement} table - The interfaces table.
+ * @param {Object<string, {scope: string}>} choices - The choice by VID.
+ * @returns {void}
+ */
+function _applyVlanScopesOffPage(table, choices) {
+    const selection = readStoredSelection(table);
+    Object.entries(offPageRecords(table, selection)).forEach(([rowKey, record]) => {
+        if (!record.vlanOffer) return;
+        record.vlanOffer.vids.forEach((vid) => {
+            const choice = choices[vid];
+            if (!choice || !record.vlanOffer.scopes.includes(choice.scope)) return;
+            record.inputs[`vlan_group_${rowKey}_${vid}`] = choice.scope;
+            // The choice for all rows replaces the choice for this row.
+            delete record.vlans[vid];
+        });
+    });
+    writeStoredSelection(table, selection);
+}
+
+/**
+ * Give a rendered row the scopes that the user chose for it on an earlier page.
+ *
+ * No check runs, so a VLAN with another scope than the rendered one shows no state.
+ *
+ * @param {HTMLElement|null} btn - The edit button of the row.
+ * @param {Object<string, string>} scopes - The chosen scope by VID.
+ * @returns {void}
+ */
+function _restoreVlanScopes(btn, scopes) {
+    if (!btn) return;
+    const choices = {};
+    Object.entries(scopes).forEach(([vid, scope]) => {
+        choices[vid] = {scope: scope, chosen: true, ...UNCHECKED_VLAN};
+    });
+    _applyVlanScopes(btn, choices);
+}
+
+/**
+ * Give one row the scopes *choices*: its hidden inputs, the data of its dialog, and its VLAN cell.
+ *
+ * The state and the colour of a choice belong to its scope and to the interface of this row.
+ *
+ * @param {HTMLElement|null} btn - The edit button of the row.
+ * @param {Object<string, {scope: string, css: string, state: string, chosen: boolean}>} choices - By VID.
+ * @returns {boolean} Whether the row has a VLAN with one of the choices.
+ */
+function _applyVlanScopes(btn, choices) {
+    if (!btn) return false;
+    const vlans = JSON.parse(btn.dataset.vlans);
+    const groups = JSON.parse(btn.dataset.vlanGroups);
+    let changed = false;
+    vlans.forEach(function (vlan) {
+        if (!Object.hasOwn(choices, String(vlan.vid))) return;
+        const choice = choices[String(vlan.vid)];
+        // Another member can offer other groups, so a row takes only a scope that it offers.
+        const group = groups.find((offered) => offered.id === choice.scope);
+        if (!group) return;
+        // Without a check of this row, a scope that stays keeps its state and its colour.
+        if (vlan.scope !== choice.scope || choice.state !== UNCHECKED_VLAN.state) {
+            vlan.css = choice.css;
+            vlan.state = choice.state;
+        }
+        vlan.chosen = choice.chosen;
+        vlan.scope = choice.scope;
+        vlan.group_name = group.name;
+        updateHiddenVlanGroupInput(btn.dataset.rowKey, vlan.vid, choice.scope);
+        changed = true;
+    });
+    if (!changed) return false;
+    btn.dataset.vlans = JSON.stringify(vlans);
+    const summary = btn.previousElementSibling;
+    if (summary && summary.tagName === 'SPAN') _renderVlanSummary(summary, vlans);
+    return true;
+}
+
+/**
+ * Repaint the VLANs of a cell and their tooltip.
+ *
+ * @param {HTMLElement} summary - The summary element of the cell.
+ * @param {Object[]} vlans - The VLANs of the row, as the edit button holds them.
+ * @returns {void}
+ */
+function _renderVlanSummary(summary, vlans) {
+    summary.title = vlans
+        .map((vlan) => `VLAN ${vlan.vid}(${vlan.type}) \u2192 ${vlanScopeText(vlan.state, vlan.group_name)}`)
+        .join('\n');
+    const MAX_INLINE = 3;
+    let html = vlans
+        .slice(0, MAX_INLINE)
+        .map((vlan) => `<span class="${vlan.css}">${vlan.vid}(${vlan.type})${vlanStateIcon(vlan.state)}</span>`)
+        .join(', ');
+    if (vlans.length > MAX_INLINE) {
+        html += ` <span class="text-muted">+${vlans.length - MAX_INLINE} more</span>`;
+    }
+    summary.innerHTML = html;
+}
+
+/**
+ * Show the state of a VLAN on its row of the dialog, and keep it there for Save.
+ *
+ * @param {HTMLTableRowElement} row - The row of the dialog.
+ * @param {number} vid - The VLAN ID.
+ * @param {{css: string, state: string}} vlan - The colour and the state.
+ * @returns {void}
+ */
+function _showVlanState(row, vid, {css, state}) {
+    const span = row.querySelector('td:first-child span');
+    span.className = css;
+    span.innerHTML = vid + vlanStateIcon(state);
+    row.dataset.resolvedCss = css;
+    row.dataset.resolvedState = state;
+}
+
+/**
+ * Resolve a VLAN in the selected scope and show its state in the dialog. Save applies it to the row.
+ *
+ * Without an answer, the dialog shows and saves no state for the scope.
  *
  * @param {HTMLSelectElement} select - The group dropdown in the modal
- * @param {string} deviceId - Device ID for API call
+ * @param {string} objectType - "device" or "virtualmachine": the object that has the interface
+ * @param {string} deviceId - The primary key of this object
  * @param {number} vid - VLAN ID to verify
  * @param {string} vlanType - "U" for untagged, "T" for tagged
- * @param {string} groupId - Selected group ID
+ * @param {string} scope - Selected scope: "global" or "group:<id>"
  */
 let pendingVlanVerifications = 0;
 
@@ -2850,15 +3030,11 @@ function _vlanVerifyEnd(saveBtn) {
     if (saveBtn && pendingVlanVerifications === 0) saveBtn.disabled = false;
 }
 
-function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
+function verifyVlanInGroup(select, objectType, deviceId, vid, vlanType, scope) {
+    _showVlanState(select.closest('tr'), vid, UNCHECKED_VLAN);
 
     const saveBtn = document.getElementById('saveVlanGroups');
     _vlanVerifyStart(saveBtn);
-
-    // Capture rowKey before the async fetch to avoid stale closure if the modal
-    // is opened for a different interface while this request is in flight.
-    const modal = document.getElementById('vlanDetailModal');
-    const capturedRowKey = modal?.dataset.currentRowKey;
 
     const csrfToken = getCsrfToken();
     if (!csrfToken) {
@@ -2873,9 +3049,10 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
             'X-CSRFToken': csrfToken
         },
         body: JSON.stringify({
+            object_type: objectType,
             device_id: deviceId,
             interface_name: select.dataset.interface,
-            vlan_group_id: groupId,
+            scope: scope,
             vid: String(vid),
             vlan_type: vlanType
         })
@@ -2887,48 +3064,9 @@ function verifyVlanInGroup(select, deviceId, vid, vlanType, groupId) {
             return response.json();
         })
         .then(data => {
-            if (select.value !== groupId) return;
+            if (select.value !== scope) return;
             if (data.status === 'success') {
-                const newCss = data.css_class || 'text-danger';
-                const isMissing = data.is_missing;
-
-                // Update the VID color and warning icon in the modal row
-                const row = select.closest('tr');
-                if (row) {
-                    const vidSpan = row.querySelector('td:first-child span');
-                    if (vidSpan) {
-                        vidSpan.className = newCss;
-                        // Update warning icon
-                        const existingIcon = vidSpan.querySelector('.mdi-alert');
-                        if (isMissing && !existingIcon) {
-                            vidSpan.innerHTML = vid + VLAN_MISSING_IN_GROUP_ICON;
-                        } else if (!isMissing && existingIcon) {
-                            vidSpan.textContent = String(vid);
-                        }
-                    }
-                }
-
-                // Store the updated CSS on the modal row for the save handler to read
-                if (row) {
-                    row.dataset.resolvedCss = newCss;
-                    row.dataset.resolvedMissing = isMissing ? 'true' : 'false';
-                }
-
-                // Update the css in the source edit button's data-vlans
-                if (capturedRowKey) {
-                    const btn = document.querySelector(`.vlan-edit-btn[data-row-key="${capturedRowKey}"]`);
-                    if (btn) {
-                        try {
-                            const btnVlans = JSON.parse(btn.dataset.vlans);
-                            const entry = btnVlans.find(v => String(v.vid) === String(vid));
-                            if (entry) {
-                                entry.css = newCss;
-                                entry.missing = isMissing;
-                            }
-                            btn.dataset.vlans = JSON.stringify(btnVlans);
-                        } catch (e) { /* skip */ }
-                    }
-                }
+                _showVlanState(select.closest('tr'), vid, {css: data.css_class, state: data.state});
             }
         })
         .catch(err => {
@@ -2957,17 +3095,20 @@ function initializeVlanModalSave() {
 
         // Collect all group selections and resolved CSS from the modal
         const modalSelects = document.querySelectorAll('#vlanDetailTableBody .vlan-modal-group-select');
-        const vidGroupMap = {};
-        const vidCssMap = {};
-        const vidMissingMap = {};
+        const scopes = {};
+        const choices = {};
         modalSelects.forEach(select => {
-            vidGroupMap[select.dataset.vid] = select.value;
-            // Pick up resolved CSS from the verify endpoint (stored on the row)
-            const row = select.closest('tr');
-            if (row && row.dataset.resolvedCss) {
-                vidCssMap[select.dataset.vid] = row.dataset.resolvedCss;
-                vidMissingMap[select.dataset.vid] = row.dataset.resolvedMissing === 'true';
-            }
+            // A VLAN without a chosen scope stays ambiguous.
+            if (!select.value) return;
+            // The row of the dialog holds the state of the selected scope.
+            const {resolvedCss, resolvedState} = select.closest('tr').dataset;
+            scopes[select.dataset.vid] = select.value;
+            choices[select.dataset.vid] = {
+                scope: select.value,
+                css: resolvedCss,
+                state: resolvedState,
+                chosen: !applyToAll && select.dataset.chosen === 'true',
+            };
         });
 
         // Determine which buttons to update
@@ -2975,88 +3116,29 @@ function initializeVlanModalSave() {
             ? document.querySelectorAll('.vlan-edit-btn')
             : document.querySelectorAll(`.vlan-edit-btn[data-row-key="${currentRowKey}"]`);
 
-        // Apply DOM mutations (btn.dataset.vlans, hidden inputs, summary spans)
         // Called only after a successful server response when persisting, or immediately otherwise.
         function applyButtonUpdates() {
+            const tables = new Set();
+            // The check compared the VLAN with the interface of the dialog, so it says nothing about the other rows.
+            const unchecked = Object.fromEntries(
+                Object.entries(choices).map(([vid, choice]) => [vid, {...choice, ...UNCHECKED_VLAN}])
+            );
             buttonsToUpdate.forEach(btn => {
-                try {
-                    const btnVlans = JSON.parse(btn.dataset.vlans);
-                    const groups = JSON.parse(btn.dataset.vlanGroups);
-                    const btnRowKey = btn.dataset.rowKey;
-                    let changed = false;
-
-                    btnVlans.forEach(v => {
-                        if (vidGroupMap.hasOwnProperty(String(v.vid))) {
-                            const newGroupId = vidGroupMap[String(v.vid)];
-                            const matchedGroup = groups.find(g => String(g.id) === String(newGroupId));
-                            // A VC member can expose a different scoped group for the same VID.
-                            // Do not copy a source row's scoped group into a row that cannot select it.
-                            if (newGroupId && !matchedGroup) return;
-                            v.group_id = newGroupId;
-
-                            // Apply resolved missing/css state BEFORE computing group_name
-                            // so group_name reflects the verified state from the server.
-                            if (vidCssMap.hasOwnProperty(String(v.vid))) {
-                                v.css = vidCssMap[String(v.vid)];
-                                v.missing = vidMissingMap[String(v.vid)] || false;
-                            }
-
-                            if (v.missing) {
-                                v.group_name = 'Not in NetBox';
-                            } else {
-                                v.group_name = matchedGroup ? matchedGroup.name : '-- No Group (Global) --';
-                            }
-
-                            changed = true;
-
-                            // Update the hidden input for this VID on this interface
-                            const input = document.querySelector(
-                                `input.vlan-group-hidden[name="vlan_group_${btnRowKey}_${v.vid}"]`
-                            );
-                            if (input) {
-                                input.value = newGroupId;
-                            }
-                        }
-                    });
-
-                    if (changed) {
-                        btn.dataset.vlans = JSON.stringify(btnVlans);
-                        markFilterStaleRow(btn.closest('tr'));
-                        // Update the tooltip and re-render inline summary colors
-                        const summarySpan = btn.previousElementSibling;
-                        if (summarySpan && summarySpan.tagName === 'SPAN') {
-                            const tooltipLines = btnVlans.map(v =>
-                                v.missing
-                                    ? `VLAN ${v.vid}(${v.type}) \u2192 \u26A0 Not in NetBox`
-                                    : `VLAN ${v.vid}(${v.type}) \u2192 ${v.group_name}`
-                            );
-                            summarySpan.title = tooltipLines.join('\n');
-
-                            // Re-render inline VLAN summary with correct colors
-                            const MAX_INLINE = 3;
-                            const inlineParts = btnVlans.slice(0, MAX_INLINE).map(v => {
-                                const warning = v.missing
-                                    ? VLAN_MISSING_IN_GROUP_ICON
-                                    : '';
-                                return `<span class="${v.css}">${v.vid}(${v.type})${warning}</span>`;
-                            });
-                            let html = inlineParts.join(', ');
-                            if (btnVlans.length > MAX_INLINE) {
-                                const extra = btnVlans.length - MAX_INLINE;
-                                html += ` <span class="text-muted">+${extra} more</span>`;
-                            }
-                            summarySpan.innerHTML = html;
-                        }
-                    }
-                } catch (e) {
-                    // Skip buttons with invalid data
-                }
+                if (!_applyVlanScopes(btn, btn.dataset.rowKey === currentRowKey ? choices : unchecked)) return;
+                markFilterStaleRow(btn.closest('tr'));
+                tables.add(btn.closest('table'));
             });
+            tables.forEach((table) => commitSelectionChange(table));
+            // A selected row submits the new scope from every page.
+            if (applyToAll) {
+                const all = new Set(Array.from(buttonsToUpdate, (btn) => btn.closest('table')));
+                all.forEach((table) => _applyVlanScopesOffPage(table, choices));
+            }
         }
 
         // Persist overrides in server cache so other table pages pick them up
-        if (applyToAll && Object.keys(vidGroupMap).length > 0) {
-            const deviceId = modalEl.dataset.currentDeviceId;
+        if (applyToAll && Object.keys(scopes).length > 0) {
+            const {currentObjectType: objectType, currentDeviceId: deviceId} = modalEl.dataset;
             const csrfToken = getCsrfToken();
             if (!csrfToken) {
                 // Can't persist without a CSRF token; surface it via the same error UI the
@@ -3078,8 +3160,9 @@ function initializeVlanModalSave() {
                     'X-CSRFToken': csrfToken
                 },
                 body: JSON.stringify({
+                    object_type: objectType,
                     device_id: deviceId,
-                    vid_group_map: vidGroupMap,
+                    choices: scopes,
                     server_key: syncServerKey() || null
                 })
             }).then(response => {

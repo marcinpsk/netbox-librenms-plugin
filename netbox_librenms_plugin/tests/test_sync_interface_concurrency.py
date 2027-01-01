@@ -6,10 +6,10 @@ from threading import Event
 
 import pytest
 
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_mapping_row
 from django.apps import apps
 
-from netbox_librenms_plugin import source_cache
+from netbox_librenms_plugin import interface_apply, source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.server_mappings import read_mapping
@@ -92,14 +92,14 @@ def test_selected_vc_target_is_locked_through_interface_sync(settings, monkeypat
         "port_id": 101,
     }
     seed_ports(page_device, [port])
-    real_resolve = SyncInterfacesView._resolve_device_interface
+    real_plan = SyncInterfacesView._plan_rows
 
-    def pause_after_validation(self, *args, **kwargs):
+    def pause_after_the_owner_lock(self, *args, **kwargs):
         validation_done.set()
         assert release_sync.wait(5), "test did not release the sync transaction"
-        return real_resolve(self, *args, **kwargs)
+        return real_plan(self, *args, **kwargs)
 
-    monkeypatch.setattr(SyncInterfacesView, "_resolve_device_interface", pause_after_validation)
+    monkeypatch.setattr(SyncInterfacesView, "_plan_rows", pause_after_the_owner_lock)
 
     def sync_interface():
         close_old_connections()
@@ -203,7 +203,7 @@ def _run_vlan_scope_sync(*, move_target, suffix, settings):
                     "select": ["10"],
                     "server_key": server_key,
                     "device_selection_10": str(target_device.pk),
-                    "vlan_group_10_100": str(vlan_group.pk),
+                    "vlan_group_10_100": f"group:{vlan_group.pk}",
                     "exclude_columns": ["mac_address", "mtu", "speed", "type"],
                 },
                 user=thread_user,
@@ -423,15 +423,16 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
     resolved = {10: Event(), 11: Event()}
     second_attempt_started = Event()
     release_first = Event()
-    real_resolve = SyncInterfacesView._resolve_vm_interface
+    real_plan = SyncInterfacesView._plan_rows
     real_attempt = SyncInterfacesView._sync_attempt
 
-    def pause_after_resolution(self, vm, interface_name, port_id, *args, **kwargs):
-        interface = real_resolve(self, vm, interface_name, port_id, *args, **kwargs)
+    def pause_after_the_plan(self, *args, **kwargs):
+        state, plans = real_plan(self, *args, **kwargs)
+        (port_id,) = plans
         resolved[port_id].set()
         if port_id == 10:
             assert release_first.wait(5), "test did not release the first VM sync"
-        return interface
+        return state, plans
 
     def observed_attempt(self, visible_port_ids, *args, **kwargs):
         # The second post read its snapshot before it starts the attempt.
@@ -439,7 +440,7 @@ def test_vm_sync_serializes_duplicate_display_name_resolution(settings, monkeypa
             second_attempt_started.set()
         return real_attempt(self, visible_port_ids, *args, **kwargs)
 
-    monkeypatch.setattr(SyncInterfacesView, "_resolve_vm_interface", pause_after_resolution)
+    monkeypatch.setattr(SyncInterfacesView, "_plan_rows", pause_after_the_plan)
     monkeypatch.setattr(SyncInterfacesView, "_sync_attempt", observed_attempt)
 
     def sync_port(port_id):
@@ -665,6 +666,67 @@ def test_inline_relationship_rechecks_migrated_donor_after_lock():
     assert child.parent_id is None
 
 
+@pytest.mark.parametrize("action", ["bulk", "row", "rebind", "link"])
+@pytest.mark.parametrize("page", ["donor", "member of the donor's chassis"])
+def test_a_merge_that_commits_while_a_write_waits_for_the_owner_lock_makes_the_source_read_only(
+    client, settings, page, action
+):
+    """The merge marks the holder of the mapping, the chassis master, after the request read the snapshot."""
+    from dcim.models import Device
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.tests.conftest import make_device, make_superuser
+    from netbox_librenms_plugin.tests.interface_sync_post_helpers import bound_interface, sync_port
+    from netbox_librenms_plugin.tests.lock_conflict_helpers import commit_when_waited
+
+    server_key = configure_default_librenms_server(settings)
+    client.force_login(make_superuser("merge-race-user"))
+    if page == "donor":
+        donor = page_device = make_device("merge-race-donor")
+    else:
+        _chassis, (donor, page_device) = make_virtual_chassis_members("merge-race")
+    seed_mapping(donor, server_key, own=501)
+    winner = make_device("merge-race-winner")
+    parent = bound_interface(page_device, "Ethernet2/1", 1)
+    child = bound_interface(page_device, "Ethernet2/1.10", 2, iface_type="virtual")
+    # Port 3 reports the name of the interface that the gone port 9 holds.
+    stale = bound_interface(page_device, "Ethernet2/2", 9)
+    seed_ports(
+        page_device,
+        [
+            sync_port(1, "Ethernet2/1", alias="uplink"),
+            sync_port(2, "Ethernet2/1.10", if_type="l2vlan"),
+            sync_port(3, "Ethernet2/2"),
+        ],
+    )
+
+    def post_action():
+        kwargs = {"object_type": "device", "object_id": page_device.pk}
+        if action in ("bulk", "row"):
+            extra = {"sync_one": "1"} if action == "row" else None
+            return post_interface_sync(client, page_device, [1, 2], htmx=False, extra=extra)
+        if action == "rebind":
+            url = reverse("plugins:netbox_librenms_plugin:rebind_interface_port", kwargs=kwargs)
+            data = {"rebind_one": "3", "rebind_expected_port_3": "9", "device_selection_3": str(page_device.pk)}
+        else:
+            url = reverse("plugins:netbox_librenms_plugin:sync_interface_parent", kwargs=kwargs)
+            data = {"port_id": "2", "parent_port_id": "1"}
+        return client.post(f"{url}?interface_name_field=ifName", {"server_key": server_key, **data})
+
+    merged = seed_mapping(Device(), server_key, migrated_to=winner.pk, save=False)
+    response = commit_when_waited(lambda other: seed_mapping_row(donor, merged, connection=other), post_action)
+
+    texts = (
+        [response.json()["error"]]
+        if action == "link"
+        else [text for _level, text in messages_on(response.wsgi_request)]
+    )
+    assert len(texts) == 1 and "migrated" in texts[0]
+    for interface in (parent, child, stale):
+        interface.refresh_from_db()
+    assert (parent.description, child.parent_id, read_mapping(stale).own_id(server_key)) == ("", None, 9)
+
+
 def test_inline_relationship_does_not_lock_unrelated_interfaces():
     """A single parent update must not lock every interface on the Device."""
     from django.contrib.auth import get_user_model
@@ -760,7 +822,6 @@ def test_bulk_relationship_pass_skips_scope_locks_without_selected_edges(client,
     from netbox_librenms_plugin.tests.conftest import make_device, make_interface
     from netbox_librenms_plugin.tests.view_test_helpers import make_superuser
     from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-    from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
 
     server_key = configure_default_librenms_server(settings)
     device = seed_mapping(make_device("bulk-unrelated-edge"), "default", own=501)
@@ -778,19 +839,19 @@ def test_bulk_relationship_pass_skips_scope_locks_without_selected_edges(client,
     seed_ports(device, ports, [port_pair(20, 30)])
     client.force_login(make_superuser("bulk-unrelated-edge-user"))
     pass_locks = []
-    real_pass = SyncInterfacesView._sync_interface_relationships
+    real_pass = interface_apply._write_links
 
     def record_locked_select(execute, sql, params, many, context):
         if "FOR UPDATE" in sql.upper():
             pass_locks.append(sql)
         return execute(sql, params, many, context)
 
-    def observed_pass(self, *args, **kwargs):
+    def observed_pass(*args):
         # The real attempt calls the pass with its own selection; this only records the locks of the pass.
         with connection.execute_wrapper(record_locked_select):
-            return real_pass(self, *args, **kwargs)
+            return real_pass(*args)
 
-    monkeypatch.setattr(SyncInterfacesView, "_sync_interface_relationships", observed_pass)
+    monkeypatch.setattr(interface_apply, "_write_links", observed_pass)
 
     post_interface_sync(client, device, [10], htmx=False)
 
@@ -867,7 +928,7 @@ def test_relationship_scope_lock_blocks_new_virtual_chassis_members():
                 cursor.execute("SET statement_timeout = '5s'")
             with transaction.atomic():
                 page = Device.objects.get(pk=page_device.pk)
-                locked_page, _locked_ids = _lock_relationship_scope(page)
+                locked_page, _locked_ids = _lock_relationship_scope(page, Device.objects.all())
                 assert locked_page is not None
                 scope_locked.set()
                 assert release_scope.wait(5), "test did not release the relationship scope"

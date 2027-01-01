@@ -434,12 +434,6 @@ class TestStoredLibreNMSIdentifiers:
 
 
 class TestSmallRenderingAndShapeHelpers:
-    def test_missing_vlan_warning_only_marks_missing_vids(self):
-        from netbox_librenms_plugin.utils import get_missing_vlan_warning
-
-        assert "mdi-alert" in get_missing_vlan_warning(100, [100, 200])
-        assert get_missing_vlan_warning(999, [100, 200]) == ""
-
     @pytest.mark.parametrize(
         ("stored", "expected"),
         [(42, True), (" 42 ", True), (True, False), ({"default": 42}, False), (None, False), ("abc", False)],

@@ -41,7 +41,7 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import (
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import ip_address_row, port_pair, port_vlans, seed_ip_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on, submit_ip_selection
-from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
+from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView, _skipped_text
 
 IN_SCOPE = {"name__startswith": "eth"}
 NO_LAG = {"lag__isnull": True}
@@ -103,8 +103,12 @@ def _interfaces(owner):
     return {interface.name: interface for interface in VMInterface.objects.filter(virtual_machine=owner)}
 
 
-def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx=False):
-    """Post the interface sync of *owner* for *port_ids*; every column is synced unless excluded."""
+def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx=False, vlans=()):
+    """
+    Post the interface sync of *owner* for *port_ids*; every column is synced unless excluded.
+
+    *vlans* names each ``<port ID>_<VID>`` that the form submits with the Global scope.
+    """
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_interfaces",
         kwargs={"object_type": object_type, "object_id": owner.pk},
@@ -114,6 +118,7 @@ def _post_sync(client, owner, object_type, port_ids, *, exclude_columns=(), htmx
         "interface_name_field": "ifName",
         "select": [str(port_id) for port_id in port_ids],
         "exclude_columns": list(exclude_columns),
+        **{f"vlan_group_{key}": "global" for key in vlans},
     }
     headers = {"HTTP_HX_REQUEST": "true"} if htmx else {}
     return client.post(url, data, **headers)
@@ -140,13 +145,13 @@ def test_an_owner_that_leaves_the_view_scope_before_its_lock_gives_the_skip_not_
     )
     user = grant(user, "change", interface_model)
     user = grant(user, "view", owner_model, constraints={"description": ""})
-    real_lock = SyncInterfacesView._lock_sync_scope
+    real_lock = SyncInterfacesView._lock_owners
 
-    def owner_leaves_the_view_scope(self, obj, *args, **kwargs):
+    def owner_leaves_the_view_scope(self, obj):
         owner_model.objects.filter(pk=obj.pk).update(description="moved out of the view scope")
-        return real_lock(self, obj, *args, **kwargs)
+        return real_lock(self, obj)
 
-    monkeypatch.setattr(SyncInterfacesView, "_lock_sync_scope", owner_leaves_the_view_scope)
+    monkeypatch.setattr(SyncInterfacesView, "_lock_owners", owner_leaves_the_view_scope)
     client.force_login(user)
 
     response = _post_sync(client, owner, object_type, [1], exclude_columns=("vlans",))
@@ -223,8 +228,9 @@ def test_the_relationship_pass_cannot_move_a_row_out_of_the_scope(client, attemp
 
 
 @pytest.mark.django_db
-def test_a_row_that_only_the_relationship_pass_wrote_is_checked_and_named(client):
-    """The pass promotes the aggregate ``Po1``, which the user did not select, to ``type=lag``."""
+def test_a_row_that_the_relationship_pass_takes_out_of_the_scope_is_named(client):
+    """The pass promotes the aggregate ``Po1`` to ``type=lag`` after its own columns, which stay in the scope."""
+    InterfaceTypeMapping.objects.all().delete()
     device = seed_mapping(make_device("written-scope-aggregate"), "default", own=501)
     bound_interface(device, "Po1", 100)
     seed_ports(
@@ -235,7 +241,7 @@ def test_a_row_that_only_the_relationship_pass_wrote_is_checked_and_named(client
     change = [IN_SCOPE, {"name": "Po1", "type": "other"}]
     client.force_login(_user("written-scope-aggregate-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("Po1 (change)")]
     assert Interface.objects.get(device=device, name="Po1").type == "other"
@@ -292,30 +298,6 @@ def test_the_relationship_pass_takes_the_owner_visibility_from_the_selection(cli
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     member.refresh_from_db()
     assert (member.description, member.lag_id) == ("new", aggregate.pk)
-
-
-@pytest.mark.django_db
-def test_a_relationship_pass_that_cannot_lock_its_owner_is_not_a_silent_success(client, monkeypatch):
-    """Error injection: the owner lock of the relationship pass finds no owner."""
-    from netbox_librenms_plugin.views.sync import interfaces as interfaces_view
-
-    device = seed_mapping(make_device("written-scope-no-relationship-owner"), "default", own=501)
-    synced_interface(device, "eth1", 1)
-    bound_interface(device, "Po1", 100, iface_type="lag")
-    seed_ports(
-        device,
-        [sync_port(1, "eth1", alias="new"), sync_port(100, "Po1", if_type="ieee8023adLag")],
-        [port_pair(1, 100)],
-    )
-    client.force_login(_user("written-scope-no-relationship-owner-user", Device, Interface))
-    monkeypatch.setattr(interfaces_view, "_lock_relationship_scope", lambda obj, owner_queryset=None: (None, set()))
-
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
-
-    assert messages_on(response.wsgi_request) == [
-        ("warning", interfaces_view.RELATIONSHIPS_NOT_SYNCED),
-        ("success", SYNCED),
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -400,7 +382,7 @@ def test_a_sync_whose_rows_are_all_in_scope_syncs_every_row(client, attempts, fl
     )
     client.force_login(_user("written-scope-inside-user", Device, Interface, add=IN_SCOPE, change=IN_SCOPE))
 
-    response = _post_sync(client, device, "device", [10, 11])
+    response = _post_sync(client, device, "device", [10, 11], vlans=["10_100"])
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     assert len(attempts) == 1
@@ -474,7 +456,7 @@ def test_a_change_of_only_the_tagged_vlans_is_checked(client):
     seed_ports(device, [sync_port(10, "eth0", **port_vlans(None, None, [100]))])
     client.force_login(_user("written-scope-tagged-user", Device, Interface, change={"tagged_vlans__isnull": True}))
 
-    response = _post_sync(client, device, "device", [10], exclude_columns=("mac_address",))
+    response = _post_sync(client, device, "device", [10], exclude_columns=("mac_address",), vlans=["10_100"])
 
     assert messages_on(response.wsgi_request) == [_refused("eth0 (change)")]
     assert not interface.tagged_vlans.exists()
@@ -506,7 +488,7 @@ def test_a_final_state_in_the_change_scope_is_saved_through_an_intermediate_stat
     change = [{"description": "old", "mode": "access"}, {"description": "new", "mode": "tagged"}]
     client.force_login(_user("written-scope-final-state-user", Device, Interface, change=change))
 
-    response = _post_sync(client, device, "device", [1])
+    response = _post_sync(client, device, "device", [1], vlans=["1_100"])
 
     assert messages_on(response.wsgi_request) == [("success", SYNCED)]
     interface.refresh_from_db()
@@ -536,18 +518,19 @@ def test_the_attribute_pass_names_a_refused_row_that_the_user_may_only_change(cl
 
 @pytest.mark.django_db
 def test_the_relationship_pass_names_a_refused_row_that_the_user_may_only_change(client):
-    """The pass finds the aggregate through its port, and the user may change it but not view it."""
+    """The pass promotes an aggregate that the user may change but not view."""
+    InterfaceTypeMapping.objects.all().delete()
     device = seed_mapping(make_device("written-scope-hidden-aggregate"), "default", own=501)
     aggregate = bound_interface(device, "private-current", 100)
     seed_ports(
         device,
-        [sync_port(1, "eth1"), sync_port(100, "Po1", if_type="ieee8023adLag")],
+        [sync_port(1, "eth1"), sync_port(100, "private-current", if_type="ieee8023adLag")],
         [port_pair(1, 100)],
     )
     change = [IN_SCOPE, {"type": "other"}]
     client.force_login(_user("written-scope-hidden-aggregate-user", Device, Interface, view=IN_SCOPE, change=change))
 
-    response = _post_sync(client, device, "device", [1], exclude_columns=("vlans",))
+    response = _post_sync(client, device, "device", [1, 100], exclude_columns=("vlans",))
 
     assert messages_on(response.wsgi_request) == [_refused("private-current (change)")]
     assert Interface.objects.get(pk=aggregate.pk).type == "other"
@@ -654,11 +637,10 @@ def texts_that_read_a_name(tree):
             reads = (
                 isinstance(node.left, ast.Constant) and isinstance(node.left.value, str) and _reads_a_name(node.right)
             )
-        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        elif isinstance(node, ast.Call):
+            called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", None)
             values = [*node.args, *(keyword.value for keyword in node.keywords)]
-            reads = (node.func.attr == "format" and any(_reads_a_name(value) for value in values)) or (
-                node.func.attr == "_record_skipped_conflict" and bool(node.args) and _reads_a_name(node.args[0])
-            )
+            reads = called in ("format", _skipped_text.__name__) and any(_reads_a_name(value) for value in values)
         else:
             reads = False
         if reads:
@@ -674,7 +656,9 @@ def texts_that_read_a_name(tree):
         ("'%s kept' % (row.name,)", ["'%s kept' % (row.name,)"]),
         ("'{} kept'.format(row.name)", ["'{} kept'.format(row.name)"]),
         ("'{name} kept'.format(name=row.name)", ["'{name} kept'.format(name=row.name)"]),
-        ("self._record_skipped_conflict(row.name, 'why')", ["self._record_skipped_conflict(row.name, 'why')"]),
+        ("_skipped_text(row.name, 'why')", ["_skipped_text(row.name, 'why')"]),
+        ("_skipped_text(reason='why', name=row.name)", ["_skipped_text(reason='why', name=row.name)"]),
+        ("_skipped_text(selection.shown(row), 'why')", []),
         ("f'{self._shown(row)} kept'", []),
         ("'%s kept' % self._shown(row)", []),
         ("logger.warning('%s kept', row.name)", []),
@@ -692,7 +676,7 @@ def test_no_text_of_the_sync_view_takes_an_interface_name_past_the_display_rule(
     module = ast.parse(inspect.getsource(interfaces))
     view = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == "SyncInterfacesView")
 
-    assert texts_that_read_a_name(view) == [], "an interface name reaches a text without _shown()"
+    assert texts_that_read_a_name(view) == [], "an interface name reaches a text without _RowSelection.shown()"
 
 
 # ---------------------------------------------------------------------------

@@ -396,26 +396,6 @@ def group_ranks(groups, device):
     }
 
 
-def select_most_specific_group(groups, device):
-    """
-    Return the most specific of the VLAN *groups* for *device* (see :func:`group_ranks`), or None when several tie.
-
-    Args:
-        groups: List of VLANGroup objects that all contain the same VID
-        device: NetBox Device object
-
-    Returns:
-        VLANGroup or None if no clear winner (e.g., multiple groups at same priority level)
-
-    """
-    if not device or not groups:
-        return None
-    ranks = group_ranks(groups, device)
-    best = min(ranks.values())
-    nearest = [group for group in groups if ranks[group.pk] == best]
-    return nearest[0] if len(nearest) == 1 else None
-
-
 def ancestors(obj):
     """
     Get all ancestors of a hierarchical object (location, region, site group).

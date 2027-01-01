@@ -135,8 +135,10 @@ def test_a_member_repaint_without_a_filter_marks_nothing(page):
 
 
 def _vlan_modal_page():
-    vlans = json.dumps([{"vid": 100, "type": "U", "group_id": "", "group_name": "Global", "css": "text-danger"}])
-    groups = json.dumps([{"id": "", "name": "Global"}, {"id": "7", "name": "campus"}])
+    vlans = json.dumps(
+        [{"vid": 100, "type": "U", "scope": "global", "group_name": "Global", "css": "text-danger", "state": "missing"}]
+    )
+    groups = json.dumps([{"id": "global", "name": "Global"}, {"id": "group:7", "name": "campus"}])
     return f"""<!doctype html><html><body>
         <table id="{TABLE}" data-filter-active="true"><tbody>
           <tr data-port-id="101"><td data-col="name">eth0</td><td data-col="vlans">
@@ -147,7 +149,7 @@ def _vlan_modal_page():
         </tbody></table>
         <div class="modal" id="vlanDetailModal" data-current-row-key="101">
           <table><tbody id="vlanDetailTableBody"><tr><td><select class="vlan-modal-group-select" data-vid="100">
-            <option value="">Global</option><option value="7" selected>campus</option></select></td></tr></tbody></table>
+            <option value="global">Global</option><option value="group:7" selected>campus</option></select></td></tr></tbody></table>
           <input type="checkbox" id="applyVlanGroupToAll">
           <button type="button" id="saveVlanGroups">Save</button>
         </div></body></html>"""
@@ -354,7 +356,7 @@ def test_apply_to_all_on_a_filtered_table_saves_the_groups_for_the_whole_device(
 
     # The option covers every page and filter: the server stores the groups for the device, not for the shown rows.
     page.wait_for_function("document.querySelectorAll('.filter-stale-badge').length === 1")
-    assert saved == [{"device_id": "1", "vid_group_map": {"100": "7"}, "server_key": None}]
+    assert saved == [{"device_id": "1", "choices": {"100": "group:7"}, "server_key": None}]
     expect(page.locator('tr[data-port-id="101"][data-filter-stale="true"]')).to_have_count(1)
 
 
@@ -1269,9 +1271,10 @@ def _write_page():
           data-sync-url="{PAGE_URL}lag/">LAG</button>
         <input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
         <button type="button" id="confirm-delete-interfaces">Delete</button>
-        <button type="button" class="vlan-edit-btn" data-row-key="101" data-device-id="1" data-interface-name="eth0"
-          data-vlans='[{{"vid": 100, "type": "T", "group_id": "7", "css": "", "missing": false}}]'
-          data-vlan-groups='[{{"id": 7, "name": "campus", "scope": ""}}]'>Edit VLANs</button>
+        <button type="button" class="vlan-edit-btn" data-row-key="101" data-object-type="device" data-device-id="1"
+          data-interface="eth0"
+          data-vlans='[{{"vid": 100, "type": "T", "scope": "group:7", "group_name": "campus", "css": "", "state": "resolved"}}]'
+          data-vlan-groups='[{{"id": "group:7", "name": "campus", "scope": ""}}]'>Edit VLANs</button>
         <div class="modal" id="vlanDetailModal" style="display: none">
           <div class="modal-dialog"><div class="modal-body"><strong id="vlanModalInterfaceName"></strong>
             <table><tbody id="vlanDetailTableBody"></tbody></table>

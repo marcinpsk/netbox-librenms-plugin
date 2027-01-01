@@ -17,6 +17,7 @@ from django.db import IntegrityError
 from django.urls import reverse
 from virtualization.models import VirtualMachine, VMInterface
 
+from netbox_librenms_plugin import interface_apply
 from netbox_librenms_plugin.models import InterfaceTypeMapping
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
@@ -41,12 +42,12 @@ def _server(settings):
 
 @pytest.fixture
 def write_logs(caplog):
-    """Return a function that lists the write lines that the sync views log, as the server log records them."""
-    caplog.set_level(logging.INFO, logger=interfaces_view.__name__)
+    """Return a function that lists the write lines that a sync logs, as the server log records them."""
+    caplog.set_level(logging.INFO, logger=interface_apply.__name__)
     return lambda: [
         record.getMessage()
         for record in caplog.records
-        if record.name == interfaces_view.__name__ and record.getMessage().startswith("Set ")
+        if record.name == interface_apply.__name__ and record.getMessage().startswith("Set ")
     ]
 
 
@@ -330,7 +331,7 @@ def test_a_database_conflict_names_an_interface_that_the_user_may_only_change(cl
     def conflict(*_args, **_kwargs):
         raise IntegrityError("the aggregate was deleted concurrently")
 
-    monkeypatch.setattr(interfaces_view, "_apply_interface_relationship", conflict)
+    monkeypatch.setattr(interfaces_view, "apply_interface_relationship", conflict)
 
     response = _link(client, device, "lag", 1, 100)
 

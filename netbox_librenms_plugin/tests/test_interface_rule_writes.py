@@ -588,8 +588,7 @@ class TestPromotionFollowsTheSetType:
         if single_row:
             assert _relink(superuser_client, device, relation, 10, 20).status_code == 200
         else:
-            # Only the source row is synced, so the promoted end is not written by an attribute pass.
-            _sync(superuser_client, device, select=[10], extra={"exclude_columns": ["vlans"]})
+            _sync(superuser_client, device, select=[10, 20], extra={"exclude_columns": ["vlans"]})
 
         source.refresh_from_db()
         target.refresh_from_db()
@@ -1114,8 +1113,10 @@ _TYPE_WRITERS = {
     ): "the writer; the value comes from planned_interface_type",
     ("interface_diff.py", "type_change_refusal"): "the unsaved copy that NetBox validates",
     ("views/sync/modules.py", "_apply_module_interface_type"): "module apply, after type_change_refusal",
-    ("views/sync/interfaces.py", "_promote_lag_aggregate"): "the ratified LAG promotion and its restore",
-    ("views/sync/interfaces.py", "_promote_parent_child"): "the ratified parent promotion and its restore",
+    ("interface_apply.py", "promote_lag_aggregate"): "the ratified LAG promotion and its restore",
+    ("interface_apply.py", "promote_parent_child"): "the ratified parent promotion and its restore",
+    ("assessment/interfaces.py", "_RowPlanner._resolve"): "the planned type of a row, from planned_interface_type",
+    ("assessment/interfaces.py", "_needs_promotion"): "the planned type of a row that gets a promoting link",
     ("__init__.py", "_ensure_librenms_id_custom_field"): "a CustomField, not an interface (create and update)",
 }
 

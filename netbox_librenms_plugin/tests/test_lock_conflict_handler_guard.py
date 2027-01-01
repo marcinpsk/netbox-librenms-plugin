@@ -96,7 +96,7 @@ ALLOWED = [
                 "IntegrityError, PermissionsViolation, ValidationError",
             ),
             ("views/sync/device_fields.py", "SetPreferredServerView.post", "ValidationError"),
-            ("views/sync/interfaces.py", "SyncInterfacesView._apply_relationship_edge", "ValidationError"),
+            ("interface_apply.py", "_write_link", "IntegrityError, ValidationError"),
             ("views/sync/interfaces.py", "_BaseRelationshipSyncView._link_attempt", "ValidationError"),
             ("views/sync/ip_addresses.py", "CreateVRFFromIPRowView._create_vrf", "IntegrityError, ValidationError"),
             (

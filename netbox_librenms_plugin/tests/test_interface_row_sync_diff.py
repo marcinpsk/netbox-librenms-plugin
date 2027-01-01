@@ -7,11 +7,10 @@ runs the real writer against every row shape and asserts the row state predicted
 """
 
 import pytest
-from dcim.models import Interface
 
-from netbox_librenms_plugin.interface_rules import InterfaceRuleMatcher
-from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_rule_decision
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_unmapped
+from netbox_librenms_plugin.assessment.vlans import scope_choice
+from netbox_librenms_plugin.tests.conftest import make_device, make_interface, stamp_row_plan
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_unmapped
 
 SERVER_KEY = "default"
 
@@ -48,8 +47,6 @@ def _synced_interface(tag, **overrides):
     """Return a device and an interface that a sync of :func:`_port` would leave untouched."""
     from dcim.models import MACAddress
 
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
-
     _mapping()
     device = make_device(tag)
     interface = make_interface(device, "Ethernet1", iface_type="1000base-t")
@@ -68,26 +65,18 @@ def _synced_interface(tag, **overrides):
     return device, interface
 
 
-def _row(interface=None, **overrides):
+def _row(interface=None, *, vlans=(), vlan_choices=None, **overrides):
     """Return a table row bound to *interface* (or to nothing, for a NetBox-absent row)."""
     row = _port(**overrides)
-    row.setdefault("synced_name", row["ifName"])
     row["netbox_interface"] = interface
-    row["exists_in_netbox"] = interface is not None
-    return stamp_rule_decision(row)
+    return stamp_row_plan(row, vlans=vlans, vlan_choices=vlan_choices)
 
 
-def _state(row, *, vlan_context=None):
+def _state(row):
     """Compute one row's sync state the way the table does."""
-    from netbox_librenms_plugin.interface_diff import compute_row_sync_state
+    from netbox_librenms_plugin.interface_diff import row_sync_state
 
-    return compute_row_sync_state(
-        row,
-        interface_name_field="ifName",
-        server_key=SERVER_KEY,
-        decision=row["rule_decision"],
-        vlan_context=vlan_context,
-    )
+    return row_sync_state(row, server_key=SERVER_KEY)
 
 
 # The shapes a row can take, and whether a sync of that row writes anything. Each case names the
@@ -134,26 +123,18 @@ class TestTheDiffMatchesTheWriter:
         [pytest.param(*case, id=case[0]) for case in _ROW_SHAPES],
     )
     def test_the_row_state_predicts_whether_a_sync_writes(self, label, port_overrides, interface_overrides, writes):
-        from netbox_librenms_plugin.interface_diff import ROW_DIFFERS
-        from netbox_librenms_plugin.interface_sync import update_interface_from_port
+        from netbox_librenms_plugin.interface_apply import apply_rows
+        from netbox_librenms_plugin.interface_diff import ROW_DIFFERS, plan_sync_state
+        from netbox_librenms_plugin.tests.interface_sync_post_helpers import plan_device_rows
 
         slug = label.replace(" ", "-")[:40]
-        _device, interface = _synced_interface(f"diff-{abs(hash(slug)) % 10000}", **interface_overrides)
-        row = _row(interface, **port_overrides)
+        device, _interface = _synced_interface(f"diff-{abs(hash(slug)) % 10000}", **interface_overrides)
+        seed_mapping(device, SERVER_KEY, own=501)
+        state, plans = plan_device_rows(device, [_port(**port_overrides)])
+        plan = plans[42]
 
-        # vlan_context is left out so the row state covers exactly the fields this writer owns.
-        predicted = _state(row).state == ROW_DIFFERS
-
-        changed = update_interface_from_port(
-            interface,
-            row,
-            synced_name=row["ifName"],
-            server_key=SERVER_KEY,
-            interface_name_field="ifName",
-            created=False,
-            rules=InterfaceRuleMatcher.load(),
-            fresh_read_queryset=Interface.objects.all(),
-        ).changed
+        predicted = plan_sync_state(plan, server_key=SERVER_KEY).state == ROW_DIFFERS
+        changed = apply_rows([plan], state, excluded=()).changed
 
         assert predicted == changed == writes, f"{label}: predicted={predicted} actual={changed}"
 
@@ -189,7 +170,7 @@ class TestTheDiffMatchesTheWriter:
         _mapping()
         vm = make_vm("row-diff-vm", make_cluster("row-diff-cluster"))
         interface = VMInterface.objects.create(virtual_machine=vm, name="Ethernet1", mtu=1500, enabled=True)
-        row = _row(interface, ifPhysAddress="", port_id=None)
+        row = _row(interface, ifPhysAddress="")
 
         state = _state(row)
 
@@ -205,7 +186,7 @@ class TestTheDiffMatchesTheWriter:
         from netbox_librenms_plugin.interface_diff import ROW_IN_SYNC
 
         _device, interface = _synced_interface("diff-type-no-query")
-        row = _row(Interface.objects.prefetch_related("mac_addresses").get(pk=interface.pk))
+        row = _row(Interface.objects.prefetch_related("mac_addresses", "tagged_vlans").get(pk=interface.pk))
 
         with django_assert_num_queries(0):
             state = _state(row)
@@ -234,13 +215,8 @@ class TestTheDiffMatchesTheWriter:
 class TestTheVlanVerdict:
     """The VLAN part of the row state follows the assignment a sync would write."""
 
-    def _vlan_context(self, row):
-        from netbox_librenms_plugin.interface_diff import vlan_row_context
-
-        return vlan_row_context(row)
-
     def _verdict(self, row):
-        return _state(row, vlan_context=self._vlan_context(row)).verdict("vlans")
+        return _state(row).verdict("vlans")
 
     def test_a_row_reporting_no_vlans_matches_a_modeless_interface(self):
         from netbox_librenms_plugin.interface_diff import MATCHES
@@ -276,10 +252,7 @@ class TestTheVlanVerdict:
         interface.untagged_vlan = vlan
         interface.save()
 
-        row = _row(interface, untagged_vlan=100, tagged_vlans=[])
-        row["vlan_group_map"] = {100: {"group_id": str(group.pk)}}
-
-        assert self._verdict(row) == MATCHES
+        assert self._verdict(_row(interface, vlans=[vlan], untagged_vlan=100, tagged_vlans=[])) == MATCHES
 
     def test_a_tagged_vlan_netbox_holds_but_librenms_does_not_report_differs(self):
         """A sync clears it, so the row is not in sync even though every reported VLAN matches.
@@ -299,8 +272,7 @@ class TestTheVlanVerdict:
         interface.save()
         interface.tagged_vlans.set([reported, extra])
 
-        row = _row(interface, untagged_vlan=None, tagged_vlans=[100])
-        row["vlan_group_map"] = {100: {"group_id": str(group.pk)}}
+        row = _row(interface, vlans=[reported, extra], untagged_vlan=None, tagged_vlans=[100])
 
         assert self._verdict(row) == DIFFERS
 
@@ -312,14 +284,13 @@ class TestTheVlanVerdict:
 
         _device, interface = _synced_interface("vlan-untagged-swap")
         group = VLANGroup.objects.create(name="Row Diff Swap", slug="row-diff-swap")
-        VLAN.objects.create(vid=100, name="Row Diff Swap 100", group=group, status="active")
+        reported = VLAN.objects.create(vid=100, name="Row Diff Swap 100", group=group, status="active")
         assigned = VLAN.objects.create(vid=200, name="Row Diff Swap 200", group=group, status="active")
         interface.mode = "access"
         interface.untagged_vlan = assigned
         interface.save()
 
-        row = _row(interface, untagged_vlan=100, tagged_vlans=[])
-        row["vlan_group_map"] = {100: {"group_id": str(group.pk)}}
+        row = _row(interface, vlans=[reported, assigned], untagged_vlan=100, tagged_vlans=[])
 
         assert self._verdict(row) == DIFFERS
 
@@ -333,13 +304,13 @@ class TestTheVlanVerdict:
         assigned_group = VLANGroup.objects.create(name="Row Diff Group A", slug="row-diff-group-a")
         other_group = VLANGroup.objects.create(name="Row Diff Group B", slug="row-diff-group-b")
         assigned = VLAN.objects.create(vid=100, name="Row Diff A 100", group=assigned_group, status="active")
-        VLAN.objects.create(vid=100, name="Row Diff B 100", group=other_group, status="active")
+        other = VLAN.objects.create(vid=100, name="Row Diff B 100", group=other_group, status="active")
         interface.mode = "access"
         interface.untagged_vlan = assigned
         interface.save()
 
-        row = _row(interface, untagged_vlan=100, tagged_vlans=[])
-        row["vlan_group_map"] = {100: {"group_id": str(other_group.pk)}}
+        choice = {100: scope_choice(other_group.pk)}
+        row = _row(interface, vlans=[assigned, other], vlan_choices=choice, untagged_vlan=100, tagged_vlans=[])
 
         assert self._verdict(row) == DIFFERS
 
@@ -353,13 +324,13 @@ class TestTheVlanVerdict:
         assigned_group = VLANGroup.objects.create(name="Row Diff Tag A", slug="row-diff-tag-a")
         other_group = VLANGroup.objects.create(name="Row Diff Tag B", slug="row-diff-tag-b")
         assigned = VLAN.objects.create(vid=100, name="Row Diff Tag A 100", group=assigned_group, status="active")
-        VLAN.objects.create(vid=100, name="Row Diff Tag B 100", group=other_group, status="active")
+        other = VLAN.objects.create(vid=100, name="Row Diff Tag B 100", group=other_group, status="active")
         interface.mode = "tagged"
         interface.save()
         interface.tagged_vlans.set([assigned])
 
-        row = _row(interface, untagged_vlan=None, tagged_vlans=[100])
-        row["vlan_group_map"] = {100: {"group_id": str(other_group.pk)}}
+        choice = {100: scope_choice(other_group.pk)}
+        row = _row(interface, vlans=[assigned, other], vlan_choices=choice, untagged_vlan=None, tagged_vlans=[100])
 
         assert self._verdict(row) == DIFFERS
 
