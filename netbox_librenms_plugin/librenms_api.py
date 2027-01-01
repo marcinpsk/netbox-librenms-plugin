@@ -11,6 +11,7 @@ from django.db import transaction
 from netbox.plugins import get_plugin_config
 
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id, row_identity_matches
+from netbox_librenms_plugin.mapping_owner import ensure_locked_mapping_owner, lock_owner_chassis
 from netbox_librenms_plugin.server_mappings import (
     AmbiguousLibreNMSIdError,
     assign_own,
@@ -535,6 +536,7 @@ class LibreNMSAPI:
         Raises:
             LibreNMSIDConflictError: The identity rule refuses the cached ID, or the row that LibreNMS has, or
                 the primary IP addresses, or their DNS names, find different LibreNMS devices.
+            MappingOwnerError: The object stopped being the mapping owner of its chassis before the store.
 
         """
         from netbox_librenms_plugin.identity_rule import checked_cached_id, discover_host
@@ -607,6 +609,7 @@ class LibreNMSAPI:
             cache.set(self._get_cache_key(obj), checked.device_id, timeout=self.cache_timeout)
             return checked.verdict
         with transaction.atomic():
+            chassis_id = lock_owner_chassis(type(obj), obj.pk)
             try:
                 locked_obj, _owner = lock_librenms_id_assignment(
                     checked.device_id, self.server_key, owner_queryset=type(obj).objects.all(), owner_pk=obj.pk
@@ -623,6 +626,7 @@ class LibreNMSAPI:
                 checked = replace(checked, expected_binding=checked.device_id)
             verdict = recheck(checked, locked_obj)
             if verdict.allowed:
+                ensure_locked_mapping_owner(locked_obj, chassis_id)
                 locked_obj.snapshot()
                 persist_mapping(
                     locked_obj,

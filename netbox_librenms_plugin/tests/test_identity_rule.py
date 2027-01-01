@@ -125,26 +125,20 @@ class TestChassisRules:
         _chassis, (first, second, third) = make_virtual_chassis_members("rule-chassis", count=3)
         _link(first, 41)
 
-        assert _verdict(third).reasons == {Reason.LINK_HELD_ELSEWHERE}
+        assert _verdict(third).reasons == {Reason.NOT_MAPPING_OWNER}
 
         _link(second, {"oob": {"type": "bmc"}})
 
-        assert _verdict(third).reasons == {Reason.CHASSIS_SPLIT, Reason.LINK_HELD_ELSEWHERE}
+        assert _verdict(third).reasons == {Reason.MISPLACED}
+        assert _verdict(first, Signal.STORED).reasons == {Reason.MISPLACED}
 
-    @pytest.mark.parametrize("unreadable", [{"oob": 7}, {"oob": [7]}])
-    def test_a_stored_link_beside_an_unreadable_one_is_a_split(self, unreadable):
-        _chassis, (first, second) = make_virtual_chassis_members("rule-split")
+    @pytest.mark.parametrize("recorded", [{"oob": 7}, {"oob": [7]}, {"oob": {}}])
+    def test_mapping_data_that_is_no_link_on_another_member_leaves_no_owner(self, recorded):
+        _chassis, (first, second) = make_virtual_chassis_members("rule-misplaced")
         _link(first, HOST_ID)
-        _link(second, unreadable)
+        _link(second, recorded)
 
-        assert _verdict(first, Signal.STORED).reasons == {Reason.CHASSIS_SPLIT}
-
-    def test_an_empty_oob_dict_holds_nothing(self):
-        _chassis, (first, second) = make_virtual_chassis_members("rule-empty-oob")
-        _link(first, HOST_ID)
-        _link(second, {"oob": {}})
-
-        assert _verdict(first, Signal.STORED).allowed
+        assert _verdict(first, Signal.STORED).reasons == {Reason.MISPLACED}
 
     def test_the_controller_of_the_link_owner_is_no_host_of_a_member(self):
         """The evidence does not depend on the chassis refusal."""
@@ -272,12 +266,12 @@ class TestARetiredChassis:
         _chassis, (donor, member) = make_virtual_chassis_members("rule-retired")
         winner = make_device("rule-retired-winner")
         facts = RowFacts.from_row(_row())
-        assert decide(member, SERVER, facts, signal=signal).allowed
+        assert decide(donor, SERVER, facts, signal=signal).allowed
         retire_into(donor, winner, SERVER)
 
-        for device in (donor, member):
-            assert decide(device, SERVER, facts, signal=signal).reasons == {Reason.MERGED}
-            assert decide(device, "secondary", facts, signal=signal).allowed
+        assert decide(donor, SERVER, facts, signal=signal).reasons == {Reason.MERGED}
+        assert decide(member, SERVER, facts, signal=signal).reasons == {Reason.MERGED, Reason.NOT_MAPPING_OWNER}
+        assert decide(donor, "secondary", facts, signal=signal).allowed
         assert decide(winner, SERVER, facts, signal=signal).allowed
 
     @pytest.mark.parametrize("side", [0, 1])
@@ -286,7 +280,10 @@ class TestARetiredChassis:
         sibling = retire_into(make_device("trigger-sibling"), make_device("trigger-earlier"), SERVER)
         make_virtual_chassis("trigger-chassis", pair[side], sibling)
 
-        assert merge_trigger_verdict(RowFacts.from_row(_row()), pair, SERVER).reasons == {Reason.MERGED}
+        assert merge_trigger_verdict(RowFacts.from_row(_row()), pair, SERVER).reasons == {
+            Reason.MERGED,
+            Reason.MISPLACED,
+        }
 
 
 @pytest.mark.django_db
@@ -447,11 +444,11 @@ class TestControllerRole:
     def test_the_chassis_rules_hold_for_the_controller_too(self):
         _chassis, (first, second) = make_virtual_chassis_members("oob-chassis")
         _link(first, {"id": HOST_ID})
-        assert _oob_verdict(second).reasons == {Reason.LINK_HELD_ELSEWHERE}
+        assert _oob_verdict(second).reasons == {Reason.NOT_MAPPING_OWNER}
 
         _link(second, {"id": 41})
 
-        assert _oob_verdict(first).reasons == {Reason.CHASSIS_SPLIT, Reason.LINK_HELD_ELSEWHERE}
+        assert _oob_verdict(first).reasons == {Reason.MISPLACED}
 
     def test_the_host_is_not_also_the_controller_except_after_a_promotion(self):
         device = _link(make_device("oob-promote"), {"id": HOST_ID})
@@ -780,8 +777,9 @@ class TestCheckedHostRow:
 
 
 @pytest.mark.django_db
-def test_a_chassis_of_unlinked_members_links_through_any_member():
+def test_a_chassis_of_unlinked_members_links_only_through_its_master():
     first, second = make_device("rule-first-link-a"), make_device("rule-first-link-b")
     make_virtual_chassis("rule-first-link", first, second)
 
-    assert _verdict(Device.objects.get(pk=second.pk)).allowed
+    assert _verdict(Device.objects.get(pk=first.pk)).allowed
+    assert _verdict(Device.objects.get(pk=second.pk)).reasons == {Reason.NOT_MAPPING_OWNER}

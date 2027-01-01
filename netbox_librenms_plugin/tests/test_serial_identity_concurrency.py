@@ -819,18 +819,16 @@ def test_a_member_serial_write_waits_for_a_chassis_master_type_change(librenms_s
 @transactional_db_with_all_apps()
 def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server):
     """
-    The new master's manufacturer keys the member's new "XABC" to "ABC", which a third device stores.
+    Another session changes the chassis master and has not committed.
 
-    Another session changes the chassis master and has not committed; the member write must wait
-    for the commit and then read the context of the new master.
+    The member write must wait for the commit, and the old master, whose LibreNMS row it read, then holds no
+    mapping of the chassis.
     """
-    from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
+    from dcim.models import Device, VirtualChassis
     from django.test import Client
     from django.urls import reverse
 
-    from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.serial_identity import Resolution, ResolutionKind
+    from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
     from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection, wait_for_lock_wait
 
@@ -838,17 +836,8 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
     librenms_server.device_info_response(device_id=9841, hostname=old_master.name)
     member = make_device("master-race-member", serial="OLD123")
     new_master = make_device("master-race-new", serial="MASTER2")
-    new_maker = Manufacturer.objects.create(name="Master race maker", slug="master-race-maker")
-    NormalizationRule.objects.create(
-        scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=new_maker
-    )
-    new_master.device_type = DeviceType.objects.create(
-        manufacturer=new_maker, model="Master race model", slug="master-race-model"
-    )
-    new_master.save()
     chassis = make_virtual_chassis("master-race-chassis", old_master, member, new_master)
     VirtualChassis.objects.filter(pk=chassis.pk).update(master=old_master)
-    holder = make_device("master-race-holder", serial="ABC")
     user = make_superuser("master-race-user")
     writer_pids = []
 
@@ -868,7 +857,7 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
             with connection.execute_wrapper(observe_lock):
                 response = client.post(
                     reverse("plugins:netbox_librenms_plugin:assign_vc_serial", kwargs={"pk": member.pk}),
-                    {"server_key": SERVER_KEY, "member_id_1": str(member.pk), "librenms_serial_1": "XABC"},
+                    {"server_key": SERVER_KEY, "member_id_1": str(member.pk), "librenms_serial_1": "ABC"},
                 )
                 return response.status_code, messages_on(response.wsgi_request)
         finally:
@@ -895,10 +884,7 @@ def test_a_member_serial_write_waits_for_a_chassis_master_change(librenms_server
 
     assert VirtualChassis.objects.get(pk=chassis.pk).master_id == new_master.pk
     assert Device.objects.get(pk=member.pk).serial == "OLD123"
-    conflict = Resolution(ResolutionKind.UNIQUE, (holder,))
-    assert [text for level, text in assign_messages if level == "error"] == [
-        f"{member.name}: {serial_conflict_text(conflict, 'XABC', user)}"
-    ]
+    assert [text for level, text in assign_messages if level == "error"] == [REFUSALS[Reason.IDENTITY_CHANGED]]
 
 
 @transactional_db_with_all_apps()
@@ -907,15 +893,15 @@ def test_a_type_change_of_a_chassis_master_waits_for_a_master_change_and_reads_t
     """
     Another session moves the master to a second member and has not committed.
 
-    The retype of the old master must wait for the commit, then read its scope again: the old
-    master no longer decides the member serials, so the scope it read first is stale and it refuses.
+    The retype of the old master must wait for the commit, then read its chassis again: the old
+    master now holds misplaced mapping data, so the owner rule on the locked row refuses.
     The control holds the same chassis lock and keeps the master, so the scope stays and the retype commits.
     """
     from dcim.models import Device, DeviceType, Manufacturer, VirtualChassis
     from django.test import Client
     from django.urls import reverse
 
-    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
     from netbox_librenms_plugin.tests.lock_conflict_helpers import second_connection, wait_for_lock_wait
 
@@ -979,7 +965,7 @@ def test_a_type_change_of_a_chassis_master_waits_for_a_master_change_and_reads_t
 
     assert VirtualChassis.objects.get(pk=chassis.pk).master_id == master.pk
     assert (Device.objects.get(pk=old_master.pk).device_type_id == new_type.pk) is (not demote)
-    assert (("error", RETYPE_HELD) in posted) is demote, posted
+    assert (("error", MISPLACED_MESSAGE) in posted) is demote, posted
 
 
 def _write_during_a_chassis_change(user, url, data, before, after=()):
@@ -1032,26 +1018,6 @@ def _write_during_a_chassis_change(user, url, data, before, after=()):
     return status, writer_sqlstates, writer_messages
 
 
-def _promoted_member(tag, own):
-    """Return a chassis whose master is a plain device, its mapped member D, a third device that stores "ABC", and a type."""
-    from dcim.models import DeviceType, Manufacturer, VirtualChassis
-
-    from netbox_librenms_plugin.models import NormalizationRule
-    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
-
-    old_master = make_device(f"{tag}-old-master", serial="MASTER1")
-    promoted = seed_mapping(make_device(f"{tag}-promoted", serial="OLD-D1"), SERVER_KEY, own=own)
-    chassis = make_virtual_chassis(f"{tag}-chassis", old_master, promoted)
-    VirtualChassis.objects.filter(pk=chassis.pk).update(master=old_master)
-    holder = make_device(f"{tag}-holder", serial="ABC")
-    maker = Manufacturer.objects.create(name=f"{tag} maker", slug=f"{tag}-maker")
-    NormalizationRule.objects.create(scope="serial", match_pattern=r"^X(.+)$", replacement=r"\1", manufacturer=maker)
-    rule_type = DeviceType.objects.create(
-        manufacturer=maker, model=f"{tag} model", slug=f"{tag}-model", part_number=f"{tag}-HW"
-    )
-    return chassis, old_master, promoted, holder, rule_type
-
-
 def _set_master(chassis, device):
     from dcim.models import VirtualChassis
 
@@ -1091,32 +1057,62 @@ def test_a_direct_serial_write_refuses_a_device_that_joins_a_chassis_during_the_
 
 
 @transactional_db_with_all_apps()
-@pytest.mark.parametrize("promote", [True, False], ids=["promote", "same-master"])
-def test_a_type_change_of_a_member_that_becomes_master_waits_and_reads_its_new_scope(librenms_server, promote):
-    """
-    As master, D decides the member serials too, so the scope that the type change read first is stale.
-
-    The control holds the same chassis lock and keeps the master, so the scope stays and the retype commits.
-    """
+def test_a_master_that_loses_the_chassis_while_its_serial_write_waits_writes_nothing(librenms_server):
+    """After the commit, D is a member that holds mapping data, so the owner rule on the locked row refuses."""
     from dcim.models import Device, VirtualChassis
     from django.urls import reverse
 
-    from netbox_librenms_plugin.serial_identity import RETYPE_HELD
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
-    chassis, old_master, promoted, _holder, rule_type = _promoted_member(f"promote-type-{promote}", 9862)
-    librenms_server.device_info_response(device_id=9862, hostname=promoted.name, hardware=rule_type.part_number)
-    url = reverse("plugins:netbox_librenms_plugin:update_device_type", kwargs={"pk": promoted.pk})
-    master = promoted if promote else old_master
+    demoted = seed_mapping(make_device("demote-serial-master", serial="DEMOTE-OLD"), SERVER_KEY, own=9863)
+    successor = make_device("demote-serial-successor")
+    chassis = make_virtual_chassis("demote-serial-chassis", demoted, successor)
+    librenms_server.device_info_response(device_id=9863, hostname=demoted.name, serial="DEMOTE-NEW")
+    url = reverse("plugins:netbox_librenms_plugin:update_device_serial", kwargs={"pk": demoted.pk})
 
     status, sqlstates, posted = _write_during_a_chassis_change(
-        make_superuser(f"promote-type-user-{promote}"), url, {"server_key": SERVER_KEY}, [_set_master(chassis, master)]
+        make_superuser("demote-serial-user"), url, {"server_key": SERVER_KEY}, [_set_master(chassis, successor)]
     )
 
     assert {"40P01", "55P03"}.isdisjoint(sqlstates), sqlstates
     assert status == 302
-    assert VirtualChassis.objects.get(pk=chassis.pk).master_id == master.pk
-    assert (Device.objects.get(pk=promoted.pk).device_type_id == rule_type.pk) is (not promote)
-    assert (("error", RETYPE_HELD) in posted) is promote, posted
+    assert VirtualChassis.objects.get(pk=chassis.pk).master_id == successor.pk
+    assert Device.objects.get(pk=demoted.pk).serial == "DEMOTE-OLD"
+    # The owner rule on the locked row refuses, not only the direct serial rule for a chassis member.
+    assert ("error", MISPLACED_MESSAGE) in posted, posted
+
+
+@transactional_db_with_all_apps()
+def test_a_master_that_loses_the_chassis_while_its_rename_waits_writes_nothing(librenms_server):
+    """The chassis edit changes the master, then a member row, in NetBox order; the rename reads the new owner."""
+    from dcim.models import Device, VirtualChassis
+    from django.urls import reverse
+
+    from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
+
+    demoted = seed_mapping(make_device("demote-name-master"), SERVER_KEY, own=9864)
+    successor = make_device("demote-name-successor")
+    chassis = make_virtual_chassis("demote-name-chassis", demoted, successor)
+    librenms_server.device_info_response(device_id=9864, hostname="demote-name-renamed")
+    url = reverse("plugins:netbox_librenms_plugin:update_device_name", kwargs={"pk": demoted.pk})
+
+    status, sqlstates, posted = _write_during_a_chassis_change(
+        make_superuser("demote-name-user"),
+        url,
+        {"server_key": SERVER_KEY},
+        [
+            _set_master(chassis, successor),
+            (f'UPDATE "{Device._meta.db_table}" SET vc_priority = %s WHERE id = %s', [9, demoted.pk]),
+        ],
+    )
+
+    assert {"40P01", "55P03"}.isdisjoint(sqlstates), sqlstates
+    assert status == 302
+    assert VirtualChassis.objects.get(pk=chassis.pk).master_id == successor.pk
+    assert Device.objects.get(pk=demoted.pk).name == "demote-name-master"
+    assert ("error", MISPLACED_MESSAGE) in posted, posted
 
 
 @transactional_db_with_all_apps()

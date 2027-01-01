@@ -963,7 +963,7 @@ def _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, tag)
     from extras.models import CustomField
 
     from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
-    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    from netbox_librenms_plugin.mapping_owner import mapping_owner
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis
 
     server_key = _point_plugin_at(settings, librenms_server.url)
@@ -972,7 +972,7 @@ def _chassis_member_whose_master_has_a_cached_id(settings, librenms_server, tag)
     member = make_device(f"{tag}-member.example.com")
     make_virtual_chassis(f"{tag}-vc", master, member)
     member.refresh_from_db()
-    assert get_librenms_sync_device(member, server_key=server_key) == master
+    assert mapping_owner(member) == master
     cache.set(librenms_id_cache_key(master, server_key), CONFLICTING_DEVICE_ID, timeout=300)
     return member
 
@@ -1037,14 +1037,14 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
     from django.contrib.contenttypes.models import ContentType
     from extras.models import CustomField
 
-    from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+    from netbox_librenms_plugin.mapping_owner import mapping_owner
     from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
     from netbox_librenms_plugin.tests.interface_sync_post_helpers import SERVER_KEY, post_interface_sync
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
     from netbox_librenms_plugin.views.mixins import NOT_LINKED_MESSAGE
 
     ipv4_id, ipv6_id = 1350, 1351
-    server_key = _point_plugin_at(settings, librenms_server.url)
+    _point_plugin_at(settings, librenms_server.url)
     CustomField.objects.get(name="librenms_id").object_types.remove(ContentType.objects.get_for_model(Device))
     master = make_device(f"hidden-master-{writer}.example.com")
     master.primary_ip4 = ip_on(master, "198.18.35.10/24", "mgmt0")
@@ -1053,7 +1053,7 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
     member = make_device(f"visible-member-{writer}.example.com")
     make_virtual_chassis(f"hidden-master-{writer}-vc", master, member)
     member.refresh_from_db()
-    assert get_librenms_sync_device(member, server_key=server_key) == master
+    assert mapping_owner(member) == master
     for address, librenms_id in (("198.18.35.10", ipv4_id), ("2001:db8:35::10", ipv6_id)):
         librenms_server.register(
             f"/api/v0/devices/{address}", {"status": "ok", "devices": [{"device_id": librenms_id}]}, method="GET"
@@ -1083,3 +1083,31 @@ def test_a_member_only_writer_does_not_see_the_discovery_conflict_of_the_hidden_
     assert str(ipv4_id) not in shown
     assert str(ipv6_id) not in shown
     assert not Interface.objects.filter(device=member).exists()
+
+
+@pytest.mark.django_db
+def test_a_member_only_viewer_runs_no_discovery_for_the_hidden_master(client, librenms_server, settings):
+    """The member page reads the master; a viewer who may not see the master runs no discovery, so nothing is stored."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.conftest import ip_on, make_virtual_chassis
+    from netbox_librenms_plugin.tests.mapping_fixtures import mapping_summary
+    from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+    _point_plugin_at(settings, librenms_server.url)
+    master = make_device("hidden-master-page.example.com")
+    master.primary_ip4 = ip_on(master, "198.18.36.10/24", "mgmt0")
+    master.save()
+    member = make_device("visible-member-page.example.com")
+    make_virtual_chassis("hidden-master-page-vc", master, member)
+    librenms_server.register(
+        "/api/v0/devices/198.18.36.10", {"status": "ok", "devices": [{"device_id": 1360}]}, method="GET"
+    )
+    client.force_login(make_user_with_perms("member-only-page", [("view", Device)], constraints={"pk": member.pk}))
+
+    response = client.get(reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[member.pk]))
+
+    assert response.status_code == 200
+    assert not [request for request in librenms_server.requests if request["path"].startswith("/api/v0/devices/")]
+    assert mapping_summary(Device.objects.get(pk=master.pk)) == {}
+    assert "1360" not in response.content.decode()

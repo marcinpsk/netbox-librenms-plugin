@@ -72,7 +72,9 @@ rules:
       - pattern: resolve_device_write(...)
       - pattern: resolve_devices_write(...)
       - pattern: find_mapping(...)
-      - pattern: get_librenms_sync_device(...)
+      - pattern: mapping_owner(...)
+      - pattern: librenms_link_owner(...)
+      - pattern: mapping_ownership(...)
       # a match an unrestricted search already bound into the validation dict
       - pattern: $V["existing_device"]
     pattern-sanitizers:
@@ -1988,28 +1990,47 @@ rules:
       exclude:
         - "**/tests/**"
         - "**/migrations/**"
-    patterns:
-      - pattern-either:
-          - pattern: |
-              $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+                  ...
+                  $ROW.save(...)
+              - pattern: |
+                  $ROW = <... $MANAGER.restrict($USER, "change") ...>
+                  ...
+                  $ROW.save(...)
+          - pattern-not-inside: |
+              def $F(...):
+                ...
+                if <... saved_in_scope(...) ...>:
+                  ...
+                ...
+          - pattern-not-inside: |
+              def $F(...):
+                ...
+                if <... $SELF._refuse_rows_outside_change_scope(...) ...>:
+                  ...
+                ...
+      # A mapping write needs the read-back of the same row after it: a check before the write proves nothing.
+      - patterns:
+          - pattern-either:
+              - pattern: |
+                  $ROW = <... $VIEW.restricted_queryset($MODEL, "change") ...>
+                  ...
+                  persist_mapping($ROW, ...)
+              - pattern: |
+                  $ROW = <... $MANAGER.restrict($USER, "change") ...>
+                  ...
+                  persist_mapping($ROW, ...)
+          - pattern-not-inside: |
+              $ROW = $INIT
               ...
-              $ROW.save(...)
-          - pattern: |
-              $ROW = <... $MANAGER.restrict($USER, "change") ...>
+              persist_mapping($ROW, ...)
               ...
-              $ROW.save(...)
-      - pattern-not-inside: |
-          def $F(...):
-            ...
-            if <... saved_in_scope(...) ...>:
-              ...
-            ...
-      - pattern-not-inside: |
-          def $F(...):
-            ...
-            if <... $SELF._refuse_rows_outside_change_scope(...) ...>:
-              ...
-            ...
+              if <... saved_in_scope($ROW, ...) ...>:
+                ...
   - id: sync-script-reads-page-server-key
     languages: [javascript]
     severity: ERROR
@@ -2582,7 +2603,7 @@ rules:
                 - metavariable-regex:
                     metavariable: $BUILDER
                     regex: "^(_assign_id|link_import|attach_oob|clear_oob|convert_legacy|release_server\
-                      |set_preference|promote_to_host|mark_migrated|merge_links)$"
+                      |set_preference|promote_to_host|mark_migrated|merge_links|edit_server|move_to_master)$"
 
   - id: librenms-serial-read-as-text
     languages: [python]

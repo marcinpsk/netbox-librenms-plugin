@@ -5,7 +5,7 @@ Each test posts to a real view, with the database and the LibreNMS stub. The cac
 """
 
 import pytest
-from dcim.models import Device, DeviceType, Platform
+from dcim.models import Device, DeviceType, Platform, VirtualChassis
 from django.core.cache import cache
 from django.db import connection, transaction
 
@@ -55,7 +55,6 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     stored_mapping_for_test,
 )
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown, make_user_with_perms
-from netbox_librenms_plugin.transactions import TRY_AGAIN_MESSAGE
 from netbox_librenms_plugin.utils import advisory_lock_key
 from netbox_librenms_plugin.views.imports.offers import NOT_OFFERED
 
@@ -157,7 +156,7 @@ class TestEachAction:
         make_virtual_chassis("split-chassis", getattr(case, side), sibling)
         serve(server, **case.row)
 
-        refused(client, case, Reason.CHASSIS_SPLIT)
+        refused(client, case, Reason.MISPLACED)
 
         assert stored(sibling) == {SERVER: {"oob": DONOR_ID + 1, "oob_type": "oob"}}
 
@@ -177,7 +176,7 @@ class TestEachAction:
             return execute(sql, params, many, context)
 
         with connection.execute_wrapper(split_the_chassis):
-            refused(client, case, Reason.CHASSIS_SPLIT)
+            refused(client, case, Reason.MISPLACED)
 
         assert split
 
@@ -202,12 +201,12 @@ class TestEachAction:
         if when == "before the preview":
             retire_into(sibling, winner, SERVER)
             refused(client, case, Reason.MERGED)
+            assert stored(sibling) == {SERVER: {"migrated_to": winner.pk}}
         else:
+            # The marker is mapping data on a member that is not the master.
             with connection.execute_wrapper(mark):
-                refused(client, case, Reason.MERGED)
+                refused(client, case, Reason.MISPLACED)
             assert marked
-
-        assert stored(sibling) == {SERVER: {"migrated_to": winner.pk}}
 
     def test_a_retry_of_a_merge_writes_nothing(self, client, server):
         case = MergeCase(server)
@@ -381,8 +380,8 @@ class TestAChassisHasOneLinkHolder:
     @pytest.mark.parametrize(
         ("row", "refusal"),
         [
-            ({"hostname": "member.example.net"}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
-            ({"hostname": "member.example.net", "serial": SERIAL}, REFUSALS[Reason.LINK_HELD_ELSEWHERE]),
+            ({"hostname": "member.example.net"}, REFUSALS[Reason.NOT_MAPPING_OWNER]),
+            ({"hostname": "member.example.net", "serial": SERIAL}, REFUSALS[Reason.NOT_MAPPING_OWNER]),
             # The chassis is linked to another ID, so this match offers only the controller role.
             ({"hostname": "renamed.example.net", "serial": "MEMBER-SERIAL"}, NOT_OFFERED),
         ],
@@ -419,7 +418,7 @@ def _in_another_session(work):
 
 @transactional_db_with_all_apps()
 class TestTwoFirstLinksInOneChassis:
-    """Two sessions link two members of one chassis to two LibreNMS devices, so no ID claim separates them."""
+    """Only the master takes a link, so two members get one only when the master changes between the two links."""
 
     @pytest.fixture
     def members(self):
@@ -427,39 +426,22 @@ class TestTwoFirstLinksInOneChassis:
         make_virtual_chassis("two-links-vc", *members)
         return members
 
-    def test_the_second_link_asks_for_a_retry_and_then_refuses(self, client, server, user, members):
-        first, second = members
-        serve(server, hostname=second.name)
-        data = {"action": "link", "existing_device_id": str(second.pk)}
-
-        with transaction.atomic():
-            _link(first, HOST_ID)
-            during = _in_another_session(lambda: post(client, LINK, **data))
-
-        assert TRY_AGAIN_MESSAGE in during
-        assert stored(second) == {}
-        assert REFUSALS[Reason.LINK_HELD_ELSEWHERE] in post(client, LINK, **data)
-        assert stored(second) == {}
-        assert stored(first) == {SERVER: {"own": HOST_ID}}
-
     def test_a_verdict_from_before_the_other_link_is_no_permission(self, members):
+        """The second member was the master when its change was built; then the first one became the master and got a link."""
         first, second = members
+        VirtualChassis.objects.filter(pk=second.virtual_chassis_id).update(master=second)
+
+        def link_the_new_master():
+            VirtualChassis.objects.filter(pk=first.virtual_chassis_id).update(master=first)
+            _commit_link(first, HOST_ID)
 
         with pytest.raises(ChassisLinksChanged), transaction.atomic():
-            change = own_id_change(second, SERVER, ROW_ID)
-            _in_another_session(lambda: _commit_link(first, HOST_ID))
+            change = own_id_change(Device.objects.get(pk=second.pk), SERVER, ROW_ID)
+            _in_another_session(link_the_new_master)
             persist_mapping(second, change, write=_write)
 
         assert stored(second) == {}
-
-    def test_a_link_on_another_server_does_not_wait(self, members):
-        first, second = members
-
-        with transaction.atomic():
-            _link(first, HOST_ID, server="other")
-            _in_another_session(lambda: _commit_link(second, ROW_ID))
-
-        assert stored(second) == {SERVER: {"own": ROW_ID}}
+        assert stored(first) == {SERVER: {"own": HOST_ID}}
 
     def test_a_change_of_the_id_of_the_holder_does_not_wait(self, members):
         first, _second = members

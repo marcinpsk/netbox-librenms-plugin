@@ -380,8 +380,8 @@ class TestModulesTab:
 class TestVirtualChassisInterfacesTab:
     def test_every_member_and_interface_read_is_prefetched(self, superuser_client):
         _chassis, members = make_virtual_chassis_members("prefetch-vc", count=3)
-        for position, member in enumerate(members):
-            _seed_device_mapping(member, position, HOST_ID + position)
+        # The master holds the mapping of the chassis.
+        _seed_device_mapping(members[0], 0, HOST_ID)
         ports = []
         for index in range(6):
             member = members[index % 3]
@@ -755,16 +755,15 @@ def test_the_search_for_retired_donors_prefetches_them():
 
 @pytest.mark.django_db
 def test_the_sync_page_of_a_chassis_member_prefetches_the_members(superuser_client):
-    """The sync owner and the mapped servers of a chassis come from the mappings of every member."""
-    from netbox_librenms_plugin import server_mappings, server_selection
+    """The mapping owner and the mapped servers of a chassis come from the mappings of every member."""
+    from netbox_librenms_plugin import mapping_owner, server_mappings
 
     _chassis, members = make_virtual_chassis_members("prefetch-page-vc", count=4)
-    for position, member in enumerate(members):
-        _seed_device_mapping(member, position + 2, HOST_ID + position)
+    # The master holds the mapping of the chassis; the owner rule still reads every member.
+    _seed_device_mapping(members[0], 2, HOST_ID)
     producers = [
-        (server_selection, "get_librenms_sync_device"),
+        (mapping_owner, "mapping_ownership"),
         (server_mappings, "mapped_device_servers"),
-        (server_mappings, "link_holders"),
     ]
 
     with spy_mapping_reads(*producers) as spy:
@@ -845,7 +844,7 @@ def test_an_interface_verify_prefetches_the_relationship_index(superuser_client)
 
 
 def _status_chassis(tag, chassis_count, members_per_chassis=3):
-    """Return the filter of a new device role whose chassis members are all listed, in mixed mapping states."""
+    """Return the filter of a new device role whose chassis members are all listed, with mixed links."""
     from dcim.models import DeviceRole
 
     role = DeviceRole.objects.create(name=tag, slug=tag, color="00ff00")
@@ -854,15 +853,15 @@ def _status_chassis(tag, chassis_count, members_per_chassis=3):
         for position, member in enumerate(members):
             member.role = role
             member.save()
-            # The first member is unmapped, so each row points at a mapped sibling.
-            if position:
-                _seed_device_mapping(member, chassis + position, NEIGHBOUR_BASE + chassis * 10 + position)
+            # The master holds the mapping; it always has an ID, because each search for an ID reads its owner again.
+            if not position:
+                _seed_device_mapping(member, chassis % 3, NEIGHBOUR_BASE + chassis * 10)
     return {"role": role.pk}
 
 
 @pytest.mark.django_db
 def test_the_device_status_list_loads_the_chassis_members_once(client, settings, librenms_server):
-    """Each chassis row links to its sync member; the members are loaded and prefetched once for the whole list."""
+    """Each chassis row links to its chassis master; the members are loaded and prefetched once for the whole list."""
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
     client.force_login(make_superuser("mapping-prefetch-status-vc-user"))
     few = _status_chassis("prefetch-status-vc-few", 1)
@@ -881,41 +880,47 @@ def test_the_device_status_list_loads_the_chassis_members_once(client, settings,
 
 
 @pytest.mark.django_db
-def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_a_sync_member(
-    client, settings, librenms_server
+@pytest.mark.parametrize("malformed", ["unlisted-member", "master"])
+def test_a_malformed_chassis_member_leaves_only_its_own_chassis_without_an_owner(
+    client, settings, librenms_server, malformed
 ):
-    """An unlisted member with malformed custom fields marks the rows of its chassis; the other chassis keeps its links."""
+    """A member with malformed custom fields marks the rows of its chassis; the other chassis keeps its links."""
     from dcim.models import Device
     from django.contrib.messages import get_messages
 
     from netbox_librenms_plugin.views.status_check import MALFORMED_CHASSIS_MESSAGE
 
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
-    client.force_login(make_superuser("mapping-prefetch-status-malformed-user"))
-    filters = _status_chassis("prefetch-status-malformed", 2)
-    unlisted = make_device("prefetch-status-malformed-unlisted")
-    unlisted.virtual_chassis = Device.objects.get(name="prefetch-status-malformed-1-m1").virtual_chassis
-    unlisted.vc_position = 9
-    unlisted.save()
-    Device.objects.filter(pk=unlisted.pk).update(custom_field_data=[])
+    client.force_login(make_superuser(f"mapping-prefetch-status-malformed-{malformed}-user"))
+    filters = _status_chassis(f"prefetch-status-malformed-{malformed}", 2)
+    master = Device.objects.get(name=f"prefetch-status-malformed-{malformed}-1-m1")
+    if malformed == "master":
+        broken = master
+    else:
+        broken = make_device(f"prefetch-status-malformed-{malformed}-unlisted")
+        broken.virtual_chassis = master.virtual_chassis
+        broken.vc_position = 9
+        broken.save()
+    Device.objects.filter(pk=broken.pk).update(custom_field_data=[])
+    # A malformed listed device outside any chassis fails only its own row.
+    standalone = make_device(f"prefetch-status-malformed-{malformed}-standalone")
+    Device.objects.filter(pk=standalone.pk).update(role_id=filters["role"], custom_field_data=[])
 
     response = _status_list(client, "device_status_list", filters)
 
     content = response.content.decode()
     assert content.count("data-delegated-sync") == 2
-    assert content.count("data-sync-member-unknown") == 3
+    assert content.count("data-owner-unknown") == 3
+    # The master of the other chassis holds its link, so its own status is still read.
+    assert content.count("mdi-check-circle") == 1
     assert MALFORMED_CHASSIS_MESSAGE in [str(message) for message in get_messages(response.wsgi_request)]
     status = {row.record.name: row.record.librenms_status for row in response.context["table"].rows}
-    linked = {
-        device.name for device in Device.objects.filter(name__in=status) if read_mapping(device).own_id(SERVER_KEY)
-    }
-    assert len(linked) == 3
-    assert {name for name, found in status.items() if found} == linked
+    assert {name for name, found in status.items() if found} == {f"prefetch-status-malformed-{malformed}-0-m1"}
 
 
 @pytest.mark.django_db
-def test_a_chassis_without_a_decidable_sync_member_shows_the_status_of_its_rows(client, settings, librenms_server):
-    """No member holds an ID or an IP, and one has no position, so no sync member is chosen; the list still renders."""
+def test_a_chassis_member_without_a_position_shows_the_status_of_its_rows(client, settings, librenms_server):
+    """No member holds an ID or an IP, and one has no position; the master still owns the chassis and the list renders."""
     from dcim.models import Device, DeviceRole
 
     bind_librenms_server(settings, librenms_server, server_key=SERVER_KEY)
@@ -928,8 +933,8 @@ def test_a_chassis_without_a_decidable_sync_member_shows_the_status_of_its_rows(
     response = _status_list(client, "device_status_list", {"role": role.pk})
 
     content = response.content.decode()
-    assert "data-delegated-sync" not in content
-    assert "data-sync-member-unknown" not in content
+    assert content.count("data-delegated-sync") == 1
+    assert "data-owner-unknown" not in content
 
 
 @pytest.mark.django_db

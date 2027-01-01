@@ -191,7 +191,7 @@ def test_a_write_that_ends_the_controller_model_of_the_object_is_refused(client,
         device.platform = Platform.objects.create(name="Dell iDRAC", slug="writer-dell-idrac")
     device.save()
     if chassis:
-        make_virtual_chassis("writer-own-controller-vc", make_device("writer-first-member"), device)
+        make_virtual_chassis("writer-own-controller-vc", device, make_device("writer-second-member"))
     new_os = "writer-new-os" if view_name == "create_and_assign_platform" else OS_NAME
     _row(stub, os=new_os, hardware=HARDWARE if view_name == "update_device_type" else "iDRAC 9")
     if view_name == "update_device_type":
@@ -244,9 +244,9 @@ class TestAValidRowWrites:
         assert _written(before, _state(source)) == {self.EXPECTED[view_name]}, texts
 
     def test_a_platform_sync_of_one_member_writes_the_whole_chassis(self, client, stub):
-        """One member holds the link; the other two take the platform of the chassis row."""
+        """The master holds the link; the other two members take the platform of the chassis row."""
         _chassis, members = make_virtual_chassis_members("writer-chassis-platform", count=3)
-        seed_mapping(members[1], SERVER, own=HOST_ID)
+        seed_mapping(members[0], SERVER, own=HOST_ID)
         _row(stub)
 
         texts = _post(client, make_superuser("writer-chassis-platform-user"), "update_device_platform", members[2])
@@ -477,12 +477,12 @@ class TestTheIdentityBanner:
 
 
 @pytest.mark.django_db
-class TestAHiddenSyncMemberStaysHidden:
-    """A member page delegates to a sync member that the viewer may not see."""
+class TestAHiddenChassisMasterStaysHidden:
+    """A member page delegates to a chassis master that the viewer may not see."""
 
     @pytest.fixture
     def member(self, settings, stub):
-        """Return the visible member of a chassis whose hidden member holds the links."""
+        """Return the visible member of a chassis whose hidden master holds the links."""
         servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
         servers[SECONDARY] = {**servers[SERVER], "display_name": "Secondary"}
         chassis, (member,) = make_virtual_chassis_members("hidden-sync", count=1)
@@ -490,6 +490,8 @@ class TestAHiddenSyncMemberStaysHidden:
         self.hidden = Device.objects.create(
             pk=HIDDEN_PK, name="hidden-sync-owner", virtual_chassis=chassis, vc_position=7, **shared
         )
+        chassis.master = self.hidden
+        chassis.save()
         return member
 
     def _assert_nothing_of_the_hidden_member(self, page):
@@ -502,27 +504,20 @@ class TestAHiddenSyncMemberStaysHidden:
             "hidden-sync-viewer", [("view", Device), ("change", Device)], constraints={"pk": member.pk}
         )
 
-    @pytest.mark.parametrize("answer", ["refused", "accepted", "missing", "failed"])
     @pytest.mark.parametrize("legacy", [False, True], ids=["mapping", "legacy"])
-    def test_the_member_page_shows_no_id_url_or_pk(self, client, stub, member, answer, legacy):
+    def test_the_member_page_reads_nothing_and_shows_no_id_url_or_pk(self, client, stub, member, legacy):
         if legacy:
             seed_stored_mapping(self.hidden, HIDDEN_ID, save=True)
         else:
             seed_mapping(self.hidden, SERVER, own=HIDDEN_ID, preferred=True, save=False)
             seed_mapping(self.hidden, SECONDARY, own=HIDDEN_OTHER_ID)
-        if answer == "refused":
-            _set_oob_ip(make_device("hidden-sync-controller-owner"))
-        if answer in ("refused", "accepted"):
-            stub.register_device_row(HIDDEN_ID, HIDDEN_ID, ip=ADDRESS, hostname="hidden-row", serial="HIDDEN-SERIAL")
-        else:
-            status = 404 if answer == "missing" else 500
-            stub.register(f"/api/v0/devices/{HIDDEN_ID}", {"status": "error"}, status=status, method="GET")
+        stub.register_device_row(HIDDEN_ID, HIDDEN_ID, ip=ADDRESS, hostname="hidden-row", serial="HIDDEN-SERIAL")
 
         page = _page(client, self._viewer(member), member)
 
         self._assert_nothing_of_the_hidden_member(page)
-        assert _banner(page) == (Reason.FOREIGN_CONTROLLER_ADDRESS if answer == "refused" else None)
-        assert f"/api/v0/devices/{HIDDEN_ID}" in [request["path"] for request in stub.requests]
+        assert _banner(page) is None
+        assert stub.requests == []
 
     def test_the_blocked_page_shows_no_id_url_or_pk(self, client, stub, member):
         seed_mapping(self.hidden, SERVER, own=HIDDEN_ID, save=False)

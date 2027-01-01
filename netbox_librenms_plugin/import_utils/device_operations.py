@@ -33,7 +33,7 @@ from netbox_librenms_plugin.server_mappings import (
     read_mapping,
     resolve_mapping_matches,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.server_selection import librenms_link_owner
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
 from ..identity_rule import (
@@ -785,7 +785,7 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
         libre_device.get("os", ""),
         libre_device.get("hardware", ""),
     )
-    link_owner = get_librenms_sync_device(existing_by_serial, server_key) or existing_by_serial
+    link_owner = librenms_link_owner(existing_by_serial)
     owner_mapping = read_mapping(link_owner)
     existing_oob_recorded = owner_mapping.has_oob(server_key)
 
@@ -1926,7 +1926,7 @@ def validate_device_for_import(  # noqa: C901
                         if (is_oob_ip or (oob_type and not has_primary_ip)) and _has_controller_evidence(
                             device, libre_device, server_key
                         ):
-                            link_owner = get_librenms_sync_device(device, server_key) or device
+                            link_owner = librenms_link_owner(device)
                             if not read_mapping(link_owner).has_oob(server_key):
                                 result["existing_device"] = device
                                 result["existing_match_type"] = "primary_ip"

@@ -44,8 +44,8 @@ def test_one_call_acquires_several_resources_and_makes_each_request_once(live_li
 
 
 @pytest.mark.django_db
-def test_a_virtual_chassis_member_acquires_its_own_ip_addresses(live_librenms):
-    from netbox_librenms_plugin.acquisition.coordinator import acquire
+def test_the_ip_addresses_of_a_virtual_chassis_come_from_the_master_alone(live_librenms):
+    from netbox_librenms_plugin.acquisition.coordinator import SubjectNotMapped, acquire
     from netbox_librenms_plugin.acquisition.registry import Resource
     from netbox_librenms_plugin.acquisition.snapshot import ObjectRef
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
@@ -53,15 +53,37 @@ def test_a_virtual_chassis_member_acquires_its_own_ip_addresses(live_librenms):
 
     _vc, (master, member) = make_virtual_chassis_members("coord-vc")
     seed_mapping(master, SERVER_KEY, own=601)
-    seed_mapping(member, SERVER_KEY, own=602)
-    _serve_ip_and_vlans(live_librenms.server, 602)
+    _serve_ip_and_vlans(live_librenms.server, 601)
 
-    snapshot = acquire(plan_acquisition(member, server_key=SERVER_KEY, resources=[Resource.IP_ADDRESSES]))
+    snapshot = acquire(plan_acquisition(master, server_key=SERVER_KEY, resources=[Resource.IP_ADDRESSES]))
+    # A member holds no LibreNMS identity of its own, so it has no IP address source.
+    with pytest.raises(SubjectNotMapped):
+        acquire(plan_acquisition(member, server_key=SERVER_KEY, resources=[Resource.IP_ADDRESSES]))
 
-    # IP addresses belong to the subject, not to the VC sync owner.
-    assert snapshot.resources[Resource.IP_ADDRESSES].owner == ObjectRef.of(member)
-    assert "/api/v0/devices/602/ip" in _paths(live_librenms.server)
-    assert "/api/v0/devices/601/ip" not in _paths(live_librenms.server)
+    assert snapshot.resources[Resource.IP_ADDRESSES].owner == ObjectRef.of(master)
+    assert _paths(live_librenms.server).count("/api/v0/devices/601/ip") == 1
+
+
+@pytest.mark.django_db
+def test_a_plan_resolves_the_chassis_owner_once_for_all_its_resources():
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from netbox_librenms_plugin.acquisition.coordinator import ACQUIRERS
+    from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
+
+    _vc, (master, member) = make_virtual_chassis_members("coord-plan-owner")
+    seed_mapping(master, SERVER_KEY, own=602)
+    resources = tuple(ACQUIRERS)
+    counts = []
+    for selected in (resources[:1], resources):
+        with CaptureQueriesContext(connection) as queries:
+            plan = plan_acquisition(member, server_key=SERVER_KEY, resources=selected)
+        counts.append(len(queries))
+
+    assert len(resources) > 1
+    assert counts[0] == counts[1], counts
+    assert {owner.pk for _resource, owner in plan.owners} <= {master.pk, member.pk}
 
 
 @pytest.mark.django_db
@@ -325,6 +347,35 @@ def test_cached_identity_must_be_a_valid_id_on_the_selected_server(live_librenms
     assert stored_librenms_id(subject, SERVER_KEY) is None
     with pytest.raises(SubjectNotMapped):
         acquire(plan_acquisition(subject, server_key=SERVER_KEY, resources=[Resource.IP_ADDRESSES]))
+    assert live_librenms.server.requests == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("oob", [False, True], ids=["plain", "with-oob"])
+@pytest.mark.parametrize("cached", [503, 505], ids=["winner-id", "unclaimed-id"])
+def test_a_merged_donor_acquires_nothing_with_an_id_cached_before_the_merge(live_librenms, oob, cached):
+    from django.core.cache import cache
+    from netbox_librenms_plugin.acquisition.coordinator import SubjectNotMapped, acquire
+    from netbox_librenms_plugin.acquisition.registry import Resource
+    from netbox_librenms_plugin.librenms_api import librenms_id_cache_key
+    from netbox_librenms_plugin.server_mappings import MIGRATED_TO_FIELD
+    from netbox_librenms_plugin.tests.conftest import make_device
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_malformed_entry
+
+    winner = seed_mapping(make_device(f"cache-merge-winner-{oob}-{cached}"), SERVER_KEY, own=503)
+    donor = make_device(f"cache-merge-donor-{oob}-{cached}")
+    if oob:
+        # The OOB attach refuses a merged donor, so only a hand edit stores this entry.
+        marker = {"device_id": winner.pk, "server_key": SERVER_KEY, "at": "2026-11-01T00:00:00Z"}
+        seed_malformed_entry(donor, SERVER_KEY, {"oob": {"id": 504, "type": "oob"}, MIGRATED_TO_FIELD: marker})
+    else:
+        seed_mapping(donor, SERVER_KEY, migrated_to=winner.pk)
+    # The unclaimed ID passes the ownership check, so only the migration marker refuses it.
+    cache.set(librenms_id_cache_key(donor, SERVER_KEY), cached, timeout=60)
+    _serve_ip_and_vlans(live_librenms.server, cached)
+
+    with pytest.raises(SubjectNotMapped):
+        acquire(plan_acquisition(donor, server_key=SERVER_KEY, resources=[Resource.IP_ADDRESSES]))
     assert live_librenms.server.requests == []
 
 

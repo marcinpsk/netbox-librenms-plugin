@@ -62,7 +62,7 @@ from netbox_librenms_plugin.server_mappings import (
     prefetch_mappings,
     read_mapping,
 )
-from netbox_librenms_plugin.server_selection import get_librenms_sync_device
+from netbox_librenms_plugin.server_selection import librenms_link_owner
 from netbox_librenms_plugin.utils import exception_text_for, write_failure_message
 from netbox_librenms_plugin.views.imports.serials import SerialState, SerialUse, serial_state, set_row_values
 
@@ -691,7 +691,7 @@ class ImportOffers(Mapping):
     @cached_property
     def attach_owner(self) -> Device:
         """The member that holds the links of the matched Device: every reader looks for the controller there."""
-        return get_librenms_sync_device(self._existing, server_key=self._server) or self._existing
+        return librenms_link_owner(self._existing)
 
     def _attach_offer(self) -> Offer:
         matched, owner = self._existing, self.attach_owner
@@ -783,8 +783,8 @@ class ImportOffers(Mapping):
         winner = devices.pop(merge.winner_pk)
         [donor] = devices.values()
         # A chassis is one LibreNMS device, so its links move between the members that hold them.
-        winner_sync = get_librenms_sync_device(winner, server_key=self._server) or winner
-        donor_sync = get_librenms_sync_device(donor, server_key=self._server) or donor
+        winner_sync = librenms_link_owner(winner)
+        donor_sync = librenms_link_owner(donor)
         if not self._is_changeable(winner_sync, donor_sync):
             return _withheld(NOT_CHANGEABLE)
         if any(read_mapping(device).legacy.is_legacy for device in prefetch_mappings((winner_sync, donor_sync))):

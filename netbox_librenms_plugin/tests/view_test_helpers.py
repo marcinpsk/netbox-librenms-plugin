@@ -465,7 +465,7 @@ def move_offer_fields(occupant, source, target_bay_id=None, *, incoming=None, pa
     bay = ModuleBay.objects.get(pk=target_bay_id if occupant is None else occupant.module_bay_id)
     serial = source.serial if incoming is None else incoming
     page = page if page is not None else bay.device
-    sync_device = module_snapshot_owner(page, server_key)
+    sync_device = module_snapshot_owner(page)
     inventory = module_inventory(sync_device, server_key) or []
     # A grant signs only a positive index of an installable row, as the table does; the token signs the serial text.
     # The Move writer looks up the raw index, so only an int index can be the signed row.

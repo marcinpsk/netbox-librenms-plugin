@@ -28,6 +28,7 @@ from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disc
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.import_validation_helpers import shows_vm_setup
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
+from netbox_librenms_plugin.mapping_owner import OwnerProblem
 from netbox_librenms_plugin.serial_identity import display
 from netbox_librenms_plugin.utils import netbox_allows_standalone_vm_host
 
@@ -49,11 +50,11 @@ class DeviceStatusTable(DeviceTable):
     )
 
     def __init__(self, *args, **kwargs):
-        """Create the table; the list view sets the sync member of each listed chassis and the members the viewer sees."""
+        """Create the table; the list view sets the mapping ownership of each listed chassis and the viewable owners."""
         super().__init__(*args, **kwargs)
-        self.sync_by_chassis = {}
-        self.shown_sync_pks = frozenset()
-        self.unknown_sync_chassis = frozenset()
+        self.ownerships = {}
+        self.visible_owner_pks = frozenset()
+        self.unknown_chassis = frozenset()
 
     def render_librenms_status(self, value, record):
         """Render LibreNMS sync status with link to sync page."""
@@ -62,27 +63,36 @@ class DeviceStatusTable(DeviceTable):
             kwargs={"pk": record.pk},
         )
 
-        if record.virtual_chassis_id in self.unknown_sync_chassis:
-            # No sync member is decided, so the row cannot show the status of the chassis.
+        if record.virtual_chassis_id in self.unknown_chassis:
+            # No owner is decided, so the row cannot show the status of the chassis.
             return mark_safe(
-                '<span class="text-danger" data-sync-member-unknown>'
-                '<i class="mdi mdi-alert-circle"></i> Chassis sync member unknown</span>'
+                '<span class="text-danger" data-owner-unknown>'
+                '<i class="mdi mdi-alert-circle"></i> Chassis mapping owner unknown</span>'
             )
-        # A chassis row whose sync member is another device links to that member.
-        sync_device = self.sync_by_chassis.get(record.virtual_chassis_id)
-        if sync_device is not None and sync_device.pk != record.pk:
-            if sync_device.pk not in self.shown_sync_pks:
-                # The member page names the delegation without the hidden sync member.
+        ownership = self.ownerships.get(record.virtual_chassis_id)
+        if ownership is not None and ownership.problem is not None:
+            label = "No chassis master" if ownership.problem is OwnerProblem.NO_MASTER else "Misplaced mappings"
+            return format_html(
+                '<a href="{}"><span class="text-warning" data-owner-problem="{}">'
+                '<i class="mdi mdi-alert"></i> {}</span></a>',
+                sync_url,
+                ownership.problem.value,
+                label,
+            )
+        # A chassis member that is not the master links to the master, which holds the mappings.
+        owner = ownership.owner if ownership is not None else None
+        if owner is not None and owner.pk != record.pk:
+            if owner.pk not in self.visible_owner_pks:
                 return format_html(
                     '<a href="{}"><span class="text-info" data-delegated-sync>'
-                    '<i class="mdi mdi-server-network"></i> See the chassis sync member</span></a>',
+                    '<i class="mdi mdi-server-network"></i> See the chassis master</span></a>',
                     sync_url,
                 )
             return format_html(
                 '<a href="{}"><span class="text-info" data-delegated-sync>'
                 '<i class="mdi mdi-server-network"></i> See {}</span></a>',
-                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": sync_device.pk}),
-                sync_device,
+                reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": owner.pk}),
+                owner,
             )
         if value:
             status = '<span class="text-success"><i class="mdi mdi-check-circle"></i> Found</span>'
