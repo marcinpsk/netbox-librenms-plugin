@@ -14,9 +14,11 @@ from django.test import Client
 from django.urls import reverse
 from virtualization.models import VirtualMachine
 
+from netbox_librenms_plugin.confirmation_intent import FIELD
 from netbox_librenms_plugin.identity_rule import REFUSALS, Reason
 from netbox_librenms_plugin.mapping_owner import MISPLACED_MESSAGE, NO_MASTER_MESSAGE
 
+from netbox_librenms_plugin.tests._html_helpers import element_html, open_tags
 from netbox_librenms_plugin.tests.claim_race_helpers import run_librenms_id_claim_race
 from netbox_librenms_plugin.tests.conftest import (
     configure_librenms_servers,
@@ -27,11 +29,13 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.link_intent_helpers import (
+    edit_mapping,
     give_primary_ip,
     lifecycle_url,
     link,
     link_selected,
     message_texts,
+    offered_token,
     page_link,
     page_token,
     register_match,
@@ -39,6 +43,7 @@ from netbox_librenms_plugin.tests.link_intent_helpers import (
     stale_paths,
     status_list,
     sync_page,
+    unlink_page,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
     mapping_summary,
@@ -124,6 +129,31 @@ def test_the_primary_ip_helper_keeps_the_address_type_that_netbox_loads():
     ip = give_primary_ip(make_device("typed-address"), "198.51.100.40/24")
 
     assert isinstance(ip.address, netaddr.IPNetwork)
+
+
+@pytest.mark.parametrize("separator", ["\f", "\r", "\v", "\x1c", "\u2028"])
+def test_the_element_helper_reads_lines_as_the_html_parser_does(separator):
+    """A line break that is not a newline must not move the element offsets onto a sibling."""
+    assert element_html(f"x{separator}<span>outside</span>\n<div id=x>inside</div>", "x") == "<div id=x>inside</div>"
+
+
+def test_the_element_helper_ends_a_self_closing_element_after_a_quoted_greater_than_sign():
+    """A ">" in a quoted attribute value does not end a self-closing element."""
+    assert element_html('<svg><path id=x aria-label="a>b" /></svg>', "x") == '<path id=x aria-label="a>b" />'
+
+
+@pytest.mark.parametrize("container", ["textarea", "title", "script", "template"])
+def test_the_element_helper_skips_an_element_in_text_or_inert_content(container):
+    """A browser reads textarea, title and script content as text, and template content is not in the document."""
+    html = f"<{container}><div id=x>example</div></{container}><div id=x>actual</div>"
+    assert element_html(html, "x") == "<div id=x>actual</div>"
+
+
+@pytest.mark.parametrize("text", ["textarea", "title"])
+def test_the_element_helper_reads_a_text_element_in_a_template_as_text(text):
+    """A text element in a template holds an end tag of the template as text, so the template continues."""
+    html = f"<template><{text}></template></{text}><div id=x>inert</div></template><div id=x>live</div>"
+    assert element_html(html, "x") == "<div id=x>live</div>"
 
 
 @pytest.mark.django_db
@@ -865,8 +895,6 @@ class TestStatusLists:
 
         from dcim.models import DeviceRole
 
-        from netbox_librenms_plugin.confirmation_intent import FIELD
-
         role = DeviceRole.objects.create(name="htmx-pages", slug="htmx-pages", color="00ff00")
         # NetBox folds up to five orphans into the last page, so page one holds one linked row of seven.
         linked = [make_device(f"htmx-pages-a{index}") for index in range(6)]
@@ -902,8 +930,6 @@ class TestStatusLists:
     def test_a_quick_search_row_links_through_the_forms_of_the_unfiltered_first_page(self, linker, server):
         """NetBox quick search swaps its result in as a table fragment, so its Link uses the forms of the empty list."""
         import re
-
-        from netbox_librenms_plugin.confirmation_intent import FIELD
 
         unlinked = _matched("device", "quick-search-b", server, "198.18.9.3", 9963)
         list_url = reverse("plugins:netbox_librenms_plugin:device_status_list")
@@ -1124,6 +1150,32 @@ def test_the_status_list_shows_a_host_id_that_is_the_oob_id_as_a_mapping_to_repa
     listed = {record.pk: record.librenms_status for record in response.context["table"].data.data}
     assert listed == {obj.pk: "refused"}
     assert server.requests == []
+
+
+@pytest.mark.django_db
+@KINDS
+@pytest.mark.parametrize("lost", [("view",), ("view", "change")], ids=["view", "view-and-change"])
+def test_a_link_whose_object_left_the_view_scope_names_it_only_to_a_writer_who_may_change_it(
+    client, server, kind, lost
+):
+    """The outcome line names the object, and a change grant lets the writer see it ("may see" is view or change)."""
+    from users.models import ObjectPermission
+
+    obj = _matched(kind, f"unviewed-{kind}-{len(lost)}", server, "198.18.7.1", 9500)
+    user = make_user_with_perms(f"unviewed-writer-{kind}-{len(lost)}", PERMISSIONS)
+    client.force_login(user)
+    token = page_token(client, obj)
+    ObjectPermission.objects.filter(users=user, actions__overlap=list(lost), object_types__model=kind).delete()
+    client.force_login(user)
+    before = domain_state()
+
+    response = link(client, obj, [token])
+
+    changeable = "change" not in lost
+    assert mapping_summary(_fresh(obj)) == ({"default": {"own": 9500}} if changeable else {})
+    assert (domain_state() == before) is not changeable
+    assert message_texts(response)
+    assert any(obj.name in text for text in message_texts(response)) is changeable
 
 
 @pytest.mark.django_db
@@ -1351,11 +1403,49 @@ class TestLinkOfAChassisMember:
             assert master.name not in response.content.decode()
 
     @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
+    def test_a_member_page_renders_the_master_controls_to_a_writer_who_may_change_the_master(
+        self, client, server, query
+    ):
+        """A change grant on the master lets the writer see it ("may see" is view or change), so its controls work."""
+        master, member = _chassis_master(f"vc-change-only-{bool(query)}", server, "198.18.10.25", 9715)
+        seed_mapping(master, "default", own=9715)
+        seed_mapping(master, "other", own=9716)
+        seed_mapping(master, "gone", own=9717)
+        user = make_user_with_perms(f"vc-change-only-{bool(query)}", [])
+        user = grant(user, "view", Device, constraints={"pk": member.pk})
+        client.force_login(grant(user, "change", Device, constraints={"pk": master.pk}))
+
+        response = sync_page(client, _fresh(member), **query)
+
+        html = response.content.decode()
+        routes = {
+            route: reverse(f"plugins:netbox_librenms_plugin:{route}", kwargs={"pk": master.pk})
+            for route in ("set_preferred_server", "edit_server_mapping")
+        }
+        assert response.context["can_unlink"] is True
+        assert response.context["mapping_editor"]["owner_pk"] == master.pk
+        assert response.context["can_manage_server_preference"] is True
+        assert all(url in html for url in (*routes.values(), lifecycle_url(master))), html
+        # The preference and editor handlers accept the change grant that showed their controls.
+        client.post(routes["set_preferred_server"], {"object_type": "device", "server_key": "other"})
+        server.register_device_row(9718, 9718)
+        edit_mapping(client, master, "default", oob_id="9718", oob_type="idrac")
+        assert mapping_summary(_fresh(master)) == {
+            "default": {"own": 9715, "oob": 9718, "oob_type": "idrac"},
+            "other": {"own": 9716},
+            "gone": {"own": 9717},
+            "preferred": "other",
+        }
+        token = offered_token(unlink_page(client, master))
+        client.post(lifecycle_url(master), {"server_key": "default", FIELD: [token]})
+        assert mapping_summary(_fresh(master)) == {"other": {"own": 9716}, "gone": {"own": 9717}, "preferred": "other"}
+
+    @pytest.mark.parametrize("query", [{}, {"server_key": "gone"}], ids=["resolved", "blocked"])
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
     def test_a_member_page_shows_the_master_mappings_only_to_a_viewer_of_the_master(
         self, client, server, sees_master, query
     ):
-        """The Connections card holds the stored IDs of the master and the pk that its forms post to."""
+        """The Connections card holds the stored IDs of the master and the pk that its Unlink action opens."""
         master, member = _chassis_master(f"vc-cards-{sees_master}-{bool(query)}", server, "198.18.10.23", 9711)
         seed_mapping(master, "default", own=9711)
         seed_mapping(master, "other", own=9712)
@@ -1374,8 +1464,10 @@ class TestLinkOfAChassisMember:
             assert (f"ID {librenms_id}" in html) is sees_master
         for librenms_id in (9711, 9712):
             assert (f"/device/device={librenms_id}/" in html) is sees_master
-        remove_url = reverse("plugins:netbox_librenms_plugin:remove_server_mapping", kwargs={"pk": master.pk})
-        assert (remove_url in html) is sees_master
+        assert ("data-unlink-server=" in html) is sees_master
+        assert (lifecycle_url(master) in html) is sees_master
+        # A viewer of the member alone gets the servers of the card without the IDs of the hidden owner.
+        assert 'id="librenms-connections"' in html
 
     @pytest.mark.parametrize("sees_master", [True, False], ids=["master-viewer", "member-viewer"])
     def test_a_member_page_links_the_master_without_a_usable_mapping_only_for_a_viewer_of_the_master(
@@ -1386,11 +1478,17 @@ class TestLinkOfAChassisMember:
         constraints = None if sees_master else {"pk": member.pk}
         client.force_login(make_user_with_perms(f"vc-recovery-{sees_master}", PERMISSIONS, constraints=constraints))
 
-        html = sync_page(client, _fresh(member)).content.decode()
+        html = sync_page(client, _fresh(member), server_key="gone").content.decode()
 
-        assert "librenms-server-selection-recovery" in html
+        recovery = element_html(html, "librenms-server-selection-recovery")
+        owner = "visible" if sees_master else "restricted"
+        assert f'data-mapping-owner="{owner}"' in recovery
+        assert (master.name in recovery) is sees_master
         master_page = reverse("plugins:netbox_librenms_plugin:device_librenms_sync", kwargs={"pk": master.pk})
+        assert (master_page in [anchor.get("href") for anchor in open_tags(recovery, "a")]) is sees_master
         assert (master_page in html) is sees_master
+        assert (lifecycle_url(master) in html) is sees_master
+        assert ("ID 9714" in html) is sees_master
 
     @pytest.mark.parametrize("page", ["blocked-member", "resolved-master"])
     @pytest.mark.parametrize("sees_winner", [True, False], ids=["winner-viewer", "hidden-winner"])
@@ -1505,6 +1603,104 @@ class TestLinkOfAChassisMember:
 
         assert domain_state() == before
         assert MISPLACED_MESSAGE in message_texts(response)
+
+
+def _row_markers(html):
+    """Return the ``data-migration-winner`` values of each table body row in *html*, one list per row."""
+    from html.parser import HTMLParser
+
+    class _Rows(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.rows, self.in_body = [], False
+
+        def handle_starttag(self, name, attrs):
+            attrs = dict(attrs)
+            if name == "tbody":
+                self.in_body = True
+            elif self.in_body and name == "tr":
+                self.rows.append([])
+            elif self.in_body and self.rows and "data-migration-winner" in attrs:
+                self.rows[-1].append(attrs["data-migration-winner"])
+
+        def handle_endtag(self, name):
+            if name == "tbody":
+                self.in_body = False
+
+    parser = _Rows()
+    parser.feed(html)
+    return parser.rows
+
+
+def _merged_donor_tab(client, tab, winner_state):
+    """Render *tab* of a merged donor with two interface IPs, for a viewer of the donor alone; return it and the winner."""
+    from dcim.models import Interface
+    from ipam.models import IPAddress
+
+    from netbox_librenms_plugin.tests.conftest import make_interface, make_ip
+
+    winner = make_device(f"tab-merge-winner-{tab}-{winner_state}")
+    donor = make_device(f"tab-merge-donor-{tab}-{winner_state}")
+    for index in (1, 2):
+        make_ip(
+            f"198.18.52.{index}/24", assigned_object=make_interface(donor, f"Ethernet{index}", iface_type="1000base-t")
+        )
+    seed_mapping(donor, "default", migrated_to=winner.pk)
+    winner_pk, winner_name = winner.pk, winner.name
+    if winner_state == "missing":
+        winner.delete()
+    user = make_user_with_perms(f"tab-merge-{tab}-{winner_state}", PERMISSIONS, constraints={"pk": donor.pk})
+    for model in (Interface, IPAddress):
+        for action in ("view", "change"):
+            user = grant(user, action, model)
+    client.force_login(user)
+    url = reverse(f"plugins:netbox_librenms_plugin:{tab}", args=[donor.pk])
+    html = client.post(url, {"server_key": "removed"}, HTTP_HX_REQUEST="true").content.decode()
+    return html, winner_pk, winner_name
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("tab", ["device_interface_sync", "device_ipaddress_sync"])
+@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
+def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, tab, winner_state):
+    """A hidden winner is not a deleted one: the tab does not call it missing, and it shows no name or pk."""
+    import re
+
+    html, winner_pk, winner_name = _merged_donor_tab(client, tab, winner_state)
+
+    assert set(re.findall(r'data-migration-winner="([^"]+)"', html)) == {winner_state}
+    assert winner_name not in html
+    assert f"id={winner_pk}" not in html
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("winner_state", ["hidden", "missing"])
+def test_each_ip_move_row_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, winner_state):
+    """The alert above the table and each Move cell say, each on its own, whether the winner is hidden or missing."""
+    from netbox_librenms_plugin.tests._html_helpers import open_tags
+
+    html, _winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", winner_state)
+
+    rows = _row_markers(element_html(html, "librenms-ipaddress-migrate-table"))
+    alerts = [tag["data-migration-winner"] for tag in open_tags(html, "div") if "data-migration-winner" in tag]
+
+    assert len(rows) == 2
+    assert rows == [[winner_state]] * len(rows)
+    assert alerts == [winner_state]
+
+
+@pytest.mark.django_db
+def test_the_ip_tab_checks_once_whether_its_merge_winner_exists(client, server):
+    """The alert and each Move cell tell a hidden winner from a deleted one with one query for the page."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    with CaptureQueriesContext(connection) as queries:
+        html, winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", "hidden")
+
+    assert html.count('data-migration-winner="hidden"') == 3
+    exists = f'FROM "dcim_device" WHERE "dcim_device"."id" = {winner_pk} LIMIT 1'
+    assert len([query for query in queries if exists in query["sql"]]) == 1
 
 
 @transactional_db_with_all_apps()

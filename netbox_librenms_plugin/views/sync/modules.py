@@ -60,6 +60,7 @@ from netbox_librenms_plugin.server_mappings import (
     persist_mapping,
     prefetch_mappings,
     read_mapping,
+    save_mapping_fields,
 )
 from netbox_librenms_plugin.serial_identity import (
     UNAVAILABLE_MASTER_LINK,
@@ -345,7 +346,8 @@ def _resolve_destination(page_device, selected_device_id, devices):
     """
     Return the posted target: the page device, or a member of its Virtual Chassis in *devices*.
 
-    Every module view refuses an invalid target instead of falling back to the page device.
+    Every module view refuses an invalid target instead of falling back to the page device. A
+    writer checks the target again under lock with ``_validate_module_destinations``.
 
     Args:
         page_device (Device): The device whose Modules page posted the action.
@@ -370,6 +372,18 @@ def _resolve_destination(page_device, selected_device_id, devices):
         .select_related("device_type__manufacturer")
         .first()
     )
+
+
+def _validate_module_destinations(page_device, target_ids, scope):
+    """Refuse changed membership using only the complete Device set already locked by the writer."""
+    cohort = {page_device.pk, *target_ids, *scope.observation.chassis_members}
+    scope.require_devices(cohort)
+    chassis_id = page_device.virtual_chassis_id
+    if scope.devices[page_device.pk].virtual_chassis_id != chassis_id:
+        raise GrantRefused(GrantRefusal.DESTINATION)
+    for target_id in cohort - {page_device.pk}:
+        if chassis_id is None or scope.devices[target_id].virtual_chassis_id != chassis_id:
+            raise GrantRefused(GrantRefusal.DESTINATION)
 
 
 @dataclass(frozen=True)
@@ -913,9 +927,15 @@ def _normalize_module_interface_names_for_vc_member(
 
 
 def _bind_written_module(device, item, module, server_key, interfaces, verb):
-    """Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*; a failure is a note."""
+    """
+    Bind the interfaces of the module that a write just *verb* to the LibreNMS ports of *item*.
+
+    A refusal or a lock conflict rolls back the write; another failure becomes a note.
+    """
     try:
         return _bind_interface_librenms_id(device, item, module.pk, server_key, interfaces)
+    except _ModuleActionRefused:
+        raise
     except Exception as exc:
         if classify_conflict(exc):
             raise
@@ -1040,6 +1060,19 @@ def _module_may_own_interface(device, module_pk, name):
     return get_module_adoptable_interface_names(device, module).may_move(name)
 
 
+def _lock_module_on_device(module_pk, device_id):
+    """Lock the module row and return whether the module is still on *device_id*."""
+    from dcim.models import Module
+
+    return (
+        Module.objects.select_for_update(of=("self",))
+        .filter(pk=module_pk, device_id=device_id)
+        .values_list("pk", flat=True)
+        .first()
+        is not None
+    )
+
+
 def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces):
     """
     Bind LibreNMS ``port_id`` to the best matching NetBox interface.
@@ -1060,6 +1093,8 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
 
     Raises:
         LibreNMSPortBindingBusy: Another open transaction holds the claim on the port.
+        _ModuleActionRefused: The module is no longer on the device, so the whole action rolls back.
+        ValidationError: A field that the bind writes is not valid.
 
     """
     try:
@@ -1068,7 +1103,7 @@ def _bind_interface_librenms_id(device, item, module_pk, server_key, interfaces)
         return {"status": "skipped", "reason": str(exc)}
 
 
-# Its own savepoint: callers catch a non-conflict error and keep their transaction.
+# Its own savepoint: callers keep their transaction for a non-conflict error, but not for a refusal.
 @component_row_savepoint()
 def _bind_interface_librenms_id_in_savepoint(device, item, module_pk, server_key, interfaces):
     """Bind the port as ``_bind_interface_librenms_id`` describes; a bind out of the change scope raises."""
@@ -1128,7 +1163,13 @@ def _bind_interface_librenms_id_in_savepoint(device, item, module_pk, server_key
         update_fields.append("module")
 
     def save(row, mapping_fields=frozenset()):
-        row.save(update_fields=[*update_fields, *mapping_fields, "last_updated"])
+        # NetBox does not check that the module is on the interface's device; the lock waits for a move.
+        if set_module and not _lock_module_on_device(module_pk, row.device_id):
+            raise _ModuleActionRefused(
+                f"Nothing was changed: the module is no longer on the device of {row.name}. Refresh and try again."
+            )
+        # A ValidationError reaches the caller's handler, which shows the text that the user may read.
+        save_mapping_fields(row, [*update_fields, *mapping_fields])
 
     if bind_port:
         persist_mapping(candidate, assign_port(candidate, server_key, port_id), write=save)
@@ -1321,8 +1362,11 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
                         raise _ModuleActionRefused(refusal)
                     serial = stored_form(incoming, Module)
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[target_device.pk]), incoming=[incoming], rules=serial_rules
+                    observe_module_write(device_ids=[target_device.pk], page_device=page_device),
+                    incoming=[incoming],
+                    rules=serial_rules,
                 )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 target_device = scope.devices[target_device.pk]
                 scope = scope.lock_module_types([module_type.pk])
                 if indexed:
@@ -1519,11 +1563,12 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             return
 
         scope = lock_module_write(
-            observe_module_write(device_ids=targets),
+            observe_module_write(device_ids=targets, page_device=page_device),
             incoming=[item.get("entPhysicalSerialNum") for item, _target_id in entries],
             rules=granted.policy.serial_identity_rules,
         )
-        targets = scope.devices
+        _validate_module_destinations(page_device, set(targets), scope)
+        targets = {pk: scope.devices[pk] for pk in targets}
 
         # The parent-module walk keeps a row's whole attributed subtree, hidden holders too.
         member_index_maps = self._ancestry_maps(granted, set(targets))
@@ -2027,10 +2072,11 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
                 granted.grant.require(device_id=page_device.pk)
                 plan = self._granted_selection(request, granted, selected_list, page_device, server_key)
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[row.target.pk for row in plan]),
+                    observe_module_write(device_ids=[row.target.pk for row in plan], page_device=page_device),
                     incoming=[row.item.get("entPhysicalSerialNum") for row in plan],
                     rules=granted.policy.serial_identity_rules,
                 )
+                _validate_module_destinations(page_device, {row.target.pk for row in plan}, scope)
                 # Each row resolves its type once, before the final check, so the check covers the type rules too.
                 resolved_types = {
                     (row.index, row.target.pk): _resolve_install_module_type(
@@ -2272,10 +2318,13 @@ class UpdateModuleSerialView(
                 ):
                     raise _ModuleActionRefused(refusal, _serial_refusal_level(refusal))
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[target_device.pk], module_ids=[module_id]),
+                    observe_module_write(
+                        device_ids=[target_device.pk], module_ids=[module_id], page_device=page_device
+                    ),
                     incoming=[incoming],
                     rules=serial_rules,
                 )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 granted = _authorize_module_grant(
                     page_device,
                     server_key,
@@ -2387,9 +2436,12 @@ class UpdateModuleInterfaceView(
                 )
                 granted.grant.require(device_id=target_device.pk, ent_index=request.POST.get("ent_index", ""))
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]),
+                    observe_module_write(
+                        device_ids=[target_device.pk], observed_ids=[module.pk], page_device=page_device
+                    ),
                     rules=granted.policy.serial_identity_rules,
                 )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 granted = _authorize_module_grant(
                     page_device,
                     server_key,
@@ -2462,6 +2514,8 @@ class UpdateModuleInterfaceView(
                 server_key,
                 changeable_interfaces,
             )
+        except _ModuleActionRefused:
+            raise
         except Exception as exc:
             if classify_conflict(exc):
                 raise
@@ -2700,17 +2754,24 @@ class ApplyModuleInterfaceTypesView(
         validation_failures = []
         try:
             with atomic_with_events():
-                scope = lock_module_write(observe_module_write(device_ids=[target_device.pk], observed_ids=[module.pk]))
+                scope = lock_module_write(
+                    observe_module_write(
+                        device_ids=[target_device.pk], observed_ids=[module.pk], page_device=page_device
+                    )
+                )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 target_device = scope.devices[target_device.pk]
                 _working_policy(page_device, "apply module interface types")
                 module = _locked_module(self, module.pk, target_device)
                 template_types = _module_interface_type_targets(target_device, module)
-                interfaces = list(
+                # The host change cascade locks interfaces in pk order too; the messages list them by name.
+                locked = (
                     self.restricted_queryset(Interface, "change")
                     .select_for_update(of=("self",))
                     .filter(module=module, pk__in=interface_ids)
-                    .order_by("name", "pk")
+                    .order_by("pk")
                 )
+                interfaces = sorted(locked, key=lambda interface: (interface.name, interface.pk))
                 unavailable_count = len(interface_ids) - len(interfaces)
                 updated = []
                 for interface in interfaces:
@@ -2736,6 +2797,9 @@ class ApplyModuleInterfaceTypesView(
             # nosemgrep: caught-error-text  # noqa: ERA001
             messages.error(request, _module_write_failure(exc, Module, request.user))
             return _modules_action_response(request, page_device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+            return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
             (interface,) = exc.args
             # The change scope does not include view scope, so name the interface only when the viewer may see it.
@@ -2744,9 +2808,6 @@ class ApplyModuleInterfaceTypesView(
             else:
                 detail = "An updated interface is outside your change permission scope."
             messages.error(request, f"No interface types were changed. {detail}")
-            return _modules_action_response(request, page_device, server_key)
-        except GrantRefused as exc:
-            messages.error(request, exc.refusal.message)
             return _modules_action_response(request, page_device, server_key)
         except _ModuleActionRefused as exc:
             exc.report(request)
@@ -3350,10 +3411,13 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
                 ):
                     raise _ModuleActionRefused(refusal)
                 scope = lock_module_write(
-                    observe_module_write(device_ids=[target_device.pk], subtree_roots=removals),
+                    observe_module_write(
+                        device_ids=[target_device.pk], subtree_roots=removals, page_device=page_device
+                    ),
                     incoming=[incoming],
                     rules=serial_rules,
                 )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 target_device = scope.devices[target_device.pk]
                 manufacturer = target_device.device_type.manufacturer
                 matched_type = resolve_module_type(
@@ -3708,9 +3772,11 @@ class MoveModuleView(
                         device_ids=[target_device.pk],
                         subtree_roots=[occupant_id] if same_device_move else [conflict_module_id, occupant_id],
                         observed_ids=[conflict_module_id] if same_device_move else [],
+                        page_device=page_device,
                     ),
                     rules=serial_rules,
                 )
+                _validate_module_destinations(page_device, {target_device.pk}, scope)
                 target_device = scope.devices[target_device.pk]
                 # Lock target bay to prevent concurrent modifications
                 target_bay = (
@@ -4275,11 +4341,16 @@ class AddBayTemplateView(
 
                 if target_kind == "device_type":
                     instances = list(Device.objects.filter(device_type=target).order_by("pk"))
-                    observation = observe_module_write(device_ids=[instance.pk for instance in instances])
+                    observation = observe_module_write(
+                        device_ids=[instance.pk for instance in instances], page_device=device
+                    )
                 else:
                     instances = list(Module.objects.filter(module_type=target).order_by("pk"))
-                    observation = observe_module_write(observed_ids=[instance.pk for instance in instances])
+                    observation = observe_module_write(
+                        observed_ids=[instance.pk for instance in instances], page_device=device
+                    )
                 scope = lock_module_write(observation)
+                _validate_module_destinations(device, set(), scope)
                 scope = scope.lock_template_type(target_kind, target.pk)
                 if target_kind == "device_type":
                     current = list(Device.objects.filter(device_type=target).order_by("pk"))
@@ -4333,6 +4404,8 @@ class AddBayTemplateView(
                 messages.success(request, f"Added bay template '{name}' to {target}.{instantiate_note}")
             if server_key:
                 _schedule_module_cache_mutation(request, device, server_key)
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
         except (ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise

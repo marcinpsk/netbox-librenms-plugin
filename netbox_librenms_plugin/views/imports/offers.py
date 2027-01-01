@@ -54,7 +54,10 @@ from netbox_librenms_plugin.server_mappings import (
     MappingRole,
     MergeGeometry,
     SameServerIdentityConflict,
+    ServerState,
     attach_oob,
+    host_change_scope,
+    host_entry,
     link_import,
     merge_geometry,
     merge_links,
@@ -65,6 +68,7 @@ from netbox_librenms_plugin.server_mappings import (
 from netbox_librenms_plugin.server_selection import librenms_link_owner
 from netbox_librenms_plugin.utils import exception_text_for, write_failure_message
 from netbox_librenms_plugin.views.imports.serials import SerialState, SerialUse, serial_state, set_row_values
+from netbox_librenms_plugin.views.sync.mapping_lifecycle import refused_interfaces_message
 
 NOT_OFFERED = "This action is not available for this device now. Refresh and try again."
 VALUE_NOT_OFFERED = "The import does not offer one of the submitted values. Refresh and try again."
@@ -338,6 +342,35 @@ def field_refusal(row, fields) -> str | None:
     return _rack_refusal(row) if "device_type" in fields else None
 
 
+HOST_CHANGE_ON_SYNC_PAGE = (
+    "This change removes or replaces a LibreNMS ID, and the interfaces of this object hold port IDs of that "
+    "server. Change it on the sync page: its confirmation names each interface it clears."
+)
+
+
+def host_change_refusal(obj, server_key, *, own_id, oob_id, oob_type, user, lock=False) -> str | None:
+    """
+    Return the refusal of a host ID change with an interface cascade, which only the sync page confirms.
+
+    The sync page refuses a scope with a refused interface value, so that refusal asks *user* to repair it first.
+    The dialog and the write both ask this. With *lock*, it locks the interfaces of the scope too. The caller then
+    locked the owner rows with ``lock_host_change_owner`` before its target lock, and holds the locks through its write.
+    """
+    new_entry = ServerState(server_key, own_id=own_id, oob_id=oob_id, oob_type=oob_type)
+    scope = host_change_scope(obj, server_key, new_entry, lock=lock)
+    if scope.refused:
+        return refused_interfaces_message(scope.refused, user)
+    return None if scope.is_empty else HOST_CHANGE_ON_SYNC_PAGE
+
+
+def replacement_refusal(obj, server_key, own_id, *, user, lock=False) -> str | None:
+    """Return :func:`host_change_refusal` for *own_id* as the new host ID beside the stored controller."""
+    entry = host_entry(obj, server_key)
+    return host_change_refusal(
+        obj, server_key, own_id=own_id, oob_id=entry.oob_id, oob_type=entry.oob_type, user=user, lock=lock
+    )
+
+
 def _refusal_of_values(obj, values: dict, user) -> str | None:
     """Return why the new *values* of *obj* cannot be saved, or None; *obj* does not change."""
     changed = copy.copy(obj)
@@ -602,6 +635,7 @@ class ImportOffers(Mapping):
         if refusal := _refusal_of_values(existing, plan.fields, self._user):
             return _withheld(refusal)
         refusal, plan = self._with_serial(action, plan)
+        refusal = refusal or replacement_refusal(existing, self._server, self.device_id, user=self._user)
         if refusal:
             return _withheld(refusal)
         try:
@@ -753,7 +787,15 @@ class ImportOffers(Mapping):
             )
         except ValueError as exc:
             return _withheld(f"Invalid promotion data: {exc}")
-        return Offer(Step.WRITE, plan=plan)
+        refusal = host_change_refusal(
+            existing,
+            self._server,
+            own_id=self.device_id,
+            oob_id=old_host_id,
+            oob_type=plan.oob_type,
+            user=self._user,
+        )
+        return _withheld(refusal) if refusal else Offer(Step.WRITE, plan=plan)
 
     def _promote_offer(self, promote: Promote) -> Offer:
         offer = self._promotion

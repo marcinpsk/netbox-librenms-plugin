@@ -136,6 +136,7 @@ from netbox_librenms_plugin.server_mappings import (
     attach_oob,
     convert_legacy,
     link_import,
+    lock_host_change_owner,
     lock_librenms_id_assignment,
     merge_geometry,
     merge_links,
@@ -145,6 +146,7 @@ from netbox_librenms_plugin.server_mappings import (
     promote_to_host,
     read_mapping,
     require_merge_verdicts,
+    save_mapping_fields,
 )
 from netbox_librenms_plugin.mapping_owner import ensure_locked_mapping_owner, lock_owner_chassis, mapping_owner
 from netbox_librenms_plugin.server_selection import librenms_link_owner, parse_configured_server_key
@@ -191,9 +193,11 @@ from netbox_librenms_plugin.views.imports.offers import (
     Step,
     checked_import_row,
     field_refusal,
+    host_change_refusal,
     host_match_refusal,
     import_offers,
     needs_declared,
+    replacement_refusal,
 )
 from netbox_librenms_plugin.views.imports.oob_ip import (
     OOB_IP_TEXTS,
@@ -490,7 +494,7 @@ def _write_mapping_in_scope(view, model, lookup, duplicate_message, *, field, ta
     A lock conflict propagates, so the lock-conflict middleware gives the "try again" answer.
     """
     try:
-        with transaction.atomic():
+        with atomic_with_events():
             return _write_mapping_rows(
                 view,
                 model,
@@ -624,13 +628,6 @@ class _OobIpRefused(Exception):
     def __init__(self, reason):
         super().__init__(reason)
         self.reason = reason
-
-
-def _hold_device_row(device_pk) -> None:
-    """Lock the Device row *device_pk* ``FOR NO KEY UPDATE`` until the transaction ends; a deleted row locks nothing."""
-    from dcim.models import Device
-
-    list(Device.objects.select_for_update(no_key=True, of=("self",)).filter(pk=device_pk).values_list("pk"))
 
 
 def _save_device(
@@ -785,11 +782,6 @@ def _save_merge_group(merge, *, verdicts, winner, donor, winner_sync, donor_sync
                 raise _MergeRefused(error)
 
     persist_merge(merge, write=save_group)
-
-
-def _save_mapping_only(row, mapping_fields):
-    """Save only the mapping: an ID-only write must not gate on the row's other fields."""
-    row.save(update_fields=[*mapping_fields, "last_updated"])
 
 
 class DeviceImportHelperMixin:
@@ -2422,6 +2414,8 @@ class DeviceConflictActionView(
                 scope = lock_serials(
                     existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None
                 )
+            # The shared host change order: the chassis and its members before the target lock.
+            lock_host_change_owner(type(existing_device), existing_device.pk)
             locked, lock_error = _lock_librenms_id_assignment_target(
                 self, type(existing_device), existing_device.pk, device_id, self.librenms_api.server_key
             )
@@ -2432,6 +2426,10 @@ class DeviceConflictActionView(
             verdict = recheck(plan.checked, locked)
             if not verdict.allowed:
                 log_refusal(verdict)
+            elif refusal := replacement_refusal(
+                locked, self.librenms_api.server_key, device_id, user=self.request.user, lock=True
+            ):
+                return _htmx_error_response(refusal)
             try:
                 mapping_change = link_import(
                     locked,
@@ -2545,7 +2543,7 @@ class DeviceConflictActionView(
             mapping_change = convert_legacy(locked, server_key, verdict=verdict)
             # An older fault in another field must not block the migration, so only the mapping is saved.
             try:
-                persist_mapping(locked, mapping_change, write=_save_mapping_only)
+                persist_mapping(locked, mapping_change, write=save_mapping_fields)
             except IntegrityError:
                 logger.exception(
                     "Failed to persist migrated LibreNMS mapping for %s pk=%s", type(locked).__name__, locked.pk
@@ -2928,11 +2926,8 @@ class AddAsOOBView(
             serial_rules = SerialRules.load()
             if validation.get("existing_match_type") == "serial":
                 lock_serials(existing_device, libre_device.get("serial"), rules=serial_rules, retypes=False)
-            # The chassis of the selected member comes before the member rows, as in a chassis edit.
-            lock_owner_chassis(Device, matched_pk)
-            # The matched member stays as it is too; a serial writer locks a member before its master.
-            if matched_pk != sync_device.pk:
-                _hold_device_row(matched_pk)
+            # The shared host change order: the chassis of the selected member and its members before the target lock.
+            lock_host_change_owner(Device, matched_pk)
             sync_device, lock_error = _lock_librenms_id_assignment_target(
                 self, Device, sync_device.pk, librenms_id, server_key
             )
@@ -3058,7 +3053,7 @@ class AddAsOOBView(
         Reads ``oob_interface_id`` from the OOB-attach form: an interface PK, or the
         sentinel ``"__new__"`` to create one named ``oob_new_interface_name``.
 
-        The caller runs inside ``transaction.atomic()``. Only the locked row decides
+        The caller runs inside an atomic block. Only the locked row decides
         between reuse and create, so the ``add`` permission is checked here.
 
         Args:
@@ -3103,7 +3098,7 @@ class AddAsOOBView(
             # transaction. A concurrent create of the same (device, name) — guarded by the
             # dcim_interface_unique_device_name constraint — means we just reuse the winner.
             try:
-                with transaction.atomic():
+                with atomic_with_events():
                     iface = Interface(device=device, name=name, type="other")
                     # Validate field formats/length (an invalid/oversized name would otherwise
                     # raise ValidationError/DataError and surface as a 500). Skip the uniqueness
@@ -3167,7 +3162,7 @@ class AddAsOOBView(
         except ValueError:
             return None, OobIpReason.INVALID
 
-        # Lock the candidate row(s) — the caller runs inside transaction.atomic() — so a
+        # Lock the candidate row(s) — the caller runs inside an atomic block — so a
         # concurrent attach can't flip the assignment between this ownership check and
         # the save. NetBox places no unique constraint on IPAddress.address, so the
         # create path stays best-effort: this narrows the TOCTOU window, it can't close it.
@@ -3201,11 +3196,11 @@ class AddAsOOBView(
                 return None, refused.reason
 
         mask = "/128" if parsed.version == 6 else "/32"
-        # Nested savepoint: the caller runs inside transaction.atomic(), and catching
+        # Nested savepoint: the caller runs inside an atomic block, and catching
         # IntegrityError from create() without one would leave the outer transaction
         # rollback-only (poisoned), breaking the later _save_device() call.
         try:
-            with transaction.atomic():
+            with atomic_with_events():
                 return (
                     IPAddress.objects.create(
                         address=netaddr.IPNetwork(f"{parsed}{mask}"), assigned_object=interface, status="active"
@@ -3296,6 +3291,8 @@ class PromoteToHostView(
             serial_rules = SerialRules.load()
             incoming = libre_device.get("serial")
             scope = lock_serials(existing_device, incoming, rules=serial_rules, retypes=plan.device_type is not None)
+            # The shared host change order: the chassis and its members before the target lock.
+            lock_host_change_owner(Device, existing_device.pk)
             existing_device, lock_error = _lock_librenms_id_assignment_target(
                 self,
                 Device,
@@ -3313,6 +3310,16 @@ class PromoteToHostView(
             verdicts = [recheck(row, existing_device) for row in (plan.checked, plan.checked_old)]
             if refused := next((verdict for verdict in verdicts if not verdict.allowed), None):
                 return _identity_refusal_response(refused)
+            if refusal := host_change_refusal(
+                existing_device,
+                server_key,
+                own_id=new_host_id,
+                oob_id=plan.old_host_id,
+                oob_type=plan.oob_type,
+                user=request.user,
+                lock=True,
+            ):
+                return _htmx_error_response(refusal)
             try:
                 # The incoming LibreNMS device becomes the host; the previous one moves to the OOB slot.
                 mapping_change = promote_to_host(

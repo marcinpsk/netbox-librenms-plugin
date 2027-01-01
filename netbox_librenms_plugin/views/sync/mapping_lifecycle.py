@@ -1,4 +1,4 @@
-"""Apply the confirmed mapping lifecycle operations of a NetBox device or VM: link, relink and change_oob."""
+"""Apply the confirmed mapping lifecycle operations of a NetBox device or VM: link, unlink, relink and change_oob."""
 
 from contextlib import suppress
 from functools import partial
@@ -22,6 +22,8 @@ from netbox_librenms_plugin.assessment.mapping_lifecycle import (
     HostChangeState,
     Link,
     Relink,
+    Unlink,
+    UnlinkChoices,
     build_host_change,
     build_link,
     read_host_change_assessment,
@@ -76,7 +78,7 @@ _STATUS_LISTS = {"device": "device_status_list", "virtualmachine": "vm_status_li
 _SYNC_PAGES = {"device": "device_librenms_sync", "virtualmachine": "vm_librenms_sync"}
 _INVALID_CONFIRMATION = "The confirmation is invalid or has expired. Refresh the page and try again."
 # The noun of each operation in an outcome line.
-_NOUNS = {"link": "link", "relink": "LibreNMS ID change", "change_oob": "OOB controller change"}
+_NOUNS = {"link": "link", "unlink": "unlink", "relink": "LibreNMS ID change", "change_oob": "OOB controller change"}
 
 
 def _server_name(server_key):
@@ -95,15 +97,25 @@ def sync_page_url(obj, *, server_key=None, tab=None):
     return f"{url}?{urlencode(query)}" if query else url
 
 
-def _refused_interfaces_text(refused, user):
-    """Name the refused interfaces that *user* may see, and count the others."""
+def refused_interfaces_message(refused, user):
+    """Return the refusal of a host change whose scope holds *refused* interface values; it names those *user* may see."""
     rows = type(refused[0]).objects.filter(pk__in=[row.pk for row in refused])
     # A user who may only change an interface may see its name too.
     visible = {pk for action in ("view", "change") for pk in rows.restrict(user, action).values_list("pk", flat=True)}
-    names = [f"{row.parent_object.name} {row.name}" for row in refused if row.pk in visible]
+    # The name holds the name of the parent too, so a parent outside the view scope hides the interface.
+    parent_model = type(refused[0].parent_object)
+    visible_parents = visible_pks(parent_model, [row.parent_object.pk for row in refused], user)
+    names = [
+        f"{row.parent_object.name} {row.name}"
+        for row in refused
+        if row.pk in visible and row.parent_object.pk in visible_parents
+    ]
     if hidden := len(refused) - len(names):
         names.append(f"{hidden} outside your view scope")
-    return ", ".join(names)
+    return (
+        f"{len(refused)} interfaces in the scope have a legacy or invalid LibreNMS port value "
+        f"({', '.join(names)}). Convert or repair them first."
+    )
 
 
 def _refusal_text(assessment, obj, user):
@@ -122,11 +134,7 @@ def _refusal_text(assessment, obj, user):
     if state is HostChangeState.IDENTITY:
         return assessment.refusal
     if state is HostChangeState.INTERFACES:
-        refused = assessment.scope.refused
-        return (
-            f"{len(refused)} interfaces in the scope have a legacy or invalid LibreNMS port value "
-            f"({_refused_interfaces_text(refused, user)}). Convert or repair them first."
-        )
+        return refused_interfaces_message(assessment.scope.refused, user)
     return "Your permissions do not cover every object and interface that this change clears. Nothing was changed."
 
 
@@ -154,6 +162,7 @@ def render_host_change(request, obj, server_key, action, choices, *, tab=None, r
             "server_key": server_key,
             "server_name": _server_name(server_key),
             "before": entry,
+            # An unlink leaves no entry: both IDs show as removed.
             "after": HOST_CHANGES[action].target(entry, choices) or ServerState(server_key),
             "interfaces": [
                 {"name": row.interface.name, "parent": row.interface.parent_object.name}
@@ -242,7 +251,8 @@ class _LifecycleWriter(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Lib
     def _rebuild_host_change(self, operation, changeable, model, server_key, locked):
         """Lock the chassis, its members and the scope's interfaces, claim a new ID, and rebuild the change."""
         cls = type(operation)
-        if server_key not in LibreNMSAPI.get_available_servers():
+        # An unlink stores no ID, so it also removes the entry of a server that is no longer configured.
+        if cls is not Unlink and server_key not in LibreNMSAPI.get_available_servers():
             return intent.Unavailable("server.configured")
         row = lock_host_change_owner(model, operation.identity.pk)
         if row is None or not changeable.filter(pk=row.pk).exists():
@@ -397,6 +407,8 @@ def _link_change(operation, row, verdict):
 def _entry_change(operation, row, verdict):
     """Return the change of the object's mapping that a verified host change writes; *verdict* accepts its new ID."""
     server = operation.identity.server
+    if isinstance(operation, Unlink):
+        return release_server(row, server, clear_preference=False)
     entry = read_mapping(row).server(server)
     if isinstance(operation, Relink):
         own_id, oob_id, oob_type = operation.effects.own_id, entry.oob_id, entry.oob_type
@@ -421,6 +433,10 @@ def _entry_change(operation, row, verdict):
 def _success_text(operation, row, cleared, server_name):
     before = operation.assumptions.entry
     ports = f"the {server_name} port IDs of {cleared} interfaces"
+    if isinstance(operation, Unlink):
+        removed = [f"LibreNMS ID {before.own_id}"] if before.own_id is not None else []
+        removed += [f"OOB ID {before.oob_id}"] if before.oob_id is not None else []
+        return f"Unlinked '{row.name}' from {server_name}: removed {', '.join(removed)} and {ports}."
     if isinstance(operation, Relink):
         new_id, old_id, label = operation.effects.own_id, before.own_id, "LibreNMS ID"
     else:
@@ -444,9 +460,36 @@ def posted_tab(data):
 
 
 class MappingLifecycleView(_LifecycleWriter):
-    """Apply the confirmed lifecycle token of one device or VM."""
+    """Show the unlink confirmation of one device or VM, and apply its one confirmed lifecycle token."""
 
     confirmation_policy = LIFECYCLE_POLICY
+
+    def get(self, request, object_type, pk):
+        """Render the unlink confirmation of the object on the server that the query names; it writes nothing."""
+        model = self._model(object_type)
+        if error := self.require_all_permissions("GET"):
+            return error
+        obj = ensure_mapping_owner(self.restrict_object_or_404(model, "change", pk=pk))
+        if request.GET.get("action") != Unlink.ACTION:
+            raise Http404("Unknown mapping lifecycle action.")
+        try:
+            server_key = require_server_key(request.GET.get("server_key", ""))
+        except ValueError:
+            messages.error(request, "Select the LibreNMS server to unlink.")
+            return redirect(sync_page_url(obj))
+        try:
+            return_server_key = require_server_key(request.GET.get("active_server_key", ""))
+        except ValueError:
+            return_server_key = None
+        return render_host_change(
+            request,
+            obj,
+            server_key,
+            Unlink.ACTION,
+            UnlinkChoices(),
+            tab=posted_tab(request.GET),
+            return_server_key=return_server_key,
+        )
 
     def post(self, request, object_type, pk):
         """Apply the one submitted lifecycle token of the object, and return to its sync page."""
@@ -474,6 +517,7 @@ class MappingLifecycleView(_LifecycleWriter):
             model=model,
             server_key=server_key,
         )
+        # After an unlink the page opens on the server that the selection resolves.
         row = model.objects.filter(pk__in=visible_pks(model, [obj.pk], request.user)).first()
         mapped = row is not None and _is_linked(row, server_key)
         configured = server_key in LibreNMSAPI.get_available_servers()
