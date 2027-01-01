@@ -3,13 +3,14 @@
 import functools
 import logging
 from collections.abc import Callable
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, suppress
 
 from dcim.models import Device, DeviceRole, DeviceType, Rack, Site, VirtualChassis
 from django.core.cache import cache
 from django.db import DatabaseError, connection, transaction
 from django.db.models import Q
 from django.utils import timezone
+from redis.exceptions import RedisError
 from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
@@ -87,7 +88,14 @@ from ..utils import (
     parse_location_for_import,
     resolve_location_mapping,
 )
-from .cache import cached_device_rows, device_row, fetch_time, get_import_device_cache_key, store_device_rows
+from .cache import (
+    cached_device_rows,
+    device_row,
+    fetch_time,
+    get_chassis_inventory_cache_key,
+    get_import_device_cache_key,
+    store_device_rows,
+)
 from .naming import _name_candidates, _resolve_device_name
 from .permissions import CHASSIS_IMPORT_PERMISSIONS, DEVICE_IMPORT_PERMISSIONS, VM_IMPORT_PERMISSIONS
 from .virtual_chassis import (
@@ -393,15 +401,51 @@ def resolve_device_by_host_ip(primary_ip):
     return None, False, matching_ips
 
 
-def read_chassis_models(api, device_id) -> list[str] | None:
+def _chassis_inventory(api, device_id, *, use_cache: bool):
+    """
+    Return ``(success, items)`` of the chassis-class inventory; a successful read is cached for the API timeout.
+
+    With *use_cache*, a cached read answers. The cache is an optimization, so a cache error reads LibreNMS.
+    """
+    cache_key = get_chassis_inventory_cache_key(device_id, api.server_key)
+    if use_cache and api.cache_timeout:
+        try:
+            cached = cache.get(cache_key)
+        except RedisError:
+            logger.warning(
+                "Chassis inventory cache read failed for device %s; reading LibreNMS", device_id, exc_info=True
+            )
+            cached = None
+        if cached is not None:
+            return True, cached
+    # The device is a listed LibreNMS row, so a 404 means that it has no inventory.
+    success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis", missing_is_empty=True)
+    if not api.cache_timeout:
+        return success, inventory
+    if not success:
+        # A failed read keeps no older read either: a Clear Cache search whose delete failed must not leave one.
+        with suppress(RedisError):
+            cache.delete(cache_key)
+        return success, inventory
+    try:
+        cache.set(cache_key, inventory, timeout=api.cache_timeout)
+    except RedisError:
+        logger.warning("Chassis inventory cache write failed for device %s", device_id, exc_info=True)
+        # Redis can refuse a write and accept a delete, so an older read does not outlive this one.
+        with suppress(RedisError):
+            cache.delete(cache_key)
+    return success, inventory
+
+
+def read_chassis_models(api, device_id, *, use_cache: bool = False) -> list[str] | None:
     """
     Return the chassis model texts that LibreNMS reports for *device_id*, in the order that the match tries them.
 
     Each chassis row gives its entPhysicalName (often the chassis part number), then its entPhysicalModelName.
     A placeholder is left out. A failed read gives None, so a caller that keeps the texts can tell it from no text.
+    Only a search passes *use_cache*: an import decides its DeviceType on a live read.
     """
-    # The device is a listed LibreNMS row, so a 404 means that it has no inventory.
-    success, inventory = api.get_inventory_filtered(device_id, ent_physical_class="chassis", missing_is_empty=True)
+    success, inventory = _chassis_inventory(api, device_id, use_cache=use_cache)
     if not success:
         return None
     if not inventory:
