@@ -760,7 +760,7 @@ class LibreNMSModuleTable(tables.Table):
                 ' title="{}"'
                 ' hx-get="{}?{}"'
                 ' hx-target="#htmx-modal-content"'
-                ' hx-swap="innerHTML">'
+                ' hx-swap="innerHTML" hx-sync="#htmx-modal-content:replace">'
                 '<i class="mdi mdi-wrench-outline"></i> {}</button>',
                 action,
                 title,

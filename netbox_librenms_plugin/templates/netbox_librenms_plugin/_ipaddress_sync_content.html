@@ -5,6 +5,7 @@
     <div id="ipaddress-sync-content-actions" class="sync-tab-actions d-flex align-items-center gap-2">
         {% if ip_sync.table %}
             {% if not migrated_to_marker %}
+            {% include 'netbox_librenms_plugin/inc/_sync_needs_javascript.html' %}
             <button type="submit" form="ipaddress-sync-form" class="btn btn-primary">
                 <span class="spinner spinner-border d-none" id="sync-spinner"></span>
                 <span>Sync Selected IP Addresses</span>

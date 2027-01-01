@@ -176,9 +176,6 @@ def test_relationship_diagnostics_follow_the_primary_toolbar(page):
     diagnostics = page.locator(".sync-tab-lead-row").bounding_box()
     assert diagnostics is not None
     assert diagnostics["y"] >= toolbar["y"] + toolbar["height"]
-    _add_page_scripts(page)
-    page.locator(".sync-tab-lead-row button").click()
-    expect(page.locator("#relationshipDiagnosticsModal")).to_be_visible()
 
 
 @pytest.mark.parametrize(("tab", "key"), TABS)

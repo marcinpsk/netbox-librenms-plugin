@@ -7,6 +7,7 @@ The draft keeps a row's confirmation-intent token as text; the IP tab tests cove
 
 from functools import partial
 from threading import Barrier
+from types import MappingProxyType
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -14,10 +15,12 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.db import connection
 
+from netbox_librenms_plugin.required_rows import normalized, requirement_edges
 from netbox_librenms_plugin.selection_draft import (
     DRAFT_TTL_SECONDS,
     Assignment,
     DraftConflict,
+    Entry,
     Intent,
     SelectionDraft,
     draft_key,
@@ -48,10 +51,12 @@ def _arguments(generation, changes):
     }
 
 
-def _open(user, subject, generation="g1", published=None, **changes):
+def _open(user, subject, generation="g1", published=None, auto_select=False, **changes):
     """Open the draft as a presentation of *generation*, which is the published one unless *published* names another."""
     current = generation if published is None else published
-    return SelectionDraft.open(user, subject, **_arguments(generation, changes), published=lambda: current)
+    return SelectionDraft.open(
+        user, subject, **_arguments(generation, changes), published=lambda: current, auto_select=auto_select
+    )
 
 
 def _find(user, subject, generation="g1", **changes):
@@ -458,19 +463,99 @@ def test_a_release_takes_the_selection_of_a_written_row_and_keeps_its_choices():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("by", ["release", "claim"])
+@pytest.mark.parametrize(
+    ("written", "auto_select", "left"),
+    [
+        # Row 11 stays selected and requires row 10. It requires row 12 only through row 10.
+        ({"10"}, True, {"10": Intent.OFF, "11": Intent.ON}),
+        ({"12"}, True, {"10": "taken", "11": Intent.ON, "12": Intent.OFF}),
+        ({"11"}, True, {}),
+        ({"10"}, False, {"11": Intent.ON}),
+    ],
+)
+def test_a_written_row_stays_out_only_while_a_selected_row_requires_it(by, written, auto_select, left):
+    user, device = _user("draft-written"), make_device("draft-written")
+    draft = _open(user, device)
+    taken = Entry(Intent.NONE, MappingProxyType({}), EVIDENCE, 0, taken=True)
+    entries = {"11": Entry(Intent.ON, MappingProxyType({}), EVIDENCE, 0), "10": taken, "12": taken}
+    revision = draft.write(draft.draft_id, 0, entries, auto_select=auto_select)
+    normalize = partial(normalized, edges=requirement_edges({"lag_members": {11: 10, 12: 10}}))
+
+    if by == "release":
+        draft.release(revision, written, normalize=normalize)
+    else:
+        claim = draft.claim(draft.draft_id, revision)
+        draft.restore(claim, claim.entries.keys() - written, consumed=written, normalize=normalize)
+
+    stored = _open(user, device).entries()
+    assert {key: "taken" if entry.taken else entry.intent for key, entry in stored.items()} == left
+
+
+@pytest.mark.django_db
 def test_clear_takes_the_selection_of_the_rows_that_are_not_shown():
     user, device = _user("draft-clear"), make_device("draft-clear")
     draft = _open(user, device)
     draft.choose(draft.draft_id, 0, "ip-1", "vrf", "7")
     rows = {f"ip-{index}": Assignment(Intent.ON, EVIDENCE) for index in (1, 2, 3)}
     revision = draft.assign(draft.draft_id, 1, rows)
-    assert draft.hidden({"ip-3"}) == 2
+    assert draft.hidden({"ip-3"}) == {"ip-1", "ip-2"}
 
     assert draft.clear(draft.draft_id, revision, {"ip-3"}) == revision + 1
 
     stored = _open(user, device)
     assert _intents(stored) == {"ip-1": Intent.NONE, "ip-3": Intent.ON}
     assert stored.entries()["ip-1"].evidence is None
-    assert stored.hidden({"ip-3"}) == 0
+    assert stored.hidden({"ip-3"}) == set()
     with pytest.raises(DraftConflict):
         draft.clear(draft.draft_id, revision, set())
+
+
+@pytest.mark.django_db
+def test_a_command_replaces_the_rows_and_moves_only_the_fences_of_the_changed_ones():
+    user, device = _user("draft-write"), make_device("draft-write")
+    draft = _open(user, device, auto_select=True)
+    draft.assign(draft.draft_id, 0, {"1": Assignment(Intent.ON, EVIDENCE), "2": Assignment(Intent.ON, EVIDENCE)})
+    entries = draft.entries()
+    del entries["2"]
+    entries["3"] = Entry(Intent.NONE, MappingProxyType({}), "minted", 0, taken=True)
+
+    assert draft.write(draft.draft_id, 1, entries, auto_select=False) == 2
+
+    stored = _find(user, device)
+    assert stored.auto_select is False
+    assert {key: (entry.is_selected, entry.taken, entry.row_rev) for key, entry in stored.entries().items()} == {
+        "1": (True, False, 1),
+        "3": (True, True, 2),
+    }
+    with pytest.raises(DraftConflict):
+        draft.write(draft.draft_id, 1, entries)
+
+
+@pytest.mark.django_db
+def test_a_taken_row_counts_as_selected_until_it_is_written_or_cleared():
+    user, device = _user("draft-taken"), make_device("draft-taken")
+    draft = _open(user, device)
+    taken = Entry(Intent.NONE, MappingProxyType({"member": "7"}), EVIDENCE, 0, taken=True)
+    draft.write(draft.draft_id, 0, {"1": taken, "2": taken, "3": taken})
+    assert draft.hidden({"1"}) == {"2", "3"}
+
+    draft.release(1, ["1"])
+    draft.clear(draft.draft_id, 2, {"2"})
+
+    states = {key: (entry.taken, entry.evidence, dict(entry.choices)) for key, entry in draft.entries().items()}
+    unselected = (False, None, {"member": "7"})
+    assert states == {"1": unselected, "2": (True, EVIDENCE, {"member": "7"}), "3": unselected}
+
+
+@pytest.mark.django_db
+def test_a_claim_takes_a_taken_row_and_puts_it_back_as_it_was():
+    user, device = _user("draft-taken-claim"), make_device("draft-taken-claim")
+    draft = _open(user, device)
+    taken = Entry(Intent.NONE, MappingProxyType({}), EVIDENCE, 0, taken=True)
+    draft.write(draft.draft_id, 0, {"1": taken, "2": taken})
+
+    claim = draft.claim(draft.draft_id, 1)
+    draft.restore(claim, ["1"], consumed=["2"])
+
+    assert {key: (entry.taken, entry.evidence) for key, entry in draft.entries().items()} == {"1": (True, EVIDENCE)}

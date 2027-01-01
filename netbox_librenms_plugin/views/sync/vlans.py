@@ -194,7 +194,7 @@ class SyncVLANsView(
 
         Expected POST data:
         - action: 'create_vlans'
-        - A bulk submit: draft_id and expected_revision, with what the page shows (shown, checked and hidden)
+        - A bulk submit: draft_id and expected_revision, with what the page shows (shown, checked and hidden_rows)
         - A row action: sync_one with the row's VID, its token (evidence), draft_id and expected_revision
         - The dialog of a disclosure or a review: confirmation_intent, the token of each checked change, and
           confirm_conflicts: '1' to apply the renames that it showed
@@ -710,7 +710,7 @@ class SyncVLANsView(
         if error := self.require_all_permissions("POST"):
             draft.restore(claim, claim.entries)
             return [], None, error
-        approval = self.approved_rows(request, obj, self._post_server_key, claim, offered, verification)
+        approval = self.approved_rows(request, obj, self._post_server_key, claim.entries, offered, verification)
         if tokens:
             return tokens, approval, None
         self.settle(request, draft, claim, approval.withdrawn)

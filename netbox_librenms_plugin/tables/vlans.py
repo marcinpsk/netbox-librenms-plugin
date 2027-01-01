@@ -31,6 +31,14 @@ _GROUP_UNAVAILABLE = ("Select a VLAN group", "The chosen VLAN group is not avail
 _GLOBAL_TIE = ("Several global VLANs", "NetBox has several global VLANs with this VID. Please select a group.")
 
 
+def scope_options(groups):
+    """Return the choice value and the label of each VLAN scope: Global, then each of the VLAN *groups*."""
+    return [
+        (GLOBAL, _NO_GROUP_LABEL),
+        *((scope_choice(group.pk), f"{group.name} ({group.scope})" if group.scope else group.name) for group in groups),
+    ]
+
+
 def _unresolved(record):
     """Return the status text and the hint of a row that resolves to no single VLAN, or None."""
     if record.get("resolution") == VLANState.UNAVAILABLE:
@@ -89,8 +97,7 @@ class LibreNMSVLANTable(tables.Table):
         # The value and the label of each option of the group select.
         self._scope_options = [
             ("", _SELECT_GROUP_LABEL),
-            (GLOBAL, _NO_GROUP_LABEL),
-            *((scope_choice(group.pk), self._group_label(group)) for group in vlan_groups or ()),
+            *scope_options(vlan_groups or ()),
         ]
         # Donor "migrated mode" renders no form, so per-row submit buttons must become status text.
         self.migrated_to_marker = False
@@ -231,11 +238,6 @@ class LibreNMSVLANTable(tables.Table):
     def _actions_enabled(self, record):
         """Return whether the row offers an operation that a row control can submit."""
         return not self.migrated_to_marker and record.get("operation") is not None
-
-    @staticmethod
-    def _group_label(group):
-        """Return the text of one group option: the group name and its scope."""
-        return f"{group.name} ({group.scope})" if group.scope else group.name
 
     def render_vlan_id(self, value, record):
         """Render VLAN ID with color based on sync status."""

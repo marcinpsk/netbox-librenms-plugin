@@ -139,6 +139,13 @@ def _messages(response):
     return [str(message) for message in get_messages(response.wsgi_request)]
 
 
+def test_the_tab_says_beside_its_button_that_a_sync_needs_javascript(client, tab):
+    before_the_button = ip_tab(client, tab).html.split('form="ipaddress-sync-form"')[0]
+
+    (line,) = re.findall(r"<noscript>(.+?)</noscript>", before_the_button, re.S)
+    assert "<button" not in line and re.sub(r"<[^>]+>|\s", "", line)
+
+
 class TestTheRowRead:
     """The row read answers the row exactly as the tab renders it, for the same draft."""
 
@@ -769,7 +776,7 @@ class TestTheDisclosureOfASubmit:
         draft = select_ip_rows(client, tab, [CREATE_ROW, NO_INTERFACE_ROW])
         shown = json.dumps([MANAGEMENT_ROW])
 
-        self._refused(client, tab, draft, shown=shown, checked="[]", hidden="1")
+        self._refused(client, tab, draft, shown=shown, checked="[]")
 
         # The claim was put back, so the user finds the selection and can submit it.
         after = ip_tab(client, tab)
@@ -796,13 +803,12 @@ class TestTheDisclosureOfASubmit:
         assert IPAddress.objects.get(address=MANAGEMENT_ROW).assigned_object.name == "eth12"
         assert IPAddress.objects.get(address=CREATE_ROW).assigned_object is None
 
-    @pytest.mark.parametrize(
-        "malformed", [{"shown": ""}, {"checked": "{}"}, {"hidden": ""}, {"hidden": "-1"}, {"hidden": "many"}]
-    )
+    @pytest.mark.parametrize("malformed", [{"shown": ""}, {"checked": "{}"}, {"hidden_rows": None}])
     def test_a_submit_without_a_disclosure_writes_nothing_and_keeps_the_draft(self, client, tab, malformed):
         draft = select_ip_rows(client, tab, [CREATE_ROW])
 
-        response = _submit(client, tab, {**draft, **malformed})
+        fields = {name: value for name, value in {**draft, **malformed}.items() if value is not None}
+        response = _submit(client, tab, fields)
 
         assert response.status_code == 400
         assert not IPAddress.objects.exists()

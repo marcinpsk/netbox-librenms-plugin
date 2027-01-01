@@ -4,8 +4,8 @@ The draft endpoints that every sync tab on the server selection draft shares.
 A draft view resolves the subject, the server and the stored snapshot of one request. A draft command
 is a compare-and-set on the draft ID and the revision that the client acknowledged: it answers 204 with
 the new revision in ``X-Draft-Revision`` and the count of selected rows that the page does not show in
-``X-Draft-Hidden``, or 409 when the draft is not the one the client names (another
-window changed it, or a data refresh replaced it); then nothing changed.
+``X-Draft-Hidden``, with the digest of these rows in ``X-Draft-Hidden-Rows``, or 409 when the draft is not
+the one the client names (another window changed it, or a data refresh replaced it); then nothing changed.
 """
 
 import json
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from dcim.models import Device
 from django.contrib import messages
 from django.core.exceptions import BadRequest
-from django.http import Http404, HttpResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
 from django.views import View
 from virtualization.models import VirtualMachine
@@ -23,7 +23,14 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.selection_draft import Assignment, DraftConflict, Intent
 from netbox_librenms_plugin.server_mappings import mapped_device_servers
-from netbox_librenms_plugin.sync_rows import HIDDEN_HEADER, RESULTS_STALE_EVENT, REVISION_HEADER, ROW_UNAVAILABLE
+from netbox_librenms_plugin.sync_rows import (
+    HIDDEN_HEADER,
+    HIDDEN_ROWS_HEADER,
+    RESULTS_STALE_EVENT,
+    REVISION_HEADER,
+    ROW_UNAVAILABLE,
+    hidden_digest,
+)
 from netbox_librenms_plugin.views.mixins import LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
 
 # The page of the submit did not show each row that the submit would write.
@@ -93,7 +100,11 @@ class DraftView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
             or server_key not in mapped_device_servers(obj, active_server=server_key)
         ):
             raise Http404("LibreNMS server is not mapped to this object.")
-        return obj, server_key, source_cache.read(obj, self.draft_tab.resource, server_key), None
+        return obj, server_key, self.read_snapshot(request, obj, server_key), None
+
+    def read_snapshot(self, request, obj, server_key):
+        """Return the stored snapshot of the tab, or None when there is none that the tab shows the user."""
+        return source_cache.read(obj, self.draft_tab.resource, server_key)
 
     def canonical_row_key(self, value):
         """Return *value* when it is a canonical row key of the tab; else raise BadRequest."""
@@ -105,7 +116,7 @@ class DraftView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, View):
 class DraftCommandView(DraftView):
     """A command on the user's draft of a tab: a compare-and-set on the draft that the client acknowledged."""
 
-    # The draft writer of the page reads only the status and the headers.
+    # The draft writer of the page reads the status, the headers and a JSON body: it shows no page of a refusal.
     answers_json = True
 
     @staticmethod
@@ -124,11 +135,13 @@ class DraftCommandView(DraftView):
             raise BadRequest("A draft command states the rows that its page shows.") from None
 
     @staticmethod
-    def acknowledge(draft, shown, trigger=None):
+    def acknowledge(draft, shown, trigger=None, body=None):
         """Return the answer of an applied command: the state that it left in *draft*, for a page that shows *shown*."""
-        response = HttpResponse(status=204)
+        response = HttpResponse(status=204) if body is None else JsonResponse(body)
         response[REVISION_HEADER] = str(draft.revision)
-        response[HIDDEN_HEADER] = str(draft.hidden(shown))
+        hidden = draft.hidden(shown)
+        response[HIDDEN_HEADER] = str(len(hidden))
+        response[HIDDEN_ROWS_HEADER] = hidden_digest(hidden)
         if trigger is not None:
             response["HX-Trigger"] = json.dumps(trigger)
         return response
@@ -155,30 +168,7 @@ class DraftCommandView(DraftView):
             return token
         raise BadRequest(f"The request carries no evidence of row {row_key}.")
 
-
-class DraftSelectionView(DraftCommandView):
-    """Set the absolute selection state of rows in the user's draft; the page's unload beacon posts here too."""
-
-    def post(self, request, object_type, pk):
-        """Apply one batch of row states: ``draft_id``, ``expected_revision``, ``shown`` and ``assignments`` (JSON)."""
-        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
-        if error:
-            return error
-        draft_id, expected_revision = self.draft_version(request.POST)
-        shown = self.shown(request)
-        assignments = self._parse_assignments(request, obj, server_key)
-        if (draft := self.draft(request, obj, server_key, snapshot)) is None:
-            return self.conflict()
-        # A clear of a row that the draft does not hold stores no row; the batch still takes one revision.
-        held = draft.entries()
-        assignments = {key: value for key, value in assignments.items() if value.intent == Intent.ON or key in held}
-        try:
-            draft.assign(draft_id, expected_revision, assignments)
-        except DraftConflict:
-            return self.conflict()
-        return self.acknowledge(draft, shown)
-
-    def _parse_assignments(self, request, obj, server_key):
+    def posted_assignments(self, request, obj, server_key):
         """
         Return the assignments that the request posts: ``{row_key: {"state", "token"}}`` as JSON.
 
@@ -208,6 +198,29 @@ class DraftSelectionView(DraftCommandView):
                 else Assignment(intent)
             )
         return assignments
+
+
+class DraftSelectionView(DraftCommandView):
+    """Set the absolute selection state of rows in the user's draft; the page's unload beacon posts here too."""
+
+    def post(self, request, object_type, pk):
+        """Apply one batch of row states: ``draft_id``, ``expected_revision``, ``shown`` and ``assignments`` (JSON)."""
+        obj, server_key, snapshot, error = self.subject(request, object_type, pk)
+        if error:
+            return error
+        draft_id, expected_revision = self.draft_version(request.POST)
+        shown = self.shown(request)
+        assignments = self.posted_assignments(request, obj, server_key)
+        if (draft := self.draft(request, obj, server_key, snapshot)) is None:
+            return self.conflict()
+        # A clear of a row that the draft does not hold stores no row; the batch still takes one revision.
+        held = draft.entries()
+        assignments = {key: value for key, value in assignments.items() if value.intent == Intent.ON or key in held}
+        try:
+            draft.assign(draft_id, expected_revision, assignments)
+        except DraftConflict:
+            return self.conflict()
+        return self.acknowledge(draft, shown)
 
 
 class DraftClearView(DraftCommandView):
@@ -265,9 +278,9 @@ class DraftSubmitMixin:
         disclosure = self.draft_tab.disclosure(request.POST)
         return draft.claim(str(request.POST.get("draft_id")), self.posted_revision(request)), disclosure
 
-    def approved_rows(self, request, obj, server_key, claim, offered, verification):
+    def approved_rows(self, request, obj, server_key, entries, offered, verification, *, labels=None, reasons=None):
         """
-        Return what a bulk submit does with each claimed selected row, and why it refuses a row.
+        Return what a bulk submit does with each selected row of its claim, and why it refuses a row.
 
         A row that changed nothing itself can be refused with its dependency group: its text names the
         rows that it depends on.
@@ -276,44 +289,47 @@ class DraftSubmitMixin:
             request (HttpRequest): The submit.
             obj (Device | VirtualMachine): The subject of the sync page.
             server_key (str): The LibreNMS server of the tab.
-            claim (Claim): The claim of the submit.
+            entries (Mapping[str, Entry]): The entries of the claim.
             offered (dict): What each row offers now with the choices of the claim, from ``DraftTab.offered``.
             verification (RowVerification): The verification of the claimed tokens against *offered*.
+            labels (Mapping[str, str] | None): The names of the rows, for a tab whose row keys say nothing to the user.
+            reasons (Mapping[str, str] | None): Why a row offers no operation, for a tab that knows it.
 
         Returns:
             ApprovedRows: The rows by outcome, and the texts of the refused rows.
 
         """
-        tab = self.draft_tab
+        tab, reasons = self.draft_tab, reasons or {}
+
+        def names(keys):
+            return ", ".join((labels or {}).get(key) or tab.row_label(key) for key in keys)
+
         problems = {
             key: tab.selection_problem(request, obj, server_key, entry, offered.get(key))
-            for key, entry in claim.entries.items()
-            if entry.intent is Intent.ON and key not in verification.approved
+            for key, entry in entries.items()
+            if entry.is_selected and key not in verification.approved
         }
         # The row keys of each reason: the text, the detail that it names, and the group that has it.
         refused = {}
         for key, problem in problems.items():
             if problem == "withdrawn":
-                reason = (WITHDRAWN_ROWS, ROW_UNAVAILABLE, None)
+                reason = (WITHDRAWN_ROWS, reasons.get(key) or ROW_UNAVAILABLE, None)
             elif problem == "changed":
-                alone = tab.verify_tokens(request, obj, server_key, [claim.entries[key].evidence], offered)
+                alone = tab.verify_tokens(request, obj, server_key, [entries[key].evidence], offered)
                 reason = (STALE_ROWS, ", ".join(path for _keys, changed in alone.stale for path in changed), None)
             elif problem is not None:
                 reason = (UNAPPROVED_ROWS, "", None)
             else:
                 keys, paths = next(group for group in verification.stale if key in group[0])
                 if causes := [other for other in keys if problems[other] is not None]:
-                    reason = (BLOCKED_ROWS, ", ".join(map(tab.row_label, causes)), None)
+                    reason = (BLOCKED_ROWS, names(causes), None)
                 else:
                     reason = (UNORDERED_ROWS, ", ".join(paths), keys)
             refused.setdefault(reason, []).append(key)
         return ApprovedRows(
             operations=verification.approved,
             withdrawn=frozenset(key for key, problem in problems.items() if problem == "withdrawn"),
-            refusals=tuple(
-                text.format(", ".join(map(tab.row_label, keys)), detail)
-                for (text, detail, _group), keys in refused.items()
-            ),
+            refusals=tuple(text.format(names(keys), detail) for (text, detail, _group), keys in refused.items()),
         )
 
     @staticmethod

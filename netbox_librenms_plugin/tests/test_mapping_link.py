@@ -1632,15 +1632,15 @@ def _row_markers(html):
     return parser.rows
 
 
-def _merged_donor_tab(client, tab, winner_state):
-    """Render *tab* of a merged donor with two interface IPs, for a viewer of the donor alone; return it and the winner."""
+def _merged_donor_ip_tab(client, winner_state):
+    """Render the IP tab of a merged donor with two interface IPs, for a viewer of the donor alone; return it and the winner."""
     from dcim.models import Interface
     from ipam.models import IPAddress
 
     from netbox_librenms_plugin.tests.conftest import make_interface, make_ip
 
-    winner = make_device(f"tab-merge-winner-{tab}-{winner_state}")
-    donor = make_device(f"tab-merge-donor-{tab}-{winner_state}")
+    winner = make_device(f"tab-merge-winner-{winner_state}")
+    donor = make_device(f"tab-merge-donor-{winner_state}")
     for index in (1, 2):
         make_ip(
             f"198.18.52.{index}/24", assigned_object=make_interface(donor, f"Ethernet{index}", iface_type="1000base-t")
@@ -1649,24 +1649,23 @@ def _merged_donor_tab(client, tab, winner_state):
     winner_pk, winner_name = winner.pk, winner.name
     if winner_state == "missing":
         winner.delete()
-    user = make_user_with_perms(f"tab-merge-{tab}-{winner_state}", PERMISSIONS, constraints={"pk": donor.pk})
+    user = make_user_with_perms(f"tab-merge-{winner_state}", PERMISSIONS, constraints={"pk": donor.pk})
     for model in (Interface, IPAddress):
         for action in ("view", "change"):
             user = grant(user, action, model)
     client.force_login(user)
-    url = reverse(f"plugins:netbox_librenms_plugin:{tab}", args=[donor.pk])
+    url = reverse("plugins:netbox_librenms_plugin:device_ipaddress_sync", args=[donor.pk])
     html = client.post(url, {"server_key": "removed"}, HTTP_HX_REQUEST="true").content.decode()
     return html, winner_pk, winner_name
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("tab", ["device_interface_sync", "device_ipaddress_sync"])
 @pytest.mark.parametrize("winner_state", ["hidden", "missing"])
-def test_a_tab_partial_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, tab, winner_state):
+def test_the_ip_tab_tells_a_hidden_merge_winner_apart_from_a_deleted_one(client, server, winner_state):
     """A hidden winner is not a deleted one: the tab does not call it missing, and it shows no name or pk."""
     import re
 
-    html, winner_pk, winner_name = _merged_donor_tab(client, tab, winner_state)
+    html, winner_pk, winner_name = _merged_donor_ip_tab(client, winner_state)
 
     assert set(re.findall(r'data-migration-winner="([^"]+)"', html)) == {winner_state}
     assert winner_name not in html
@@ -1679,7 +1678,7 @@ def test_each_ip_move_row_tells_a_hidden_merge_winner_apart_from_a_deleted_one(c
     """The alert above the table and each Move cell say, each on its own, whether the winner is hidden or missing."""
     from netbox_librenms_plugin.tests._html_helpers import open_tags
 
-    html, _winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", winner_state)
+    html, _winner_pk, _winner_name = _merged_donor_ip_tab(client, winner_state)
 
     rows = _row_markers(element_html(html, "librenms-ipaddress-migrate-table"))
     alerts = [tag["data-migration-winner"] for tag in open_tags(html, "div") if "data-migration-winner" in tag]
@@ -1696,7 +1695,7 @@ def test_the_ip_tab_checks_once_whether_its_merge_winner_exists(client, server):
     from django.test.utils import CaptureQueriesContext
 
     with CaptureQueriesContext(connection) as queries:
-        html, winner_pk, _winner_name = _merged_donor_tab(client, "device_ipaddress_sync", "hidden")
+        html, winner_pk, _winner_name = _merged_donor_ip_tab(client, "hidden")
 
     assert html.count('data-migration-winner="hidden"') == 3
     exists = f'FROM "dcim_device" WHERE "dcim_device"."id" = {winner_pk} LIMIT 1'

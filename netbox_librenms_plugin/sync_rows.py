@@ -18,6 +18,7 @@ from dcim.models import Interface
 from django.core.exceptions import BadRequest
 from django.template.loader import render_to_string
 from django.urls import reverse
+from django.utils.crypto import salted_hmac
 from django_tables2.utils import AttributeDict
 
 from netbox_librenms_plugin import confirmation_intent as intent
@@ -54,6 +55,8 @@ ROW_UNAVAILABLE = "row.unavailable"
 REVISION_HEADER = "X-Draft-Revision"
 # The header of every draft command answer: the number of selected rows that the page does not show.
 HIDDEN_HEADER = "X-Draft-Hidden"
+# The header that says which rows these are, as a digest: a submit sends it back.
+HIDDEN_ROWS_HEADER = "X-Draft-Hidden-Rows"
 # The HX-Trigger events that tell the page's draft writer to read one row, or the tab's results, again.
 ROW_STALE_EVENT = "lnms-row-stale"
 RESULTS_STALE_EVENT = "lnms-results-stale"
@@ -71,13 +74,20 @@ class RowVerification:
     invalid: int = 0
 
 
+def hidden_digest(row_keys):
+    """Return an opaque digest of the *row_keys* of the selected rows that a page does not show."""
+    value = json.dumps(sorted(row_keys))
+    return salted_hmac("netbox_librenms_plugin.hidden_rows", value, algorithm="sha256").hexdigest()
+
+
 @dataclass(frozen=True)
 class Disclosure:
-    """What the page of a bulk submit showed: its rows, the rows it showed as selected, and its count of hidden ones."""
+    """What the page of a bulk submit showed: its rows, the rows it showed as selected, and which ones it counted as hidden."""
 
     shown: frozenset
     checked: frozenset
-    hidden: int
+    # The digest of the hidden selected rows, from :func:`hidden_digest`.
+    hidden_rows: str
 
     def covers(self, entries, live):
         """
@@ -89,7 +99,8 @@ class Disclosure:
 
         """
         shown_live = {key for key in live if key in self.shown}
-        return shown_live <= self.checked and hidden_selection(entries, self.shown) <= self.hidden
+        hidden = hidden_selection(entries, self.shown)
+        return shown_live <= self.checked and (not hidden or hidden_digest(hidden) == self.hidden_rows)
 
 
 @dataclass(frozen=True)
@@ -115,6 +126,8 @@ class DraftTab:
     command_routes: dict[str, str]
     # The route name of the row read.
     row_route: str
+    # Returns the stored auto-select preference of the request user; None for a tab whose rows require no other row.
+    auto_select: Callable | None = None
 
     def _identity(self, request, obj, server_key, snapshot):
         scope = selection_scope(request, obj, server_key, self.tab.value)
@@ -129,6 +142,7 @@ class DraftTab:
         return SelectionDraft.open(
             *self._identity(request, obj, server_key, snapshot),
             published=lambda: self._published_generation(obj, server_key),
+            auto_select=self.auto_select is not None and self.auto_select(request),
         )
 
     def peek(self, request, obj, server_key, snapshot):
@@ -238,6 +252,15 @@ class DraftTab:
             return "expired"
         return None if signed == operation else "changed"
 
+    def refused_rows(self, request, obj, server_key, entries, offered):
+        """Return the :meth:`selection_problem` of each selected row of *entries* that a submit would refuse, by row key."""
+        problems = {
+            key: self.selection_problem(request, obj, server_key, entry, offered.get(key))
+            for key, entry in entries.items()
+            if entry.is_selected
+        }
+        return {key: problem for key, problem in problems.items() if problem is not None}
+
     def row_url(self, query, obj, server_key, row_key):
         """Return the row read URL of one row: the page query and the server on the row route."""
         path = reverse(
@@ -268,10 +291,7 @@ class DraftTab:
 
         """
         try:
-            hidden = int(data["hidden"])
-            if hidden < 0:
-                raise ValueError("A page hides no negative number of rows.")
-            return Disclosure(self.row_keys(data["shown"]), self.row_keys(data["checked"]), hidden)
+            return Disclosure(self.row_keys(data["shown"]), self.row_keys(data["checked"]), data["hidden_rows"])
         except (KeyError, ValueError):
             raise BadRequest("A submit states the rows that its page shows.") from None
 
@@ -281,7 +301,7 @@ class DraftTab:
         for row in rows:
             key = row[self.key_field]
             entry = entries.get(key)
-            on = entry is not None and entry.intent == Intent.ON
+            on = entry is not None and entry.is_selected
             row["selection_problem"] = (
                 self.selection_problem(request, obj, server_key, entry, row["operation"]) if on else None
             )
@@ -306,10 +326,15 @@ class DraftTab:
         for attribute, name in self.command_routes.items():
             path = reverse(f"plugins:netbox_librenms_plugin:{name}", kwargs=kwargs)
             table.attrs[attribute] = query.url(path, {"server_key": server_key})
+        if self.auto_select is not None:
+            # The page's draft writer then states the tokens that the page shows.
+            table.attrs["data-draft-requires"] = "true"
         table.attrs["data-draft-id"] = draft.draft_id
         table.attrs["data-draft-revision"] = str(draft.revision)
         page = table.page.object_list if filters.is_valid else ()
-        table.attrs["data-draft-hidden"] = str(draft.hidden({bound.record[self.key_field] for bound in page}))
+        hidden = draft.hidden({bound.record[self.key_field] for bound in page})
+        table.attrs["data-draft-hidden"] = str(len(hidden))
+        table.attrs["data-draft-hidden-rows"] = hidden_digest(hidden)
 
 
 def draft_context(table, draft):

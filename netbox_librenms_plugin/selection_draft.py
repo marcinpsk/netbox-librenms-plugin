@@ -9,14 +9,15 @@ mutation is a compare-and-set on the draft id and its revision under one advisor
 changes nothing and gets :class:`DraftConflict`.
 
 Each row entry has a tri-state intent, its choices, and the evidence the user approved: the
-confirmation-intent token of the row at the time of the user's check. The draft only keeps the token;
-the tab decodes and compares it, and the submit verifies it.
+confirmation-intent token of the row at the time of the user's check. A row can also be *taken*: the server
+adds it because a selected row requires it. The draft only keeps the token; the tab decodes and compares
+it, and the submit verifies it.
 """
 
 import json
 import secrets
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import partial
 from hashlib import sha256
@@ -34,7 +35,11 @@ _KEY_PREFIX = "librenms_selection_draft"
 
 
 class Intent(StrEnum):
-    """What the user asked for one row: select it, exclude it, or nothing."""
+    """
+    Whether one row is selected, stays out, or neither.
+
+    ``OFF`` keeps a row out that a selected row requires: the user cleared it, or a sync wrote it.
+    """
 
     ON = "on"
     OFF = "off"
@@ -67,6 +72,21 @@ class Entry:
     choices: MappingProxyType
     evidence: str | None
     row_rev: int
+    # Whether a selected row requires this row, which the user did not select.
+    taken: bool = False
+
+    @property
+    def is_selected(self):
+        """Return whether a submit takes the row: the user selected it, or a selected row requires it."""
+        return self.intent is Intent.ON or self.taken
+
+    def with_intent(self, intent, evidence=None):
+        """Return the entry with only its choices, *intent* and the *evidence* of a selection."""
+        return replace(self, intent=intent, evidence=evidence, taken=False)
+
+
+# A row that the draft does not hold.
+NO_ENTRY = Entry(Intent.NONE, MappingProxyType({}), None, 0)
 
 
 @dataclass(frozen=True)
@@ -111,7 +131,7 @@ def _locked(key):
         yield
 
 
-def _new_record(scope, generation, fingerprint, *, cleared):
+def _new_record(scope, generation, fingerprint, *, cleared, auto_select):
     return {
         "draft_id": secrets.token_hex(16),
         "scope": scope,
@@ -119,6 +139,8 @@ def _new_record(scope, generation, fingerprint, *, cleared):
         "fingerprint": fingerprint,
         # Whether it replaced rows of the user and no command of the user changed it since.
         "cleared": cleared,
+        # Whether a selected row takes the rows that it requires.
+        "auto_select": auto_select,
         # Whether a command of the user changed it.
         "touched": False,
         # The revision of seed(); a row that did not change since is not the user's.
@@ -152,11 +174,17 @@ def _entry(record, row_key):
         choices=MappingProxyType(dict(stored["choices"])),
         evidence=stored["evidence"],
         row_rev=record["fences"][row_key],
+        taken=stored["taken"],
     )
 
 
 def _stored(entry):
-    return {"intent": entry.intent.value, "choices": dict(entry.choices), "evidence": entry.evidence}
+    return {
+        "intent": entry.intent.value,
+        "choices": dict(entry.choices),
+        "evidence": entry.evidence,
+        "taken": entry.taken,
+    }
 
 
 class SelectionDraft:
@@ -170,7 +198,20 @@ class SelectionDraft:
         self.changed_since_claim = False
 
     @classmethod
-    def open(cls, user, subject, tab, variant, server_key, scope, generation, fingerprint=None, *, published):
+    def open(
+        cls,
+        user,
+        subject,
+        tab,
+        variant,
+        server_key,
+        scope,
+        generation,
+        fingerprint=None,
+        *,
+        published,
+        auto_select=False,
+    ):
         """
         Return the user's draft for the scope and the generation that a presentation shows.
 
@@ -190,6 +231,7 @@ class SelectionDraft:
             generation (str): The snapshot generation that the rows come from.
             fingerprint (str | None): Other data the rows depend on; another value starts an empty draft too.
             published (Callable[[], str | None]): Returns the generation that is published now.
+            auto_select (bool): The first value of :attr:`auto_select` of a new draft.
 
         Returns:
             SelectionDraft: The draft.
@@ -207,11 +249,12 @@ class SelectionDraft:
                 cache.touch(key, DRAFT_TTL_SECONDS)
                 return cls(key, record)
             if published() != generation:
-                return cls(key, _new_record(scope, generation, fingerprint, cleared=False))
+                record = _new_record(scope, generation, fingerprint, cleared=False, auto_select=auto_select)
+                return cls(key, record)
             cleared = bool(record and record["scope"] == scope) and (
                 _has_user_selection(record) if record["touched"] else record["cleared"]
             )
-            record = _new_record(scope, generation, fingerprint, cleared=cleared)
+            record = _new_record(scope, generation, fingerprint, cleared=cleared, auto_select=auto_select)
             cache.set(key, record, DRAFT_TTL_SECONDS)
         return cls(key, record)
 
@@ -222,7 +265,7 @@ class SelectionDraft:
 
         A command never starts or replaces a draft.
 
-        Takes the arguments of :meth:`open`, without ``published``.
+        Takes the arguments of :meth:`open` up to ``fingerprint``.
         """
         key = draft_key(user, subject, tab, variant, server_key)
         record = cache.get(key)
@@ -235,6 +278,11 @@ class SelectionDraft:
     def cleared(self):
         """Return whether this draft replaced rows of the user, until the user's first command on it."""
         return self._record["cleared"]
+
+    @property
+    def auto_select(self):
+        """Return whether a selected row takes the rows that it requires."""
+        return self._record["auto_select"]
 
     @property
     def draft_id(self):
@@ -251,7 +299,7 @@ class SelectionDraft:
         return {row_key: _entry(self._record, row_key) for row_key in self._record["entries"]}
 
     def hidden(self, shown):
-        """Return the number of selected rows whose key is not in *shown*, whether a submit would take them or not."""
+        """Return the keys of the selected rows that are not in *shown*, whether a submit would take them or not."""
         return hidden_selection(self.entries(), shown)
 
     def assign(self, draft_id, expected_revision, assignments):
@@ -289,7 +337,7 @@ class SelectionDraft:
         """
 
         def change(entries):
-            entry = entries.get(row_key, {"intent": Intent.NONE.value, "choices": {}, "evidence": None})
+            entry = entries.get(row_key) or _empty()
             if value is None:
                 entry["choices"].pop(field, None)
             else:
@@ -298,6 +346,30 @@ class SelectionDraft:
             return [row_key]
 
         return self._mutate(draft_id, expected_revision, change)
+
+    def write(self, draft_id, expected_revision, entries, *, auto_select=None):
+        """
+        Replace the rows of the draft by *entries*, which a command computed from this revision; return the new one.
+
+        Args:
+            draft_id (str): The draft id the client read.
+            expected_revision (int): The revision the client read, which *entries* come from.
+            entries (Mapping[str, Entry]): Every row of the draft after the command.
+            auto_select (bool | None): The new value of :attr:`auto_select`, or None to keep it.
+
+        Raises:
+            DraftConflict: If the stored draft has another id or revision.
+
+        """
+
+        def change(stored):
+            before = dict(stored)
+            stored.clear()
+            for row_key, entry in entries.items():
+                _put(stored, row_key, _stored(entry))
+            return [key for key in before.keys() | stored.keys() if before.get(key) != stored.get(key)]
+
+        return self._mutate(draft_id, expected_revision, change, auto_select=auto_select)
 
     def clear(self, draft_id, expected_revision, shown):
         """
@@ -311,7 +383,7 @@ class SelectionDraft:
         """
 
         def change(entries):
-            cleared = [key for key, entry in entries.items() if key not in shown and entry["intent"] != Intent.NONE]
+            cleared = [key for key, entry in entries.items() if key not in shown and _has_state(entry)]
             for row_key in cleared:
                 _put(entries, row_key, _unselected(entries[row_key]))
             return cleared
@@ -342,11 +414,12 @@ class SelectionDraft:
             fences=MappingProxyType(record["fences"]),
         )
 
-    def restore(self, claim, row_keys, consumed=()):
+    def restore(self, claim, row_keys, consumed=(), withdrawn=(), normalize=None):
         """
         Put back the claimed rows of *row_keys* that nothing changed since the claim, and return them.
 
-        A row of *consumed* (a written row) goes back with its choices only.
+        A row of *consumed* (a written row) goes back without its selection, see :func:`_consume`. A row of *withdrawn*
+        goes back with its choices only: a selected row that requires it can take it again.
         A row is put back only into the same draft, and only while its fence is still the claim's: another
         change, claim or restore of the row moved it. Nothing is put back into a replaced draft.
         ``changed_since_claim`` tells whether another mutation came between the claim and this restore:
@@ -356,6 +429,8 @@ class SelectionDraft:
             claim (Claim): The claim that took the rows.
             row_keys (Iterable[str]): Rows of the claim that were not written.
             consumed (Iterable[str]): Rows of the claim that were written.
+            withdrawn (Collection[str]): Rows of the claim that offer no operation now.
+            normalize (Callable | None): See :func:`_consume`.
 
         Returns:
             frozenset[str]: The rows put back.
@@ -364,8 +439,8 @@ class SelectionDraft:
             KeyError: If a row key is not in the claim.
 
         """
-        stored = {row_key: _unselected(_stored(claim.entries[row_key])) for row_key in consumed}
-        row_keys = [*row_keys, *(row_key for row_key, entry in stored.items() if entry["choices"])]
+        consumed = set(consumed)
+        row_keys = [*row_keys, *consumed, *withdrawn]
         if unknown := set(row_keys) - claim.fences.keys():
             raise KeyError(f"The claim has no rows {sorted(unknown)}.")
         with _locked(self._key):
@@ -379,14 +454,18 @@ class SelectionDraft:
                 return frozenset()
             revision = record["revision"] + 1
             for row_key in restored:
-                record["entries"][row_key] = stored.get(row_key) or _stored(claim.entries[row_key])
-                record["fences"][row_key] = revision
+                entry = claim.entries[row_key]
+                if row_key in withdrawn:
+                    entry = entry.with_intent(Intent.NONE)
+                _put(record["entries"], row_key, _stored(entry))
+            changed = _consume(record, consumed.intersection(restored), normalize)
+            record["fences"].update(dict.fromkeys({*restored, *changed}, revision))
             record["revision"] = revision
             cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
         return frozenset(restored)
 
-    def release(self, expected_revision, row_keys):
+    def release(self, expected_revision, row_keys, normalize=None):
         """
         Take the selection of the rows that a write outside a claim consumed: a row action or a confirmation.
 
@@ -398,6 +477,7 @@ class SelectionDraft:
         Args:
             expected_revision (int | None): The revision that the submitting page read, or None when it named none.
             row_keys (Iterable[str]): The rows that were written.
+            normalize (Callable | None): See :func:`_consume`.
 
         """
         with _locked(self._key):
@@ -406,18 +486,14 @@ class SelectionDraft:
                 self.changed_since_claim = True
                 return
             self.changed_since_claim = record["revision"] != expected_revision
-            released = [
-                key for key in row_keys if record["entries"].get(key, {}).get("intent", Intent.NONE) != Intent.NONE
-            ]
-            for row_key in released:
-                _put(record["entries"], row_key, _unselected(record["entries"][row_key]))
-            if released:
+            changed = _consume(record, row_keys, normalize)
+            if changed:
                 record["revision"] += 1
-                record["fences"].update(dict.fromkeys(released, record["revision"]))
+                record["fences"].update(dict.fromkeys(changed, record["revision"]))
                 cache.set(self._key, record, DRAFT_TTL_SECONDS)
         self._record = record
 
-    def _mutate(self, draft_id, expected_revision, change, *, by_user=True):
+    def _mutate(self, draft_id, expected_revision, change, *, by_user=True, auto_select=None):
         """Apply *change* to the stored entries when the draft is still the client's; it returns the changed keys."""
         with _locked(self._key):
             record = cache.get(self._key)
@@ -427,6 +503,8 @@ class SelectionDraft:
             for row_key in list(change(record["entries"])):
                 record["fences"][row_key] = revision
             record["revision"] = revision
+            if auto_select is not None:
+                record["auto_select"] = auto_select
             if by_user:
                 record.update(touched=True, cleared=False)
             else:
@@ -439,26 +517,53 @@ class SelectionDraft:
 def _assign(assignments, entries):
     """Set the intent of each row in the stored *entries*, and return the row keys."""
     for row_key, assignment in assignments.items():
-        entry = entries.get(row_key, {"choices": {}})
-        entry["intent"] = Intent(assignment.intent).value
-        entry["evidence"] = assignment.evidence
-        _put(entries, row_key, entry)
+        intent = {"intent": Intent(assignment.intent).value, "evidence": assignment.evidence}
+        _put(entries, row_key, _unselected(entries.get(row_key) or _empty()) | intent)
     return assignments.keys()
 
 
 def hidden_selection(entries, shown):
-    """Return the number of selected rows of *entries* whose key is not in *shown*."""
-    return sum(entry.intent == Intent.ON and row_key not in shown for row_key, entry in entries.items())
+    """Return the keys of the selected rows of *entries* that are not in *shown*."""
+    return {row_key for row_key, entry in entries.items() if entry.is_selected and row_key not in shown}
+
+
+def _empty():
+    """Return the stored entry of a row without an intent or a choice."""
+    return {"intent": Intent.NONE.value, "choices": {}, "evidence": None, "taken": False}
+
+
+def _has_state(entry):
+    """Return whether the stored *entry* holds more than choices."""
+    return entry["intent"] != Intent.NONE or entry["taken"]
 
 
 def _unselected(entry):
-    """Return the stored entry of a row without its intent and its evidence."""
-    return {**entry, "intent": Intent.NONE.value, "evidence": None}
+    """Return the stored *entry* with its choices only."""
+    return _empty() | {"choices": entry["choices"]}
+
+
+def _consume(record, row_keys, normalize):
+    """
+    Take the selection of the written rows *row_keys*, and return the keys of the changed rows.
+
+    Without *normalize* a written row keeps only its choices. A tab whose selected rows take other rows gives
+    ``normalize(entries, auto_select=...)`` (``required_rows.normalized``): a written row gets the ``OFF`` mark, so no
+    row that stays selected takes it again, and *normalize* takes the marks and the taken rows that nothing requires.
+    """
+    before = {row_key: _entry(record, row_key) for row_key in record["entries"]}
+    mark = Intent.OFF if normalize else Intent.NONE
+    after = before | {row_key: before.get(row_key, NO_ENTRY).with_intent(mark) for row_key in row_keys}
+    if normalize:
+        after = normalize(after, auto_select=record["auto_select"])
+    changed = {row_key: entry for row_key, entry in after.items() if entry != before.get(row_key, NO_ENTRY)}
+    for row_key, entry in changed.items():
+        _put(record["entries"], row_key, _stored(entry))
+    return changed.keys()
 
 
 def _put(entries, row_key, entry):
-    """Store a row's entry, or drop it when it holds neither an intent nor a choice."""
-    if entry["intent"] == Intent.NONE and not entry["choices"]:
+    """Store a row's entry, or drop it when it is empty."""
+    if not _has_state(entry) and not entry["choices"]:
         entries.pop(row_key, None)
     else:
         entries[row_key] = entry

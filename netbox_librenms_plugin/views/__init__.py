@@ -174,6 +174,8 @@ from .object_sync import (
     SingleInterfaceVerifyView,
     SingleModuleVerifyView,
     SingleVlanGroupVerifyView,
+    InterfaceDiagnosticsView,
+    InterfaceTypeHelpView,
     NetBoxOnlyInterfacesView,
     SyncCacheFragmentView,
     SyncTabFilterView,

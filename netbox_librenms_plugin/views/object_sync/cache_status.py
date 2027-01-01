@@ -4,6 +4,7 @@ import copy
 
 from dcim.models import Device
 from django.http import Http404, JsonResponse
+from django.shortcuts import render
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.views import View
@@ -156,18 +157,47 @@ class SyncCacheFragmentView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin
         return obj, tab_view, server_key, payload, None
 
 
-class NetBoxOnlyInterfacesView(SyncCacheFragmentView):
-    """Render the NetBox-only interfaces of the interfaces tab, which its dialog loads when it opens."""
+class _InterfaceDialogView(SyncCacheFragmentView):
+    """Render a dialog of the interfaces tab from the cached rows of the tab."""
+
+    template_name = None
 
     def get(self, request, object_type, pk):
+        """Render the dialog."""
         obj, tab_view, server_key, payload, error = self._cached_tab(request, object_type, pk, SyncTab.INTERFACES.value)
         if error:
             return error
-        # A device can have thousands of these, so the tab leaves them out until the dialog asks.
-        tab_view.partial_template_name = "netbox_librenms_plugin/inc/_netbox_only_interfaces.html"
+        if payload["interface_sync"]["table"] is None:
+            # The tab shows this user no rows, for example when the snapshot belongs to a hidden chassis master.
+            raise Http404("The sync snapshot is not available.")
+        tab_view.partial_template_name = self.template_name
         response = tab_view.render_sync_partial(request, obj, server_key, payload)
         response["Cache-Control"] = "no-store"
         return response
+
+
+class NetBoxOnlyInterfacesView(_InterfaceDialogView):
+    """
+    Render the dialog of the interfaces that exist only in NetBox.
+
+    A device can have thousands of these, so the tab leaves them out until the dialog asks.
+    """
+
+    template_name = "netbox_librenms_plugin/htmx/netbox_only_interfaces.html"
+
+
+class InterfaceDiagnosticsView(_InterfaceDialogView):
+    """Render the dialog that tells what the port_stack data held and what each rule made of it."""
+
+    template_name = "netbox_librenms_plugin/htmx/relationship_diagnostics.html"
+
+
+class InterfaceTypeHelpView(LibreNMSPermissionMixin, View):
+    """Render the dialog that explains the interface types, members and VLAN groups of the tab."""
+
+    def get(self, request):
+        """Render the dialog."""
+        return render(request, "netbox_librenms_plugin/htmx/interface_type_help.html")
 
 
 class SyncTabFilterView(SyncCacheFragmentView):

@@ -26,6 +26,7 @@
  * draft (a bulk submit claims it), "confirm" names it too but writes the signed rows of a dialog, "refresh"
  * answers with new tab content, "action" does none of these. An element with hx-confirm asks first: its
  * command is admitted when the user confirms.
+ * A dialog that shows the draft opens from an element with data-draft-dialog, so its request waits for the writes.
  *
  * Every operation runs in ONE queue, one at a time in admission order (see admit()): the writes, the
  * commands and the READs. So a READ never shows a state from before an operation admitted ahead of it.
@@ -38,10 +39,15 @@
     const NAVIGATION_LINKS = '#librenms-sync-tabs [data-sync-nav], #librenms-sync-tabs thead th > a[href^="?"]';
     const DRAFT_TABLE = 'table[data-draft-id]';
     const COMMAND = '[data-draft-command]';
+    const DIALOG_OPENER = '[data-draft-dialog]';
     const DIALOG = '#htmx-modal';
+    // What a user can change or press in a dialog. Its close buttons always work.
+    const DIALOG_CONTROLS = ':is(button, input, select, textarea):enabled:not([data-bs-dismiss])';
+    const DIALOG_COMMANDS = new Set(['confirm']);
     const ROW_CHECKBOX = 'td input[type="checkbox"][name="select"]';
     const REVISION_HEADER = 'X-Draft-Revision';
     const HIDDEN_HEADER = 'X-Draft-Hidden';
+    const HIDDEN_ROWS_HEADER = 'X-Draft-Hidden-Rows';
     const ROW_READ_EVENT = 'librenms:row-read';
     const ROW_STALE_EVENT = 'lnms-row-stale';
     const RESULTS_STALE_EVENT = 'lnms-results-stale';
@@ -50,6 +56,7 @@
     const MERGE_BANNER_ID = 'librenms-merge-banner';
     const BATCH_DELAY_MS = 100;
     const CONFLICT_NOTICE_MS = 10000;
+    const INPUT_LOST = 'This change was not saved. The tab now shows the saved selection; select again.';
     // The operations that write the draft with a fetch: a batch of row states, and a choice or Set Primary IP.
     const WRITES = new Set(['batch', 'write']);
     // The READs that a newer navigation replaces while they wait in the queue.
@@ -81,6 +88,8 @@
     let messageTimer = null;
     // The navigation and input epochs at which each READ was sent, by its XMLHttpRequest.
     const reads = new WeakMap();
+    // The value of departures at which each dialog request was sent, by its XMLHttpRequest.
+    const dialogs = new WeakMap();
     // True while htmx swaps the answer of a page READ, which holds the whole page.
     let pageSwap = false;
 
@@ -92,6 +101,8 @@
         revision: null,
         // The number of selected rows that the page does not show, as the last answer of the draft gave it.
         hidden: 0,
+        // The digest of these rows, as the server gave it: it differs when the rows are other ones.
+        hiddenRows: '',
         urls: {},
         // The operations that wait, in admission order; see admit().
         queue: [],
@@ -136,8 +147,9 @@
      *
      * The kinds: "batch" (row states), "write" (a choice or Set Primary IP), "command" (a marked element's
      * request), "navigation" (a READ of the loader), "filter" (a filter request that waits for its turn),
-     * "row" (a row READ) and "turn" (flush()). The supersession rules are these, and only these: a newer
-     * navigation removes the queued navigations, filters and row READs (reserveNavigation()); row states join
+     * "row" (a row READ), "dialog" (the request of a dialog that shows the draft) and "turn" (flush()). The
+     * supersession rules are these, and only these: a newer navigation removes the queued navigations, filters
+     * and row READs (reserveNavigation()); row states join
      * only the batch at the tail of the queue (tailBatch()); a choice replaces only a choice of its row at the
      * tail (enqueue()); a failed write drops every queued operation that is not a write (failure()); a
      * refused write drops the queued commands but a refresh, and refuses new ones until a fresh presentation
@@ -420,7 +432,7 @@
         return {
             shown: shownKeys(),
             checked: rowKeys(selectableBoxes(draftTable()).filter((box) => box.checked)),
-            hidden: writer.hidden,
+            hiddenRows: writer.hiddenRows,
         };
     }
 
@@ -459,6 +471,7 @@
         writer.draftId = table.dataset.draftId;
         writer.revision = older ? writer.revision : revision;
         writer.hidden = Number(table.dataset.draftHidden);
+        writer.hiddenRows = table.dataset.draftHiddenRows;
         writer.urls = {
             selection: table.dataset.selectionUrl,
             choice: table.dataset.choiceUrl,
@@ -600,6 +613,7 @@
 
     function acknowledge(response, revision, hidden) {
         writer.revision = revision;
+        writer.hiddenRows = response.headers.get(HIDDEN_ROWS_HEADER);
         showHidden(hidden);
         let events = {};
         try {
@@ -756,7 +770,7 @@
      */
     function accepts(table) {
         if (!writer.stale && table && table === writer.table) return true;
-        showMessage('This change was not saved. The tab now shows the saved selection; select again.');
+        showMessage(INPUT_LOST);
         readResults();
         return false;
     }
@@ -886,6 +900,28 @@
     }
 
     /**
+     * Lock the dialog of a command: from the press until the answer it takes no input, so it shows what goes.
+     *
+     * @param {HTMLElement} elt - The form of the dialog.
+     * @returns {function(): void} Unlocks the dialog; a dialog that closed meanwhile stays locked.
+     */
+    function lockDialog(elt) {
+        const dialog = elt.closest(DIALOG);
+        const controls = Array.from(dialog.querySelectorAll(DIALOG_CONTROLS));
+        controls.forEach((control) => {
+            control.disabled = true;
+        });
+        // A disabled button loses the focus, and Escape works only while the focus is in the dialog.
+        dialog.focus();
+        return () => {
+            if (!dialog.classList.contains('show')) return;
+            controls.forEach((control) => {
+                control.disabled = false;
+            });
+        };
+    }
+
+    /**
      * Admit one command of a marked element; it sends its request when its turn comes.
      *
      * The command keeps the path, the submit button and the form values of its start, the evidence of the row
@@ -899,25 +935,37 @@
      */
     function admitCommand(event, command, issue) {
         const elt = event.detail.elt;
+        const values = elt instanceof HTMLFormElement ? new FormData(elt) : null;
+        const unlock = DIALOG_COMMANDS.has(command) ? lockDialog(elt) : null;
         // No request goes, so the page treats it as a request without an answer: the submit button works again.
-        const refuse = () => elt.dispatchEvent(new CustomEvent('librenmsRequestFailed', { bubbles: true, detail: { elt } }));
+        const refuse = () => {
+            unlock?.();
+            elt.dispatchEvent(new CustomEvent('librenmsRequestFailed', { bubbles: true, detail: { elt } }));
+        };
         const submitter = event.detail.triggeringEvent?.submitter;
         const notSent = () => {
             refuse();
             reportNotSent();
         };
         const claims = command === 'draft' && isBulkSubmit(event);
+        const row = submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null;
+        // After a choice the row shows its old values until the page reads it again.
+        if (row !== null && writer.choices.has(row)) {
+            notSent();
+            return;
+        }
         admit({
             kind: 'command',
             command,
             elt,
+            unlock,
             claims,
             disclosure: claims ? disclosure() : null,
             path: event.detail.path,
             submitter: submitter?.name ? { name: submitter.name, value: submitter.value } : null,
-            values: elt instanceof HTMLFormElement ? new FormData(elt) : null,
+            values,
             // A row action syncs the row that the page shows: its evidence names the row's state and VRF.
-            row: submitter?.closest('tr[data-row-key]')?.dataset.rowKey ?? null,
+            row,
             departures,
             evidence: submitter?.name === 'sync_one' ? rowByKey(submitter.value)?.dataset.evidence || '' : null,
             xhr: null,
@@ -935,10 +983,10 @@
                     done(op);
                     return;
                 }
-                if (op.claims && writer.hidden > op.disclosure.hidden) {
-                    // The input before the submit selected rows that the page does not show: the user sees the number first.
+                if (op.claims && writer.hidden && writer.hiddenRows !== op.disclosure.hiddenRows) {
+                    // The input before the submit changed which selected rows the page does not show.
                     refuse();
-                    showMessage('More selected rows are not shown on this page. Check their number and submit again.');
+                    showMessage('The selected rows that this page does not show changed. Check them and submit again.');
                     done(op);
                     return;
                 }
@@ -950,9 +998,24 @@
         });
     }
 
-    // A command (data-draft-command) and a filter request take their turn in the queue.
+    // A command (data-draft-command), a dialog of the draft and a filter request take their turn in the queue.
     document.addEventListener('htmx:confirm', function (event) {
         const elt = event.detail.elt;
+        if (elt.matches?.(DIALOG_OPENER)) {
+            event.preventDefault();
+            admit({
+                kind: 'dialog',
+                departures,
+                run: (op) => {
+                    if (op.departures === departures) {
+                        if (elt.isConnected) event.detail.issueRequest(true);
+                        else showMessage('The tab changed, so the dialog did not open. Open it again.');
+                    }
+                    done(op);
+                },
+            });
+            return;
+        }
         const command = elt.matches?.(COMMAND) ? elt.dataset.draftCommand : null;
         if (command) {
             const issue = event.detail.issueRequest;
@@ -1029,10 +1092,12 @@
         } else if (op.claims && op.xhr) {
             // A claim that htmx did not send left the draft as it was.
             // No claim, or its answer is lost: the input made during the submit cannot go, and the page reads the draft.
+            if (writer.queue.some((other) => WRITES.has(other.kind))) showMessage(INPUT_LOST);
             writer.stale = true;
             dropQueued((other) => WRITES.has(other.kind), null);
             readResults();
         }
+        op.unlock?.();
         done(op);
     }
 
@@ -1045,15 +1110,20 @@
         return isCommandAnswer(detail) && writer.running.departures !== departures;
     }
 
+    // Whether the request opens a dialog on a page that the user left since.
+    function isLeftDialog(xhr) {
+        return dialogs.has(xhr) && dialogs.get(xhr) !== departures;
+    }
+
     /**
-     * Show the error of a command as a page message when the user left its page.
+     * Show the error of a command or a dialog as a page message when the user left its page.
      *
      * @param {XMLHttpRequest} xhr - The failed request.
      * @param {string} text - The error.
      * @returns {boolean} Whether the user left the page; else the caller shows the error.
      */
     function reportLeftError(xhr, text) {
-        const left = isLeftCommand({ xhr });
+        const left = isLeftCommand({ xhr }) || isLeftDialog(xhr);
         if (left) showMessage(text);
         return left;
     }
@@ -1104,7 +1174,7 @@
             if (op.disclosure) {
                 parameters.set('shown', JSON.stringify(op.disclosure.shown));
                 parameters.set('checked', JSON.stringify(op.disclosure.checked));
-                parameters.set('hidden', String(op.disclosure.hidden));
+                parameters.set('hidden_rows', op.disclosure.hiddenRows);
             }
         }
         if (elt.matches?.('[data-draft-command="draft"], [data-draft-command="confirm"]') && writer.draftId) {
@@ -1122,6 +1192,7 @@
             // Not an htmx event: htmx fires those on the element, which another script can remove meanwhile.
             xhr.addEventListener('loadend', () => finishCommand(op, xhr, xhr.status >= 200 && xhr.status < 300));
         }
+        if (elt.matches(DIALOG_OPENER)) dialogs.set(xhr, departures);
         if (elt.id === LOADER_ID) {
             const { url, history, navEpoch: epoch } = event.detail.requestConfig.triggeringEvent.detail;
             reads.set(xhr, { navEpoch: epoch, inputEpoch, url, history });
@@ -1169,6 +1240,10 @@
     document.addEventListener('htmx:beforeSwap', function (event) {
         const read = reads.get(event.detail.xhr);
         const sender = event.detail.requestConfig.elt;
+        if (isLeftDialog(event.detail.xhr)) {
+            event.detail.shouldSwap = false;
+            return;
+        }
         if (event.detail.target.closest(DIALOG) && !htmxSwapsNothing(event.detail.xhr)) {
             if (isLeftCommand(event.detail)) {
                 if (event.detail.shouldSwap) {

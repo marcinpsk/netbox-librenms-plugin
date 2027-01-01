@@ -67,6 +67,9 @@ function showModal(el) {
                 hideModal(el);
             }
         });
+        el.addEventListener('keydown', function (e) {
+            if (e.key === 'Escape') hideModal(el);
+        });
         el._syncDismissHandlersBound = true;
     }
 
@@ -88,6 +91,8 @@ function showModal(el) {
     el.setAttribute('aria-modal', 'true');
     el.removeAttribute('aria-hidden');
     document.body.classList.add('modal-open');
+    // The keys of the user reach the modal, as Bootstrap has it.
+    el.focus();
     if (openBelow.length) {
         // A modal over an open modal gets its own backdrop, and both stack above the modal below.
         const top = Math.max(...openBelow.map((modal) => Number(getComputedStyle(modal).zIndex) || 1055));
@@ -182,15 +187,25 @@ function getCookie(name) {
  * @returns {Promise<string>}
  */
 function fetchErrorMessage(response) {
-    return response.text().then(t => {
-        const ct = (response.headers.get('Content-Type') || '').toLowerCase();
-        let msg = t || `HTTP ${response.status}`;
-        if (ct.includes('application/json')) {
-            try { const d = JSON.parse(t); msg = d.error || d.message || d.detail || msg; } catch (_) {}
-        }
-        if (msg.length > 300) msg = msg.slice(0, 300) + '...';
-        return msg;
-    });
+    return response.text().then(text => answerErrorMessage(text, response.headers.get('Content-Type'), response.status));
+}
+
+/**
+ * Return the text that tells the user why a request failed.
+ *
+ * @param {string} text - The body of the answer: a message, a JSON object with one, or a page of NetBox or a proxy
+ * @param {?string} contentType - Its Content-Type
+ * @param {number} status - Its HTTP status
+ * @returns {string}
+ */
+function answerErrorMessage(text, contentType, status) {
+    let msg = text;
+    if ((contentType || '').toLowerCase().includes('application/json')) {
+        try { const d = JSON.parse(text); msg = d.error || d.message || d.detail || msg; } catch (_) {}
+    }
+    // The source of an HTML page tells the user nothing.
+    if (!msg || /^\s*</.test(msg)) return `The request failed (HTTP ${status}).`;
+    return msg.length > 300 ? msg.slice(0, 300) + '...' : msg;
 }
 
 /**
@@ -2503,10 +2518,7 @@ function syncConfirmModal() {
         hideModal(modal);
         action?.();
     });
-    modal.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') hideModal(modal);
-        e.stopPropagation();
-    });
+    modal.addEventListener('keydown', (e) => e.stopPropagation());
     // A click or key inside the confirmation must not reach a modal below, which would close on it.
     modal.addEventListener('click', (e) => e.stopPropagation());
     document.body.appendChild(modal);
@@ -4457,20 +4469,6 @@ function setInterfaceNameFieldFromURL() {
     }
 }
 
-// The dialog loads its rows once, and htmx swaps no error answer, so a failed load replaces the spinner here.
-HTMX_FAILURE_EVENTS.forEach(name => {
-    document.body.addEventListener(name, function (event) {
-        const rows = event.target;
-        if (rows?.id !== 'netbox-only-interfaces-rows') return;
-        const alert = document.createElement('div');
-        alert.className = 'alert alert-warning mb-0';
-        alert.setAttribute('role', 'alert');
-        alert.textContent = 'The NetBox-only interfaces could not load. Refresh the Interfaces tab, then open this dialog again.';
-        rows.replaceChildren(alert);
-    });
-});
-
-
 // NetBox-only interfaces functionality
 function initializeNetBoxOnlyInterfaces() {
     // Select all checkbox functionality
@@ -4585,7 +4583,8 @@ function deleteSelectedInterfaces(selectedCheckboxes) {
         })
         .then(data => {
             if (data.status === 'success') {
-                hideModal(document.getElementById('netboxOnlyInterfacesModal'));
+                // A dialog that opened meanwhile replaced this button, and it stays open.
+                if (deleteButton.isConnected) closeHtmxModal();
             } else {
                 const message = data.error || 'Unknown error occurred';
                 console.error('Error deleting interfaces:', message);
@@ -4621,12 +4620,13 @@ function initializeSyncFormSpinners() {
         if (!form || !button || form.dataset.spinnerInitialized) return;
 
         form.dataset.spinnerInitialized = 'true';
+        // In the capture phase: htmx sends or refuses the request in its own submit listener, which can run first.
         form.addEventListener('submit', function () {
             spinner.classList.remove('d-none');
             spinner.style.width = '1rem';
             spinner.style.height = '1rem';
             button.disabled = true;
-        });
+        }, true);
         // The events of another element in the form, such as a row that reads itself again, bubble here too.
         const restore = function (event) {
             if (event.target !== form) return;
@@ -4827,6 +4827,8 @@ function initializeVCReportButtons() {
 
             const modalContent = document.getElementById('htmx-modal-content');
             if (modalContent) {
+                // This dialog replaces one that still loads.
+                modalContent.dispatchEvent(new CustomEvent('htmx:abort', { bubbles: true, detail: { elt: modalContent } }));
                 modalContent.innerHTML =
                     '<div class="modal-header">' +
                     '<h5 id="htmx-modal-label" class="modal-title"><i class="mdi mdi-bug-outline me-1"></i>Report VC normalization issue</h5>' +
@@ -4838,6 +4840,7 @@ function initializeVCReportButtons() {
                     '</div>';
             }
 
+            const loading = document.getElementById('htmx-modal-body');
             showModal(document.getElementById('htmx-modal'));
 
             const csrfToken = document.querySelector('[name=csrfmiddlewaretoken]')?.value;
@@ -4851,7 +4854,8 @@ function initializeVCReportButtons() {
                     return response.text();
                 })
                 .then(html => {
-                    if (modalContent) {
+                    // A dialog that opened meanwhile replaced the loading text, and it stays.
+                    if (loading?.isConnected) {
                         modalContent.innerHTML = html;
                         updateHtmxModalLabel();
                         initializeVCReportCopyButton();
@@ -4859,16 +4863,15 @@ function initializeVCReportButtons() {
                 })
                 .catch(err => {
                     if (err.name === 'AbortError') return; // Superseded by a newer click — ignore
-                    const modalBody = document.getElementById('htmx-modal-body');
-                    if (modalBody) {
+                    if (loading?.isConnected) {
                         const alert = document.createElement('div');
                         alert.className = 'alert alert-danger';
                         const icon = document.createElement('i');
                         icon.className = 'mdi mdi-alert me-1';
                         alert.appendChild(icon);
                         alert.appendChild(document.createTextNode(err.message || 'Failed to load report.'));
-                        modalBody.textContent = '';
-                        modalBody.appendChild(alert);
+                        loading.textContent = '';
+                        loading.appendChild(alert);
                     }
                 });
         });
@@ -5043,11 +5046,11 @@ document.addEventListener('htmx:afterSettle', function (event) {
     const htmxModal = document.getElementById('htmx-modal');
     if (htmxModal && (htmxModal === event.target || htmxModal.contains(event.target))) {
         updateHtmxModalLabel();
-        // Auto-show the shared HTMX modal whenever new content is swapped into
-        // it (e.g. the Add Bay Template flow). Buttons that target
+        // Auto-show the shared HTMX modal whenever a dialog is swapped into it
+        // (e.g. the Add Bay Template flow). Buttons that target
         // #htmx-modal-content via hx-get no longer need to wire their own
-        // bootstrap.Modal.show() call.
-        if (!htmxModal.classList.contains('show')) {
+        // bootstrap.Modal.show() call. A part of a dialog that the user closed opens nothing.
+        if (event.detail.target.matches('#htmx-modal, #htmx-modal-content') && !htmxModal.classList.contains('show')) {
             showModal(htmxModal);
         }
     }
@@ -5059,13 +5062,7 @@ document.addEventListener('htmx:afterSettle', function (event) {
  * @returns {string}
  */
 function xhrErrorMessage(xhr) {
-    const ct = (xhr.getResponseHeader('Content-Type') || '').toLowerCase();
-    let msg = xhr.responseText || `HTTP ${xhr.status}`;
-    if (ct.includes('application/json')) {
-        try { const d = JSON.parse(xhr.responseText); msg = d.error || d.message || d.detail || msg; } catch (_) {}
-    }
-    if (msg.length > 300) msg = msg.slice(0, 300) + '...';
-    return msg;
+    return answerErrorMessage(xhr.responseText, xhr.getResponseHeader('Content-Type'), xhr.status);
 }
 
 // HTMX never swaps a 4xx/5xx answer, so a failed modal fetch would leave the modal closed and silent.

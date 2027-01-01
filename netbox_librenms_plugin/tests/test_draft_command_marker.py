@@ -8,7 +8,11 @@ older READ can show the tab from before the change.
 No template of a tab holds a modal element. A READ replaces the tab content, and an open dialog in it would go
 with it and leave its backdrop: a dialog renders into ``#htmx-modal``, outside the tabs.
 
-The scan reads the templates that the views of each tab name, every plugin template that they include, and the
+Every control that loads the shared dialog has ``hx-sync="#htmx-modal-content:replace"``: the last dialog that the
+user asked for ends the request of the one before it, so a late answer never replaces the newer dialog. This scan
+reads every template and table module of the plugin. Limit: it does not read attributes in a Python dict.
+
+The other scans read the templates that the views of each tab name, every plugin template that they include, and the
 markup that the tables of the tabs render in Python. Limit: an include whose name is a variable is not followed.
 """
 
@@ -31,6 +35,8 @@ OPENING_TAG = re.compile(r"<[a-zA-Z][\w-]*((?:[^>{]|\{[^}]*\})*)>")
 POSTS = re.compile(r"""\bmethod\s*=\s*["']post["']|\bhx-(?:post|put|patch|delete)\s*=""", re.IGNORECASE)
 MARKER = re.compile(r"""\bdata-draft-command\s*=\s*["'](?:draft|confirm|action|refresh)["']""")
 MODAL = re.compile(r"""\bclass\s*=\s*(?:"[^"]*(?<![\w-])modal(?![\w-])|'[^']*(?<![\w-])modal(?![\w-]))""")
+LOADS_DIALOG = re.compile(r"""(?=.*\bhx-get\s*=)(?=.*\bhx-target\s*=\s*["']\#htmx-modal-content["'])""", re.DOTALL)
+REPLACES_DIALOG = re.compile(r"""\bhx-sync\s*=\s*["']\#htmx-modal-content:replace["']""")
 
 
 # The tables of the tabs on the draft, which render some posting elements in Python.
@@ -180,3 +186,36 @@ def test_no_template_of_the_tab_holds_a_modal(tab):
 )
 def test_the_check_finds_a_modal(markup, modal):
     assert bool(modal_tags(markup)) is modal
+
+
+def unsynced_dialog_openers(texts):
+    """Return each of *texts*, the attributes of one element, that loads the shared dialog beside another request."""
+    return [text for text in texts if LOADS_DIALOG.match(text) and not REPLACES_DIALOG.search(text)]
+
+
+def test_the_last_opened_dialog_ends_the_request_of_the_one_before():
+    sources = {
+        path: [tag.group(1) for tag in OPENING_TAG.finditer(path.read_text(encoding="utf-8"))]
+        for path in TEMPLATES.rglob("*.html")
+    } | {path: python_markup(path.relative_to(PACKAGE)) for path in (PACKAGE / "tables").glob("*.py")}
+    unsynced = {
+        str(path.relative_to(PACKAGE)): found
+        for path, texts in sources.items()
+        if (found := unsynced_dialog_openers(texts))
+    }
+
+    assert not unsynced, f'give each of these hx-sync="#htmx-modal-content:replace": {unsynced}'
+
+
+@pytest.mark.parametrize(
+    ("attributes", "unsynced"),
+    [
+        ('hx-get="/help/" hx-target="#htmx-modal-content"', True),
+        ('hx-get="/help/" hx-target="#htmx-modal-content" hx-sync="this"', True),
+        ('hx-target="#htmx-modal-content" hx-sync="#htmx-modal-content:replace" hx-get="/help/"', False),
+        ('hx-post="/sync/" hx-target="#htmx-modal-content"', False),
+        ('hx-get="/rows/" hx-target="#cable-sync-content"', False),
+    ],
+)
+def test_the_check_finds_a_dialog_opener_beside_another_request(attributes, unsynced):
+    assert bool(unsynced_dialog_openers([attributes])) is unsynced

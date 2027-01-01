@@ -11,10 +11,11 @@
             </button>
             {% include 'netbox_librenms_plugin/inc/_interface_sync_options.html' with sync_options=interface_sync.sync_options sync_form_id="interface-sync-form" %}
             {% endif %}
-            <a href="#" class="ms-1"
-                onclick="event.preventDefault(); showModal(document.getElementById('interfaceTypeHelpModal'))">
-                <i class="mdi mdi-help-circle"></i> info
-            </a>
+            <button type="button" class="btn btn-link p-0 ms-1" id="interface-type-help-open" data-draft-dialog
+                hx-get="{% url 'plugins:netbox_librenms_plugin:interface_type_help' %}" hx-target="#htmx-modal-content"
+                hx-sync="#htmx-modal-content:replace">
+                <i class="mdi mdi-help-circle me-1"></i>info
+            </button>
         {% endif %}
     </div>
     <div class="sync-tab-filter-refresh">
@@ -72,13 +73,20 @@
     {% csrf_token %}
     {% if interface_sync.server_key %}<input type="hidden" name="server_key" value="{{ interface_sync.server_key }}">{% endif %}
 {% endif %}
-    {% endwith %}
 
     <div class="row mb-3">
         <div class="col col-md-12">
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3 sync-interface-key-row">
                 <div class="d-flex align-items-center flex-wrap gap-2">
-                    {% include "netbox_librenms_plugin/inc/_relationship_diagnostics.html" with diagnostics=interface_sync.relationship_diagnostics %}
+                    {% if interface_sync.relationship_diagnostics %}
+                    {% url 'plugins:netbox_librenms_plugin:interface_relationships' object_type=model_name pk=interface_sync.object.pk as relationships_path %}
+                    <div class="noprint sync-tab-lead-row">
+                        <button type="button" class="btn btn-link btn-sm p-0 text-muted text-decoration-none" id="relationship-diagnostics-open"
+                            data-draft-dialog hx-sync="#htmx-modal-content:replace" hx-get="{% sync_tab_url relationships_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content">
+                            <i class="mdi mdi-information-outline me-1"></i>{% with diagnostics=interface_sync.relationship_diagnostics %}Relationship data: {{ diagnostics.pairs_usable }} of {{ diagnostics.pairs_seen }} stack row{{ diagnostics.pairs_seen|pluralize }} usable{% if diagnostics.pairs_unclassified %}, {{ diagnostics.pairs_unclassified }} unclassified{% endif %}{% endwith %}
+                        </button>
+                    </div>
+                    {% endif %}
                     {% if interface_sync.object.virtual_chassis %}
                     <button type="button" class="btn btn-secondary" id="bulk-vc-member-button" data-bs-toggle="modal"
                         data-bs-target="#bulkVCMemberModal" disabled>
@@ -95,12 +103,13 @@
                     </a>
                     {% endif %}
                     {% if interface_sync.netbox_only_interfaces %}
-                    <a href="#" class="ms-2 text-warning text-decoration-none netbox-only-link" data-bs-toggle="modal"
-                        data-bs-target="#netboxOnlyInterfacesModal"
+                    {% url 'plugins:netbox_librenms_plugin:netbox_only_interfaces' object_type=model_name pk=interface_sync.object.pk as netbox_only_path %}
+                    <button type="button" class="btn btn-link p-0 ms-2 text-warning text-decoration-none netbox-only-link"
+                        data-draft-dialog hx-sync="#htmx-modal-content:replace" hx-get="{% sync_tab_url netbox_only_path server_key=interface_sync.server_key %}" hx-target="#htmx-modal-content"
                         title="{% if migrated_to_marker %}Click to view and move NetBox-only interfaces{% else %}Click to view and delete NetBox-only interfaces{% endif %}">
                         <i class="mdi mdi-alert-circle-outline me-1"></i>
                         {{interface_sync.netbox_only_interfaces|length}} NetBox only interfaces
-                    </a>
+                    </button>
                     {% endif %}
                 </div>
                 <div class="ms-auto d-flex align-items-center justify-content-end flex-wrap gap-2">
@@ -183,6 +192,7 @@
 {% else %}
 </form>
 {% endif %}
+{% endwith %}
 {% else %}
 
 <div class="card">
@@ -192,51 +202,6 @@
     </div>
 </div>
 {% endif %} <!-- End if interface_sync.table -->
-
-<!-- Interface Type Help Modal -->
-<div class="modal fade" id="interfaceTypeHelpModal" tabindex="-1" aria-labelledby="interfaceTypeHelpModalLabel"
-    aria-hidden="true">
-    <div class="modal-dialog">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title" id="interfaceTypeHelpModalLabel">NetBox Interface Sync Info</h5>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body">
-                <h5>Interface Type mapping</h5>
-                <p>Interface type mappings control how LibreNMS interface types are translated to NetBox interface types
-                    during synchronization. These mappings can be customized in the plugin settings menu. The icons in
-                    the interface list indicate the mapping status for each interface type:</p>
-                <ul>
-                    <li><i class="mdi mdi-link-variant"></i> - A mapping is configured for this interface type</li>
-                    <li><i class="mdi mdi-link-variant-off"></i> - No mapping is currently set for this interface type
-                    </li>
-                </ul>
-                <h5>Virtual Chassis Member Selection</h5>
-                <p>For devices that are part of a virtual chassis, the plugin will attempt to select the correct virutal
-                    chassis member by matching the first number in the interface name to the device position in the
-                    virutal chassis. The selected device can be changed in the table before sync the interface.</p>
-                <p>When changing the selected device for an interface row, the data will be checked again against the
-                    newly selected device.</p>
-                <h5>VLAN Group Selection</h5>
-                <p>Each VLAN in the VLANs column is automatically assigned to a VLAN group using a priority
-                    scope order: <strong>Rack → Location → Site → Site Group → Region → Global</strong>.
-                    The most specific scope that contains the VLAN wins. If a VLAN exists in only one group,
-                    that group is selected regardless of scope. Click the <i class="mdi mdi-pencil"></i> icon
-                    on any row to change the group assignment for individual VLANs.</p>
-                <p>Check <strong>Apply these groups to the same VLANs on all interfaces of the device, on every page and in every filter</strong> in the
-                    modal to apply your selection to every interface that shares the same VLAN IDs. This choice is
-                    saved for the duration of the cache, so subsequent table pages will also use it.</p>
-                <p>VLANs shown with a <i class="mdi mdi-alert text-danger"></i>
-                    warning icon do not exist in the selected VLAN group in NetBox yet. Use the <strong>VLAN Sync</strong> tab to create them
-                    before syncing interfaces.</p>
-            </div>
-            <div class="modal-footer">
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-            </div>
-        </div>
-    </div>
-</div>
 
 <!-- Bulk VC Member Selection Modal -->
 <div class="modal fade" id="bulkVCMemberModal" tabindex="-1" aria-labelledby="bulkVCMemberModalLabel"
@@ -258,79 +223,6 @@
             <div class="modal-footer">
                 <button class="btn btn-primary" id="apply-bulk-vc-member" data-bs-dismiss="modal">Apply</button>
                 <button class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- NetBox-only Interfaces Modal -->
-<div class="modal fade" id="netboxOnlyInterfacesModal" tabindex="-1" aria-labelledby="netboxOnlyInterfacesModalLabel"
-    aria-hidden="true">
-    <div class="modal-dialog modal-lg">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h5 class="modal-title" id="netboxOnlyInterfacesModalLabel">
-                    NetBox-only Interfaces - {{ interface_sync.object.name }}</h5>
-                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
-            </div>
-            <div class="modal-body">
-                <div class="alert alert-warning">
-                    <i class="mdi mdi-alert me-2"></i>
-                    <div>
-                        {% if migrated_to_marker %}
-                        {% if migrated_to_winner %}
-                        {# Migrated donor: this is a transfer-only flow (no bulk delete), so the copy #}
-                        {# must describe moving interfaces to the winner, not deleting them. #}
-                        <strong>Migrated device:</strong> The following interfaces exist in NetBox but are not found in the
-                        LibreNMS data. Use <em>Move</em> on a row to transfer that interface — together with its cables, IPs
-                        and MACs — to {{ migrated_to_winner.name }}.
-                        {% elif migrated_to_winner_hidden %}
-                        <span data-migration-winner="hidden"><strong>Warning:</strong> The following interfaces exist on
-                        the migrated donor but are not found in the LibreNMS data. The device that received the merge is
-                        outside your view scope, so you cannot move these interfaces.</span>
-                        {% else %}
-                        <span data-migration-winner="missing"><strong>Warning:</strong> The following interfaces exist on
-                        the migrated donor but are not found in the LibreNMS data. The migration winner is unavailable, so
-                        these interfaces can't be moved until the stale marker is resolved.</span>
-                        {% endif %}
-                        {% else %}
-                        <strong>Warning:</strong> The following interfaces exist in NetBox but are not found in the LibreNMS
-                        data.
-                        Deleting these interfaces will permanently remove them from NetBox. This action cannot be undone.
-                        {% endif %}
-                    </div>
-                </div>
-
-                {% if interface_sync.netbox_only_interfaces %}
-                {% with model_name=interface_sync.object|meta:"model_name" %}
-                {% url 'plugins:netbox_librenms_plugin:netbox_only_interfaces' object_type=model_name pk=interface_sync.object.pk as netbox_only_path %}
-                <div id="netbox-only-interfaces-rows" hx-get="{% sync_tab_url netbox_only_path server_key=interface_sync.server_key %}" hx-trigger="intersect once" hx-swap="innerHTML">
-                    <div class="text-center text-muted py-3" role="status">
-                        <span class="spinner-border spinner-border-sm me-2" aria-hidden="true"></span>Loading interfaces
-                    </div>
-                </div>
-                {% endwith %}
-                {% else %}
-                <div class="alert alert-info">
-                    <i class="mdi mdi-information me-2"></i>
-                    No interfaces found that exist only in NetBox.
-                </div>
-                {% endif %}
-            </div>
-            <div class="modal-footer">
-                {% comment %}
-                Hide bulk delete whenever the donor is in migrated mode: the per-row "Move to
-                winner" path preserves cables/IPs/MACs, so a blanket delete would drop interfaces
-                that should be transferred. Key off migrated_to_marker (not migrated_to_winner) so
-                a donor marked migrated never falls back to bulk delete even when the winner can't
-                be resolved — exactly when the safe move path is unavailable.
-                {% endcomment %}
-                {% if interface_sync.netbox_only_interfaces and not migrated_to_marker %}
-                <button type="button" class="btn btn-danger" id="confirm-delete-interfaces">
-                    <i class="mdi mdi-delete"></i> Delete Selected Interfaces
-                </button>
-                {% endif %}
-                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
             </div>
         </div>
     </div>

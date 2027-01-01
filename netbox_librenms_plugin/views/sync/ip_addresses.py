@@ -360,7 +360,7 @@ class SyncIPAddressesView(
                 verification = IP_DRAFT.verify_tokens(request, obj, post_server_key, tokens, offered)
                 if not disclosure.covers(claim.entries, verification.approved):
                     return self.undisclosed(draft, claim)
-                approval = self.approved_rows(request, obj, post_server_key, claim, offered, verification)
+                approval = self.approved_rows(request, obj, post_server_key, claim.entries, offered, verification)
                 approved = approval.operations
                 selected = {row_id: operation.choices.vrf for row_id, operation in approved.items()}
             if not selected:

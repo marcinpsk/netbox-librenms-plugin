@@ -188,6 +188,8 @@ from .views import (
     IPSelectionView,
     SyncCablesView,
     SyncCacheFragmentView,
+    InterfaceDiagnosticsView,
+    InterfaceTypeHelpView,
     NetBoxOnlyInterfacesView,
     SyncTabFilterView,
     SyncCacheStatusView,
@@ -259,6 +261,16 @@ urlpatterns = [
         "<str:object_type>/<int:pk>/netbox-only-interfaces/",
         NetBoxOnlyInterfacesView.as_view(),
         name="netbox_only_interfaces",
+    ),
+    path(
+        "<str:object_type>/<int:pk>/interface-relationships/",
+        InterfaceDiagnosticsView.as_view(),
+        name="interface_relationships",
+    ),
+    path(
+        "interface-type-help/",
+        InterfaceTypeHelpView.as_view(),
+        name="interface_type_help",
     ),
     path(
         "device/<int:device_id>/capture-data-shape/",

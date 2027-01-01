@@ -8,6 +8,7 @@ it decides the order in which the answers arrive.
 """
 
 import json
+import re
 from email.parser import BytesParser
 from email.policy import HTTP
 from html import escape
@@ -15,7 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
-from playwright.sync_api import expect
+from playwright.sync_api import Error, expect
 
 from test_sync_cache_browser import _navigation_loader, _serve_page_scripts, _sync_document
 
@@ -33,6 +34,7 @@ REFRESH_URL = "https://plugin.example.com/plugins/librenms_plugin/devices/1/ipad
 FILTER_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/sync-tab-filter/ipaddresses/"
 MOVE_URL = "https://plugin.example.com/plugins/librenms_plugin/ip-addresses/7/move-to-winner/"
 VRF_URL = "https://plugin.example.com/plugins/librenms_plugin/device/1/ip-row-vrf/"
+HELP_URL = "https://plugin.example.com/plugins/librenms_plugin/help/"
 ROWS = ("198.18.0.1/24", "198.18.0.2/24", "198.18.0.3/24", "198.18.0.4/24")
 MESSAGES = '<div id="django-messages" hx-swap-oob="true"><div class="toast">Created IP addresses</div></div>'
 # The management rows: one that the page shows and one that no page shows.
@@ -115,6 +117,8 @@ class _DraftServer:
         self.abort_rows = False
         # The markup of the table rows, or None to render the rows of the draft.
         self.rows_html = None
+        # More controls of the tab content, for example the openers of other dialogs.
+        self.controls = ""
         self.errors = []
         page.on("pageerror", lambda error: self.errors.append(str(error)))
         _serve_page_scripts(page)
@@ -131,6 +135,7 @@ class _DraftServer:
             f"{FILTER_URL}**": "filter",
             MOVE_URL: "move",
             f"{VRF_URL}**": "vrf",
+            HELP_URL: "help",
         }
         for url, kind in routes.items():
             page.route(url, self._handler(kind))
@@ -198,6 +203,8 @@ class _DraftServer:
                 "body": MESSAGES,
                 "headers": {"HX-Reswap": "none", "HX-Trigger": json.dumps({"lnms-results-stale": None})},
             }
+        if kind == "help":
+            return {"status": 200, "content_type": "text/html", "body": '<div class="modal-body">Help</div>'}
         if kind == "move":
             # The plugin's answer to an htmx move: the messages out of band, and the event that reads the tab again.
             self.moved = True
@@ -223,7 +230,8 @@ class _DraftServer:
         if int(fields["expected_revision"]) != self.revision:
             return {"status": 200, "body": "", "headers": headers}
         shown, checked = set(json.loads(fields["shown"])), set(json.loads(fields["checked"]))
-        if self.checked & shown != checked or len(self.checked - shown) > int(fields["hidden"]):
+        hidden = self.checked - shown
+        if self.checked & shown != checked or (hidden and _digest(hidden) != fields["hidden_rows"]):
             return {"status": 409, "content_type": "text/plain", "body": UNDISCLOSED}
         # The claim takes the rows and the writer writes them all.
         self.revision += 1
@@ -245,7 +253,11 @@ class _DraftServer:
             return {"status": status, "body": ""}
         if self.revision_headers:
             # An answer that is not the draft's (a proxy or a login page) applies nothing.
-            headers = {"X-Draft-Revision": self.revision_headers.pop(0), "X-Draft-Hidden": "0"}
+            headers = {
+                "X-Draft-Revision": self.revision_headers.pop(0),
+                "X-Draft-Hidden": "0",
+                "X-Draft-Hidden-Rows": "",
+            }
             return {"status": 204, "body": "", "headers": headers}
         headers = {}
         if kind == "selection":
@@ -265,7 +277,8 @@ class _DraftServer:
             headers["HX-Trigger"] = json.dumps({"lnms-results-stale": None})
         self.revision += 1
         headers["X-Draft-Revision"] = str(self.revision)
-        headers["X-Draft-Hidden"] = str(len(self.checked - set(json.loads(fields["shown"]))))
+        hidden = self.checked - set(json.loads(fields["shown"]))
+        headers |= {"X-Draft-Hidden": str(len(hidden)), "X-Draft-Hidden-Rows": _digest(hidden)}
         return {"status": 204, "body": "", "headers": headers}
 
     def change_elsewhere(self):
@@ -334,6 +347,10 @@ class _DraftServer:
               <button id="refresh" type="button" hx-post="{REFRESH_URL}" hx-target="#ipaddress-sync-content"
                 data-draft-command="refresh">
                 Refresh</button>
+              <button id="help" type="button" data-draft-dialog hx-get="{HELP_URL}" hx-target="#htmx-modal-content"
+                hx-sync="#htmx-modal-content:replace">
+                Help</button>
+              {self.controls}
               <output id="revision">{self.revision}</output>
               {notice}
               <output id="moved">{"moved" if self.moved else "here"}</output>
@@ -347,6 +364,7 @@ class _DraftServer:
                        data-draft-revision="{self.revision}" data-selection-url="{escape(SELECTION_URL)}"
                        data-choice-url="{escape(CHOICE_URL)}" data-management-url="{escape(MANAGEMENT_URL)}"
                        data-clear-url="{escape(CLEAR_URL)}" data-draft-hidden="{hidden}"
+                       data-draft-hidden-rows="{escape(_digest(self.checked - set(ROWS)))}"
                        data-management-evidence="{escape(json.dumps(management))}">
                   <thead><tr><th><input type="checkbox" class="toggle"></th><th>VRF</th><th>Status</th></tr></thead>
                   <tbody>{rows}</tbody>
@@ -378,7 +396,7 @@ class _DraftServer:
                     hx-trigger="librenms:load-fragment" hx-target="#ipaddress-sync-content" hx-swap="innerHTML"></span>
               <div id="ipaddresses"><div id="ipaddress-sync-content">{self.content() if self.shows_table else ""}</div></div>
             </div>
-            <div id="htmx-modal" class="modal"><div class="modal-dialog"><div class="modal-content"
+            <div id="htmx-modal" class="modal" tabindex="-1"><div class="modal-dialog"><div class="modal-content"
                 id="htmx-modal-content"></div></div></div>
             <div id="django-messages" hx-swap-oob="true"></div>"""
 
@@ -959,6 +977,8 @@ def test_a_submit_answer_without_a_revision_reads_the_tab_before_any_more_input(
     expect(page.locator("#revision")).to_have_text("7")
     page.wait_for_timeout(300)
     assert server.commands == []
+    # The tick is lost, and the page says so.
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
 
 
 def test_a_conflict_while_a_tab_click_waits_makes_the_tab_click_the_read_of_the_changed_draft(page):
@@ -1351,6 +1371,125 @@ def _focus(page):
     )
 
 
+def _open_confirmation(page):
+    """Open the dialog that confirms the change of a row, and return its server."""
+    server = _DraftServer(page)
+    server.conflicts.add(ROWS[1])
+    server.open()
+    _row_action(page, ROWS[1])
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    return server
+
+
+def test_a_second_press_of_confirm_posts_once_and_says_nothing(page):
+    server = _open_confirmation(page)
+    server.hold.add("submit")
+
+    page.locator("#confirm-change").dblclick()
+    server.wait_until(lambda: server.held)
+    confirm = page.query_selector("#confirm-change")
+    server.hold.clear()
+    server.release("submit")
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    # A dialog that fades out still takes a press.
+    confirm.evaluate("button => button.click()")
+    page.wait_for_timeout(200)
+    assert [fields.get("force_conflict") for fields in server.submits] == [None, ROWS[1]]
+    expect(page.locator("#librenms-draft-notice")).to_have_count(0)
+    assert server.errors == []
+
+
+def test_a_confirmation_takes_no_input_from_its_press_until_its_answer(page):
+    server = _open_confirmation(page)
+    server.hold.add("submit")
+    choice, confirm = page.locator('[name="force_conflict"]'), page.locator("#confirm-change")
+
+    confirm.click()
+    server.wait_until(lambda: server.held)
+
+    expect(confirm).to_be_disabled()
+    expect(choice).to_be_disabled()
+    expect(page.locator("#cancel-change")).to_be_enabled()
+    # The focus stays in the dialog, so its keys still work.
+    page.wait_for_timeout(100)
+    assert page.evaluate("document.activeElement.id") == "htmx-modal"
+    # The server asks for a check: the dialog stays open, and the user can answer.
+    _kind, route, _answer = server.held.pop()
+    route.fulfill(status=200, body=MESSAGES, headers={"HX-Reswap": "none"})
+    expect(confirm).to_be_enabled()
+    expect(choice).to_be_enabled()
+    server.hold.clear()
+    confirm.click()
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert [fields.get("force_conflict") for fields in server.submits] == [None, ROWS[1], ROWS[1]]
+
+
+def test_a_row_action_waits_until_the_page_shows_the_row_with_its_new_choice(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("choice")
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    row.locator("select").select_option("5")
+    server.wait_until(lambda: server.held)
+
+    row.locator('[name="sync_one"]').click()
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    server.hold.clear()
+    server.release("choice")
+    expect(row).to_have_attribute("data-evidence", f"token-{ROWS[1]}-5")
+    assert server.submits == []
+    row.locator('[name="sync_one"]').click()
+    server.wait_until(lambda: server.submits)
+    assert server.submits[0]["evidence"] == f"token-{ROWS[1]}-5"
+
+
+@pytest.mark.parametrize("rows", [None, VLAN_ROWS], ids=["ip", "vlan"])
+def test_the_sync_button_works_again_after_a_refused_submit(page, rows):
+    server = _DraftServer(page)
+    server.rows_html = rows
+    server.open()
+    server.answers["choice"] = [400]
+    server.hold.add("page")
+    page.locator("select[data-draft-choice]").first.select_option(index=1)
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+
+    # The page still shows what the server refused, so the submit does not go.
+    page.click("#sync-selected")
+
+    expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+    expect(page.locator("#sync-selected")).to_be_enabled()
+    assert server.submits == []
+
+
+def test_a_refused_row_action_leaves_the_sync_button_enabled(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold.add("choice")
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] select').select_option("5")
+    server.wait_until(lambda: server.held)
+
+    page.locator(f'tr[data-row-key="{ROWS[1]}"] [name="sync_one"]').click()
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    expect(page.locator("#sync-selected .spinner")).to_be_hidden()
+    expect(page.locator("#sync-selected")).to_be_enabled()
+
+
+def test_an_error_page_in_place_of_a_dialog_shows_no_html_source(page):
+    server = _DraftServer(page)
+    server.open()
+    body = "<!doctype html><html><body><h1>Page Not Found</h1></body></html>"
+    page.route(HELP_URL, lambda route: route.fulfill(status=404, content_type="text/html", body=body))
+
+    page.click("#help")
+
+    alert = page.locator("#htmx-modal .alert")
+    expect(alert).to_contain_text("404")
+    assert "<" not in alert.inner_text()
+
+
 def test_back_closes_the_dialog_before_it_shows_the_page_and_the_focus_returns_to_the_row(page):
     server = _DraftServer(page)
     server.conflicts.add(ROWS[1])
@@ -1371,6 +1510,179 @@ def test_back_closes_the_dialog_before_it_shows_the_page_and_the_focus_returns_t
     page.wait_for_function("document.activeElement !== document.body")
     assert _focus(page) == [ROWS[1], "sync_one"]
     assert server.errors == []
+
+
+def test_a_dialog_opens_after_the_writes_before_it_also_when_its_button_was_replaced(page):
+    server = _DraftServer(page)
+    server.open()
+    server.hold |= {"selection", "help"}
+    _box(page, ROWS[0]).check()
+    page.click("#help")
+    server.wait_for_commands(1)
+    assert [kind for kind, _route, _answer in server.held] == ["selection"]
+    server.release("selection")
+    server.wait_until(lambda: server.held)
+    row = page.locator(f'tr[data-row-key="{ROWS[1]}"]')
+    rendered = row.get_attribute("data-rendered")
+    page.evaluate("document.body.dispatchEvent(new CustomEvent('lnms-results-stale', {bubbles: true}))")
+    expect(row).not_to_have_attribute("data-rendered", rendered)
+
+    server.release("help")
+
+    expect(page.locator("#htmx-modal")).to_contain_text("Help")
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+    assert server.errors == []
+
+
+DIALOGS_URL = "https://plugin.example.com/plugins/librenms_plugin/dialogs/"
+
+
+def _interface_dialog_openers():
+    """Return the production buttons that open the dialogs of the Interfaces tab, by the name of their dialog."""
+    template = Path(__file__).parents[2] / "templates" / "netbox_librenms_plugin" / "_interface_sync_content.html"
+    buttons = {}
+    for tag in re.findall(r'<button[^>]*hx-target="#htmx-modal-content"[^>]*>', template.read_text()):
+        tag = re.sub(r'hx-get="{%.*?%}"', f'hx-get="{DIALOGS_URL}{len(buttons)}/"', tag)
+        tag = re.sub(r"{%.*?%}", "", re.sub(r'( id| class)="[^"]*"', "", tag))
+        buttons[str(len(buttons))] = tag.replace("<button", f'<button id="opener-{len(buttons)}"') + "Open</button>"
+    return buttons
+
+
+@pytest.mark.parametrize("order", ["the first answers last", "the first answers first"])
+def test_the_last_of_two_opened_dialogs_shows(page, order):
+    server = _DraftServer(page)
+    openers = _interface_dialog_openers()
+    server.controls = "".join(openers.values())
+    held = {}
+    page.route(f"{DIALOGS_URL}**", lambda route: held.setdefault(route.request.url.rsplit("/", 2)[1], route))
+    server.open()
+
+    def answer(name):
+        try:
+            held.pop(name).fulfill(content_type="text/html", body=f'<div class="modal-body">Dialog {name}</div>')
+        except Error:
+            # The page ended this request.
+            pass
+
+    assert len(openers) >= 3
+    names = list(openers)
+    for first, last in zip(names, names[1:] + names[:1], strict=True):
+        page.click(f"#opener-{first}")
+        server.wait_until(lambda name=first: name in held)
+        page.click(f"#opener-{last}")
+        server.wait_until(lambda name=last: name in held)
+        for name in (last, first) if order == "the first answers last" else (first, last):
+            answer(name)
+        page.wait_for_timeout(200)
+
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text(f"Dialog {last}")
+        page.evaluate("closeHtmxModal()")
+        expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+@pytest.mark.parametrize("opens_another", [True, False])
+def test_the_answer_of_a_delete_closes_only_its_own_dialog(page, opens_another):
+    server = _DraftServer(page)
+    server.controls = _interface_dialog_openers()["0"]
+    page.route(
+        f"{DIALOGS_URL}**",
+        lambda route: route.fulfill(
+            content_type="text/html",
+            body="""<input type="checkbox" class="netbox-interface-checkbox" value="7" checked>
+                <button id="cancel-delete" type="button" data-bs-dismiss="modal">Cancel</button>
+                <button id="confirm-delete-interfaces" type="button">Delete</button>""",
+        ),
+    )
+    held = []
+    page.route("**/delete-netbox-interfaces/", lambda route: held.append(route))
+    server.open()
+    page.click("#opener-0")
+    page.click("#confirm-delete-interfaces")
+    server.wait_until(lambda: held)
+    if opens_another:
+        page.click("#cancel-delete")
+        page.click("#help")
+        expect(page.locator("#htmx-modal.show")).to_contain_text("Help")
+
+    held[0].fulfill(json={"status": "success"})
+    if opens_another:
+        page.wait_for_timeout(300)
+        expect(page.locator("#htmx-modal.show")).to_contain_text("Help")
+    else:
+        expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+@pytest.mark.parametrize("last", ["report", "help"])
+def test_a_late_report_or_dialog_does_not_replace_the_one_that_the_user_opened_last(page, last):
+    server = _DraftServer(page)
+    server.controls = """<button id="report" type="button" class="vc-report-btn" data-report-url="/report/"
+        data-module-id="3" data-selected-device-id="1">Report</button>"""
+    reports = []
+    page.route("**/report/**", lambda route: reports.append(route))
+    server.open()
+    server.hold.add("help")
+
+    def open_report():
+        page.click("#report")
+        server.wait_until(lambda: reports)
+
+    def open_help():
+        page.click("#help")
+        server.wait_until(lambda: server.held)
+
+    if last == "help":
+        open_report()
+        page.evaluate("hideModal(document.getElementById('htmx-modal'))")
+        open_help()
+        server.release("help")
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text("Help")
+        reports[0].fulfill(content_type="text/html", body='<div class="modal-body">Report</div>')
+    else:
+        open_help()
+        open_report()
+        reports[0].fulfill(content_type="text/html", body='<div class="modal-body">Report</div>')
+        expect(page.locator("#htmx-modal .modal-body")).to_have_text("Report")
+        try:
+            server.release("help")
+        except Error:
+            # The page ended this request.
+            pass
+    page.wait_for_timeout(300)
+
+    expect(page.locator("#htmx-modal .modal-body")).to_have_text("Report" if last == "report" else "Help")
+    assert server.errors == []
+
+
+def test_back_during_the_request_of_a_dialog_opens_no_dialog(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#page-2")
+    page.wait_for_url("**ipaddresses_page=2")
+    server.hold.add("help")
+    page.click("#help")
+    server.wait_until(lambda: server.held)
+
+    page.go_back()
+    expect(page.locator("#shown-query")).to_have_text("tab=ipaddresses")
+    server.release("help")
+    page.wait_for_timeout(300)
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert server.errors == []
+
+
+def test_escape_closes_a_dialog_and_the_focus_returns_to_its_button(page):
+    server = _DraftServer(page)
+    server.open()
+    page.click("#help")
+    expect(page.locator("#htmx-modal.show")).to_be_visible()
+
+    page.keyboard.press("Escape")
+
+    expect(page.locator("#htmx-modal")).to_be_hidden()
+    assert _focus(page) == "help"
 
 
 def test_back_does_not_wait_for_the_modal_that_netbox_renders_with_the_same_id(page):
@@ -1818,6 +2130,11 @@ def test_a_row_action_that_a_read_replaced_under_its_question_is_refused(page, r
     assert server.errors == []
 
 
+def _digest(row_keys):
+    """Return what this server gives for a set of hidden rows; the page only compares it."""
+    return f"rows {sorted(row_keys)}"
+
+
 def _hidden_notice(page):
     return page.locator("[data-hidden-selection]")
 
@@ -1885,7 +2202,7 @@ def test_a_submit_states_the_rows_that_the_page_showed_at_the_click(page):
     (submit,) = server.submits
     assert json.loads(submit["shown"]) == list(ROWS)
     assert json.loads(submit["checked"]) == [ROWS[0], ROWS[1]]
-    assert submit["hidden"] == "1"
+    assert submit["hidden_rows"] == _digest({OFF_PAGE_MANAGEMENT_ROW})
     assert server.written == {ROWS[0], ROWS[1], OFF_PAGE_MANAGEMENT_ROW}
 
 
@@ -1909,7 +2226,29 @@ def test_a_submit_does_not_go_when_the_input_before_it_selects_a_hidden_row(page
 
     page.click("#sync-selected")
     server.wait_until(lambda: server.submits)
-    assert server.submits[0]["hidden"] == "1"
+    assert server.submits[0]["hidden_rows"] == _digest({OFF_PAGE_MANAGEMENT_ROW})
+
+
+def test_a_submit_does_not_go_when_the_input_before_it_replaces_the_hidden_row(page):
+    server = _DraftServer(page)
+    server.checked = {MANAGEMENT_ROW, "198.18.0.8/24"}
+    server.open()
+    expect(_hidden_notice(page)).to_have_text("1 row Clear", use_inner_text=True)
+    server.hold.add("clear")
+
+    # Clear takes one hidden row, and Set Primary IP selects another one: the number stays the same.
+    page.click("[data-clear-hidden]")
+    page.check("#set-primary-ip-toggle-cb")
+    page.click("#sync-selected")
+    server.wait_for_commands(1)
+    server.hold.clear()
+    server.release("clear")
+    server.wait_for_commands(2)
+
+    expect(page.locator("#librenms-draft-notice")).to_be_visible()
+    page.wait_for_function("!document.getElementById('sync-selected').disabled")
+    assert server.checked == {MANAGEMENT_ROW, OFF_PAGE_MANAGEMENT_ROW}
+    assert server.submits == []
 
 
 def test_a_submit_that_the_server_refuses_shows_the_reason_and_reads_the_tab(page):

@@ -602,7 +602,7 @@ def ip_tab(client, owner, *, server_key="default", **query):
     return draft_tab(client, owner, "ipaddresses", server_key=server_key, **query)
 
 
-def draft_state(tab, *, revision=None, checked=None, hidden=None):
+def draft_state(tab, *, revision=None, checked=None, hidden_rows=None):
     """
     Return what the page of *tab* states with each draft command and submit: the draft, and what it shows.
 
@@ -610,7 +610,7 @@ def draft_state(tab, *, revision=None, checked=None, hidden=None):
         tab (SimpleNamespace): The tab of :func:`draft_tab`.
         revision (int | str | None): The revision that a later answer gave the page, or None for the one of the tab.
         checked (Iterable[str] | None): The rows that the page shows as selected, or None for those of the tab.
-        hidden (int | str | None): The count of hidden selected rows that a later answer gave, or None as the tab.
+        hidden_rows (str | None): The digest of the hidden selected rows that a later answer gave, or None as the tab.
 
     """
     return {
@@ -618,7 +618,7 @@ def draft_state(tab, *, revision=None, checked=None, hidden=None):
         "expected_revision": str(tab.table["data-draft-revision"] if revision is None else revision),
         "shown": json.dumps(list(tab.rows)),
         "checked": json.dumps(list(tab.checked if checked is None else checked)),
-        "hidden": str(tab.table["data-draft-hidden"] if hidden is None else hidden),
+        "hidden_rows": tab.table["data-draft-hidden-rows"] if hidden_rows is None else hidden_rows,
     }
 
 
@@ -628,7 +628,7 @@ def acknowledged(tab, response, checked=()):
         tab,
         revision=response["X-Draft-Revision"],
         checked=list(dict.fromkeys([*tab.checked, *checked])),
-        hidden=response["X-Draft-Hidden"],
+        hidden_rows=response["X-Draft-Hidden-Rows"],
     )
 
 

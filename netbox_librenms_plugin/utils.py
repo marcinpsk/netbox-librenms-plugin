@@ -173,12 +173,12 @@ def is_vc_position(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def convert_speed_to_kbps(speed_bps: int | None) -> int | None:
+def convert_speed_to_kbps(speed_bps: int | float | None) -> int | None:
     """
     Convert speed from bits per second to kilobits per second.
 
     Args:
-        speed_bps (int | None): Speed in bits per second, or None.
+        speed_bps (int | float | None): Speed in bits per second, or None. JSON can carry a whole number as a float.
 
     Returns:
         int | None: Speed in kilobits per second, or None if input is None.
@@ -186,7 +186,7 @@ def convert_speed_to_kbps(speed_bps: int | None) -> int | None:
     """
     if speed_bps is None:
         return None
-    return speed_bps // 1000
+    return int(speed_bps // 1000)
 
 
 def format_mac_address(mac_address: object) -> str:

@@ -31,6 +31,8 @@ def draft_row_attrs(row_key):
         "data-row-key": row_key,
         "data-evidence": lambda record: record.get("evidence_token") or None,
         "data-evidence-changed": lambda record: "true" if record.get("selection_problem") else None,
+        # The rows that a check of this row takes along, on a tab with required rows.
+        "data-requires": lambda record: " ".join(record.get("requires", ())) or None,
         # sync_draft.js reads the row again with this request; the attributes stop the form's hx-* from applying.
         "hx-get": lambda record: record.get("row_read_url") or None,
         "hx-trigger": _row_read_attribute("librenms:row-read"),
