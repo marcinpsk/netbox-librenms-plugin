@@ -1404,14 +1404,13 @@ class TestOverwriteRequiresDeletePermission:
         _other_acs, (other_csp,), _ = make_serial_device("permtag-hidden-other", csp_names=["ttyS2"])
         _other_remote, _, (other_cp,) = make_serial_device("permtag-hidden-other-r", cp_names=["console"])
         visible = cable_together(other_csp, other_cp)
-        # Change scope covers the cable; only the narrowed VIEW grant can deny this. Cable sync
-        # never acts on a cable the user cannot see, however writable it is.
+        # The user may add cables but may neither view nor change this one: cable sync never acts on it.
         sync = self._sync_view_with_real_user(
             "view",
             "add",
             "change",
             constraints={"pk": visible.pk},
-            constrained_actions=("view",),
+            constrained_actions=("view", "change"),
         )
 
         result = sync.handle_cable_creation(_serial_link(csp, cp), {"device_id": acs.pk})
@@ -1419,7 +1418,18 @@ class TestOverwriteRequiresDeletePermission:
         assert result["status"] == "denied"
         assert not cable.tags.exists()
 
-    def test_conflict_without_view_cable_permission_is_denied(self):
+    def test_tag_only_adoption_takes_a_cable_that_the_user_may_only_change(self):
+        acs, (csp,), _ = make_serial_device("permtag-change", csp_names=["ttyS1"])
+        _remote, _, (cp,) = make_serial_device("permtag-change-r", cp_names=["console"])
+        cable = cable_together(csp, cp)
+        sync = self._sync_view_with_real_user("add", "change")
+
+        result = sync.handle_cable_creation(_serial_link(csp, cp), {"device_id": acs.pk})
+
+        assert result["status"] == "tagged"
+        assert cable.tags.exists()
+
+    def test_conflict_with_a_cable_that_the_user_may_not_see_is_denied(self):
         acs, (csp,), _ = make_serial_device("trace-no-view-local", csp_names=["ttyS1"])
         _current, _, (current_cp,) = make_serial_device(
             "trace-no-view-current",
@@ -1427,7 +1437,7 @@ class TestOverwriteRequiresDeletePermission:
         )
         _target, _, (target_cp,) = make_serial_device("trace-no-view-target", cp_names=["console"])
         cable_together(csp, current_cp)
-        sync = self._sync_view_with_real_user("add", "change")
+        sync = self._sync_view_with_real_user("add")
 
         result = sync.handle_cable_creation(_serial_link(csp, target_cp), {"device_id": acs.pk})
 
@@ -1477,6 +1487,18 @@ class TestOverwriteRequiresDeletePermission:
 
         assert result["status"] == "overwritten"
         assert not Cable.objects.filter(pk=old.pk).exists()
+
+    def test_the_confirmation_marks_a_cable_that_the_user_may_only_change(self):
+        acs, (csp,), _ = make_serial_device("permdel3", csp_names=["ttyS1"])
+        _r, _, (cp_a, cp_b) = make_serial_device("permdel3-r", cp_names=["console-A", "console-B"])
+        old = cable_together(csp, cp_a)
+
+        sync = self._sync_view_with_real_user("add", "change", "delete")
+        result = sync.handle_cable_creation(_serial_link(csp, cp_b), {"device_id": acs.id}, force=False)
+
+        assert result["status"] == "conflict"
+        assert result["removed_cables"] == [f"#{old.pk}"]
+        assert f"#{old.pk}" in [hop["cable"] for hop in result["trace"][0]]
 
     def test_overwrite_denied_when_the_delete_grant_excludes_the_doomed_cable(self):
         """Verify overwrite checks the doomed cable against delete scope even when the broad permission gate passes."""

@@ -12,6 +12,7 @@ from time import monotonic
 from types import SimpleNamespace
 from uuid import uuid4
 
+import netaddr
 import pytest
 import requests
 
@@ -786,6 +787,8 @@ def make_ip(address, *, assigned_object=None, status="active"):
     """Create a real IPAddress, optionally assigned to an interface/object."""
     from ipam.models import IPAddress
 
+    # A saved instance keeps the value it got, and NetBox reads the IP version of it in its signals.
+    address = netaddr.IPNetwork(address)
     return IPAddress.objects.create(address=address, assigned_object=assigned_object, status=status)
 
 

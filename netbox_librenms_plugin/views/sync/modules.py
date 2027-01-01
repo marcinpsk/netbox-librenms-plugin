@@ -45,11 +45,13 @@ from netbox_librenms_plugin.module_grants import (
     ACTION_UPDATE_INTERFACE,
     ACTION_UPDATE_SERIAL,
     RENDER_PINNED,
+    ROW_DEVICE_FIELD,
     GrantRefusal,
     GrantRefused,
     Placement,
     installed_module_target,
     read_module_grant,
+    read_row_device,
     sign_module_grant,
 )
 from netbox_librenms_plugin.server_mappings import (
@@ -94,6 +96,7 @@ from netbox_librenms_plugin.sync_cache import (
 from netbox_librenms_plugin.transactions import (
     atomic_with_events,
     classify_conflict,
+    saved_all_in_scope,
     saved_in_scope,
     update_existing_row,
 )
@@ -115,6 +118,7 @@ from netbox_librenms_plugin.utils import (
     rewrite_interface_name_for_vc_member,
     exception_text_for,
 )
+from netbox_librenms_plugin.sync_view_scope import SyncViewScope
 from netbox_librenms_plugin.utils import coerce_positive_int as _coerce_positive_int
 from netbox_librenms_plugin.views.base.modules_view import (
     BAY_HOLDER_OTHER,
@@ -521,6 +525,12 @@ def _authorize_module_grant(page_device, server_key, action, token, *, user):
     inventory = assessed["inventory"]
     grant = read_module_grant(token, action=action, page_device_id=page_device.pk, server_key=server_key)
     grant.check_state(inventory, policy, source=snapshot)
+    # A row on a member the actor may not view is written for no member, whatever render signed it.
+    withheld = BaseModuleTableView.withheld_indices(
+        inventory, policy, SyncViewScope.for_request(user, page_device).chassis
+    )
+    if grant.ent_index in withheld or any(row[0] in withheld for row in grant.rows or ()):
+        raise GrantRefused(GrantRefusal.DESTINATION)
     return _GrantedInventory(
         grant, inventory, _inventory_index_map(inventory), policy, inventory_parents(inventory), snapshot
     )
@@ -1302,7 +1312,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
@@ -1311,7 +1321,7 @@ class InstallModuleView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -1486,7 +1496,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         parent_index = request.POST.get("parent_index")
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
@@ -1527,7 +1537,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
         nameable = viewable_modules(self)
-        page_device = self.restrict_object_or_404(Device, pk=page_device.pk)
+        page_device = self.visible_object_or_404(Device, pk=page_device.pk)
         try:
             granted = _authorize_module_grant(
                 page_device,
@@ -1554,7 +1564,7 @@ class InstallBranchView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Li
             return
         targets = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .filter(pk__in={target_id for _item, target_id in entries})
             .select_related("device_type__manufacturer")
         }
@@ -2024,7 +2034,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         module_bays = self.restricted_queryset(ModuleBay)
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
@@ -2224,7 +2234,7 @@ class InstallSelectedView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, 
         target_ids = {target_id for _index, target_id, _pinned, _placement in plan}
         targets = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .filter(pk__in=target_ids)
             .select_related("device_type__manufacturer")
         }
@@ -2268,13 +2278,13 @@ class UpdateModuleSerialView(
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -2402,7 +2412,7 @@ class UpdateModuleInterfaceView(
             return error
 
         # Resolve the page device first: every early exit below re-renders that device's module tab.
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
@@ -2414,7 +2424,7 @@ class UpdateModuleInterfaceView(
             return _modules_action_response(request, page_device, server_key)
 
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -2645,12 +2655,12 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
         if error := self.require_object_permissions("GET"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.GET)
         if server_key is None:
             return HttpResponse(NO_LIBRENMS_SERVER_MESSAGE, status=400)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -2669,7 +2679,7 @@ class ModuleInterfaceTypePreviewView(LibreNMSPermissionMixin, NetBoxObjectPermis
         )
         template_types = _module_interface_type_targets(target_device, module)
         interfaces = (
-            self.restricted_queryset(Interface).filter(module=module, name__in=template_types).order_by("name", "pk")
+            self.visible_queryset(Interface).filter(module=module, name__in=template_types).order_by("name", "pk")
         )
         mismatches = [
             {
@@ -2720,14 +2730,14 @@ class ApplyModuleInterfaceTypesView(
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
 
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -2802,12 +2812,12 @@ class ApplyModuleInterfaceTypesView(
             return _modules_action_response(request, page_device, server_key)
         except _InterfaceChangeScopeViolation as exc:
             (interface,) = exc.args
-            # The change scope does not include view scope, so name the interface only when the viewer may see it.
-            if self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
-                detail = f"The updated interface {interface.name} is outside your change permission scope."
-            else:
-                detail = "An updated interface is outside your change permission scope."
-            messages.error(request, f"No interface types were changed. {detail}")
+            # The writer read the interface in the change scope, so the user may see it.
+            messages.error(
+                request,
+                "No interface types were changed. "
+                f"The updated interface {interface.name} is outside your change permission scope.",
+            )
             return _modules_action_response(request, page_device, server_key)
         except _ModuleActionRefused as exc:
             exc.report(request)
@@ -2998,12 +3008,12 @@ class ModuleMismatchPreviewView(
         if error := self.require_object_permissions("GET"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.GET)
         if server_key is None:
             return HttpResponse(NO_LIBRENMS_SERVER_MESSAGE, status=400)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -3255,7 +3265,7 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
     """Render a copyable markdown report describing a VC name-rewrite no-op for issue filing."""
 
     def get(self, request, pk):
-        from dcim.models import Device, Module
+        from dcim.models import Device, Manufacturer, Module, ModuleType
 
         from netbox_librenms_plugin.utils import (
             build_vc_normalization_report,
@@ -3271,9 +3281,9 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
         except (TypeError, ValueError):
             return HttpResponse("Missing or invalid module_id.", status=400)
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         target_device = _resolve_destination(
-            page_device, request.GET.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.GET.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             return HttpResponse(GrantRefusal.DESTINATION.message, status=400)
@@ -3291,6 +3301,11 @@ class VCNormalizationReportView(LibreNMSPermissionMixin, NetBoxObjectPermissionM
                 "No VC name-rewrite no-op detected for this module — nothing to report.",
                 status=400,
             )
+        # The report names the type to a user who may see it, and its manufacturer only when both are visible.
+        if not self.visible_queryset(ModuleType).filter(pk=module.module_type_id).exists():
+            diagnostic.update(module_type_model=None, manufacturer_slug=None)
+        elif not self.visible_queryset(Manufacturer).filter(pk=module.module_type.manufacturer_id).exists():
+            diagnostic.update(manufacturer_slug=None)
 
         device_type_id = target_device.device_type_id
         shown = ModuleDisplay(
@@ -3327,7 +3342,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         changeable_components = _restricted_module_component_querysets(self)
         changeable_interfaces = changeable_components[Interface]
         deletable_interfaces = self.restricted_queryset(Interface, "delete")
@@ -3336,7 +3351,7 @@ class ReplaceModuleView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxObjectP
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -3640,13 +3655,13 @@ class MoveModuleView(
         if error := self.require_all_permissions("POST"):
             return error
 
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)
             return _modules_action_response(request, page_device)
         target_device = _resolve_destination(
-            page_device, request.POST.get("selected_device_id"), self.restricted_queryset(Device)
+            page_device, request.POST.get("selected_device_id"), self.visible_queryset(Device)
         )
         if target_device is None:
             messages.error(request, GrantRefusal.DESTINATION.message)
@@ -3829,6 +3844,13 @@ class MoveModuleView(
         return _modules_action_response(request, page_device, server_key)
 
 
+BAY_REPAIR_OUTSIDE_SCOPE = "Nothing was added: a new row would be outside your add permission constraints."
+
+
+class _BayRepairOutOfScope(Exception):
+    """Roll back a bay repair whose new rows leave the add scope of the caller."""
+
+
 class AddBayTemplateView(
     LibreNMSPermissionMixin,
     NetBoxObjectPermissionMixin,
@@ -3853,16 +3875,34 @@ class AddBayTemplateView(
         from dcim.models import DeviceType, ModuleType
 
         if target_kind == "device_type":
-            return self.restrict_object_or_404(DeviceType, pk=target_pk)
+            return self.visible_object_or_404(DeviceType, pk=target_pk)
         if target_kind == "module_type":
-            return self.restrict_object_or_404(ModuleType, pk=target_pk)
+            return self.visible_object_or_404(ModuleType, pk=target_pk)
         return None
+
+    def _manufacturer_label(self, manufacturer):
+        """Return the name of *manufacturer* when the user may see it; a hidden one gets a neutral label."""
+        return ModuleDisplay(self).name("manufacturer", manufacturer.pk)
 
     @staticmethod
     def _device_manufacturer(device):
         """Return the device's Manufacturer (or None) for vendor-scoped mapping defaults."""
         device_type = getattr(device, "device_type", None)
         return getattr(device_type, "manufacturer", None) if device_type else None
+
+    def _row_manufacturer(self, inputs, device):
+        """
+        Return the Manufacturer of the device whose row opened the modal: the bay matcher reads mappings by it.
+
+        Raises:
+            GrantRefused: STALE when the signed row device is malformed or belongs to another page.
+
+        """
+        from dcim.models import Device
+
+        row_device_id = read_row_device(inputs.get(ROW_DEVICE_FIELD), device.pk)
+        row_device = device if row_device_id == device.pk else self.visible_object_or_404(Device, pk=row_device_id)
+        return self._device_manufacturer(row_device)
 
     @staticmethod
     def _instantiate_template_on_existing(bay_template, target_kind, instances):
@@ -3884,12 +3924,12 @@ class AddBayTemplateView(
             instances: The existing instances whose complete Device scope is locked.
 
         Returns:
-            int: The number of module bays created on existing instances.
+            list[ModuleBay]: The module bays created on existing instances.
 
         """
         from dcim.models import ModuleBay
 
-        instantiated = 0
+        instantiated = []
         if target_kind == "device_type":
             for device in instances:
                 bay = bay_template.instantiate(device=device)
@@ -3897,7 +3937,7 @@ class AddBayTemplateView(
                     continue
                 bay.full_clean()
                 bay.save()
-                instantiated += 1
+                instantiated.append(bay)
         elif target_kind == "module_type":
             for module in instances:
                 bay = bay_template.instantiate(device=module.device, module=module)
@@ -3905,7 +3945,7 @@ class AddBayTemplateView(
                     continue
                 bay.full_clean()
                 bay.save()
-                instantiated += 1
+                instantiated.append(bay)
         return instantiated
 
     @staticmethod
@@ -4072,18 +4112,16 @@ class AddBayTemplateView(
 
         from netbox_librenms_plugin.models import ModuleBayMapping
 
-        self.required_object_permissions = {
-            request.method: [("view", Device), ("view", ModuleBay), ("add", ModuleBayMapping)]
-        }
+        self.required_object_permissions = {request.method: [("view", Device), ("add", ModuleBayMapping)]}
         if error := self.require_all_permissions(request.method):
             return error
-        device = self.restrict_object_or_404(Device, pk=pk)
+        device = self.visible_object_or_404(Device, pk=pk)
         # A name that another bay of the device carries, a module's bay too, would leave the row ambiguous.
         name_counts = Counter(ModuleBay.objects.filter(device=device).values_list("name", flat=True))
         available_bay_names = sorted(
             name
             for name in set(
-                ModuleBay.objects.restrict(request.user, "view")
+                self.visible_queryset(ModuleBay)
                 .filter(device=device, module__isnull=True, installed_module__isnull=True)
                 .values_list("name", flat=True)
             )
@@ -4117,6 +4155,10 @@ class AddBayTemplateView(
                 with atomic_with_events():
                     mapping.full_clean()
                     mapping.save()
+                    if not saved_in_scope(mapping, request.user, "add"):
+                        raise _BayRepairOutOfScope
+            except _BayRepairOutOfScope:
+                messages.error(request, BAY_REPAIR_OUTSIDE_SCOPE)
             except (ValidationError, IntegrityError) as exc:
                 # It looks for a constraint name in the text; the page gets fixed text or exception_text_for.
                 # nosemgrep: caught-error-text  # noqa: ERA001
@@ -4153,7 +4195,7 @@ class AddBayTemplateView(
                 "available_bay_names": available_bay_names,
                 "librenms_name": librenms_name,
                 "librenms_class": librenms_class,
-                "manufacturer_label": str(manufacturer) if manufacturer else "",
+                "manufacturer_label": self._manufacturer_label(manufacturer) if manufacturer else "",
                 "offer_mapping_checkbox": bool(available_bay_names),
                 "mapping_pattern": mapping_pattern,
                 "mapping_default_kind": "regex" if mapping_pattern else "exact",
@@ -4165,12 +4207,11 @@ class AddBayTemplateView(
         if request.GET.get("mode") == "map_existing":
             return self._map_existing_bay(request, pk)
 
-        from dcim.models import Device, DeviceType, ModuleBay, ModuleBayTemplate, ModuleType
+        from dcim.models import Device, ModuleBay, ModuleBayTemplate
 
         target_kind = request.GET.get("target_kind", "")
         if target_kind not in self.TARGET_KINDS:
             return HttpResponse("Invalid target_kind.", status=400)
-        target_model = DeviceType if target_kind == "device_type" else ModuleType
 
         # Read-only modal render — only require plugin view permission and
         # NetBox add-permission on ModuleBayTemplate so users without it never
@@ -4180,7 +4221,6 @@ class AddBayTemplateView(
         self.required_object_permissions = {
             "GET": [
                 ("view", Device),
-                ("view", target_model),
                 ("add", ModuleBayTemplate),
                 ("add", ModuleBay),
             ]
@@ -4188,7 +4228,7 @@ class AddBayTemplateView(
         if error := self.require_all_permissions("GET"):
             return error
 
-        device = self.restrict_object_or_404(Device, pk=pk)
+        device = self.visible_object_or_404(Device, pk=pk)
 
         try:
             target_pk = int(request.GET.get("target_pk", ""))
@@ -4199,7 +4239,10 @@ class AddBayTemplateView(
         librenms_name = request.GET.get("librenms_name", "")
         librenms_class = request.GET.get("librenms_class", "")
         suggested_name = request.GET.get("suggested_name", "")
-        manufacturer = self._device_manufacturer(device)
+        try:
+            manufacturer = self._row_manufacturer(request.GET, device)
+        except GrantRefused as exc:
+            return HttpResponse(exc.refusal.message, status=400)
         mapping_exists = self._existing_bay_mapping(
             librenms_name, librenms_class, manufacturer
         ) or self._existing_regex_mapping_covers(librenms_name, librenms_class, manufacturer)
@@ -4227,12 +4270,14 @@ class AddBayTemplateView(
             "suggested_label": request.GET.get("suggested_label", ""),
             "librenms_name": librenms_name,
             "librenms_class": librenms_class,
-            "manufacturer_label": str(manufacturer) if manufacturer else "",
+            "manufacturer_label": self._manufacturer_label(manufacturer) if manufacturer else "",
             "offer_mapping_checkbox": offer_mapping_checkbox,
             "mapping_exists": mapping_exists,
             "mapping_pattern": mapping_pattern,
             "mapping_default_kind": "regex" if mapping_pattern else "exact",
             "server_key": request.GET.get("server_key", ""),
+            "row_device_field": ROW_DEVICE_FIELD,
+            "row_device": request.GET.get(ROW_DEVICE_FIELD, ""),
         }
         return render(request, "netbox_librenms_plugin/htmx/add_bay_template_modal.html", context)
 
@@ -4240,7 +4285,7 @@ class AddBayTemplateView(
         if request.POST.get("mode") == "map_existing":
             return self._map_existing_bay(request, pk)
 
-        from dcim.models import Device, DeviceType, ModuleBay, ModuleBayTemplate, ModuleType
+        from dcim.models import Device, ModuleBay, ModuleBayTemplate
 
         from netbox_librenms_plugin.models import ModuleBayMapping
 
@@ -4248,7 +4293,6 @@ class AddBayTemplateView(
         if target_kind not in self.TARGET_KINDS:
             # The modal echoes target_kind from its GET render, so a bad value is a tampered request: refuse it like get().
             return HttpResponse("Invalid target_kind.", status=400)
-        target_model = DeviceType if target_kind == "device_type" else ModuleType
 
         # POST creates the template AND instantiates live ModuleBay rows on
         # existing devices/modules via _instantiate_template_on_existing(), so
@@ -4256,7 +4300,6 @@ class AddBayTemplateView(
         self.required_object_permissions = {
             "POST": [
                 ("view", Device),
-                ("view", target_model),
                 ("add", ModuleBayTemplate),
                 ("add", ModuleBay),
             ]
@@ -4264,7 +4307,7 @@ class AddBayTemplateView(
         if error := self.require_all_permissions("POST"):
             return error
 
-        device = self.restrict_object_or_404(Device, pk=pk)
+        device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
 
         try:
@@ -4309,7 +4352,11 @@ class AddBayTemplateView(
             and librenms_name != name
             and request.user.has_perm("netbox_librenms_plugin.add_modulebaymapping")
         )
-        manufacturer = self._device_manufacturer(device) if will_add_mapping else None
+        try:
+            manufacturer = self._row_manufacturer(request.POST, device) if will_add_mapping else None
+        except GrantRefused as exc:
+            messages.error(request, exc.refusal.message)
+            return _modules_action_response(request, device, server_key)
         # Resolve regex pattern + replacement when the user opted in.
         mapping_libre_value = librenms_name
         mapping_netbox_value = name
@@ -4375,7 +4422,11 @@ class AddBayTemplateView(
                 scope.validate()
                 if [instance.pk for instance in current] != [instance.pk for instance in instances]:
                     raise ValidationError("The bay template instances changed. Refresh Modules and try again.")
-                instantiated_count = self._instantiate_template_on_existing(bay_template, target_kind, current)
+                added = [
+                    bay_template,
+                    *self._instantiate_template_on_existing(bay_template, target_kind, current),
+                ]
+                instantiated_count = len(added) - 1
                 if will_add_mapping:
                     mapping = ModuleBayMapping(
                         librenms_name=mapping_libre_value,
@@ -4387,13 +4438,16 @@ class AddBayTemplateView(
                     mapping.full_clean()
                     mapping.save()
                     mapping_created = True
+                    added.append(mapping)
+                if not saved_all_in_scope(added, request.user, "add"):
+                    raise _BayRepairOutOfScope
             instantiate_note = ""
             if instantiated_count:
                 noun = "device" if target_kind == "device_type" else "module"
                 plural = "" if instantiated_count == 1 else "s"
                 instantiate_note = f" Bay added to {instantiated_count} existing {noun}{plural}."
             if mapping_created:
-                vendor_note = f" (scoped to {manufacturer})" if manufacturer else " (global)"
+                vendor_note = f" (scoped to {self._manufacturer_label(manufacturer)})" if manufacturer else " (global)"
                 kind_note = "regex " if mapping_is_regex else ""
                 messages.success(
                     request,
@@ -4406,6 +4460,8 @@ class AddBayTemplateView(
                 _schedule_module_cache_mutation(request, device, server_key)
         except GrantRefused as exc:
             messages.error(request, exc.refusal.message)
+        except _BayRepairOutOfScope:
+            messages.error(request, BAY_REPAIR_OUTSIDE_SCOPE)
         except (ValidationError, IntegrityError) as e:
             if classify_conflict(e):
                 raise
@@ -4476,7 +4532,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         """
         from dcim.models import Device
 
-        target = _resolve_destination(page_device, data.get("selected_device_id"), self.restricted_queryset(Device))
+        target = _resolve_destination(page_device, data.get("selected_device_id"), self.visible_queryset(Device))
         if target is None:
             raise GrantRefused(GrantRefusal.DESTINATION)
         if write:
@@ -4566,7 +4622,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         self.required_object_permissions = {"GET": self._permissions()}
         if error := self.require_all_permissions("GET"):
             return error
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.GET)
         if server_key is None:
             return HttpResponse(NO_LIBRENMS_SERVER_MESSAGE, status=400)
@@ -4584,7 +4640,9 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         if plan.rule is not None and not rules.filter(pk=plan.rule.pk).exists():
             return HttpResponse("The rule that covers this device type is outside your permission scope.", status=403)
         # The dialog can open without a grant on the device type, when the mark leaves it unchanged.
-        shown = ModuleDisplay(self, device_type_ids=[plan.device_type.pk])
+        shown = ModuleDisplay(
+            self, device_type_ids=[plan.device_type.pk], manufacturer_ids=[plan.device_type.manufacturer_id]
+        )
         return render(
             request,
             "netbox_librenms_plugin/htmx/mark_built_in_modal.html",
@@ -4592,7 +4650,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
                 "device_pk": page_device.pk,
                 "device_type_name": shown.name("device_type", plan.device_type.pk),
                 "device_type_url": shown.url("device_type", plan.device_type.pk),
-                "manufacturer": plan.device_type.manufacturer,
+                "manufacturer_name": shown.name("manufacturer", plan.device_type.manufacturer_id),
                 "model": plan.model,
                 "records_part_number": plan.records_part_number,
                 "rule": plan.rule,
@@ -4665,7 +4723,7 @@ class MarkBuiltInView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, Libr
         self.required_object_permissions = {"POST": self._permissions()}
         if error := self.require_all_permissions("POST"):
             return error
-        page_device = self.restrict_object_or_404(Device, pk=pk)
+        page_device = self.visible_object_or_404(Device, pk=pk)
         server_key = self.resolve_posted_server_key_or_none(request.POST)
         if server_key is None:
             messages.error(request, NO_LIBRENMS_SERVER_MESSAGE)

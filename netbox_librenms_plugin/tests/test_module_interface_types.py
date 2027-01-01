@@ -291,6 +291,27 @@ class TestModuleInterfaceTypeTab:
         opened = response.status_code == 200 and not response.has_header("HX-Redirect")
         assert (button is not None, opened) == (missing_view is None, missing_view is None)
 
+    def test_the_preview_lists_an_interface_that_the_user_may_only_change(self, client, settings):
+        from dcim.models import Device, Interface, Module
+
+        from netbox_librenms_plugin.tests.conftest import configure_default_librenms_server
+        from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+
+        configure_default_librenms_server(settings)
+        device, module = _module_with_templates("type-preview-change-only", [("Ethernet1", "10gbase-x-sfpp")])
+        interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms("type-preview-change-only", [("view", Device), ("view", Module)])
+        user = grant(user, "view", Interface, constraints={"name": "Management1"})
+        client.force_login(grant(user, "change", Interface))
+
+        response = client.get(
+            reverse("plugins:netbox_librenms_plugin:module_interface_type_preview", kwargs={"pk": device.pk}),
+            {"module_id": module.pk, "server_key": "default", "selected_device_id": device.pk},
+            HTTP_HX_REQUEST="true",
+        )
+
+        assert [mismatch["interface"] for mismatch in response.context["mismatches"]] == [interface]
+
     @pytest.mark.parametrize("type_visible", [True, False], ids=["type-in-view-scope", "type-outside-view-scope"])
     def test_the_preview_names_the_module_type_only_in_the_view_scope(self, client, settings, type_visible):
         """The preview loads the module through the Module scope; its type needs the ModuleType scope to be named."""
@@ -464,6 +485,17 @@ class TestModuleInterfaceTypeMismatchDiscovery:
         )
 
         assert self._view(user)._find_module_interface_type_mismatches(module) == []
+
+    def test_an_interface_that_the_user_may_only_change_is_compared(self):
+        from dcim.models import Interface
+
+        from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
+
+        device, module = _module_with_templates("type-discovery-change-only", [("Ethernet1", "10gbase-x-sfpp")])
+        interface = Interface.objects.create(device=device, module=module, name="Ethernet1", type="1000base-t")
+        user = make_user_with_perms("type-discovery-change-only-user", [("change", Interface)], plugin_write=False)
+
+        assert self._view(user)._find_module_interface_type_mismatches(module) == [interface]
 
     def test_two_modules_on_one_device_use_one_interface_query(self):
         from dcim.models import Interface, InterfaceTemplate
@@ -793,9 +825,9 @@ class TestApplyModuleInterfaceTypes:
         assert response.status_code == 200
         assert response["HX-Retarget"] == "#module-sync-content"
         assert interface.type == "1000base-t"
-        # The user may not view the interface, so the refusal does not name it.
-        assert "An updated interface is outside your change permission scope." in response.content.decode()
-        assert interface.name not in response.content.decode()
+        # The rollback puts the interface back into the change scope, so the refusal names it as the preview does.
+        refusal = f"The updated interface {interface.name} is outside your change permission scope."
+        assert refusal in response.content.decode()
         assert "X-LibreNMS-Cache-Transition" not in response
 
     def test_changed_current_type_is_skipped(self, settings):

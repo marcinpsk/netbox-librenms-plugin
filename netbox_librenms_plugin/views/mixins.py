@@ -4,7 +4,7 @@ from urllib.parse import quote_plus
 
 from django.contrib import messages
 from django.contrib.auth.mixins import PermissionRequiredMixin
-from django.http import HttpResponse, JsonResponse
+from django.http import Http404, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import get_script_prefix
 from django.utils.html import format_html
@@ -22,6 +22,7 @@ from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.interface_sync import ApplicationResult, write_interface_row
 from netbox_librenms_plugin.librenms_api import LibreNMSAPI
 from netbox_librenms_plugin.server_mappings import MappingRole, identity_owners, read_mapping
+from netbox_librenms_plugin.sync_view_scope import SyncViewScope, visible_to
 from netbox_librenms_plugin.utils import coerce_model_pk, effective_vlan_mode
 
 logger = logging.getLogger(__name__)
@@ -464,6 +465,25 @@ class NetBoxObjectPermissionMixin:
         """
         return model.objects.restrict(self.request.user, action)
 
+    def visible_queryset(self, model):
+        """Return the *model* rows that the request user may see: a view or a change grant shows a row."""
+        return visible_to(model.objects.all(), self.request.user)
+
+    def visible_object_or_404(self, model, **kwargs):
+        """
+        Resolve one object that the request user may see, or answer 404 as for an object that does not exist.
+
+        A sync tab names its page object, and each chassis member that a row belongs to, in the URLs of its
+        actions. Each handler of a tab resolves that object here, so it takes every object that the tab shows.
+        """
+        return get_object_or_404(self.visible_queryset(model), **kwargs)
+
+    def page_object_or_404(self, model, **kwargs):
+        """Resolve the object of a page as its tab handlers do: they need the view permission of the model too."""
+        if not self.request.user.has_perm(get_permission_for_model(model, "view")):
+            raise Http404(f"No {model._meta.verbose_name} matches the given query.")
+        return self.visible_object_or_404(model, **kwargs)
+
     # This is the canonical permission helper trusted by the import-disclosure rule.
     # nosemgrep: import-disclosure-sanitizer-shadow
     def restrict_object_or_404(self, model, action="view", select_related=(), **kwargs):
@@ -488,6 +508,13 @@ class NetBoxObjectPermissionMixin:
         if select_related:
             queryset = queryset.select_related(*select_related)
         return get_object_or_404(queryset, **kwargs)
+
+    def sync_view_scope(self, obj):
+        """Return the request user's :class:`SyncViewScope` on the sync subject *obj*, built once per view and subject."""
+        scope = getattr(self, "_sync_view_scope", None)
+        if scope is None or scope.subject != obj:
+            scope = self._sync_view_scope = SyncViewScope.for_request(self.request.user, obj)
+        return scope
 
     def relock_scoped_row(self, model, **lookup):
         """Re-lock a row derived from an already-resolved object. See :func:`relock_scoped_row`."""

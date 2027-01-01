@@ -62,6 +62,7 @@ from netbox_librenms_plugin.sync_cache import (
     schedule_request_cache_mutation,
 )
 from netbox_librenms_plugin.sync_query import page_query_url
+from netbox_librenms_plugin.sync_view_scope import Withheld, visible_to
 from netbox_librenms_plugin.transactions import (
     CommittedFollowUpError,
     atomic_with_events,
@@ -132,7 +133,7 @@ class _RowSelection:
     # The locked owners (Devices or the VirtualMachine) whose interfaces the selection holds.
     owner_ids: frozenset
     changeable_ids: frozenset
-    # The name of each row in the user's view scope, read with the scope.
+    # The name of each row that the user may see (view or change), read with the scope.
     viewable_names: dict
     created_names: dict = field(default_factory=dict)
 
@@ -177,7 +178,7 @@ class _RowSelection:
         This is the final write check. Call it after the last write, inside the transaction of the writes.
 
         Raises:
-            _RowsOutsideScopeError: A written row is outside the scope. The text names only a row that the user may view.
+            _RowsOutsideScopeError: A written row is outside the scope. The text names only a row that the user may see.
 
         """
         if refused := writes.outside_scope(self.selected):
@@ -553,9 +554,9 @@ class SyncInterfacesView(
     def get_object(self, object_type, object_id):
         """Return the Device or VirtualMachine for the given type and ID (object-scoped)."""
         if object_type == "device":
-            return self.restrict_object_or_404(Device, pk=object_id)
+            return self.visible_object_or_404(Device, pk=object_id)
         if object_type == "virtualmachine":
-            return self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            return self.visible_object_or_404(VirtualMachine, pk=object_id)
         raise Http404("Invalid object type.")
 
     def get_selected_port_ids(self, request):
@@ -609,7 +610,7 @@ class SyncInterfacesView(
 
         locked_members = {member.pk: member for member in members or ()}
         members = (
-            [locked_members.get(member.pk, member) for member in obj.virtual_chassis.members.all()]
+            [locked_members.get(member.pk, member) for member in self.sync_view_scope(obj).chassis.attribution_members]
             if obj.virtual_chassis_id is not None
             else [locked_members.get(obj.pk, obj)]
         )
@@ -1340,7 +1341,7 @@ class SyncInterfacesView(
 
         """
         if isinstance(obj, VirtualMachine):
-            obj = self.restricted_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
+            obj = self.visible_queryset(VirtualMachine).select_for_update(of=("self",)).filter(pk=obj.pk).first()
             if obj is not None:
                 self.object = obj
                 self._selection = self._select_rows(VMInterface, {obj.pk})
@@ -1469,7 +1470,7 @@ class SyncInterfacesView(
             model=model,
             owner_ids=frozenset(owner_ids),
             changeable_ids=frozenset(interfaces.restrict(user, "change").values_list("pk", flat=True)),
-            viewable_names=dict(interfaces.restrict(user, "view").values_list("pk", "name")),
+            viewable_names=dict(visible_to(interfaces, user).values_list("pk", "name")),
         )
 
     def _shown_name(self, model, pk):
@@ -1578,7 +1579,7 @@ class SyncInterfacesView(
 
         locked = {
             device.pk: device
-            for device in self.restricted_queryset(Device)
+            for device in self.visible_queryset(Device)
             .select_for_update(of=("self",))
             .filter(pk__in=target_ids)
             .order_by("pk")
@@ -1662,7 +1663,7 @@ class SyncInterfacesView(
             return locked_targets.get(device_id)
         # Scoped: the id comes from the POST, and VC membership proves where the device sits,
         # not that the caller's grant covers it.
-        return self.restricted_queryset(Device).filter(pk=device_id).first()
+        return self.visible_queryset(Device).filter(pk=device_id).first()
 
     def _resolve_row_target_device(self, obj, port_id=None):
         """
@@ -1878,7 +1879,7 @@ class SyncInterfacesView(
         interface, created = Interface.objects.get_or_create(device=target_device, name=interface_name)
         if oob and not created:
             # The controller row has no claim on an existing host interface by name.
-            if not self.restricted_queryset(Interface).filter(pk=interface.pk).exists():
+            if not self.visible_queryset(Interface).filter(pk=interface.pk).exists():
                 return None
             raise _HostInterfaceNameConflict
         if not created and not name_match_may_be_port(interface, server=server_key, port_id=port_id):
@@ -2144,8 +2145,8 @@ class RebindInterfacePortView(SyncInterfacesView):
             .filter(**holder_filter)
             .first()
         )
-        # Only a holder the caller may both view and change can name its port in a message.
-        if interface is None or not self.restricted_queryset(writer_model, "view").filter(pk=interface.pk).exists():
+        # The row comes from the change scope, so the caller may see the port that a message names.
+        if interface is None:
             raise _RebindRefusedError(f"You cannot change NetBox interface '{owner.name}'.")
         current_port_id = normalize_librenms_port_id(read_mapping(interface).own_id(server_key))
         if current_port_id != expected_port_id or owner.port_id != expected_port_id:
@@ -2212,9 +2213,9 @@ class DeleteNetBoxInterfacesView(
             return error
 
         if object_type == "device":
-            obj = self.restrict_object_or_404(Device, pk=object_id)
+            obj = self.visible_object_or_404(Device, pk=object_id)
         elif object_type == "virtualmachine":
-            obj = self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            obj = self.visible_object_or_404(VirtualMachine, pk=object_id)
         else:
             return JsonResponse({"error": "Invalid object type"}, status=400)
 
@@ -2260,6 +2261,14 @@ class DeleteNetBoxInterfacesView(
             )
         return apply_request_cache_transition(request, JsonResponse(response_data))
 
+    def _deletable_interface(self, model, interface_id):
+        """Return the *model* interface *interface_id* that the user may delete and see."""
+        return (
+            self.restricted_queryset(model, "delete")
+            .filter(pk__in=self.visible_queryset(model).values("pk"))
+            .get(id=interface_id)
+        )
+
     def _delete_attempt(self, obj, object_type, interface_ids):
         """
         Delete the selected interfaces of *obj*; return the deleted count and the per-row errors.
@@ -2271,22 +2280,27 @@ class DeleteNetBoxInterfacesView(
         for interface_id in interface_ids:
             try:
                 if object_type == "device":
-                    # Scoped by "delete": the ownership checks below prove where the
-                    # interface sits, not that the grant covers it.
-                    interface = self.restricted_queryset(Interface, "delete").get(id=interface_id)
-                    if hasattr(obj, "virtual_chassis") and obj.virtual_chassis:
-                        valid_device_ids = [member.id for member in obj.virtual_chassis.members.all()]
-                        if interface.device_id not in valid_device_ids:
-                            errors.append(
-                                f"Interface {interface.name} does not belong to this device or its virtual chassis"
-                            )
-                            continue
-                    elif interface.device_id != obj.id:
-                        errors.append(f"Interface {interface.name} does not belong to this device")
+                    # Scoped by "delete" and the view scope: an interface the user cannot see reads as missing.
+                    interface = self._deletable_interface(Interface, interface_id)
+                    scope = self.sync_view_scope(obj)
+                    if interface.device_id not in scope.chassis.visible_ids:
+                        # An interface on a device the user cannot view reads as missing.
+                        if isinstance(scope.owner(Device, interface.device_id), Withheld):
+                            raise Interface.DoesNotExist
+                        errors.append(
+                            f"Interface {interface.name} does not belong to this device or its virtual chassis"
+                            if obj.virtual_chassis_id
+                            else f"Interface {interface.name} does not belong to this device"
+                        )
                         continue
                 else:
-                    interface = self.restricted_queryset(VMInterface, "delete").get(id=interface_id)
+                    interface = self._deletable_interface(VMInterface, interface_id)
                     if interface.virtual_machine_id != obj.id:
+                        # An interface on a virtual machine the user cannot view reads as missing.
+                        if isinstance(
+                            self.sync_view_scope(obj).owner(VirtualMachine, interface.virtual_machine_id), Withheld
+                        ):
+                            raise VMInterface.DoesNotExist
                         errors.append(f"Interface {interface.name} does not belong to this virtual machine")
                         continue
             except (Interface.DoesNotExist, VMInterface.DoesNotExist):
@@ -2403,7 +2417,7 @@ def _user_scope(obj, user, locked_device_ids):
     actionable_owner_ids = None
     if isinstance(obj, Device):
         actionable_owner_ids = set(
-            Device.objects.restrict(user, "view").filter(pk__in=locked_device_ids).values_list("pk", flat=True)
+            visible_to(Device.objects.all(), user).filter(pk__in=locked_device_ids).values_list("pk", flat=True)
         )
 
     def permitted(pks):
@@ -2411,7 +2425,7 @@ def _user_scope(obj, user, locked_device_ids):
         if actionable_owner_ids is not None:
             candidates = candidates.filter(device_id__in=actionable_owner_ids)
         return (
-            set(candidates.restrict(user, "view").values_list("pk", flat=True)),
+            set(visible_to(candidates, user).values_list("pk", flat=True)),
             set(candidates.restrict(user, "change").values_list("pk", flat=True)),
         )
 
@@ -2673,13 +2687,11 @@ class _BaseRelationshipSyncView(
         raise Http404("Invalid object type.")
 
     def _get_object(self, object_type, object_id):
-        # restrict_object_or_404, not get_object_or_404: the POST gate above clears a CONSTRAINED
-        # change grant (has_perm is asked without an instance), so a raw pk lookup would resolve a
-        # device the user may not see. An out-of-scope id 404s like a nonexistent one.
+        # The button of a row names the row's owner, which the table shows by the same scope (view or change).
         if object_type == "device":
-            return self.restrict_object_or_404(Device, pk=object_id)
+            return self.visible_object_or_404(Device, pk=object_id)
         if object_type == "virtualmachine" and self.supports_vm:
-            return self.restrict_object_or_404(VirtualMachine, pk=object_id)
+            return self.visible_object_or_404(VirtualMachine, pk=object_id)
         raise Http404("Invalid object type.")
 
     def _prepare_related(self, related_iface):
@@ -2866,7 +2878,7 @@ class _BaseRelationshipSyncView(
         self._attempt_texts = (self.source_label.lower(), self.related_label.lower())
         obj, locked_device_ids = _lock_relationship_scope(
             obj,
-            self.restricted_queryset(type(obj)),
+            self.visible_queryset(type(obj)),
         )
         if obj is None:
             return JsonResponse(

@@ -10,6 +10,7 @@ from netbox_librenms_plugin.mapping_owner import chassis_ownerships
 from netbox_librenms_plugin.server_mappings import (
     MappingRole,
     identity_q,
+    port_holders,
     prefetch_mappings,
     read_mapping,
     read_mappings,
@@ -55,14 +56,33 @@ def _pick(matches, ambiguous, queryset, catalog):
     """Return the resolution of one lookup, or None when the lookup matched no device."""
     if not matches:
         return None
+    visible = {device.pk for device in matches}
+    if catalog is not None:
+        visible &= catalog[2]
+    if queryset is not None:
+        visible = set(queryset.filter(pk__in=visible).values_list("pk", flat=True))
     if len(matches) > 1:
-        return None, False, ambiguous
-    device = matches[0]
-    if catalog is not None and device.pk not in catalog[2]:
-        return None, False, None
-    if queryset is not None and not queryset.filter(pk=device.pk).exists():
-        return None, False, None
-    return device, True, None
+        # The text tells that the devices exist, so only a viewer who may see two of them gets it.
+        return None, False, ambiguous if len(visible) > 1 else None
+    return (matches[0], True, None) if visible else (None, False, None)
+
+
+def bound_port_owner_ids(port_ids, server_key):
+    """
+    Map each bound LibreNMS port ID to the device that owns its one bound Interface, for attribution only.
+
+    A port bound to a VMInterface, or held twice, maps to None. An unbound port is absent.
+    """
+    holders = port_holders(port_ids, server=server_key)
+    interface_owner_ids = dict(
+        Interface.objects.filter(
+            pk__in=[holder[1] for holder in holders.values() if holder is not None and holder[0] == "dcim.interface"]
+        ).values_list("pk", "device_id")
+    )
+    return {
+        port_id: interface_owner_ids.get(holder[1]) if holder is not None and holder[0] == "dcim.interface" else None
+        for port_id, holder in holders.items()
+    }
 
 
 def resolve_remote_device(remote_device_id, hostname, *, server_key, queryset=None, catalog=None):

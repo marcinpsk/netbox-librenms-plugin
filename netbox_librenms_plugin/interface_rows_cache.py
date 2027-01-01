@@ -89,6 +89,8 @@ def permission_scope(user, owners, interfaces):
         return None
     scopes = (
         (owners, "view"),
+        # A change grant shows an owner too.
+        (owners, "change"),
         (interfaces, "view"),
         (interfaces, "change"),
         (VLAN.objects.all(), "view"),

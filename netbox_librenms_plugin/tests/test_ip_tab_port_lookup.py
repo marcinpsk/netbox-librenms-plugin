@@ -461,11 +461,8 @@ class TestIpRowVrfSuggestions:
 
     def test_ambiguous_route_distinguisher_does_not_suggest_a_vrf(self, live_librenms):
         """An RD claimed by two NetBox VRFs binds neither one."""
-        from netbox_librenms_plugin.assessment.ip_addresses import (
-            _Assessment,
-            _index_snapshot_ports,
-            _vrf_identities,
-        )
+        from netbox_librenms_plugin.assessment.ip_addresses import _index_snapshot_ports, _vrf_identities
+        from netbox_librenms_plugin.sync_view_scope import match_vrf_identities
 
         first = VRF.objects.create(name="First RD claimant", rd=_RD_VRF_RD)
         # NetBox enforces RD uniqueness, so keep the second candidate unsaved.
@@ -477,9 +474,10 @@ class TestIpRowVrfSuggestions:
         vrf_identities = _vrf_identities(ports_by_id, rows, snapshot.value(Resource.IP_ADDRESSES, "vrfs"))
 
         assert str(_RD_PORT_ID) in vrf_identities
-        suggestions = _Assessment(None, "ifName")._load_vrf_suggestions(vrf_identities, [first, second])
+        match = match_vrf_identities(vrf_identities, [first, second])[str(_RD_PORT_ID)]
 
-        assert str(_RD_PORT_ID) not in suggestions
+        assert match.suggested is None
+        assert match.blocks_create
 
     def test_ambiguous_name_does_not_suggest_a_vrf(self, live_librenms):
         """A name claimed by two NetBox VRFs binds neither one."""
@@ -587,6 +585,22 @@ def test_port_disclosure_preload_binds_each_stored_form_with_one_regex_per_path(
     binding_sql = [query["sql"] for query in queries if 'FROM "dcim_interface"' in query["sql"]]
     assert [sql.count(" ~ ") for sql in binding_sql] == [4]
     assert [port_id for port_id in [*bound, 710, 9000] if disclose(port_id, None)] == bound
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("granted", ["view", "change", None])
+def test_a_refusal_names_a_port_of_an_interface_that_the_user_may_only_change(granted):
+    from dcim.models import Device, Interface
+
+    from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
+    from netbox_librenms_plugin.utils import PortDisclosure
+
+    interface = seed_mapping(make_interface(make_device("disclosure-scope"), "eth1"), SERVER_KEY, own=7104)
+    user = make_user_with_perms("disclosure-scope-user", [("view", Device)])
+    if granted is not None:
+        user = grant(user, granted, Interface, constraints={"pk": interface.pk})
+
+    assert PortDisclosure(user, SERVER_KEY)(7104, None) is (granted is not None)
 
 
 @pytest.mark.parametrize(

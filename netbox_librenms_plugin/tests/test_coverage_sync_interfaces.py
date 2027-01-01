@@ -2898,6 +2898,7 @@ class TestSyncInterfacesViewPost:
             source_index=index,
             actionable_owner_ids={device.pk},
             changeable_interface_ids={iface.pk},
+            viewable_interface_ids={iface.pk},
             can_write=True,
         )
 
@@ -2955,10 +2956,10 @@ class TestSyncInterfacesViewPost:
         host_interface.save()
         user = make_user_with_perms(
             "oob-name-collision",
-            [("view", Device), ("add", Interface), ("change", Interface)],
+            [("view", Device), ("add", Interface)],
         )
-        if viewable:
-            user = grant(user, "view", Interface)
+        # A change grant shows the host interface; another scope hides it.
+        user = grant(user, "change", Interface, constraints=None if viewable else {"name": "other"})
         request = _make_request(
             post_data={"select": ["98"], "exclude_columns": ["vlans", "mac_address"]},
             user=user,

@@ -321,8 +321,8 @@ def test_a_replacement_that_removes_a_cable_to_an_ignored_port_is_refused(
     assert all(paths.count(path) == 1 for path in paths if path.endswith("/ports"))
 
 
-def _restricted_client(username, device_ids, interface_ids):
-    """A real client whose user may view and change only these devices and interfaces."""
+def _restricted_client(username, device_ids, interface_ids, *, change_only=()):
+    """A real client whose user may view and change only these devices and interfaces, and only change *change_only*."""
     from dcim.models import Device, Interface
     from django.test import Client
 
@@ -332,6 +332,8 @@ def _restricted_client(username, device_ids, interface_ids):
     for action in ("view", "change"):
         user = grant(user, action, Device, constraints={"pk__in": device_ids})
         user = grant(user, action, Interface, constraints={"pk__in": interface_ids})
+    for obj in change_only:
+        user = grant(user, "change", type(obj), constraints={"pk": obj.pk})
     client = Client()
     client.force_login(user)
     return client
@@ -973,6 +975,32 @@ def test_displaced_source_failures_are_redacted_for_each_snapshot_reader(
         body = response.content.decode() + " ".join(_messages(response))
         for value in (secret, "devices/10/ports", hidden_owner.name, hidden_port.name):
             assert value not in body
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("shown", [True, False])
+def test_a_failure_of_a_neighbour_that_the_user_may_only_change_names_its_source(link, shown):
+    link.server.register(
+        "/api/v0/devices/8/links",
+        {"status": "ok", "links": [_row(link.local, link.remote_device, remote_device_id=9)]},
+    )
+    link.server.ports_response(8, [port_row(100, link.local.name, device_id=8)])
+    link.server.register("/api/v0/devices/9/ports", {"status": "error", "message": "neighbour-error"}, status=503)
+    client = _restricted_client(
+        "change-only-neighbour-reader",
+        [link.local_device.pk],
+        [link.local.pk],
+        change_only=[link.remote_device, *link.remote_device.interfaces.all()] if shown else [],
+    )
+
+    response = client.post(
+        reverse("plugins:netbox_librenms_plugin:device_cable_sync", args=[link.local_device.pk]),
+        {"server_key": SERVER_KEY},
+        HTTP_HX_REQUEST="true",
+    )
+
+    messages = [blocker.message for blocker in response.context["cable_sync"]["blockers"]]
+    assert any("neighbour-error" in message for message in messages) is shown
 
 
 @pytest.mark.django_db

@@ -593,10 +593,13 @@ def _constrained_user(name, *, interface_view=None, cable_change=None, cable_vie
 
     from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms
 
-    user = make_user_with_perms(name, [("view", Device), ("add", Cable), ("add", Interface), ("change", Interface)])
+    user = make_user_with_perms(name, [("view", Device), ("add", Cable), ("add", Interface)])
+    # A view or a change grant shows an interface, so *interface_view* constrains both.
     user = grant(user, "view", Interface, constraints=interface_view)
+    user = grant(user, "change", Interface, constraints=interface_view)
     user = grant(user, "view", Cable, constraints=cable_view)
-    return grant(user, "change", Cable, constraints=cable_change)
+    # A change grant shows a cable too, so a hidden cable stays outside it unless the test sets its own.
+    return grant(user, "change", Cable, constraints=cable_change if cable_change is not None else cable_view)
 
 
 @requires_channels
@@ -693,16 +696,22 @@ def test_a_cable_on_the_far_end_that_the_user_may_not_view_is_never_reported():
 
 @requires_channels
 @pytest.mark.usefixtures("breakout_server")
-def test_a_direct_post_never_names_a_hidden_parent():
-    setup = _Breakout("hidden-parent-post")
+@pytest.mark.parametrize("parent_visible", [False, True], ids=["hidden-parent", "visible-parent"])
+def test_a_direct_post_never_names_a_hidden_parent(parent_visible):
+    setup = _Breakout(f"parent-post-{parent_visible}")
     setup.seed(setup.row(1), setup.row(2))
-    setup.client.force_login(_constrained_user("breakout-hidden-post", interface_view={"channels__isnull": True}))
+    interface_view = None if parent_visible else {"channels__isnull": True}
+    setup.client.force_login(_constrained_user(f"breakout-parent-post-{parent_visible}", interface_view=interface_view))
 
-    texts = setup.sync(2)
+    # Channel 1 needs no other channel, so only the parent's scope can refuse the row.
+    texts = setup.sync(1)
 
-    assert any("the parent interface of this channel is not available" in text for text in texts), texts
-    assert not any("on et-0/0/1 " in text for text in texts), texts
-    assert setup.parent_cable() is None
+    # The same user cables the channel when the parent is visible, so the parent's view scope decides the refusal.
+    assert (setup.parent_cable() is not None) is parent_visible, texts
+    if not parent_visible:
+        # The parent is written with the channel, so a hidden parent refuses the row without naming it.
+        assert texts
+        assert not any("on et-0/0/1 " in text for text in texts), texts
 
 
 @requires_channels
