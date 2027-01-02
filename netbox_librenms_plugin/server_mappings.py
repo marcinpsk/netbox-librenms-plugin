@@ -13,15 +13,18 @@ mapping, puts the change on the row, and calls the writer's own save once.
 """
 
 import copy
+import itertools
 import logging
 from collections.abc import Callable, Iterable
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import StrEnum
 
 from django.db import DEFAULT_DB_ALIAS, connections, transaction
 from django.db.models import Func, JSONField, Q, TextField
-from django.db.models.fields.json import KeyTransform
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
+from django.db.models.lookups import Regex
 
 from netbox_librenms_plugin.constants import OOB_TYPE_PATTERN, OOB_TYPES, normalize_oob_type
 from netbox_librenms_plugin.librenms_ids import (
@@ -72,6 +75,10 @@ class PreferenceStatus(StrEnum):
     ABSENT = "absent"
     MALFORMED = "malformed"
     NAMED = "named"
+
+
+class MalformedCustomFieldData(ValueError):
+    """The record's custom fields are stored as a value other than a JSON object."""
 
 
 class AmbiguousLibreNMSIdError(LookupError):
@@ -332,10 +339,30 @@ def read_mapping(obj) -> MappingState:
 
     Raises:
         TypeError: If *obj* is not a Device, VirtualMachine, Interface or VMInterface.
+        MalformedCustomFieldData: If the record's custom fields are not a JSON object.
 
     """
-    _space_of(type(obj))
-    return _decode_stored_mapping(obj.custom_field_data.get(_MAPPING_KEY))
+    return _decode_stored_mapping(_stored_value(obj))
+
+
+def prefetch_mappings(objects: Iterable) -> list:
+    """
+    Load the mappings of *objects* for later :func:`read_mapping` calls, and return the objects as a list.
+
+    A producer that reads the mapping of each object in a collection calls this once, before its
+    first read, and then reads the returned instances. A read on another instance of the same row
+    is not prefetched, so a producer must not evaluate a queryset again. The list keeps the order
+    of *objects*, and the objects keep their database alias. An unsaved object is accepted. The
+    custom-field storage loads with the object, so this storage runs no query.
+
+    Raises:
+        TypeError: If an object is not a Device, VirtualMachine, Interface or VMInterface.
+
+    """
+    objects = list(objects)
+    for obj in objects:
+        _space_of(type(obj))
+    return objects
 
 
 def read_mappings(queryset, *, fields: Iterable[str]) -> tuple[MappedRecord, ...]:
@@ -376,16 +403,16 @@ def _identity_predicates(server_key, values) -> tuple[Q, Q]:
     if not normalized_values:
         return match_none, match_none
 
-    storage = f"{_STORAGE_FIELD}__{_MAPPING_KEY}"
+    storage = KeyTextTransform(_MAPPING_KEY, _STORAGE_FIELD)
+    # Pass the server key as one JSON path component, not as a "__" lookup path.
+    scoped = KeyTextTransform(server_key, storage)
     # Text regex only: jsonb equality would also find a float 42.0 that the decoder rejects.
     # One alternation per JSON path: N values must not cost N predicates per path.
     numeric_pattern = librenms_id_text_pattern(*normalized_values)
-    own_q = (
-        Q(**{f"{storage}__{server_key}__regex": numeric_pattern})
-        | Q(**{f"{storage}__{server_key}__id__regex": numeric_pattern})
-        | Q(**{f"{storage}__regex": numeric_pattern})
-    )
-    oob_q = Q(**{f"{storage}__{server_key}__oob__id__regex": numeric_pattern})
+    own_id = KeyTextTransform("id", scoped)
+    oob_id = KeyTextTransform("id", KeyTextTransform("oob", scoped))
+    own_q = Q(Regex(scoped, numeric_pattern)) | Q(Regex(own_id, numeric_pattern)) | Q(Regex(storage, numeric_pattern))
+    oob_q = Q(Regex(oob_id, numeric_pattern))
     return own_q, oob_q
 
 
@@ -460,6 +487,13 @@ def find_mapping(queryset, *, server: str, identity, roles: Iterable[MappingRole
 
     own_matches = list(queryset.filter(own_q)[:2]) if MappingRole.OWN in roles else []
     oob_matches = list(queryset.filter(oob_q)[:2]) if MappingRole.OOB in roles else []
+    return resolve_mapping_matches(
+        model, server=server, identity=identity, own_matches=own_matches, oob_matches=oob_matches
+    )
+
+
+def resolve_mapping_matches(model, *, server: str, identity, own_matches, oob_matches):
+    """Return the sole holder of an identity or report which records conflict."""
     if len(own_matches) > 1:
         _raise_ambiguous(model.__name__, identity, server, "host", own_matches)
     if len(oob_matches) > 1:
@@ -493,9 +527,11 @@ def _legacy_text_holders(model, identity: int):
     rows = model.objects.annotate(_librenms_id_type=stored_type).filter(_librenms_id_type="string")
     # The lookup finds a plain number, so only the other texts need the decoder.
     rows = rows.exclude(**{f"{_STORAGE_FIELD}__{_MAPPING_KEY}__regex": LIBRENMS_ID_TEXT_PATTERN})
-    for row in rows.iterator(chunk_size=LEGACY_SCAN_BATCH):
-        if read_mapping(row).legacy.readable_id == identity:
-            yield row
+    found = rows.iterator(chunk_size=LEGACY_SCAN_BATCH)
+    while batch := list(itertools.islice(found, LEGACY_SCAN_BATCH)):
+        for row in prefetch_mappings(batch):
+            if read_mapping(row).legacy.readable_id == identity:
+                yield row
 
 
 def identity_owners(server: str, device_id, *, exclude: Iterable = ()) -> list:
@@ -578,7 +614,7 @@ def _records_migration(mapping: MappingState, server: str) -> bool:
 def link_holders(rows, server: str) -> ChassisLinks:
     """Return which of *rows* hold a link or a migration marker on *server*; the one reader of the chassis links."""
     server = require_server_key(server)
-    mappings = [(row.pk, read_mapping(row)) for row in rows]
+    mappings = [(row.pk, read_mapping(row)) for row in prefetch_mappings(rows)]
     return ChassisLinks(
         host=frozenset(pk for pk, mapping in mappings if mapping.own_id(server) is not None),
         oob=frozenset(pk for pk, mapping in mappings if mapping.has_oob(server)),
@@ -593,17 +629,30 @@ def chassis_links(obj, server: str) -> ChassisLinks:
 
 
 def merged_pks(objs, server: str) -> frozenset:
-    """Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members."""
+    """
+    Return the pks of the Devices or VMs *objs*, all of one model, that a merge retired; one query for the members.
+
+    A member with malformed custom fields records no merge here. The identity rule reads the chassis again before
+    it links a member, and refuses it there.
+    """
+    server = require_server_key(server)
     objs = list(objs)
-    rows_of = {obj.pk: [obj] for obj in objs}
+    members = {}
     if chassis := {obj.virtual_chassis_id for obj in objs if getattr(obj, "virtual_chassis_id", None) is not None}:
-        members = {}
         found = type(objs[0]).objects.filter(virtual_chassis_id__in=chassis)
         for member in found.only("pk", "virtual_chassis_id", _STORAGE_FIELD):
             members.setdefault(member.virtual_chassis_id, []).append(member)
-        for obj in objs:
-            rows_of[obj.pk] += members.get(obj.virtual_chassis_id, [])
-    return frozenset(pk for pk, rows in rows_of.items() if link_holders(rows, server).is_merged)
+    rows = prefetch_mappings([*objs, *(member for group in members.values() for member in group)])
+    retired = set()
+    for row in rows:
+        with suppress(MalformedCustomFieldData):
+            if _records_migration(read_mapping(row), server):
+                retired.add(row.pk)
+    return frozenset(
+        obj.pk
+        for obj in objs
+        if any(row.pk in retired for row in (obj, *members.get(getattr(obj, "virtual_chassis_id", None), ())))
+    )
 
 
 # It names no device, because the viewer may not see the member that holds the link.
@@ -624,7 +673,7 @@ def retired_donor_pks(pks: Iterable[int], server: str) -> frozenset[int]:
 
     winners = frozenset(pks)
     path = f"{_STORAGE_FIELD}__{_MAPPING_KEY}__{require_server_key(server)}__{MIGRATED_TO_FIELD}__device_id__in"
-    donors = Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD)
+    donors = prefetch_mappings(Device.objects.filter(**{path: sorted(winners)}).only("pk", _STORAGE_FIELD))
     # The query finds each recorded marker; a live link beside it makes the marker ineffective.
     return frozenset(donor.pk for donor in donors if read_mapping(donor).migrated_to(server) is not None)
 
@@ -738,8 +787,8 @@ def mapped_device_servers(subject, *, active_server: str | None = None) -> tuple
     members = [subject]
     virtual_chassis = getattr(subject, "virtual_chassis", None)
     if virtual_chassis is not None:
-        members = list(virtual_chassis.members.all())
-    mappings = [read_mapping(member) for member in members]
+        members = virtual_chassis.members.all()
+    mappings = [read_mapping(member) for member in prefetch_mappings(members)]
 
     server_keys = {
         entry.server
@@ -888,7 +937,10 @@ class MergeChange:
 
 def _stored_value(obj):
     _space_of(type(obj))
-    return obj.custom_field_data.get(_MAPPING_KEY)
+    custom_fields = obj.custom_field_data
+    if not isinstance(custom_fields, dict):
+        raise MalformedCustomFieldData("The NetBox record's custom fields must be a JSON object.")
+    return custom_fields.get(_MAPPING_KEY)
 
 
 def _same_stored(first, second) -> bool:
