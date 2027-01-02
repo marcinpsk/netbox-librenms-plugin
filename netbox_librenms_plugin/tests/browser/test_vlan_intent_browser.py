@@ -107,15 +107,16 @@ def test_a_changed_choice_drops_the_token_at_once_and_holds_apply_until_its_answ
     assert not page.locator("#answered-1").is_disabled()
 
 
-def test_an_answer_for_another_choice_sets_no_token(page):
+def test_an_answer_for_another_choice_sets_no_token(page, fetches):
     _load(page, [_row(501)])
+    fetches.install()
     held = []
     page.route(VERIFY_ROUTE, lambda route: held.append(route))
 
     page.locator(".vlan-sync-group-select").select_option("1")
     _wait_for(page, lambda: len(held) == 1)
     _answer(held[0], 2, "vlan:group-b")
-    page.wait_for_timeout(100)
+    fetches.wait_until_settled()
 
     assert _token(page, 501) == ""
     assert page.locator("#answered-2").count() == 0
