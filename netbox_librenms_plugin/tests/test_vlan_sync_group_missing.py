@@ -1,6 +1,6 @@
-"""Real-DB e2e: a VLAN whose chosen group no longer exists must not report as 'unchanged'.
+"""Real-DB e2e: a VLAN whose chosen group is gone or out of scope must not report as 'unchanged'.
 
-The token of a row names the group the user chose. When that group is gone at apply time, the
+The token of a row names the group the user chose. When the device cannot use that group at apply time, the
 rebuild refuses the row as stale (``target.group``): it never creates the VLAN in the wrong scope,
 and the skip is never folded into "N unchanged" in a success message. This drives the real view
 end-to-end (real Device, real cache, real message framework, real DB).
@@ -39,7 +39,9 @@ def _drive_sync(device, user, token):
 
 @pytest.mark.django_db
 class TestVlanSyncGroupMissing:
-    def test_missing_group_not_reported_as_unchanged(self):
+    @pytest.mark.parametrize("change", ["deleted", "moved to another site"])
+    def test_missing_group_not_reported_as_unchanged(self, change):
+        from dcim.models import Site
         from ipam.models import VLAN, VLANGroup
 
         device = seed_mapping(make_device("vlm-dev-1"), own=7)
@@ -47,7 +49,11 @@ class TestVlanSyncGroupMissing:
         group = VLANGroup.objects.create(name="VLM group", slug="vlm-group")
         seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 10, "vlan_name": "Management"}])
         token = assessed_tokens(device, user, choices={10: group.pk})[10]
-        group.delete()
+        if change == "deleted":
+            group.delete()
+        else:
+            group.scope = Site.objects.create(name="VLM other site", slug="vlm-other-site")
+            group.save()
         before = VLAN.objects.count()
 
         messages = _drive_sync(device, user, token)

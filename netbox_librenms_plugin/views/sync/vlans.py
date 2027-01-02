@@ -274,6 +274,8 @@ class SyncVLANsView(
         snapshot = source_cache.read(subject, Resource.VLANS, self._post_server_key) if subject is not None else None
         source_by_vid = {} if snapshot is None else index_vlan_source_rows(snapshot.value(Resource.VLANS, "vlans"))[0]
         source_name = vlan_source_namer(subject) if subject is not None else None
+        in_scope = self.get_vlan_groups_for_device(subject, user=self.request.user) if subject is not None else []
+        usable_groups = locked_groups & {group.pk for group in in_scope}
         pairs = []
         for operation in approved:
             vid, group = operation.identity.vid, operation.choices.group
@@ -282,7 +284,7 @@ class SyncVLANsView(
                 rebuilt = intent.Unavailable("subject.available")
             elif snapshot is None:
                 rebuilt = intent.Unavailable("source.available")
-            elif group is not None and group not in locked_groups:
+            elif group is not None and group not in usable_groups:
                 rebuilt = intent.Unavailable("target.group")
             elif source_row is None:
                 rebuilt = intent.Unavailable("source.row")
