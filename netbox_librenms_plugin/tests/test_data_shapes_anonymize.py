@@ -11,6 +11,7 @@ import pytest
 from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording, find_pii, pseudonymize_os
 from netbox_librenms_plugin.interface_relationships import resolve_port_relationships
 from netbox_librenms_plugin.serial_utils import map_sensors_to_serial_links
+from netbox_librenms_plugin.tests.conftest import name_rules
 from netbox_librenms_plugin.tests.recordings import load_recording
 
 
@@ -2051,10 +2052,7 @@ def test_anonymization_preserves_port_relationships(recording_server, recording_
         _ok, ports = api.get_ports(recording["device_id"])
         _ok2, stack = api.get_port_stack(recording["device_id"])
         rel = resolve_port_relationships(
-            ports["ports"],
-            stack,
-            lag_patterns=recording.get("lag_patterns", {}),
-            device_os=recording.get("meta", {}).get("os"),
+            ports["ports"], stack, **name_rules(lag=recording.get("lag_patterns", {}).values())
         )
         return (
             {str(k): str(v) for k, v in rel["lag_members"].items()},
@@ -2091,7 +2089,7 @@ def test_anonymization_preserves_a_custom_base_subinterface_relationship(recordi
         _server, api = recording_server(recording)
         _ports_ok, ports = api.get_ports(recording["device_id"])
         _stack_ok, stack = api.get_port_stack(recording["device_id"])
-        return resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+        return resolve_port_relationships(ports["ports"], stack, **name_rules())["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     names = [port["ifName"] for port in _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]]
@@ -2113,7 +2111,7 @@ def test_annotated_name_does_not_take_the_name_of_another_port(field, base, tail
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
+        return resolve_port_relationships(ports, [], **name_rules())["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, annotated, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2162,7 +2160,7 @@ def test_sub_unit_stays_paired_when_its_name_is_not_kept(field, base):
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
+        return resolve_port_relationships(ports, [], **name_rules())["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2315,7 +2313,7 @@ def test_two_ports_with_the_same_two_names_keep_the_names_apart():
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        relationships = resolve_port_relationships(ports, [], lag_patterns={})
+        relationships = resolve_port_relationships(ports, [], **name_rules())
         index = {port["port_id"]: i for i, port in enumerate(ports)}
         return {index[child]: index[parent] for child, parent in relationships["sub_interfaces"].items()}
 
@@ -2338,7 +2336,7 @@ def test_anonymization_keeps_each_name_relation_of_two_ports():
         index = {row["port_id"]: i for i, row in enumerate(rows)}
         fields, found = ("ifName", "ifDescr"), {}
         for field in fields:
-            resolved = resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
+            resolved = resolve_port_relationships(rows, [], **name_rules(), interface_name_field=field)
             found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
         pairs = [(rows[0][a], rows[1][b]) for a in fields for b in fields]
         found["same name"] = [(a == b, a.casefold() == b.casefold()) for a, b in pairs]
