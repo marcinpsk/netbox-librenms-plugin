@@ -115,7 +115,8 @@ class TestDeviceStatusTable:
         viewed = make_device(f"status-vc-viewed-{grant_action}")
         # A device name is text from NetBox users, so the link must escape it.
         sync_member = make_device(f"status-vc-sync-{grant_action}<b>bold</b>")
-        make_virtual_chassis(f"status-vc-{grant_action}", viewed, sync_member)
+        # The master holds the mapping of the chassis.
+        make_virtual_chassis(f"status-vc-{grant_action}", sync_member, viewed)
         seed_mapping(sync_member, own=4102, save=False)
         sync_member.save()
         user = make_user_with_perms(
@@ -186,7 +187,7 @@ class TestDeviceStatusTable:
         )
         viewed = make_device("status-vc-unnamed-viewed")
         sync_member = make_device("status-vc-unnamed-sync")
-        make_virtual_chassis("status-vc-unnamed", viewed, sync_member)
+        make_virtual_chassis("status-vc-unnamed", sync_member, viewed)
         type(sync_member).objects.filter(pk=sync_member.pk).update(name=None)
         sync_member.refresh_from_db()
         seed_mapping(sync_member, own=4103, save=False)

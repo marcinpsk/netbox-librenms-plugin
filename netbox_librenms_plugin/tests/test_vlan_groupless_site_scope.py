@@ -53,7 +53,7 @@ def _vlan_site(vlan_site, owner):
 
 def _owner(owner_type, name):
     """Return a device, or a VM at the site of a device, so the VM has a site too."""
-    device = make_device(name, librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device(name), "default", own=LIBRENMS_ID)
     if owner_type == "device":
         return device
     vm = make_vm(f"{name}-vm")
@@ -95,7 +95,7 @@ def test_the_interface_sync_sets_an_untagged_vlan_without_a_group_only_at_its_si
 @SITE_CASES
 def test_the_interface_sync_tags_a_vlan_without_a_group_only_at_its_site(client, vlan_site, available):
     """A tagged VID that matches only a VLAN at another site is missing; the interface gets no tagged VLAN."""
-    device = make_device(f"groupless-tagged-{vlan_site}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device(f"groupless-tagged-{vlan_site}"), "default", own=LIBRENMS_ID)
     vlan = VLAN.objects.create(vid=1, name="default", site=_vlan_site(vlan_site, device))
     seed_ports(device, [sync_port(10, "ether1", **port_vlans("tagged", tagged=[1]))])
     client.force_login(make_superuser(f"groupless-tagged-{vlan_site}-user"))
@@ -109,7 +109,7 @@ def test_the_interface_sync_tags_a_vlan_without_a_group_only_at_its_site(client,
 @pytest.mark.django_db
 def test_a_hidden_vlan_without_a_group_at_another_site_does_not_stop_the_vlan_write(client):
     """The device cannot use that VLAN, so a grant that hides it hides nothing in the device's scope."""
-    device = make_device("groupless-hidden-other", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device("groupless-hidden-other"), "default", own=LIBRENMS_ID)
     vlan = VLAN.objects.create(vid=1, name="default")
     VLAN.objects.create(vid=1, name="default", site=_other_site())
     seed_ports(device, [sync_port(10, "ether1", **port_vlans("access", untagged=1))])
@@ -164,7 +164,7 @@ def test_the_vlan_tab_finds_and_writes_a_vlan_without_a_group_only_at_its_site(
     client, vlan_librenms, vlan_site, available
 ):
     """The tab does not show a VLAN at another site as present, and the writer creates a global VLAN instead."""
-    device = make_device(f"groupless-tab-{vlan_site}", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device(f"groupless-tab-{vlan_site}"), "default", own=LIBRENMS_ID)
     existing = VLAN.objects.create(vid=1, name="office", site=_vlan_site(vlan_site, device))
     vlan_librenms([{"vlan_vlan": 1, "vlan_name": "office"}])
     client.force_login(make_superuser(f"groupless-tab-{vlan_site}-user"))
@@ -188,7 +188,7 @@ def test_the_vlan_tab_finds_and_writes_a_vlan_without_a_group_only_at_its_site(
 
 def _device_with_vlan_row(name, vlan_name):
     """Return a device whose VLAN snapshot holds one row for VID 1."""
-    device = make_device(name, librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device(name), "default", own=LIBRENMS_ID)
     seed_vlans(device, [{"vlan_vlan": 1, "vlan_name": vlan_name}])
     return device
 
@@ -229,7 +229,7 @@ def test_the_interface_tab_group_check_finds_a_vlan_without_a_group_only_at_its_
 @pytest.mark.django_db
 def test_the_interface_sync_prefers_the_vlan_at_the_device_site_to_a_global_vlan(client):
     """NetBox allows a global VLAN and a site VLAN with one VID; the VLAN at the device's site is the more specific."""
-    device = make_device("groupless-prefer-site", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device("groupless-prefer-site"), "default", own=LIBRENMS_ID)
     VLAN.objects.create(vid=1, name="global")
     local = VLAN.objects.create(vid=1, name="local", site=device.site)
     seed_ports(device, [sync_port(10, "ether1", **port_vlans("tagged", untagged=1, tagged=[1]))])
@@ -266,7 +266,7 @@ def test_the_vlan_tab_renames_only_the_vlan_at_the_device_site_after_confirmatio
 @pytest.mark.django_db
 def test_a_missing_vlan_grant_does_not_stop_the_vlan_write_when_only_another_site_has_the_vlan(client):
     """The device cannot use a VLAN without a group at another site, so a missing VLAN grant hides nothing from it."""
-    device = make_device("groupless-no-vlan-grant", librenms_cf={"default": {"id": LIBRENMS_ID}})
+    device = seed_mapping(make_device("groupless-no-vlan-grant"), "default", own=LIBRENMS_ID)
     VLAN.objects.create(vid=1, name="default", site=_other_site())
     seed_ports(device, [sync_port(10, "ether1", **port_vlans("access", untagged=1))])
     user = make_user_with_perms("groupless-no-vlan-grant-user", [("view", Device), ("view", VLANGroup)])

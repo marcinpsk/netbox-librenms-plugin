@@ -596,12 +596,16 @@ class TestSerialRoleDecision:
         )
 
     def test_same_name_unlinked_device_is_a_plain_link(self):
+        from netbox_librenms_plugin.import_utils.device_operations import _describe_link_note
+
         device = make_device("serial-link")
         result = self._role(device, _device_payload(5301, hostname=device.name, sysName=device.name))
 
         assert result["serial_action"] == "link"
         assert result["oob_candidate"] is None
-        assert any("not linked" in warning for warning in result["warnings"])
+        (warning,) = result["warnings"]
+        assert "serial and hostname already exists" in warning
+        assert _describe_link_note(None) in warning
 
     def test_incoming_controller_is_an_oob_candidate(self):
         device = make_device("serial-host")
@@ -877,7 +881,7 @@ class TestValidateDeviceForImport:
 
     @pytest.mark.parametrize("legacy_value", [5406, " 5406 "])
     def test_legacy_id_matches_and_requests_migration(self, legacy_value):
-        device = make_device("validation-legacy", librenms_cf=legacy_value)
+        device = seed_stored_mapping(make_device("validation-legacy"), legacy_value, save=True)
 
         result = self._validate(_device_payload(5406, hostname=device.name, sysName=device.name, serial="-"))
 

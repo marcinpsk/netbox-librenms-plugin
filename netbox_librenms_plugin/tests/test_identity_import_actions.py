@@ -50,6 +50,7 @@ from netbox_librenms_plugin.tests.mapping_fixtures import (
     own_id_change,
     retire_into,
     seed_mapping,
+    seed_stored_mapping,
     seed_unmapped,
     stored_mapping_for_test,
 )
@@ -353,7 +354,7 @@ class TestTheTargetComesFromTheLiveRow:
         assert (saved.name, saved.serial, saved.device_type) == ("field-host", "", device.device_type)
 
     def test_a_legacy_conversion_refuses_the_row_of_a_controller(self, client, server):
-        device = make_device("legacy.example.net", serial=SERIAL, librenms_cf=ROW_ID)
+        device = seed_stored_mapping(make_device("legacy.example.net", serial=SERIAL), ROW_ID, save=True)
         hold_oob_ip()
         serve(server, hostname=device.name, serial=SERIAL)
 

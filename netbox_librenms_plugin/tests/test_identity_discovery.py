@@ -402,7 +402,7 @@ class TestAUserWhoMayNotLinkTheObject:
 
     def test_a_controller_entry_without_an_id_is_no_link(self, client, stub, login):
         """The hidden console server port makes the cable refresh skip a source without an error."""
-        device = make_device("unlinked-metadata", librenms_cf={SERVER: {"oob": {"type": "bmc"}}})
+        device = seed_stored_mapping(make_device("unlinked-metadata"), {SERVER: {"oob": {"type": "bmc"}}}, save=True)
         ConsoleServerPort.objects.create(device=device, name="console 1")
         _answer(stub, device.name, ip=ADDRESS)
 
