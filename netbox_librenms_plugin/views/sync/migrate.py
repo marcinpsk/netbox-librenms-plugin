@@ -256,10 +256,11 @@ def _reconcile_donor_device_ip_fks(donor, winner):
         winner: The device that received the moved interface/IP.
 
     Returns:
-        list: Human-readable notes describing what was reconciled (for the response
-            message).
+        tuple: Human-readable notes describing what was reconciled (for the response
+            message), and the devices that were saved.
     """
     notes = []
+    saved = []
     # Drive the loop off utils.DEVICE_IP_FK_FIELDS — the canonical list set_device_ip_fk()
     # validates against — so a fourth device IP FK added there is reconciled here too instead of
     # being silently skipped by a stale hardcoded copy. The labels are display-only.
@@ -306,11 +307,13 @@ def _reconcile_donor_device_ip_fks(donor, winner):
             # stabilized first line; the helper is the shared backstop).
             set_device_ip_fk(donor, field, None)
             set_device_ip_fk(winner, field, ip)
+            saved += [donor, winner]
             notes.append(f"transferred donor {human} to {winner.name}")
         else:
             set_device_ip_fk(donor, field, None)
+            saved.append(donor)
             notes.append(f"cleared donor {human} (winner already had a {human})")
-    return notes
+    return notes, saved
 
 
 class _BaseMoveToWinnerView(
@@ -725,14 +728,14 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
                 # primary_ip4/primary_ip6/oob_ip; reconcile those device FKs so the donor isn't
                 # left referencing an address now on a winner-owned interface.
                 try:
-                    notes = _reconcile_donor_device_ip_fks(donor, winner)
+                    notes, saved_devices = _reconcile_donor_device_ip_fks(donor, winner)
                 except ValueError as exc:
                     # A corrupt donor IP FK (e.g. a primary_ip4 referencing an IPv6 address) makes
                     # set_device_ip_fk() refuse the transfer. Fail closed — roll back the whole move
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
-                if refusal := self._refuse_rows_outside_change_scope(request, [interface, *dependents, donor, winner]):
+                if refusal := self._refuse_rows_outside_change_scope(request, [interface, *dependents, *saved_devices]):
                     return refusal
 
             message = f"Moved interface '{interface.name}' to {winner.name}."
@@ -843,14 +846,14 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
                 # reconcile those device FKs so the donor isn't left referencing an address now on a
                 # winner-owned interface.
                 try:
-                    notes = _reconcile_donor_device_ip_fks(donor, winner)
+                    notes, saved_devices = _reconcile_donor_device_ip_fks(donor, winner)
                 except ValueError as exc:
                     # A corrupt donor IP FK (e.g. a primary_ip4 referencing an IPv6 address) makes
                     # set_device_ip_fk() refuse the transfer. Fail closed — roll back the whole move
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
-                if refusal := self._refuse_rows_outside_change_scope(request, [ip, donor, winner]):
+                if refusal := self._refuse_rows_outside_change_scope(request, [ip, *saved_devices]):
                     return refusal
 
             message = f"Moved IP {ip.address} to {winner.name} interface '{winner_iface.name}'."

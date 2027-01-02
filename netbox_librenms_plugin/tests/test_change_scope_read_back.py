@@ -573,6 +573,83 @@ def test_an_ip_move_out_of_the_ip_change_scope_is_rolled_back(client, flushed_ev
     assert flushed_events == []
 
 
+def _migrated_pair_with_addresses(tag, subnet):
+    """Return a migrated pair whose devices each hold one address, and the donor interface and address of a move."""
+    from netbox_librenms_plugin.tests.conftest import ip_on, make_ip
+
+    donor, winner = _migrated_pair(tag)
+    interface = make_interface(donor, "Ethernet1", iface_type="1000base-t")
+    address = make_ip(f"198.18.{subnet}.1/24", assigned_object=interface)
+    ip_on(winner, f"198.18.{subnet}.2/24", "Ethernet2")
+    return donor, winner, interface, address
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("moved", "scope"),
+    [
+        ("interface", {"interfaces__type": "1000base-t"}),
+        ("ip", {"interfaces__ip_addresses__isnull": False}),
+    ],
+)
+def test_a_move_that_writes_no_device_keeps_a_donor_that_leaves_the_device_scope(client, moved, scope):
+    """The donor leaves the Device grant only through its interfaces, and the move saves no device, so it stands."""
+    from dcim.models import Device, Interface
+    from ipam.models import IPAddress
+
+    donor, winner, interface, address = _migrated_pair_with_addresses(f"rb-unwritten-{moved}", 74)
+    if moved == "ip":
+        make_interface(winner, interface.name)
+    user = make_user_with_perms(f"rb-unwritten-{moved}-user", [("change", Interface), ("change", IPAddress)])
+    client.force_login(grant(user, "change", Device, constraints=scope))
+    name, row = (
+        ("interface_move_to_winner", interface) if moved == "interface" else ("ipaddress_move_to_winner", address)
+    )
+
+    response = _post_move(client, name, row.pk)
+
+    assert response.status_code == 200, response.content
+    address.refresh_from_db()
+    assert address.assigned_object.device_id == winner.pk
+    assert not Device.objects.filter(pk=donor.pk, **scope).exists()
+    assert _changes(donor) == _changes(winner) == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("left", ["donor", "winner"])
+@pytest.mark.parametrize("moved", ["interface", "ip"])
+def test_a_move_that_writes_a_device_out_of_the_device_scope_is_rolled_back(client, flushed_events, moved, left):
+    from dcim.models import Device, Interface
+    from ipam.models import IPAddress
+
+    donor, winner, interface, address = _migrated_pair_with_addresses(f"rb-written-{moved}-{left}", 75)
+    if moved == "ip":
+        make_interface(winner, interface.name)
+    Device.objects.filter(pk=donor.pk).update(primary_ip4=address)
+    user = make_user_with_perms(f"rb-written-{moved}-{left}-user", [("change", Interface), ("change", IPAddress)])
+    # The move clears the primary IPv4 of the donor and sets it on the winner; the grant covers one of the two.
+    scope = (
+        [{"name": donor.name, "primary_ip4__isnull": False}, {"name": winner.name}]
+        if left == "donor"
+        else [{"name": donor.name}, {"name": winner.name, "primary_ip4__isnull": True}]
+    )
+    client.force_login(grant(user, "change", Device, constraints=scope))
+    name, row = (
+        ("interface_move_to_winner", interface) if moved == "interface" else ("ipaddress_move_to_winner", address)
+    )
+
+    response = _post_move(client, name, row.pk)
+
+    _assert_outside_change_scope(response, donor if left == "donor" else winner)
+    for device in (donor, winner):
+        device.refresh_from_db()
+    address.refresh_from_db()
+    assert (donor.primary_ip4_id, winner.primary_ip4_id) == (address.pk, None)
+    assert address.assigned_object.device_id == donor.pk
+    assert _changes(donor) == _changes(winner) == _changes(row) == []
+    assert flushed_events == []
+
+
 @pytest.mark.django_db
 def test_a_device_ip_transfer_out_of_the_device_change_scope_is_rolled_back(client, flushed_events):
     from dcim.models import Device
