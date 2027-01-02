@@ -647,6 +647,10 @@ def test_a_queued_preference_save_is_sent_when_the_page_unloads(page):
     page.wait_for_function("window.fetchKeepalive.length === 1")
     page.evaluate("window.dispatchEvent(new Event('pagehide'))")
     page.wait_for_function("window.fetchKeepalive.length === 2")
+    for _attempt in range(200):
+        if len(held) == 2:
+            break
+        page.wait_for_timeout(10)
 
     first, latest = (json.loads(route.request.post_data) for route in held)
     assert sorted(latest["value"]["exclude_columns"]) == ["mtu", "speed"]

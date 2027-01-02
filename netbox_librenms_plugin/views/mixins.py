@@ -4,7 +4,7 @@ from urllib.parse import quote_plus
 
 from django.contrib import messages
 from django.contrib.auth.mixins import PermissionRequiredMixin
-from django.db.models import Exists, Q
+from django.db.models import Q
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import get_script_prefix
@@ -1171,12 +1171,6 @@ def groupless_vlan_q(devices):
 def groupless_vlan_fits(vlan, device):
     """Return whether *device* may use *vlan*, a VLAN without a group, by the rule of ``groupless_vlan_q``."""
     return vlan.site_id is None or vlan.site_id == device.site_id
-
-
-def preferred_groupless_vlans(vlans):
-    """Narrow *vlans*, the VLANs without a group of one device and VID, to the ones at its site, else the global ones."""
-    # One query, so each read of the result chooses the tier again.
-    return vlans.filter(Q(site__isnull=False) | ~Exists(vlans.filter(site__isnull=False)))
 
 
 def _vlan_preference(vlan):
