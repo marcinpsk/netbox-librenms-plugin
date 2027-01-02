@@ -37,6 +37,10 @@ class Blocker:
         return cls(record.request.path, f"{record.request.path} was not obtained ({record.reason})")
 
 
+# The one blocker that a refresh cannot repair.
+OOB_LINK_BLOCKER = Blocker("oob", "the linked OOB controller has no valid LibreNMS id")
+
+
 @dataclass(frozen=True)
 class CableSourceState:
     """Cable scopes and the serial projection used to decide their readiness."""
@@ -203,7 +207,7 @@ def oob_link_invalid(snapshot, resource):
 def _blockers(snapshot, resource, parts, role=MappingRole.OWN):
     """Return a blocker for each part that was not obtained; a part that is not applicable blocks nothing."""
     if role is MappingRole.OOB and oob_link_invalid(snapshot, resource):
-        return (Blocker("oob", "the linked OOB controller has no valid LibreNMS id"),)
+        return (OOB_LINK_BLOCKER,)
     return tuple(
         Blocker.of(record)
         for record in (snapshot.record(resource, part, role) for part in parts)

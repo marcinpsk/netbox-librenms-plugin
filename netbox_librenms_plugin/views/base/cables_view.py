@@ -83,6 +83,7 @@ from netbox_librenms_plugin.views.mixins import (
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
+from netbox_librenms_plugin.acquisition.resources import OOB_LINK_BLOCKER
 from netbox_librenms_plugin.assessment.cables import (
     assess,
     remote_port_ref,
@@ -2213,6 +2214,9 @@ class BaseCableTableView(
             "server_key": server_key,
             "last_fetched": assessed["last_fetched"],
             "blockers": assessed["blockers"],
+            # Both come from the disclosed blockers, so a remedy tells no more than they do.
+            "oob_link_invalid": OOB_LINK_BLOCKER in assessed["blockers"],
+            "refresh_can_retry": any(blocker != OOB_LINK_BLOCKER for blocker in assessed["blockers"]),
             # The refresh outcome of a fetch_fresh call, else None.
             "snapshot_cached": snapshot_cached,
         }

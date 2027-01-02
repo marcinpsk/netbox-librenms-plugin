@@ -4,6 +4,7 @@ import pytest
 from django.contrib import messages
 from django.contrib.messages import get_messages
 from django.urls import reverse
+from django.utils.html import escape
 
 from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
@@ -161,6 +162,40 @@ def test_failed_oob_ports_block_oob_rows_and_keep_host_rows(client, live_librenm
     assert _messages(response, messages.WARNING) == []
     assert response.context["cable_sync"]["blockers"]
     assert _fragment(client, device).context["cable_sync"]["blockers"] == response.context["cable_sync"]["blockers"]
+
+
+@pytest.mark.django_db
+def test_an_invalid_oob_link_gets_another_remedy_than_a_failed_fetch(client, live_librenms):
+    """A refresh can repair a failed fetch, but not a stored OOB controller ID that is not valid."""
+    client.force_login(make_superuser("cable-remedy-user"))
+    failed_ports = f"/api/v0/devices/{NEIGHBOUR_ID}/ports"
+    live_librenms.server.register(failed_ports, {"status": "error"}, status=500)
+    invalid_oob = {"id": "not-an-id", "type": "idrac"}
+    remedies = {}
+    for number, (name, oob, neighbour) in enumerate(
+        (
+            ("invalid", invalid_oob, None),
+            ("fetch-failed", None, NEIGHBOUR_ID),
+            ("both", invalid_oob, NEIGHBOUR_ID),
+        )
+    ):
+        host_id = 5410 + number
+        device = map_device_to_librenms(make_device(f"cable-remedy-{name}"), host_id, server_key=SERVER_KEY, oob=oob)
+        _serve(live_librenms.server, device_id=host_id, links=[_link(1, remote_device_id=neighbour)])
+
+        _refresh(client, device)
+        # The stored snapshot gives the same remedies as the refresh.
+        response = _fragment(client, device)
+
+        (alert,) = [
+            div.partition("</div>")[0]
+            for div in response.content.decode().split('<div class="alert alert-warning" role="alert">')[1:]
+        ]
+        remedy = alert.rpartition(escape(response.context["cable_sync"]["blockers"][-1].message))[2]
+        remedies[name] = remedy.split()
+
+    assert remedies["invalid"] and remedies["fetch-failed"]
+    assert remedies["both"] == remedies["invalid"] + remedies["fetch-failed"]
 
 
 @pytest.mark.django_db

@@ -34,7 +34,8 @@
 {% if cable_sync.blockers %}
 <div class="alert alert-warning" role="alert">
     {% for blocker in cable_sync.blockers %}{{ blocker.message }}{% if not forloop.last %}; {% endif %}{% endfor %}
-    Refresh cables to retry the missing sources.
+    {% if cable_sync.oob_link_invalid %}Correct the OOB controller link, then refresh cables.{% endif %}
+    {% if cable_sync.refresh_can_retry %}Refresh cables to retry the missing sources.{% endif %}
 </div>
 {% endif %}
 {% if cable_sync.table %}
