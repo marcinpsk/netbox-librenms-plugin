@@ -302,7 +302,8 @@ class TestInterfaceRefreshOobMerge:
         client.force_login(make_superuser())
         remedies = {}
         for name, librenms_id, oob_id in (("invalid", 61, "not-an-id"), ("fetch-failed", 62, 63)):
-            device = _map_device(make_device(f"iface-oob-{name}"), librenms_id, oob={"id": oob_id, "type": "idrac"})
+            entry = {"id": librenms_id, "oob": {"id": oob_id, "type": "idrac"}}
+            device = seed_stored_mapping(make_device(f"iface-oob-{name}"), {SERVER_KEY: entry}, save=True)
             librenms_server.ports_response(device_id=librenms_id, ports=[{"port_id": librenms_id, "ifName": "eth0"}])
             response = client.post(
                 reverse("plugins:netbox_librenms_plugin:device_interface_sync", kwargs={"pk": device.pk}),

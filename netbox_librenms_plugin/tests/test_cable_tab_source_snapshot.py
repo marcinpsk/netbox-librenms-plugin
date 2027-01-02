@@ -10,7 +10,7 @@ from netbox_librenms_plugin import source_cache
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab
 from netbox_librenms_plugin.tests.conftest import make_device, make_interface, make_superuser, map_device_to_librenms
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 
 HOST_ID = 5401
 OOB_ID = 5402
@@ -181,7 +181,8 @@ def test_an_invalid_oob_link_gets_another_remedy_than_a_failed_fetch(client, liv
         )
     ):
         host_id = 5410 + number
-        device = map_device_to_librenms(make_device(f"cable-remedy-{name}"), host_id, server_key=SERVER_KEY, oob=oob)
+        entry = {"id": host_id} if oob is None else {"id": host_id, "oob": oob}
+        device = seed_stored_mapping(make_device(f"cable-remedy-{name}"), {SERVER_KEY: entry}, save=True)
         _serve(live_librenms.server, device_id=host_id, links=[_link(1, remote_device_id=neighbour)])
 
         _refresh(client, device)
