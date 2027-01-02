@@ -2111,7 +2111,7 @@ def test_annotated_name_does_not_take_the_name_of_another_port(field, base, tail
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
+        return resolve_port_relationships(ports, [], **name_rules())["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, annotated, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2160,7 +2160,7 @@ def test_sub_unit_stays_paired_when_its_name_is_not_kept(field, base):
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
+        return resolve_port_relationships(ports, [], **name_rules())["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2313,7 +2313,7 @@ def test_two_ports_with_the_same_two_names_keep_the_names_apart():
 
     def resolve(recording):
         ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
-        relationships = resolve_port_relationships(ports, [], lag_patterns={})
+        relationships = resolve_port_relationships(ports, [], **name_rules())
         index = {port["port_id"]: i for i, port in enumerate(ports)}
         return {index[child]: index[parent] for child, parent in relationships["sub_interfaces"].items()}
 
@@ -2336,7 +2336,7 @@ def test_anonymization_keeps_each_name_relation_of_two_ports():
         index = {row["port_id"]: i for i, row in enumerate(rows)}
         fields, found = ("ifName", "ifDescr"), {}
         for field in fields:
-            resolved = resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
+            resolved = resolve_port_relationships(rows, [], **name_rules(), interface_name_field=field)
             found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
         pairs = [(rows[0][a], rows[1][b]) for a in fields for b in fields]
         found["same name"] = [(a == b, a.casefold() == b.casefold()) for a, b in pairs]
