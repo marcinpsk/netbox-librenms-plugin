@@ -169,6 +169,42 @@ def test_the_sync_page_reports_a_discovered_id_conflict(client, librenms_server,
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in body
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize("lookup", ["ipv4-finds-the-controller", "ipv6-finds-the-controller", "dns-names"])
+def test_discovery_stores_the_host_id_when_the_other_primary_lookup_finds_the_own_oob_controller(
+    librenms_server, settings, lookup
+):
+    """The own controller ID is no answer inside the lookup pair, so the pair names one host and no conflict."""
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.server_mappings import read_mapping
+    from netbox_librenms_plugin.tests.conftest import ip_on
+
+    oob_id, host_id = 1340, 1341
+    server_key = _point_plugin_at(settings, librenms_server.url)
+    device = make_device(f"discovery-dual-stack-{lookup}.example.test")
+    seed_mapping(device, server_key, oob=oob_id, oob_type="bmc")
+    device.primary_ip4 = ip_on(device, "198.18.34.10/24", "mgmt0")
+    device.primary_ip6 = ip_on(device, "2001:db8:34::10/64", "mgmt1")
+    keys = [str(address.address.ip) for address in (device.primary_ip4, device.primary_ip6)]
+    if lookup == "dns-names":
+        keys = [f"controller-{lookup}.example.test", f"host-{lookup}.example.test"]
+        for address, dns_name in zip((device.primary_ip4, device.primary_ip6), keys, strict=True):
+            address.dns_name = dns_name
+            address.save()
+    elif lookup == "ipv6-finds-the-controller":
+        keys.reverse()
+    device.save()
+    for key, row in zip(keys, ({"device_id": oob_id}, {"device_id": host_id, "ip": "198.18.34.10"}), strict=True):
+        librenms_server.register(f"/api/v0/devices/{key}", {"status": "ok", "devices": [row]}, method="GET")
+    device = Device.objects.get(pk=device.pk)
+
+    assert _api_for(server_key).get_librenms_id(device, store=True) == host_id
+    device.refresh_from_db()
+    assert read_mapping(device).own_id(server_key) == host_id
+    assert read_mapping(device).oob_id(server_key) == oob_id
+
+
 def _vm_whose_cached_id_a_device_claims(settings, librenms_server, tag, *, warm_id=True):
     """Return a VM that cannot store a mapping, whose discovered ID a Device linked as its OOB controller later."""
     from django.contrib.contenttypes.models import ContentType
@@ -721,7 +757,7 @@ def test_cable_refresh_keeps_the_oob_rows_and_reports_a_host_discovery_conflict(
     rendered_messages = [str(message) for message in get_messages(response.wsgi_request)]
 
     assert response.status_code == 200
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
     assert [link["local_port"] for link in snapshot["links"]] == ["console0"]
     assert f"LibreNMS ID {CONFLICTING_DEVICE_ID} is already assigned to device '{owner.name}'" in rendered_messages
 
@@ -797,7 +833,7 @@ def test_cable_refresh_keeps_the_oob_rows_when_host_discovery_finds_the_own_cont
         headers={"HX-Request": "true"},
     )
 
-    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].data_type, server_key))
+    snapshot = cache.get(sync_snapshot_key(target, TAB_SPECS[SyncTab.CABLES].source.data_type, server_key))
     target.refresh_from_db()
     assert response.status_code == 200
     assert [link["local_port"] for link in snapshot["links"]] == ["bmc0"]
@@ -815,7 +851,7 @@ def test_primary_ip_sync_reports_a_discovered_id_conflict_without_writes(client,
     make_interface(target, "Ethernet1", iface_type="1000base-t")
     row_id = "198.18.20.10/24"
     port_id = 7020
-    cache_key = sync_snapshot_key(target, TAB_SPECS[SyncTab.IP_ADDRESSES].data_type, server_key)
+    cache_key = sync_snapshot_key(target, TAB_SPECS[SyncTab.IP_ADDRESSES].source.data_type, server_key)
     cache.set(
         cache_key,
         {

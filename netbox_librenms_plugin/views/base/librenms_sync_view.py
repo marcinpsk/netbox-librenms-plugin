@@ -12,13 +12,14 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
-from netbox_librenms_plugin.identity_rule import checked_host_row, checked_oob_row, discovery_for
+from netbox_librenms_plugin.identity_rule import Signal, checked_host_row, checked_oob_row, discovery_for
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
     VCNumberingError,
     extract_vc_members,
     stack_rows_refusal,
 )
+from netbox_librenms_plugin.ip_addressing import primary_ips
 from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
@@ -481,7 +482,7 @@ class BaseLibreNMSSyncView(
                 sync_device_has_librenms_id = (
                     read_mapping(librenms_sync_device).own_id(self.librenms_api.server_key) is not None
                 )
-                sync_device_has_primary_ip = bool(librenms_sync_device.primary_ip)
+                sync_device_has_primary_ip = bool(primary_ips(librenms_sync_device))
 
             context.update(
                 {
@@ -585,6 +586,7 @@ class BaseLibreNMSSyncView(
                 "librenms_device_details": librenms_info.get("librenms_device_details"),
                 "mismatched_device": librenms_info.get("mismatched_device"),
                 "librenms_lookup_error": librenms_info.get("librenms_lookup_error"),
+                "discovery_refused": librenms_info["discovery_refused"],
                 **librenms_info["librenms_device_details"],
                 "interface_name_field": interface_name_field,
                 "platform_info": platform_info,
@@ -747,7 +749,9 @@ class BaseLibreNMSSyncView(
             # of trusting the answer alone (issue #100).
             if isinstance(device_info, dict):
                 # Get NetBox device details
-                netbox_ip = str(obj.primary_ip.address.ip).lower() if obj.primary_ip else None
+                netbox_primary_ips = primary_ips(obj)
+                netbox_addresses = [str(ip.address.ip).lower() for ip in netbox_primary_ips]
+                netbox_dns_names = list(dict.fromkeys(ip.dns_name.lower() for ip in netbox_primary_ips if ip.dns_name))
                 netbox_name = obj.name
 
                 # Get LibreNMS device details
@@ -877,18 +881,8 @@ class BaseLibreNMSSyncView(
                     netbox_name_vc_stripped = self._strip_vc_pattern(netbox_name_norm)
 
                 # Collect all NetBox identity values to compare against
-                netbox_dns_name = (
-                    obj.primary_ip.dns_name.lower() if obj.primary_ip and obj.primary_ip.dns_name else None
-                )
                 netbox_identities = {
-                    v
-                    for v in [
-                        netbox_name_norm,
-                        netbox_ip,
-                        netbox_dns_name,
-                        netbox_name_vc_stripped,
-                    ]
-                    if v
+                    v for v in [netbox_name_norm, netbox_name_vc_stripped, *netbox_addresses, *netbox_dns_names] if v
                 }
 
                 # Collect all LibreNMS identity values, including
@@ -915,7 +909,8 @@ class BaseLibreNMSSyncView(
                 else:
                     mismatched_device = True
 
-                librenms_device_details["netbox_dns_name"] = netbox_dns_name or "-"
+                librenms_device_details["netbox_addresses"] = netbox_addresses
+                librenms_device_details["netbox_dns_names"] = netbox_dns_names
 
         # A refused or read-only discovery found a row, so the page must not offer to add the device.
         found_unlinked = self.librenms_id is None and self._host_row is not None and self._host_row.verdict is not None
@@ -935,6 +930,10 @@ class BaseLibreNMSSyncView(
             "librenms_serial": librenms_serial,
             "mismatched_device": mismatched_device,
             "librenms_lookup_error": lookup_error,
+            # A failed read of a stored or cached ID is an outage, also when the page shows no ID.
+            "discovery_refused": lookup_error is not None
+            and self._host_row is not None
+            and self._host_row.signal is Signal.NEW,
         }
 
     def get_interface_context(self, request, obj):
