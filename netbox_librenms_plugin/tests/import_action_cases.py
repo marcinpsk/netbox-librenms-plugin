@@ -9,7 +9,7 @@ from django.urls import reverse
 
 from netbox_librenms_plugin.identity_rule import REFUSALS
 from netbox_librenms_plugin.tests.conftest import ip_on, make_device
-from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, stored_mapping_for_test
+from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, mapping_summary
 from netbox_librenms_plugin.tests.view_test_helpers import with_shown
 
 SERVER = "default"
@@ -52,7 +52,8 @@ def post(client, view_name, **data):
 
 
 def stored(obj):
-    return stored_mapping_for_test(type(obj).objects.get(pk=obj.pk))
+    """Return the summary of the saved mapping of *obj*."""
+    return mapping_summary(type(obj).objects.get(pk=obj.pk))
 
 
 class LinkCase:
@@ -65,7 +66,7 @@ class LinkCase:
         self.row = {"hostname": self.target.name}
         self.data = {"action": "link", "existing_device_id": str(self.target.pk)}
         self.objects = [self.target]
-        self.linked = {SERVER: ROW_ID}
+        self.linked = {SERVER: {"own": ROW_ID}}
         self.moved = {}
 
 
@@ -79,7 +80,7 @@ class AttachCase:
         self.row = {"hostname": "attach-bmc.example.net", "serial": SERIAL, "os": "idrac"}
         self.data = {"existing_device_id": str(self.target.pk)}
         self.objects = [self.target]
-        self.linked = {SERVER: {"id": HOST_ID, "oob": {"id": ROW_ID, "type": "idrac"}}}
+        self.linked = {SERVER: {"own": HOST_ID, "oob": ROW_ID, "oob_type": "idrac"}}
         self.moved = {}
 
 
@@ -93,7 +94,7 @@ class PromoteCase:
         self.row = {"hostname": "promote.example.net", "serial": SERIAL}
         self.data = {"existing_device_id": str(self.target.pk)}
         self.objects = [self.target]
-        self.linked = {SERVER: {"id": ROW_ID, "oob": {"id": HOST_ID, "type": "idrac"}}}
+        self.linked = {SERVER: {"own": ROW_ID, "oob": HOST_ID, "oob_type": "idrac"}}
         self.moved = {HOST_ID: {"hostname": self.target.name, "os": "idrac", "ip": "198.51.100.72"}}
         for device_id, row in self.moved.items():
             serve(server, device_id, **row)
@@ -110,7 +111,7 @@ class MergeCase:
         self.row = {"hostname": self.target.name, "serial": SERIAL}
         self.data = {"winner_pk": str(self.target.pk)}
         self.objects = [self.target, self.donor]
-        self.linked = {SERVER: {"id": HOST_ID, "oob": {"id": DONOR_ID, "type": "oob"}}}
+        self.linked = {SERVER: {"own": HOST_ID, "oob": DONOR_ID, "oob_type": "oob"}}
         self.moved = {DONOR_ID: {"hostname": self.donor.name, "ip": "198.51.100.73"}}
         for device_id, row in self.moved.items():
             serve(server, device_id, **row)

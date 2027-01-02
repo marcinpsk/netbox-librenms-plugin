@@ -286,7 +286,9 @@ def test_expired_picker_requires_refresh_without_another_acquisition(client, liv
 @pytest.mark.django_db
 @pytest.mark.parametrize("change", ["host", "link", "unlink"])
 def test_snapshot_binding_tracks_host_and_oob_mapping_changes(client, live_librenms, change):
-    from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping, seed_stored_mapping_row
+    from dcim.models import Device
+
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_mapping_row, seed_unmapped
 
     device = _device("cable-snapshot-binding", oob={"id": OOB_ID, "type": "idrac"})
     client.force_login(make_superuser("cable-snapshot-binding-user"))
@@ -294,15 +296,11 @@ def test_snapshot_binding_tracks_host_and_oob_mapping_changes(client, live_libre
     _serve(live_librenms.server, device_id=OOB_ID, links=[], ports=[])
     _refresh(client, device)
     assert source_cache.read(device, Resource.CABLES, SERVER_KEY) is not None
-    mapping = {"id": HOST_ID, "oob": {"id": OOB_ID, "type": "idrac"}}
-    if change == "host":
-        mapping["id"] = HOST_ID + 10
-    elif change == "link":
-        mapping["oob"]["id"] = OOB_ID + 10
-    else:
-        del mapping["oob"]
-    seed_stored_mapping(device, {SERVER_KEY: mapping})
-    seed_stored_mapping_row(device, {SERVER_KEY: mapping})
+    own = HOST_ID + 10 if change == "host" else HOST_ID
+    oob = {"host": OOB_ID, "link": OOB_ID + 10, "unlink": None}[change]
+    seed_unmapped(device, SERVER_KEY, save=False)
+    seed_mapping(device, SERVER_KEY, own=own, oob=oob, oob_type="idrac", save=False)
+    seed_mapping_row(device, seed_mapping(Device(), SERVER_KEY, own=own, oob=oob, oob_type="idrac", save=False))
 
     assert source_cache.read(device, Resource.CABLES, SERVER_KEY) is None
     before = list(live_librenms.server.requests)
@@ -326,11 +324,7 @@ def test_a_relink_after_the_first_row_makes_the_next_row_stale(client, live_libr
 
     from netbox_librenms_plugin.server_mappings import read_mapping
     from netbox_librenms_plugin.tests.conftest import cable_together
-    from netbox_librenms_plugin.tests.mapping_fixtures import (
-        seed_mapping,
-        seed_stored_mapping_row,
-        stored_mapping_for_test,
-    )
+    from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_mapping_row
     from netbox_librenms_plugin.tests.test_cable_overwrite import _confirmed_intent
     from netbox_librenms_plugin.views.sync.cables import SyncCablesView
 
@@ -384,7 +378,7 @@ def test_a_relink_after_the_first_row_makes_the_next_row_stale(client, live_libr
     def relink_after_the_first_row(view, *args, **kwargs):
         results.append(real_row(view, *args, **kwargs)["status"])
         if len(results) == 1:
-            seed_stored_mapping_row(device, stored_mapping_for_test(relinked))
+            seed_mapping_row(device, relinked)
         return {"status": results[-1], "interface": ""}
 
     monkeypatch.setattr(SyncCablesView, "process_single_interface", relink_after_the_first_row)

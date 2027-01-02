@@ -22,7 +22,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.import_action_cases import MERGE, SERVER, hold_oob_ip, post, serve, stored
-from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import make_user_with_perms
 
 HOST, CONTROLLER = "host", "controller"
@@ -124,8 +124,9 @@ class TestTheObjectPage:
     def test_each_server_of_the_object_is_checked(self, client, stub, settings):
         servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
         servers[SECONDARY] = {**servers[SERVER], "display_name": "Second LibreNMS"}
-        links = {SERVER: {"oob": {"id": OOB_ID, "type": "idrac"}}, SECONDARY: HOST_ID, "retired": HOST_ID}
-        device = seed_stored_mapping(make_device("banner-two-servers"), links, save=True)
+        device = seed_mapping(make_device("banner-two-servers"), SERVER, oob=OOB_ID, oob_type="idrac", save=False)
+        for server_key in (SECONDARY, "retired"):
+            seed_mapping(device, server_key, own=HOST_ID)
         hold_oob_ip(HOST_IP)
         _viewer(client)
 
@@ -141,9 +142,7 @@ class TestTheObjectPage:
         servers = settings.PLUGINS_CONFIG["netbox_librenms_plugin"]["servers"]
         servers[SECONDARY] = {**servers[SERVER], "display_name": "Second LibreNMS"}
         host = seed_mapping(make_device("banner-host-member"), SERVER, own=HOST_ID)
-        other = seed_stored_mapping(
-            make_device("banner-oob-member"), {SECONDARY: {"oob": {"id": OOB_ID, "type": "idrac"}}}, save=True
-        )
+        other = seed_mapping(make_device("banner-oob-member"), SECONDARY, oob=OOB_ID, oob_type="idrac")
         make_virtual_chassis("banner-chassis", host, other)
         hold_oob_ip(HOST_IP)
         hold_oob_ip(OOB_IP, name="oob-holder")
@@ -249,7 +248,7 @@ class TestTheSyncPage:
         serve(stub, hostname=winner.name, serial=donor.serial)
         post(client, MERGE, winner_pk=str(winner.pk))
 
-        assert stored(winner)[SERVER]["oob"]["id"] == OOB_ID
+        assert stored(winner)[SERVER]["oob"] == OOB_ID
         assert Device.objects.get(pk=donor.pk).oob_ip_id is not None
         for html in (_sync_page(client, winner), _get(client, _fragment_url(winner))):
             assert _banners(html) == set()
@@ -277,9 +276,7 @@ class TestASplitChassis:
     @pytest.fixture(params=["answers", "unavailable"])
     def members(self, request, stub):
         host = seed_mapping(make_device("banner-split-host"), SERVER, own=HOST_ID)
-        bmc = seed_stored_mapping(
-            make_device("banner-split-bmc"), {SERVER: {"oob": {"id": OOB_ID, "type": "idrac"}}}, save=True
-        )
+        bmc = seed_mapping(make_device("banner-split-bmc"), SERVER, oob=OOB_ID, oob_type="idrac")
         other = make_device("banner-split-other")
         make_virtual_chassis("banner-split-vc", host, bmc, other)
         if request.param == "unavailable":
