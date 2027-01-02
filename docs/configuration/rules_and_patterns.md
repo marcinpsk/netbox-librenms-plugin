@@ -231,6 +231,43 @@ The three regular-expression fields use full-match behavior, so their expression
 
 ![Carrier Auto-Install Rule List](../img/carrier_auto_install_rules/list.png)
 
+## VC Member Numbering Rules
+
+A VC Member Numbering Rule decides the NetBox position (`vc_position`) of each stack member that an import creates. Port names name the member by this number, so a Cisco port `Gi2/0/1` belongs to the member at position 2.
+
+A rule has:
+
+- An optional manufacturer, matched against the manufacturer of the device type that the device imports as. A manufacturer with a rule cannot be deleted.
+- An optional Python regular expression, full-matched against the device type model. The match is case-sensitive. The plugin stores the expression as typed and does not trim it, so a CSV import that carries a `device_type_pattern` column is refused: import these rules as YAML or JSON. An expression that contains only spaces is stored as blank.
+- A numbering mode. **Number from 1** adds 1 to every member number when the stack is numbered from 0 (`0, 1, 2` gives `1, 2, 3`). A stack that is numbered from another number keeps its numbers. **Reported numbers** keeps the numbers that LibreNMS reports.
+
+Without a matching rule, the import keeps the numbers that LibreNMS reports. When several rules match, the rule with a manufacturer and a pattern wins, then a rule with a pattern only, then a rule with a manufacturer only, then a rule without either. When two rules of one group match, the rule with the lowest ID wins. The list shows the ID. Two rules cannot have the same manufacturer and pattern. A stored pattern that does not compile stops the import of every stack that the rule can apply to, also when another rule would match. A rule with a manufacturer stops the stacks of that manufacturer. A rule without a manufacturer stops the stacks of every manufacturer, so check the rules without a manufacturer first when stack imports fail for more than one manufacturer.
+
+The migration adds a **Number from 1** rule for each manufacturer with the slug `cisco` or `cisco-systems`. A rule change does not renumber existing members. The Modules tab gives a row to a member only by the member serials, and uses the rule only as a check: when a member row's serial names a member at another position than the current rule gives, the tab shows no rows; see [Module Sync](../device_sync/module_sync.md#virtual-chassis-support).
+
+```yaml
+- manufacturer: Cisco
+  device_type_pattern: ""
+  numbering_mode: one_based
+  description: "LibreNMS reports Cisco stack members from 0; Cisco numbers switches from 1."
+```
+
+### Cisco stacks numbered from 0 before the upgrade
+
+The migration does not renumber existing members. A Cisco stack is affected when its members have the positions `0, 1, 2` in NetBox, because a version without this rule imported it with the numbers that LibreNMS reports. Version 0.4.8 numbers such a stack from 1, so the Cisco stacks that it imported are correct. When the members of an affected stack have serials, the Modules tab shows an alert and no rows directly after the upgrade, although nobody changed a rule.
+
+To find the affected stacks, open the NetBox device list with the filter `?manufacturer=cisco&vc_position=0` (use the slug of your Cisco manufacturer). For each virtual chassis in the list:
+
+1. Edit the virtual chassis in NetBox.
+2. Add 1 to the position of every member, and save the form one time. NetBox accepts the new positions together.
+3. Refresh the Modules tab.
+
+If you change the members one at a time, for example through the API, start with the member at the highest position. Two members of a virtual chassis cannot have the same position. A new position does not change the name of a member, so rename a member if its name contains the old position.
+
+Do not set the Cisco rule to **Reported numbers** to remove the alert. The alert goes away, but the next Cisco stack that you import is then numbered from 0 and its port names do not agree with its member positions.
+
+Version 0.4.8 also numbers the stacks of other manufacturers from 1 when LibreNMS reports them from 0. If the Modules tab shows this alert for such a stack, add a **Number from 1** rule for its manufacturer, or renumber its members as LibreNMS reports them.
+
 ## Port Stack LAG Patterns
 
 Port Stack LAG Patterns help the plugin interpret LibreNMS port-stack relationships for a particular LibreNMS operating system identifier.
