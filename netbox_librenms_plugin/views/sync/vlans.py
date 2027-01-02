@@ -248,7 +248,7 @@ class SyncVLANsView(
     def _rebuild(self, approved, *, obj):
         """Lock the scope of every approved VLAN operation and rebuild each one from current state."""
         # Device first: a mapping change waits for these writes, and an interface sync locks its device before its VLANs.
-        relock_scoped_row(Device, pk=obj.pk)
+        locked = relock_scoped_row(Device, pk=obj.pk)
         _acquire_global_vlan_locks(operation.identity.vid for operation in approved if operation.choices.group is None)
         # The group row lock keeps a chosen group, and the absence of a VID in it, until the writes commit.
         group_pks = {operation.choices.group for operation in approved} - {None}
@@ -262,7 +262,9 @@ class SyncVLANsView(
         scope = Q()
         for operation in approved:
             group = operation.choices.group
-            scope |= Q(vid=operation.identity.vid) & (groupless_vlan_q([obj]) if group is None else Q(group_id=group))
+            scope |= Q(vid=operation.identity.vid) & (
+                groupless_vlan_q([locked or obj]) if group is None else Q(group_id=group)
+            )
         # Unscoped on purpose: a VLAN the caller cannot see still holds the VID, and the writer must not miss it.
         vlans = list(VLAN.objects.select_for_update().filter(scope).order_by("pk"))
         # The subject, the source rows and the name rules are read after the locks, so a change made while this waited

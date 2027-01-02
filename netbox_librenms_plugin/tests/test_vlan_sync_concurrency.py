@@ -358,6 +358,49 @@ def test_a_target_change_committed_while_the_writer_waits_for_its_lock_is_stale(
     # This is required when another installed plugin has M2M tables outside the default flush list.
     available_apps=[app.name for app in apps.get_app_configs()],
 )
+def test_a_device_that_moves_to_another_site_while_the_rename_waits_changes_no_vlan_of_the_old_site():
+    """A VLAN without a group belongs to the device only at the site that the device has after the lock."""
+    from dcim.models import Site
+    from django.db import transaction
+    from ipam.models import VLAN
+
+    device = seed_mapping(make_device("vlan-site-move-race"), "default", own=42)
+    other_site = Site.objects.create(name="Vlan-Site-Move", slug="vlan-site-move")
+    vlan = VLAN.objects.create(vid=61, site=device.site, name="old-name", status="active")
+    user = _grouped_vlan_user("vlan-site-move-race-user")
+    _seed_grouped_vid(device, 61, "librenms-name")
+    token = assessed_tokens(device, user)[61]
+    backend_pids = Queue()
+
+    def sync_as_caller():
+        close_old_connections()
+        try:
+            connection.ensure_connection()
+            backend_pids.put(connection.connection.info.backend_pid)
+            return _drive_grouped_sync(device, get_user_model().objects.get(pk=user.pk), token)
+        finally:
+            close_old_connections()
+
+    with bounded_executor(max_workers=1) as executor:
+        with transaction.atomic():
+            lock_and_snapshot(Device.objects.filter(pk=device.pk))
+            syncing = executor.submit(sync_as_caller)
+            _wait_until_blocked(backend_pids.get(timeout=5), syncing)
+            Device.objects.filter(pk=device.pk).update(site=other_site)
+        recorded = syncing.result(timeout=20)
+
+    vlan.refresh_from_db()
+    assert vlan.name == "old-name"
+    joined = " || ".join(text for _level, text in recorded)
+    assert "VLAN 61: " in joined and "(assumptions.target" in joined, joined
+
+
+@pytest.mark.django_db(
+    transaction=True,
+    # Explicit available apps make Django use cascade-aware transaction cleanup.
+    # This is required when another installed plugin has M2M tables outside the default flush list.
+    available_apps=[app.name for app in apps.get_app_configs()],
+)
 def test_an_interface_sync_that_holds_the_device_and_assigns_the_vlan_does_not_deadlock_the_rename():
     """
     The interface sync locks its device, then its VLAN assignment takes a key-share lock on the VLAN row.
