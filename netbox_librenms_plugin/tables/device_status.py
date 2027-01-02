@@ -4,14 +4,22 @@ from urllib.parse import quote_plus
 import django_tables2 as tables
 from dcim.models import Device
 from dcim.tables import DeviceTable
+from django.forms.utils import flatatt
 from django.urls import reverse
-from django.utils.html import escape, format_html
+from django.utils.html import escape, format_html, format_html_join
 from django.utils.safestring import mark_safe
 from django_tables2 import Column
 from netbox.tables.columns import ToggleColumn
 from virtualization.models import VirtualMachine
 
-from netbox_librenms_plugin.import_plan import ImportObjectType, VMPlacementMethod, import_row_hx_include
+from netbox_librenms_plugin.identity_rule import lacks_address
+from netbox_librenms_plugin.import_plan import (
+    DECLARED_LABELS,
+    PRESELECTED_DECLARED,
+    ImportObjectType,
+    VMPlacementMethod,
+    import_row_hx_include,
+)
 from netbox_librenms_plugin.import_utils.disclosure import scope_validation_disclosures, visible_pks
 from netbox_librenms_plugin.import_utils.naming import import_name_variants
 from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
@@ -148,24 +156,6 @@ class DeviceImportTable(tables.Table):
         # Since we're working with dictionaries, not QuerySets, we handle sorting manually
         if self.order_by:
             self._sort_data()
-
-    def _server_key_hx_vals(self):
-        """
-        hx-vals attribute carrying the import page's server_key on row-update posts.
-
-        The role/cluster/rack selects hx-post to DeviceRole/Cluster/RackUpdateView, which
-        rebind to the POSTed server_key before re-fetching/re-validating the row. Without
-        this value the rebind falls back to the global selected server. With overlapping
-        device_ids across servers that live-fetches and caches the WRONG server's device.
-
-        Returns:
-            str: The escaped hx-vals attribute, or an empty string when no server key is set.
-
-        """
-        server_key = getattr(self, "server_key", None)
-        if not server_key:
-            return ""
-        return f"hx-vals='{escape(json.dumps({'server_key': str(server_key)}))}' "
 
     def _sort_data(self):
         """Sort table data based on order_by parameter."""
@@ -470,21 +460,58 @@ class DeviceImportTable(tables.Table):
                 primary_label,
             )
         return format_html(
-            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>',
+            '{}<div class="d-flex gap-1 align-items-center">{}{}</div>{}',
             primary_heading,
             primary_control,
             options_html,
+            self.render_declared(None, record),
         )
 
-    def _row_update_url(self, device_id, validation):
-        """Return the shared row-update URL with virtual-chassis state."""
+    def render_declared(self, value, record):
+        """Render the choice between a host and a controller for a row without an address and without a match."""
+        if not lacks_address(record):
+            return ""
+        device_id = record.get("device_id")
+        validation = record.get("_validation", {})
+        selected = getattr(validation.get("_import_intent"), "declared", None) or PRESELECTED_DECLARED
+        options = format_html_join(
+            "",
+            '<option value="{}"{}>{}</option>',
+            (
+                (declared.value, " selected" if declared is selected else "", label)
+                for declared, label in DECLARED_LABELS.items()
+            ),
+        )
+        return format_html(
+            '<label class="import-source-label text-secondary mt-1" for="declared_{id}" '
+            'title="LibreNMS reports no IP address for this device">No IP address, import as</label>'
+            '<select class="form-select form-select-sm import-setup-select" id="declared_{id}" name="declared_{id}"'
+            "{attrs}>{options}</select>",
+            id=device_id,
+            attrs=flatatt(self._row_update_attrs(device_id, validation)),
+            options=options,
+        )
+
+    def _row_update_attrs(self, device_id, validation):
+        """Return the HTMX attributes of a control that posts its import row to the row update view."""
         update_url = reverse(
             "plugins:netbox_librenms_plugin:device_import_plan_update",
             kwargs={"device_id": device_id},
         )
         if validation.get("_vc_detection_enabled"):
-            return f"{update_url}?enable_vc_detection=true"
-        return update_url
+            update_url = f"{update_url}?enable_vc_detection=true"
+        attrs = {
+            "hx-post": update_url,
+            "hx-trigger": "change",
+            # The response replaces the row with all its controls, so only the last request of the row may answer.
+            "hx-sync": "closest tr:replace",
+            "hx-swap": "none",
+            "hx-include": import_row_hx_include(device_id),
+        }
+        if self.server_key:
+            # Without the key, the view cannot tell which LibreNMS server the row comes from.
+            attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
+        return attrs
 
     def render_object_type(self, value, record):
         """Render the explicit NetBox object-type selector."""
@@ -507,9 +534,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{object_type.value}"{selected}>{label}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="object_type_{device_id}" name="object_type_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="object_type_{device_id}" name="object_type_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -539,9 +565,8 @@ class DeviceImportTable(tables.Table):
             options.append(f'<option value="{option.value}"{selected}>{escape(label)}</option>')
         return mark_safe(
             f'<select class="form-select form-select-sm import-option-select" '
-            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" hx-trigger="change" hx-swap="none" '
-            f'{self._server_key_hx_vals()}hx-include="{import_row_hx_include(device_id)}">'
+            f'id="vm_placement_{device_id}" name="vm_placement_{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}</select>"
         )
 
@@ -594,12 +619,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm cluster-select import-setup-select" '
             f'id="cluster_{device_id}" name="cluster_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -626,14 +647,9 @@ class DeviceImportTable(tables.Table):
             {
                 "id": field_name,
                 "class": "api-select form-select form-select-sm import-setup-select",
-                "hx-post": self._row_update_url(device_id, validation),
-                "hx-trigger": "change",
-                "hx-swap": "none",
-                "hx-include": import_row_hx_include(device_id),
+                **self._row_update_attrs(device_id, validation),
             }
         )
-        if self.server_key:
-            field.widget.attrs["hx-vals"] = json.dumps({"server_key": str(self.server_key)})
         form.fields[field_name] = field
         if selected_host is not None:
             form.initial[field_name] = selected_host.pk
@@ -696,12 +712,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm device-role-select import-setup-select" '
             f'id="role_{device_id}" name="role_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -766,12 +778,8 @@ class DeviceImportTable(tables.Table):
         select_html = (
             f'<select class="form-select form-select-sm rack-select import-option-select" '
             f'id="rack_{device_id}" name="rack_{device_id}" '
-            f'data-device-id="{device_id}" '
-            f'hx-post="{self._row_update_url(device_id, validation)}" '
-            f'hx-trigger="change" '
-            f'hx-swap="none" '
-            f"{self._server_key_hx_vals()}"
-            f'hx-include="{import_row_hx_include(device_id)}">'
+            f'data-device-id="{device_id}"'
+            f"{flatatt(self._row_update_attrs(device_id, validation))}>"
             f"{''.join(options)}"
             f"</select>"
         )
@@ -1082,6 +1090,9 @@ class DeviceImportTable(tables.Table):
         )
         object_type = ImportObjectType.VIRTUAL_MACHINE if is_vm else ImportObjectType.DEVICE
         params.append(f"object_type_{device_id}={object_type.value}")
+
+        if intent is not None and intent.declared is not None:
+            params.append(f"declared_{device_id}={intent.declared.value}")
 
         role = validation.get("device_role", {}).get("role")
         role_id = intent.role_id if intent is not None else getattr(role, "pk", None)

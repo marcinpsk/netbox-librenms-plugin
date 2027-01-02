@@ -10,6 +10,7 @@ from django.urls import reverse
 from netbox.views import generic
 
 from netbox_librenms_plugin.forms import AddToLIbreSNMPV1V2, AddToLIbreSNMPV3
+from netbox_librenms_plugin.identity_rule import checked_host_row, discovery_for
 from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import visible_pks
 from netbox_librenms_plugin.import_utils.virtual_chassis import (
@@ -19,6 +20,8 @@ from netbox_librenms_plugin.import_utils.virtual_chassis import (
     members_by_serial_key,
     serials_match,
 )
+from netbox_librenms_plugin.librenms_api import LibreNMSLookupError, stored_librenms_id
+from netbox_librenms_plugin.librenms_ids import coerce_librenms_id
 from netbox_librenms_plugin.platform_versions import (
     PlatformFacts,
     assess_platform,
@@ -70,6 +73,8 @@ class BaseLibreNMSSyncView(
     # Render server key resolved in get(); read by get_context_data for the migrated-mode banner.
     # None until get() runs (e.g. a direct get_context_data() call), then active_server_key is used.
     _scoped_render_server_key = None
+    # The checked LibreNMS row of the lookup device, read once per page; None when get() read no row.
+    _host_row = None
 
     def get_object(self, pk):
         """Retrieve the object the user may view (same seam as the base table views)."""
@@ -185,14 +190,64 @@ class BaseLibreNMSSyncView(
             # embedded tabs each rebind and render empty for the same unresolved key.
             self.librenms_id = None
         else:
-            # Get librenms_id using the determined lookup device. Normalise to a positive int
-            # or None at the source so every downstream `is not None` check (has_librenms_id,
-            # get_device_info, etc.) can rely on the invariant without re-validating.
-            self.librenms_id, self._librenms_id_lookup_error = self.resolve_librenms_id(librenms_lookup_device)
+            self._host_row = self._read_host_row(librenms_lookup_device)
+            # A failed read answers nothing about the link, so the page keeps its ID and its tabs.
+            self.librenms_id = coerce_librenms_id(
+                stored_librenms_id(librenms_lookup_device, self.librenms_api.server_key)
+            )
 
         context = self.get_context_data(request, obj)
 
         return render(request, self.template_name, context)
+
+    def _read_host_row(self, lookup_device):
+        """Read and check the LibreNMS row of *lookup_device*; a user who may change it stores a discovered ID."""
+        return checked_host_row(
+            self.librenms_api,
+            lookup_device,
+            live=False,
+            discovery=discovery_for(self.request.user, lookup_device),
+        )
+
+    @property
+    def _refused_verdict(self):
+        """The verdict that refuses the host row of this page, or None."""
+        verdict = self._host_row.verdict if self._host_row is not None else None
+        return None if verdict is None or verdict.allowed else verdict
+
+    @property
+    def _found_but_not_linked(self):
+        """Whether LibreNMS has the device of an object that this user may not link."""
+        return self.librenms_id is None and self._host_row is not None and self._host_row.host_id is not None
+
+    @property
+    def _controller_rows_only(self):
+        """Whether only a stored controller supplies rows, which it does for every user."""
+        device = getattr(self, "_librenms_lookup_device", None)
+        if self._host_row is None or self.librenms_id is not None or device._meta.model_name != "device":
+            return False
+        return read_mapping(device).oob_id(self.librenms_api.server_key) is not None
+
+    def _identity_banner(self, lookup_device):
+        """Return the banner context: the reason and the text of a refused host row, or that nobody linked it."""
+        verdict = self._refused_verdict
+        return {
+            "found_but_not_linked": self._found_but_not_linked,
+            "controller_rows_only": self._controller_rows_only,
+            "identity_refusal_reason": verdict and verdict.reason.value,
+            "identity_refusal": verdict and self.host_row_refusal(lookup_device, self._host_row),
+        }
+
+    @staticmethod
+    def _shown_mappings(mappings, owner_pk):
+        """Return *mappings* without their LibreNMS IDs and links when the viewer may not see the owner."""
+        if owner_pk is not None or mappings is None:
+            return mappings
+        hidden = {"device_id": None, "device_url": None}
+        return [
+            dataclasses.replace(mapping, **hidden) if dataclasses.is_dataclass(mapping) else {**mapping, **hidden}
+            for mapping in mappings
+        ]
 
     def _can_manage_server_preference(self, selection):
         """Check plugin write and object change scope for the mapping owner."""
@@ -216,6 +271,7 @@ class BaseLibreNMSSyncView(
         requested_tab = request.GET.get("tab") or SyncTab.INTERFACES.value
         active_sync_tab = requested_tab if requested_tab in applicable_tab_names else SyncTab.INTERFACES.value
         mapping_owner = selection.mapping_owner
+        mapping_owner_pk = self._visible_mapping_owner_pk(obj, mapping_owner)
         self._librenms_lookup_device = mapping_owner
         self._server_key_unresolved = True
         self._scoped_render_server_key = selection.active_key
@@ -228,7 +284,7 @@ class BaseLibreNMSSyncView(
                 "tab": self.tab,
                 "active_sync_tab": active_sync_tab,
                 "server_key": selection.active_key,
-                "all_server_mappings": selection.mappings,
+                "all_server_mappings": self._shown_mappings(selection.mappings, mapping_owner_pk),
                 "server_selection_state": selection.state,
                 "server_selection_error": selection.error,
                 "server_selection_warning": selection.warning,
@@ -244,7 +300,7 @@ class BaseLibreNMSSyncView(
                 "has_write_permission": self.has_write_permission(),
                 "lookup_device_pk": mapping_owner.pk,
                 "lookup_device_model_name": mapping_owner._meta.model_name,
-                "mapping_owner_pk": self._visible_mapping_owner_pk(obj, mapping_owner),
+                "mapping_owner_pk": mapping_owner_pk,
                 "object_model_name": obj._meta.model_name,
                 **build_migrated_context(obj, selection.active_key),
             },
@@ -255,12 +311,14 @@ class BaseLibreNMSSyncView(
         # Get context from parent classes (including LibreNMSAPIMixin)
         context = super().get_context_data()
         coordinator = SyncCacheConsistency(obj)
-        applicable_tabs = coordinator.applicable_tabs()
+        # Only the cable tab can work without a host link.
+        applicable_tabs = (SyncTab.CABLES,) if self._controller_rows_only else coordinator.applicable_tabs()
         applicable_tab_names = {tab.value for tab in applicable_tabs}
+        default_sync_tab = applicable_tabs[0].value
         posted_sync_tab = request.GET.get("tab")
         remembered_sync_tab = get_user_pref(request, SYNC_TAB_PREFERENCE)
-        requested_sync_tab = posted_sync_tab or remembered_sync_tab or SyncTab.INTERFACES.value
-        active_sync_tab = requested_sync_tab if requested_sync_tab in applicable_tab_names else SyncTab.INTERFACES.value
+        requested_sync_tab = posted_sync_tab or remembered_sync_tab or default_sync_tab
+        active_sync_tab = requested_sync_tab if requested_sync_tab in applicable_tab_names else default_sync_tab
         # Remember only a tab the operator actually asked for. A fallback render must not
         # overwrite the choice, and an unchanged choice must not cost a write per page view.
         if posted_sync_tab in applicable_tab_names and active_sync_tab != remembered_sync_tab:
@@ -367,6 +425,12 @@ class BaseLibreNMSSyncView(
         device_info_unavailable = librenms_info.get("device_info_unavailable", False)
         show_add_device = not librenms_info["found_in_librenms"] and not device_info_unavailable
         selection = getattr(self, "_server_selection", None)
+        lookup_device_shown = self._visible_mapping_owner_pk(obj, _lookup_device or obj) is not None
+        mapping_owner_pk = self._visible_mapping_owner_pk(
+            obj, selection.mapping_owner if selection is not None else _lookup_device or obj
+        )
+        if not lookup_device_shown:
+            librenms_info["librenms_device_details"]["librenms_device_url"] = None
 
         context.update(
             {
@@ -392,7 +456,9 @@ class BaseLibreNMSSyncView(
                 if show_add_device
                 else None,
                 "v3form": AddToLIbreSNMPV3(prefix="v3", server_key=render_server_key) if show_add_device else None,
-                "librenms_device_id": self.librenms_id,
+                # None also for a link of a chassis member that the viewer may not see.
+                "librenms_device_id": self.librenms_id if lookup_device_shown else None,
+                **self._identity_banner(_lookup_device or obj),
                 "found_in_librenms": librenms_info.get("found_in_librenms"),
                 "device_info_unavailable": device_info_unavailable,
                 "librenms_device_details": librenms_info.get("librenms_device_details"),
@@ -404,12 +470,13 @@ class BaseLibreNMSSyncView(
                 "vc_inventory_serials": librenms_info["librenms_device_details"].get("vc_inventory_serials", []),
                 "manufacturers": manufacturers,
                 # Same safe accessor as "server_key" above — only the is_active highlight needs it.
-                "all_server_mappings": (
+                "all_server_mappings": self._shown_mappings(
                     selection.mappings
                     if selection is not None
                     else self._build_all_server_mappings(
                         _lookup_device, self._scoped_render_server_key or self.active_server_key
-                    )
+                    ),
+                    mapping_owner_pk,
                 ),
                 "server_selection_state": selection.state if selection is not None else None,
                 "server_selection_error": selection.error if selection is not None else None,
@@ -418,9 +485,7 @@ class BaseLibreNMSSyncView(
                 "server_selection_preferred_key": selection.preferred_key if selection is not None else None,
                 "can_manage_server_preference": self._can_manage_server_preference(selection),
                 # The preference form posts to the owner of the mapping table, which can differ from the lookup device.
-                "mapping_owner_pk": self._visible_mapping_owner_pk(
-                    obj, selection.mapping_owner if selection is not None else _lookup_device or obj
-                ),
+                "mapping_owner_pk": mapping_owner_pk,
                 "librenms_id_is_legacy": librenms_id_is_legacy,
                 "librenms_id_serial_confirmed": librenms_id_serial_confirmed,
                 # Lookup device may differ from object (e.g. VC master vs member).
@@ -533,13 +598,26 @@ class BaseLibreNMSSyncView(
         mappings = build_server_mappings(obj, active_server_key, plugin_config=plugins_cfg)
         return [asdict(mapping) for mapping in mappings] or None
 
+    def _read_device_info(self):
+        """Return ``(row, lookup_error)`` of the host device, from the read of this page when there is one."""
+        checked = self._host_row
+        if checked is not None:
+            # The identity banner shows a refusal; only another failure is a failed lookup.
+            failed = checked.message is not None and self._refused_verdict is None
+            return checked.row, LibreNMSLookupError(checked.message) if failed else None
+        if self.librenms_id is None:
+            return None, None
+        success, answer = self.librenms_api.get_device_info(self.librenms_id)
+        if isinstance(answer, LibreNMSLookupError):
+            return None, answer
+        return answer if success else None, None
+
     def get_librenms_device_info(self, obj, request=None):
         """Get the LibreNMS device information for the given object."""
         found_in_librenms = False
         mismatched_device = False
         device_info_unavailable = False
         librenms_serial = None
-        lookup_error = getattr(self, "_librenms_id_lookup_error", None)
         librenms_device_details = {
             "librenms_device_url": None,
             "librenms_device_hardware": "-",
@@ -553,16 +631,13 @@ class BaseLibreNMSSyncView(
             "vc_inventory_serials": [],
         }
 
+        # A lookup that failed for its own reason must not be reported as a missing device.
+        device_info, lookup_error = self._read_device_info()
         if self.librenms_id is not None:
-            success, device_info = self.librenms_api.get_device_info(self.librenms_id)
-            # A lookup that failed for its own reason must not be reported as a missing device.
-            from netbox_librenms_plugin.librenms_api import LibreNMSLookupError
-
-            lookup_error = device_info if isinstance(device_info, LibreNMSLookupError) else None
             # isinstance(dict) guard: a truthy non-dict payload (string/list) would 500 on the
             # device_info.get(...) calls below; fall back to the default details block instead
-            # of trusting success=True alone (issue #100).
-            if success and isinstance(device_info, dict):
+            # of trusting the answer alone (issue #100).
+            if isinstance(device_info, dict):
                 # Get NetBox device details
                 netbox_ip = str(obj.primary_ip.address.ip).lower() if obj.primary_ip else None
                 netbox_name = obj.name
@@ -685,7 +760,9 @@ class BaseLibreNMSSyncView(
 
                 librenms_device_details["netbox_dns_name"] = netbox_dns_name or "-"
 
-        if lookup_error is not None:
+        # A refused or read-only discovery found a row, so the page must not offer to add the device.
+        found_unlinked = self.librenms_id is None and self._host_row is not None and self._host_row.verdict is not None
+        if lookup_error is not None or found_unlinked:
             device_info_unavailable = True
 
         if lookup_error is not None:

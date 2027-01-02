@@ -68,6 +68,15 @@
                 <th style="padding-left: 0.75rem;">IP</th>
                 <td>{{ libre_device.ip|default:"—" }}</td>
               </tr>
+              {% if declared_label %}
+              <tr data-declared>
+                <th style="padding-left: 0.75rem;">Import as</th>
+                <td>
+                  {{ declared_label }}
+                  <div class="small text-secondary">LibreNMS reports no IP address. Change the choice in the import row.</div>
+                </td>
+              </tr>
+              {% endif %}
               <tr>
                 <th style="padding-left: 0.75rem;">Location</th>
                 <td>{{ libre_device.location|default:"—" }}</td>
@@ -1184,6 +1193,11 @@
       <i class="mdi mdi-close-circle me-2"></i>
       <div>
         <strong>Cannot Import</strong> — Validation issues prevent import.
+        <ul class="mb-0 ps-3">
+          {% for issue in validation.issues %}
+            <li><small>{{ issue }}</small></li>
+          {% endfor %}
+        </ul>
       </div>
     </div>
   {% endif %}

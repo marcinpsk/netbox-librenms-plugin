@@ -8,6 +8,7 @@ from typing import List
 from dcim.models import Device, VirtualChassis
 from django.core.cache import cache
 
+from ..import_plan import PRESELECTED_DECLARED
 from ..import_validation_helpers import (
     apply_cluster_to_validation,
     apply_role_to_validation,
@@ -18,14 +19,13 @@ from ..import_validation_helpers import (
     reset_device_role,
 )
 from ..librenms_api import LibreNMSAPI
-from ..librenms_ids import coerce_librenms_id
+from ..librenms_ids import coerce_librenms_id, row_identity_matches
 from ..transactions import classify_conflict
 from ..utils import (
     exception_text_for,
     normalize_serial,
     normalize_stack_serial,
     preload_normalization_rules,
-    row_identity_matches,
 )
 from .cache import (
     get_cache_index_key,
@@ -40,7 +40,9 @@ from .device_operations import (
     _describe_existing_librenms_link,
     effective_import_device_type,
     import_single_device,
+    remove_new_object_refusal,
     resolve_device_by_host_ip,
+    set_new_object_refusal,
     validate_device_for_import,
 )
 from .filters import _safe_disabled, get_librenms_devices_for_import
@@ -145,7 +147,8 @@ def detect_collisions_for_device_ids(
         device_ids: LibreNMS device ids about to be imported.
         api: A LibreNMS API client. ``get_device_info`` is called directly only for ids
             missing from the cache. Virtual chassis detection also uses the client.
-        libre_devices_cache: Optional ``{device_id: libre_device}`` pre-fetched data.
+        libre_devices_cache: Optional ``{device_id: row}`` of the rows that this import already read
+            live. The scan reads a missing row live and adds it, so each row is read once.
         sync_options: Optional sync options (``use_sysname`` / ``strip_domain``).
         job: Optional background-job context. When set, cancellation is polled the same
             way the import loops poll it (first id, then every 5th); a cancelled job stops
@@ -397,8 +400,8 @@ def bulk_import_devices_shared(  # noqa: C901
         sync_options: Sync options to apply to all devices
         manual_mappings_per_device: Dict mapping device_id to manual_mappings dict
             Example: {1179: {'device_role_id': 5}, 1180: {'device_role_id': 3}}
-        libre_devices_cache: Optional dict mapping device_id to pre-fetched device data
-            to avoid redundant API calls. Example: {123: {...device_data...}}
+        libre_devices_cache: Optional dict of the rows that this import already read live, keyed by
+            device ID. It never holds a row of the search cache.
         job: Optional JobRunner instance for progress logging and cancellation checks
         user: User performing the import (for permission checks). If job is provided,
             user is extracted from job.job.user if not explicitly passed.
@@ -500,9 +503,11 @@ def bulk_import_devices_shared(  # noqa: C901
 
             use_sysname_opt = sync_options.get("use_sysname", True) if sync_options else True
             strip_domain_opt = sync_options.get("strip_domain", False) if sync_options else False
+            manual_mappings = (manual_mappings_per_device or {}).get(device_id, {})
             validation = validate_device_for_import(
                 libre_device,
                 api=api,
+                declared=manual_mappings.get("declared"),
                 use_sysname=use_sysname_opt,
                 strip_domain=strip_domain_opt,
                 server_key=api.server_key,
@@ -549,8 +554,7 @@ def bulk_import_devices_shared(  # noqa: C901
                 device_mappings["device_type_id"] = validation["device_type"]["device_type"].id
 
             # Override with any manual mappings provided for this device
-            if manual_mappings_per_device and device_id in manual_mappings_per_device:
-                device_mappings.update(manual_mappings_per_device[device_id])
+            device_mappings.update(manual_mappings)
 
             # The master is matched with the serial rules of the DeviceType this row imports as.
             try:
@@ -727,8 +731,8 @@ def bulk_import_devices(
         sync_options: Sync options to apply to all devices
         manual_mappings_per_device: Dict mapping device_id to manual_mappings dict
             Example: {1179: {'device_role_id': 5}, 1180: {'device_role_id': 3}}
-        libre_devices_cache: Optional dict mapping device_id to pre-fetched device data
-            to avoid redundant API calls. Example: {123: {...device_data...}}
+        libre_devices_cache: Optional dict of the rows that this import already read live, keyed by
+            device ID. It never holds a row of the search cache.
         user: User performing the import (for permission checks)
 
     Returns:
@@ -1268,6 +1272,7 @@ def _refresh_existing_device(  # noqa: C901
             # stays inconsistent with the resolved match.
             remove_validation_issue(validation, "site")
             remove_validation_issue(validation, "device type")
+            remove_new_object_refusal(validation)
             if not actual_is_vm and hasattr(new_device, "role") and new_device.role:
                 apply_role_to_validation(validation, new_device.role, is_vm=False)
             elif not actual_is_vm:
@@ -1293,6 +1298,7 @@ def _refresh_existing_device(  # noqa: C901
             # just cleared above, its create-time role/placement blocker was lost; re-add it so the
             # row can't flip to importable while still missing a required selection.
             _reassert_new_import_blockers(validation)
+            set_new_object_refusal(validation, libre_device, server_key, PRESELECTED_DECLARED)
             recalculate_validation_status(validation, is_vm=import_as_vm)
     except AmbiguousLibreNMSIdError as exc:
         # An ambiguous librenms_id (matching multiple records) must block import rather
@@ -1509,6 +1515,7 @@ def process_device_filters(  # noqa: C901
         validation = validate_device_for_import(
             device,
             api=api,
+            declared=PRESELECTED_DECLARED,
             include_vc_detection=vc_detection_enabled,
             force_vc_refresh=False,
             server_key=api.server_key,
