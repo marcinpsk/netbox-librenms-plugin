@@ -14,10 +14,11 @@ import pytest
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.urls import reverse
-from django.utils import timezone
 
+from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.tests.conftest import make_device
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     SERVER_KEY,
     _mixed_device,
@@ -26,7 +27,6 @@ from netbox_librenms_plugin.tests.test_interface_sync_filters import (
     _virtual_machine,
 )
 from netbox_librenms_plugin.views.sync.interfaces import SyncInterfacesView
-from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
 
 pytestmark = pytest.mark.django_db
 
@@ -150,8 +150,7 @@ def test_the_vlans_of_a_server_that_left_the_configuration_do_not_show(client, s
     vlans = [{"vlan_vlan": 431, "vlan_name": "removed-server-vlan", "vlan_state": 1}]
     for server in (SERVER_KEY, "removed"):
         seed_mapping(device, server, own=71)
-        cache.set(SyncVLANsView().get_cache_key(device, "vlans", server), vlans, timeout=300)
-        cache.set(SyncVLANsView().get_last_fetched_key(device, "vlans", server), timezone.now(), timeout=300)
+        seed_source_snapshot(device, Resource.VLANS, server, vlans=vlans)
     url = reverse(
         f"plugins:netbox_librenms_plugin:{route}", kwargs={"object_type": "device", "pk": device.pk, "tab": "vlans"}
     )
