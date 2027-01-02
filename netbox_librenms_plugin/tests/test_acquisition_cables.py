@@ -347,11 +347,26 @@ def test_neighbour_budget_cannot_skip_the_oob_mappings_own_ports(live_librenms, 
 
 
 @pytest.mark.django_db
+def test_a_failed_neighbour_request_serves_the_oob_mappings_own_ports(live_librenms):
+    """An attempted failure is the answer for every part that needs the request; only an omission is requested again."""
+    _serve(live_librenms.server, links=[{"local_port_id": 1, "remote_device_id": OOB_ID}])
+    _serve(live_librenms.server, OOB_ID)
+    path = f"/api/v0/devices/{OOB_ID}/ports"
+    live_librenms.server.register(path, {"status": "error"}, status=500)
+
+    snapshot = _acquire(_device("acq-cable-oob-neighbour-failed", oob=OOB_ID))
+
+    assert snapshot.record(Resource.CABLES, "ports", MappingRole.OOB).outcome is Outcome.FAILED
+    assert {blocker.path for blocker in blocked_scopes(snapshot, Resource.CABLES)["oob"]} == {f"devices/{OOB_ID}/ports"}
+    assert [request["path"] for request in live_librenms.server.requests].count(path) == 1
+
+
+@pytest.mark.django_db
 @pytest.mark.parametrize("cables_first", [True, False])
 def test_an_omitted_neighbour_is_not_requested_for_another_resource_of_the_owner(
     live_librenms, monkeypatch, cables_first
 ):
-    """Every resource of a chassis has the master as its source, so no other resource needs the omitted neighbour."""
+    """The IP addresses of the master come from the master, so they do not need the omitted neighbour."""
     from netbox_librenms_plugin.acquisition import resources
     from netbox_librenms_plugin.acquisition.coordinator import acquire
     from netbox_librenms_plugin.tests.conftest import make_virtual_chassis_members
