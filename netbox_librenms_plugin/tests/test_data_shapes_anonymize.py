@@ -2101,17 +2101,14 @@ def test_anonymization_preserves_a_custom_base_subinterface_relationship(recordi
 @pytest.mark.parametrize("field", ["ifName", "ifDescr"])
 @pytest.mark.parametrize("base", ["ether1", "eth1"])
 @pytest.mark.parametrize("tail", ["-vlan200", "_customer", " to core-rtr01"])
-def test_annotated_name_does_not_take_the_name_of_another_port(recording_server, field, base, tail):
+def test_annotated_name_does_not_take_the_name_of_another_port(field, base, tail):
     """A shortened name that another port holds is hashed, so a sub-unit still finds its parent."""
     names = (base, f"{base}{tail}", f"{base}.100")
     rec = _ports(*({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in enumerate(names, 1)))
-    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
 
     def resolve(recording):
-        _server, api = recording_server(recording)
-        _ports_ok, ports = api.get_ports(recording["device_id"])
-        _stack_ok, stack = api.get_port_stack(recording["device_id"])
-        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+        ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, annotated, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2152,18 +2149,15 @@ def test_names_with_the_same_token_stay_distinct(field, names):
         "wlan-1-1",  # Zyxel SSID interface
     ],
 )
-def test_sub_unit_stays_paired_when_its_name_is_not_kept(recording_server, field, base):
+def test_sub_unit_stays_paired_when_its_name_is_not_kept(field, base):
     """A port and its sub-unit take one pseudonym when the recording cannot keep both names."""
     rec = _ports(
         *({"port_id": i, field: name, "ifType": "ethernetCsmacd"} for i, name in ((1, base), (2, f"{base}.100")))
     )
-    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
 
     def resolve(recording):
-        _server, api = recording_server(recording)
-        _ports_ok, ports = api.get_ports(recording["device_id"])
-        _stack_ok, stack = api.get_port_stack(recording["device_id"])
-        return api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})["sub_interfaces"]
+        ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        return resolve_port_relationships(ports, [], lag_patterns={})["sub_interfaces"]
 
     anonymized = anonymize_recording(rec)
     parent, child = _response(anonymized, "GET /api/v0/devices/1/ports")["ports"]
@@ -2304,7 +2298,7 @@ def test_a_controller_port_does_not_take_the_name_of_a_host_port():
     assert _response(anonymized, "GET /api/v0/devices/1/links")["links"][0]["remote_port"] == host["ifName"]
 
 
-def test_two_ports_with_the_same_two_names_keep_the_names_apart(recording_server):
+def test_two_ports_with_the_same_two_names_keep_the_names_apart():
     """Two names that the same two ports hold still conflict, so a sub-unit still finds its parent."""
     names = [("ether1", "ether1-red"), ("ether1-red", "ether1"), ("ether1.100", "ether9")]
     rec = _ports(
@@ -2313,20 +2307,17 @@ def test_two_ports_with_the_same_two_names_keep_the_names_apart(recording_server
             for i, (if_name, if_descr) in enumerate(names, 1)
         )
     )
-    rec["responses"]["GET /api/v0/devices/1/port_stack"] = {"status": "ok", "mappings": []}
 
     def resolve(recording):
-        _server, api = recording_server(recording)
-        _ports_ok, ports = api.get_ports(recording["device_id"])
-        _stack_ok, stack = api.get_port_stack(recording["device_id"])
-        relationships = api.resolve_port_relationships(ports["ports"], stack, lag_patterns={})
-        index = {port["port_id"]: i for i, port in enumerate(ports["ports"])}
+        ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        relationships = resolve_port_relationships(ports, [], lag_patterns={})
+        index = {port["port_id"]: i for i, port in enumerate(ports)}
         return {index[child]: index[parent] for child, parent in relationships["sub_interfaces"].items()}
 
     assert resolve(rec) == resolve(anonymize_recording(rec)) == {2: 0}
 
 
-def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
+def test_anonymization_keeps_each_name_relation_of_two_ports():
     """For each pair of names, the sub-interface edges and the ports a name finds stay the same."""
     names = [
         *("ether1", "ether1-red", "ether1_blue", "ether1.100", "ether1.100 to core", "ether1-red.100"),
@@ -2337,13 +2328,12 @@ def test_anonymization_keeps_each_name_relation_of_two_ports(recording_server):
         {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "ethernetCsmacd"}
         for i, (if_name, if_descr) in enumerate(((a, b) for a in names for b in names), 1)
     ]
-    _server, api = recording_server(_ports())
 
     def relations(rows):
         index = {row["port_id"]: i for i, row in enumerate(rows)}
         fields, found = ("ifName", "ifDescr"), {}
         for field in fields:
-            resolved = api.resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
+            resolved = resolve_port_relationships(rows, [], lag_patterns={}, interface_name_field=field)
             found[field] = {index[child]: index[parent] for child, parent in resolved["sub_interfaces"].items()}
         pairs = [(rows[0][a], rows[1][b]) for a in fields for b in fields]
         found["same name"] = [(a == b, a.casefold() == b.casefold()) for a, b in pairs]
