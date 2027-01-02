@@ -20,7 +20,7 @@ from django.urls import reverse
 from virtualization.models import VMInterface
 
 from netbox_librenms_plugin.models import InterfaceTypeMapping
-from netbox_librenms_plugin.server_mappings import read_mapping
+from netbox_librenms_plugin.server_mappings import read_mapping, release_server
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
     cable_together,
@@ -32,7 +32,12 @@ from netbox_librenms_plugin.tests.conftest import (
     make_virtual_chassis_members,
     make_vm,
 )
-from netbox_librenms_plugin.tests.mapping_fixtures import retire_into, seed_mapping, seed_stored_mapping
+from netbox_librenms_plugin.tests.mapping_fixtures import (
+    apply_mapping_change,
+    retire_into,
+    seed_mapping,
+    seed_stored_mapping,
+)
 from netbox_librenms_plugin.tests.mapping_prefetch_spy import spy_mapping_reads
 from netbox_librenms_plugin.tests.source_snapshot_helpers import (
     link_row,
@@ -1252,6 +1257,37 @@ def test_a_mapping_stored_after_the_preload_is_read_as_it_is_now():
     assert validation["existing_device"].pk == device.pk
     assert validation["existing_librenms_link"]["oob_id"] == 8295
     _assert_prefetched(spy)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("relinked", [False, True], ids=["unlinked", "relinked"])
+@pytest.mark.parametrize("model", ["device", "vm"])
+def test_an_identity_released_after_the_preload_matches_only_its_current_owner(model, relinked):
+    """Another writer releases the ID of the preloaded owner; the row must not show that owner as linked."""
+    from netbox_librenms_plugin.import_utils.device_operations import (
+        preload_import_objects,
+        validate_device_for_import,
+    )
+
+    def make(name):
+        return make_device(name) if model == "device" else make_vm(name, make_cluster(f"{name}-cluster"))
+
+    owner = seed_mapping(make(f"imp-released-{model}"), SERVER_KEY, own=7299)
+    next_owner = make(f"imp-released-next-{model}")
+    rows = [_import_row(7299, "imp-released-row")]
+
+    # The preload runs in the spy, so the spy sees the instances that it prefetched.
+    with spy_mapping_reads() as spy:
+        loaded = preload_import_objects(rows, SERVER_KEY)
+        apply_mapping_change(owner, release_server(owner, SERVER_KEY, clear_preference=True)).save()
+        if relinked:
+            seed_mapping(next_owner, SERVER_KEY, own=7299)
+        spy.reads.clear()
+        validation = validate_device_for_import(rows[0], server_key=SERVER_KEY, known_objects=loaded, use_sysname=False)
+
+    assert validation["existing_device"] == (next_owner if relinked else None)
+    assert validation["existing_match_type"] == ("librenms_id" if relinked else None)
+    assert not spy.unprefetched()
 
 
 @pytest.mark.django_db

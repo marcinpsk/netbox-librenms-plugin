@@ -1429,14 +1429,17 @@ def validate_device_for_import(  # noqa: C901
         server_key = api.server_key if api is not None else server_key
 
         def mapped(model):
-            if known_objects is not None:
-                return known_objects.find_identity(model, librenms_id)
-            return find_mapping(
-                model.objects.all(),
-                server=server_key,
-                identity=librenms_id,
-                roles=(MappingRole.OWN, MappingRole.OOB),
-            )
+            def find(queryset):
+                roles = (MappingRole.OWN, MappingRole.OOB)
+                return known(find_mapping(queryset, server=server_key, identity=librenms_id, roles=roles))
+
+            if known_objects is None:
+                return find(model.objects.all())
+            preloaded = known_objects.find_identity(model, librenms_id)
+            if preloaded is None:
+                return None
+            # Another writer can release the ID after the preload, so a preloaded owner must still hold it.
+            return find(model.objects.filter(pk=preloaded.pk)) or find(model.objects.all())
 
         # Check both scoped and legacy mappings for a VM first.
         try:
