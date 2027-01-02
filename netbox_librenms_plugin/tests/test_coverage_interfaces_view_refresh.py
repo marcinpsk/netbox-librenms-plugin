@@ -11,6 +11,7 @@ loopback LibreNMS, so the real ``LibreNMSAPI`` performs the HTTP calls.
 from functools import partial
 
 import pytest
+from django.utils.html import escape
 
 from netbox_librenms_plugin.tests.conftest import (
     bind_librenms_server,
@@ -279,6 +280,29 @@ class TestInterfaceRefreshOobMerge:
         assert rows["oob_incomplete"] is True
         assert [port["port_id"] for port in rows["ports"]] == [1]
         assert "/api/v0/devices/42/ports" in [r["path"] for r in librenms_server.requests]
+
+    def test_an_invalid_oob_link_gets_another_remedy_than_a_failed_fetch(self, client, librenms_server, settings):
+        """A refresh can repair a failed OOB fetch, but not an OOB controller id that is not valid."""
+        from django.urls import reverse
+
+        _bind_server(settings, librenms_server)
+        client.force_login(make_superuser())
+        remedies = {}
+        for name, librenms_id, oob_id in (("invalid", 61, "not-an-id"), ("fetch-failed", 62, 63)):
+            device = _map_device(make_device(f"iface-oob-{name}"), librenms_id, oob={"id": oob_id, "type": "idrac"})
+            librenms_server.ports_response(device_id=librenms_id, ports=[{"port_id": librenms_id, "ifName": "eth0"}])
+            response = client.post(
+                reverse("plugins:netbox_librenms_plugin:device_interface_sync", kwargs={"pk": device.pk}),
+                {"server_key": SERVER_KEY},
+                HTTP_HX_REQUEST="true",
+            )
+            context = response.context["interface_sync"]
+            (blocker,) = context["oob_blockers"]
+            _before, _blocker, after = response.content.decode().partition(escape(blocker))
+            remedies[name] = (context["oob_link_invalid"], after.partition("</div>")[0])
+
+        assert [invalid for invalid, _text in remedies.values()] == [True, False]
+        assert remedies["invalid"][1] != remedies["fetch-failed"][1]
 
 
 @pytest.mark.django_db

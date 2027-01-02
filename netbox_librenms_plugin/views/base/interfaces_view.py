@@ -477,6 +477,7 @@ class BaseInterfaceTableView(
         table_rows = None
         oob_incomplete = False
         oob_blockers = ()
+        oob_link_invalid = False
         relationship_diagnostics = None
         netbox_only_interfaces = []
         ignored_count = 0
@@ -536,6 +537,7 @@ class BaseInterfaceTableView(
             ports_data = assessment["ports"]
             oob_incomplete = assessment["oob_incomplete"]
             oob_blockers = assessment["oob_blockers"]
+            oob_link_invalid = assessment["oob_link_invalid"]
             # What the device's port_stack held and what each rule made of it, for the rows below.
             relationship_diagnostics = relationship_diagnostics_report(assessment, interface_name_field)
             matched_interface_ids = set()
@@ -794,6 +796,7 @@ class BaseInterfaceTableView(
             "migrated": migrated,
             "oob_incomplete": oob_incomplete,
             "oob_blockers": oob_blockers,
+            "oob_link_invalid": oob_link_invalid,
             "relationship_diagnostics": relationship_diagnostics,
         }
 
@@ -911,6 +914,7 @@ class BaseInterfaceTableView(
             "server_key": server_key,
             "oob_incomplete": rows["oob_incomplete"],
             "oob_blockers": rows["oob_blockers"],
+            "oob_link_invalid": rows["oob_link_invalid"],
             "relationship_diagnostics": rows["relationship_diagnostics"],
             "hidden_ipam_permissions": hidden_ipam_permissions,
             "vlan_scope_incomplete": vlan_scope_incomplete,

@@ -6,7 +6,7 @@ and it writes nothing, so the tab, the verify, the sync and the relationship act
 """
 
 from netbox_librenms_plugin.acquisition.registry import Resource
-from netbox_librenms_plugin.acquisition.resources import blocked_scopes, device_os
+from netbox_librenms_plugin.acquisition.resources import blocked_scopes, device_os, oob_link_invalid
 from netbox_librenms_plugin.constants import MAIN_INVENTORY_SOURCE, OOB_INVENTORY_SOURCE
 from netbox_librenms_plugin.interface_relationships import resolve_port_relationships
 from netbox_librenms_plugin.models import PortStackLagPattern
@@ -128,13 +128,14 @@ def assess_interfaces(snapshot, interface_name_field):
     Host rows come first, then the OOB controller's rows. The relationships come from the host rows
     only, with the name rules stored now for the device's OS. A blocked OOB scope leaves the OOB rows
     out and sets ``oob_incomplete``, so the shared-LOM state is unknown; ``oob_blockers`` names the failed sources.
+    ``oob_link_invalid`` tells that the user must correct the OOB link, because a refresh cannot.
 
     Args:
         snapshot (SourceSnapshot): A stored snapshot that holds the interfaces resource.
         interface_name_field (str): The port field that names an interface.
 
     Returns:
-        dict: ``ports``, ``port_stack_relationships``, ``oob_incomplete`` and ``oob_blockers``.
+        dict: ``ports``, ``port_stack_relationships``, ``oob_incomplete``, ``oob_blockers`` and ``oob_link_invalid``.
 
     Raises:
         ValueError: The snapshot's host scope is blocked, so it holds no host rows to assess.
@@ -169,4 +170,5 @@ def assess_interfaces(snapshot, interface_name_field):
         "port_stack_relationships": relationships,
         "oob_incomplete": bool(oob_blockers),
         "oob_blockers": oob_blockers,
+        "oob_link_invalid": oob_link_invalid(snapshot, resource),
     }

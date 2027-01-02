@@ -78,10 +78,15 @@ OOB_ACQUIRERS = {
 }
 
 
+def oob_link_invalid(snapshot, resource):
+    """Return whether the resource's owner links an OOB controller with no valid id, which a refresh cannot repair."""
+    oob = snapshot.resources[resource].oob
+    return oob is not None and oob.state is MappingState.INVALID
+
+
 def _blockers(snapshot, resource, parts, role=MappingRole.OWN):
     """Return a blocker for each part that was not obtained; a part that is not applicable blocks nothing."""
-    oob = snapshot.resources[resource].oob
-    if role is MappingRole.OOB and oob is not None and oob.state is MappingState.INVALID:
+    if role is MappingRole.OOB and oob_link_invalid(snapshot, resource):
         return (Blocker("oob", "the linked OOB controller has no valid LibreNMS id"),)
     return tuple(
         Blocker.of(record)
