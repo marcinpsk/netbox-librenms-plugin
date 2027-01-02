@@ -35,6 +35,7 @@ from netbox_librenms_plugin.sync_cache import (
     schedule_request_cache_mutation,
     sync_subject_key,
 )
+from netbox_librenms_plugin.transactions import atomic_with_events, outside_change_scope, saved_in_scope
 from netbox_librenms_plugin.utils import (
     DEVICE_IP_FK_FIELDS,
     DEVICE_IP_FK_LABELS,
@@ -255,10 +256,11 @@ def _reconcile_donor_device_ip_fks(donor, winner):
         winner: The device that received the moved interface/IP.
 
     Returns:
-        list: Human-readable notes describing what was reconciled (for the response
-            message).
+        tuple: Human-readable notes describing what was reconciled (for the response
+            message), and the devices that were saved.
     """
     notes = []
+    saved = []
     # Drive the loop off utils.DEVICE_IP_FK_FIELDS — the canonical list set_device_ip_fk()
     # validates against — so a fourth device IP FK added there is reconciled here too instead of
     # being silently skipped by a stale hardcoded copy. The labels are display-only.
@@ -305,11 +307,13 @@ def _reconcile_donor_device_ip_fks(donor, winner):
             # stabilized first line; the helper is the shared backstop).
             set_device_ip_fk(donor, field, None)
             set_device_ip_fk(winner, field, ip)
+            saved += [donor, winner]
             notes.append(f"transferred donor {human} to {winner.name}")
         else:
             set_device_ip_fk(donor, field, None)
+            saved.append(donor)
             notes.append(f"cleared donor {human} (winner already had a {human})")
-    return notes
+    return notes, saved
 
 
 class _BaseMoveToWinnerView(
@@ -443,6 +447,19 @@ class _BaseMoveToWinnerView(
             )
         return donor, winner, None
 
+    def _refuse_rows_outside_change_scope(self, request, rows):
+        """
+        Roll the move back and return the refusal when a written row left the user's change scope, else None.
+
+        Call it after the last write, inside the move's atomic block: a constrained grant decides on
+        the saved rows, as NetBox's edit views check.
+        """
+        outside = next((row for row in rows if not saved_in_scope(row, request.user, "change")), None)
+        if outside is None:
+            return None
+        transaction.set_rollback(True)
+        return self._fail(request, str(outside_change_scope(outside)), status=403)
+
 
 def _refresh_cable_termination_caches(interface):
     """
@@ -553,7 +570,7 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
             )
 
         with claim_sync_subjects(sync_subject_key(donor), sync_subject_key(winner)):
-            with transaction.atomic():
+            with atomic_with_events():
                 donor, winner, err = self._lock_donor_winner_and_reverify(request, donor, winner, server_key)
                 if err is not None:
                     return err
@@ -711,13 +728,15 @@ class MoveInterfaceToWinnerView(_BaseMoveToWinnerView):
                 # primary_ip4/primary_ip6/oob_ip; reconcile those device FKs so the donor isn't
                 # left referencing an address now on a winner-owned interface.
                 try:
-                    notes = _reconcile_donor_device_ip_fks(donor, winner)
+                    notes, saved_devices = _reconcile_donor_device_ip_fks(donor, winner)
                 except ValueError as exc:
                     # A corrupt donor IP FK (e.g. a primary_ip4 referencing an IPv6 address) makes
                     # set_device_ip_fk() refuse the transfer. Fail closed — roll back the whole move
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
+                if refusal := self._refuse_rows_outside_change_scope(request, [interface, *dependents, *saved_devices]):
+                    return refusal
 
             message = f"Moved interface '{interface.name}' to {winner.name}."
             if dependents:
@@ -789,7 +808,7 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
             )
 
         with claim_sync_subjects(sync_subject_key(donor), sync_subject_key(winner)):
-            with transaction.atomic():
+            with atomic_with_events():
                 donor, winner, err = self._lock_donor_winner_and_reverify(request, donor, winner, server_key)
                 if err is not None:
                     return err
@@ -827,13 +846,15 @@ class MoveIPAddressToWinnerView(_BaseMoveToWinnerView):
                 # reconcile those device FKs so the donor isn't left referencing an address now on a
                 # winner-owned interface.
                 try:
-                    notes = _reconcile_donor_device_ip_fks(donor, winner)
+                    notes, saved_devices = _reconcile_donor_device_ip_fks(donor, winner)
                 except ValueError as exc:
                     # A corrupt donor IP FK (e.g. a primary_ip4 referencing an IPv6 address) makes
                     # set_device_ip_fk() refuse the transfer. Fail closed — roll back the whole move
                     # rather than 500ing or leaving the donor with a dangling FK NetBox rejects.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot reconcile donor IP assignments: {exc}", status=409)
+                if refusal := self._refuse_rows_outside_change_scope(request, [ip, *saved_devices]):
+                    return refusal
 
             message = f"Moved IP {ip.address} to {winner.name} interface '{winner_iface.name}'."
             if notes:
@@ -896,7 +917,7 @@ class TransferDeviceIPView(_BaseMoveToWinnerView):
             )
 
         with claim_sync_subjects(sync_subject_key(donor), sync_subject_key(winner)):
-            with transaction.atomic():
+            with atomic_with_events():
                 donor, winner, err = self._lock_donor_winner_and_reverify(request, donor, winner, server_key)
                 if err is not None:
                     return err
@@ -965,6 +986,8 @@ class TransferDeviceIPView(_BaseMoveToWinnerView):
                     # 500ing or leaving the donor's FK cleared with the winner's left unset.
                     transaction.set_rollback(True)
                     return self._fail(request, f"Cannot transfer {human}: {exc}", status=409)
+                if refusal := self._refuse_rows_outside_change_scope(request, [donor, winner]):
+                    return refusal
 
             schedule_request_cache_mutation(request, donor, SyncTab.IP_ADDRESSES, server_key)
             _schedule_winner_cache_mutation(request, winner, SyncTab.IP_ADDRESSES, server_key)

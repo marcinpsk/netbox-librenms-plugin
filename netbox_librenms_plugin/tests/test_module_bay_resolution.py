@@ -230,6 +230,7 @@ class TestInstallSingleResolutionPaths:
     def _install(device, item, index_map=None, *, placement, installed_for=None, **overrides):
         from dcim.models import Interface, Module, ModuleBay
 
+        from netbox_librenms_plugin.interface_sync import collect_component_writes
         from netbox_librenms_plugin.module_writes import lock_module_write, observe_module_write
         from netbox_librenms_plugin.views.sync.modules import (
             InstallBranchView,
@@ -251,16 +252,18 @@ class TestInstallSingleResolutionPaths:
         kwargs["write_scope"] = scope
         kwargs.update(overrides)
         index_map = index_map if index_map is not None else {item["entPhysicalIndex"]: item}
-        return InstallBranchView._install_single(
-            device,
-            item,
-            _resolve_install_module_type(device, item, module_types, {mt.pk for mt in module_types.values()}),
-            placement=placement,
-            installed_for=installed_for or {},
-            naming_map=index_map,
-            ancestry_map=index_map,
-            **kwargs,
-        )
+        # The views run the installer in the final write check; these tests read the installer only.
+        with collect_component_writes(None):
+            return InstallBranchView._install_single(
+                device,
+                item,
+                _resolve_install_module_type(device, item, module_types, {mt.pk for mt in module_types.values()}),
+                placement=placement,
+                installed_for=installed_for or {},
+                naming_map=index_map,
+                ancestry_map=index_map,
+                **kwargs,
+            )
 
     def test_a_row_below_a_provider_never_takes_a_sibling_modules_bay(self):
         """The provider's module owns no bay of the row's name; a sibling's unique bay of that name stays out."""

@@ -456,13 +456,14 @@ class TestDeviceIPReconciliation:
         donor.primary_ip4 = address
         donor.save(update_fields=["primary_ip4"])
 
-        notes = _reconcile_donor_device_ip_fks(donor, winner)
+        notes, saved = _reconcile_donor_device_ip_fks(donor, winner)
 
         donor.refresh_from_db()
         winner.refresh_from_db()
         assert donor.primary_ip4 is None
         assert winner.primary_ip4 == address
         assert any("transferred" in note for note in notes)
+        assert saved == [donor, winner]
 
     def test_reconciliation_ignores_address_on_unrelated_device(self):
         donor = make_device("reconcile-ignore-donor")
@@ -472,13 +473,13 @@ class TestDeviceIPReconciliation:
         donor.primary_ip4 = address
         donor.save(update_fields=["primary_ip4"])
 
-        notes = _reconcile_donor_device_ip_fks(donor, winner)
+        notes, saved = _reconcile_donor_device_ip_fks(donor, winner)
 
         donor.refresh_from_db()
         winner.refresh_from_db()
         assert donor.primary_ip4 == address
         assert winner.primary_ip4 is None
-        assert notes == []
+        assert (notes, saved) == ([], [])
 
     def test_set_device_ip_fk_enforces_interface_ownership_and_family(self):
         device = make_device("set-ip-device")

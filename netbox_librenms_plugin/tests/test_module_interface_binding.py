@@ -436,9 +436,13 @@ class TestVCNameNormalizationScopes:
         return device, module, interface
 
     def _normalize(self, device, module, changeable, deletable):
+        from dcim.models import Interface
+
         from netbox_librenms_plugin.views.sync.modules import _normalize_module_interface_names_for_vc_member
 
-        return _normalize_module_interface_names_for_vc_member(device, module, changeable, deletable)
+        # Each module interface of these tests stands for one that the install created.
+        created = set(Interface.objects.filter(module=module).values_list("pk", flat=True))
+        return _normalize_module_interface_names_for_vc_member(device, module, changeable, deletable, created)
 
     def test_an_interface_outside_the_change_grant_is_skipped(self):
         from dcim.models import Interface
