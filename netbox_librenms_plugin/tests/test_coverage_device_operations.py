@@ -596,12 +596,16 @@ class TestSerialRoleDecision:
         )
 
     def test_same_name_unlinked_device_is_a_plain_link(self):
+        from netbox_librenms_plugin.import_utils.device_operations import _describe_link_note
+
         device = make_device("serial-link")
         result = self._role(device, _device_payload(5301, hostname=device.name, sysName=device.name))
 
         assert result["serial_action"] == "link"
         assert result["oob_candidate"] is None
-        assert any("serial and hostname already exists" in warning for warning in result["warnings"])
+        (warning,) = result["warnings"]
+        assert "serial and hostname already exists" in warning
+        assert _describe_link_note(None) in warning
 
     def test_incoming_controller_is_an_oob_candidate(self):
         device = make_device("serial-host")
