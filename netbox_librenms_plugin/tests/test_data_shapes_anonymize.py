@@ -9,7 +9,9 @@ import re
 import pytest
 
 from netbox_librenms_plugin.data_shapes.anonymize import anonymize_recording, find_pii, pseudonymize_os
+from netbox_librenms_plugin.interface_relationships import resolve_port_relationships
 from netbox_librenms_plugin.serial_utils import map_sensors_to_serial_links
+from netbox_librenms_plugin.tests.conftest import name_rules
 from netbox_librenms_plugin.tests.recordings import load_recording
 
 
