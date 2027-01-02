@@ -199,7 +199,9 @@ def test_duplicate_canonical_vlan_vid_rows_are_blocked_on_render_and_post(client
         {"vlan_vlan": "0501", "vlan_name": "Second duplicate"},
     ]
     comparison_view = DeviceVLANTableView()
-    compared_rows = compare_rows(source_rows, lookup_maps=comparison_view._build_vlan_lookup_maps([], devices=[]), subject=None)
+    compared_rows = compare_rows(
+        source_rows, lookup_maps=comparison_view._build_vlan_lookup_maps([], devices=[]), subject=None
+    )
     table = LibreNMSVLANTable(compared_rows)
     request = RequestFactory().get("/")
     request.user = AnonymousUser()
