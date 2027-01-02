@@ -497,7 +497,7 @@ class SyncVLANsView(
         rows = assess(
             snapshot,
             subject=obj,
-            lookup_maps=self._build_vlan_lookup_maps(groups, user=request.user),
+            lookup_maps=self._build_vlan_lookup_maps(groups, devices=[obj], user=request.user),
             context=intent.IntentContext(request.user.pk, (obj._meta.label_lower, obj.pk), self._post_server_key),
             choices=choices,
             vids=set(choices),
@@ -517,11 +517,14 @@ class SyncVLANsView(
             if isinstance(operation, VLANUpdate) and not operation.renames:
                 messages.info(request, f"VLAN {vid}: unchanged.")
                 continue
-            group = next((group for group in groups if group.pk == operation.choices.group), None)
+            scope = next((group for group in groups if group.pk == operation.choices.group), None)
+            if isinstance(operation, VLANUpdate) and operation.assumptions.target.site is not None:
+                # A VLAN without a group that fits the device is at the device's site or at no site.
+                scope = scope or obj.site
             entries.append(
                 {
                     "vid": vid,
-                    "group": str(group) if group is not None else "Global",
+                    "group": str(scope or "Global"),
                     "current_name": operation.assumptions.target.name if isinstance(operation, VLANUpdate) else None,
                     "proposed_name": operation.effects.name,
                     "token": matched[0]["confirmation_intent"],

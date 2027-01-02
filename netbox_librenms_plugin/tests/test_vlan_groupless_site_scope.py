@@ -23,7 +23,14 @@ from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interf
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping
 from netbox_librenms_plugin.tests.source_snapshot_helpers import port_vlans
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
-from netbox_librenms_plugin.tests.vlan_intent_helpers import reassess, row_tokens, seed_vlans, sync, tab_tokens
+from netbox_librenms_plugin.tests.vlan_intent_helpers import (
+    reassess,
+    row_tokens,
+    seed_vlans,
+    sync,
+    sync_url,
+    tab_tokens,
+)
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 
 LIBRENMS_ID = 4300
@@ -347,3 +354,22 @@ def test_the_vlan_tab_skips_a_vlan_that_moves_to_another_site_before_the_row_loc
         (global_vlan.pk, "global", None),
         (local.pk, current_name, other_site.pk),
     }
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("current_name", ["old", None], ids=["at-the-site", "at-another-site"])
+def test_the_vlan_review_step_reads_only_the_vlans_that_the_device_may_use(client, current_name):
+    """The review page names the site of a VLAN at the device's site, and offers a create for a VLAN elsewhere."""
+    device = _device_with_vlan_row(f"groupless-review-{current_name}", "new")
+    VLAN.objects.create(vid=1, name="old", site=device.site if current_name else _other_site())
+    client.force_login(make_superuser(f"groupless-review-{current_name}-user"))
+
+    response = client.post(
+        sync_url(device),
+        {"server_key": "default", "action": "create_vlans", "review_choices": "1", "select": ["1"], "vlan_group_1": ""},
+    )
+
+    assert response.status_code == 200
+    assert [(entry["current_name"], entry["group"]) for entry in response.context["conflicts"]] == [
+        (current_name, device.site.name if current_name else "Global")
+    ]
