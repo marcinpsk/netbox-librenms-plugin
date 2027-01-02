@@ -14,6 +14,12 @@ logger = logging.getLogger(__name__)
 # reader agree on the slot names rather than each hard-coding the strings.
 MERGE_CANDIDATE_SLOTS = ("host_named", "oob_named")
 
+# The match types of a row whose LibreNMS ID the matched object already holds.
+LINKED_MATCHES = ("librenms_id", "librenms_oob")
+
+# The ``serial_action`` of a row that matches two objects, when the viewer may not see both of them.
+MERGE_WITHHELD = "merge_withheld"
+
 
 def merge_candidate_pks(validation: dict) -> set:
     """
@@ -253,8 +259,8 @@ def apply_merge_candidates(
 
     Args:
         result: Validation dict produced by validate_device_for_import()
-        host_named: Dict {pk, name, librenms_link} for the hostname-matched device
-        oob_named: Dict {pk, name, librenms_link} for the serial-matched device
+        host_named: Dict {pk, name, model_name} for the hostname-matched device
+        oob_named: Dict {pk, name, model_name} for the serial-matched device
         warning: Warning string describing the merge situation
 
     """

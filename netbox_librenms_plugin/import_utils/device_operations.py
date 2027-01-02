@@ -11,7 +11,18 @@ from tenancy.models import Tenant
 from virtualization.models import Cluster, VirtualMachine
 
 from ..constants import is_librenms_placeholder, normalize_oob_type
-from ..identity_rule import ANOTHER_DEVICE_ROW, REFUSALS, CheckedRow, Declared, Kind, Signal, Verdict, check_row
+from ..identity_rule import (
+    ANOTHER_DEVICE_ROW,
+    REFUSALS,
+    CheckedRow,
+    Declared,
+    Kind,
+    RowFacts,
+    Signal,
+    Verdict,
+    check_row,
+    host_verdict,
+)
 from ..import_validation_helpers import (
     apply_merge_candidates,
     apply_oob_detection_result,
@@ -61,6 +72,8 @@ from netbox_librenms_plugin.server_mappings import (
     IdentityBusy,
     MappingRole,
     assign_own,
+    chassis_holder_refusal,
+    chassis_links,
     find_mapping,
     lock_librenms_id_assignment,
     persist_mapping,
@@ -132,6 +145,15 @@ def _detect_oob_type_from_name(name):
     return normalize_oob_type(name, "")
 
 
+def oob_type_of_row(libre_device: dict) -> str:
+    """Return the type of a LibreNMS row that is a controller: from its OS or hardware, its name, or the generic one."""
+    return (
+        normalize_oob_type(libre_device.get("os", ""), libre_device.get("hardware", ""))
+        or _detect_oob_type_from_name(libre_device.get("hostname") or libre_device.get("sysName") or "")
+        or "oob"
+    )
+
+
 def _describe_existing_librenms_link(obj, server_key):
     """
     Describe the current LibreNMS linkage on a NetBox object.
@@ -145,8 +167,9 @@ def _describe_existing_librenms_link(obj, server_key):
         server_key (str): The LibreNMS server key to read linkage for.
 
     Returns:
-        dict: ``{"host_id": int|None, "oob_id": int|None, "oob_type": str|None}``
-            summarising the ``librenms_id`` custom field for *server_key*.
+        dict: ``{"host_id": int|None, "oob_id": int|None, "oob_type": str|None, "held_elsewhere": bool}``
+            summarising the ``librenms_id`` custom field for *server_key*. ``held_elsewhere`` tells that *obj*
+            has no link and another member of its virtual chassis holds one.
 
     """
     mapping = read_mapping(obj)
@@ -156,6 +179,8 @@ def _describe_existing_librenms_link(obj, server_key):
         info["oob_id"] = entry.oob_id
         if isinstance(entry.oob_type, str) and entry.oob_type:
             info["oob_type"] = entry.oob_type
+    linked = info["host_id"] is not None or info["oob_id"] is not None
+    info["held_elsewhere"] = not linked and bool(chassis_holder_refusal(chassis_links(obj, server_key), obj.pk))
     return info
 
 
@@ -175,7 +200,8 @@ def _describe_link_note(existing_link):
 
     Returns:
         str: One of "currently linked to LibreNMS device #N", "currently linked to LibreNMS
-            as an OOB controller", or "not linked to LibreNMS".
+            as an OOB controller", "linked to LibreNMS through another member of its virtual chassis",
+            or "not linked to LibreNMS".
 
     """
     link = existing_link or {}
@@ -183,6 +209,8 @@ def _describe_link_note(existing_link):
         return f"currently linked to LibreNMS device #{link['host_id']}"
     if link.get("oob_id"):
         return "currently linked to LibreNMS as an OOB controller"
+    if link.get("held_elsewhere"):
+        return "linked to LibreNMS through another member of its virtual chassis"
     return "not linked to LibreNMS"
 
 
@@ -499,14 +527,9 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     # --- Compute all values before mutating result ---
     oob_candidate_data = None
     if oob_possible:
-        inferred_oob_type = (
-            oob_type_from_libre
-            or _detect_oob_type_from_name(libre_device.get("hostname") or libre_device.get("sysName") or "")
-            or "oob"
-        )
         oob_candidate_data = {
             "device": existing_by_serial,
-            "type": inferred_oob_type,
+            "type": oob_type_of_row(libre_device),
             "version": libre_device.get("version") or None,
             "ip": libre_device.get("ip") or None,
         }
@@ -576,6 +599,37 @@ def _detect_serial_match_role(existing_by_serial, existing_link, hostname, seria
     }
 
 
+def attach_basis_holds(matched, libre_device: dict, validation: dict, server_key: str, declared) -> bool:
+    """
+    Return whether the LibreNMS row is still the OOB controller of the Device *matched* that *validation* found.
+
+    The name, the serial or the address of the row must still identify *matched* alone. Then the identity rule
+    must see a controller in the row, or the serial match must still give the row the controller's role.
+    """
+    serial = normalize_serial(libre_device.get("serial"))
+    match = validation.get("existing_match_type")
+    by_serial = match == "serial"
+    if by_serial:
+        found = [device.pk for device in devices_with_serial(serial)] == [matched.pk]
+    elif match == "hostname":
+        named = Device.objects.filter(name__iexact=validation["resolved_name"]).values_list("pk", flat=True)
+        found = list(named[:2]) == [matched.pk]
+    else:
+        owner, ambiguous, _rows = resolve_device_by_host_ip(libre_device.get("ip"))
+        found = not ambiguous and isinstance(owner, Device) and owner.pk == matched.pk
+    if not found:
+        return False
+    facts = RowFacts.from_row(libre_device)
+    if host_verdict(matched, server_key, facts, signal=Signal.NEW, declared=declared).controller_evidence:
+        return True
+    if not by_serial:
+        return False
+    link = _describe_existing_librenms_link(matched, server_key)
+    name = validation["resolved_name"]
+    role = _detect_serial_match_role(matched, link, name, serial, libre_device, server_key)
+    return role["oob_candidate"] is not None
+
+
 def validate_device_for_import(  # noqa: C901
     libre_device: dict,
     import_as_vm: bool = False,
@@ -637,7 +691,8 @@ def validate_device_for_import(  # noqa: C901
                 'existing_librenms_link': dict or None,  # {host_id, oob_id, oob_type} current linkage
                     # of the matched object (devices; VMs get a host_id-only variant)
                 'serial_action': str or None,  # None, 'link', 'conflict', 'update_serial',
-                    # 'hostname_differs', 'oob_candidate', 'promote_to_host', 'merge_netbox_devices'
+                    # 'hostname_differs', 'oob_candidate', 'promote_to_host', 'merge_netbox_devices';
+                    # 'merge_withheld' is set only for a viewer who may not see both devices
                 'serial_confirmed': bool,  # librenms_id match and serial matches
                 'serial_duplicate': bool,  # Incoming serial already on a different device
                 'serial_role_choice_available': bool,  # Both oob_candidate and promote_to_host valid
@@ -735,7 +790,7 @@ def validate_device_for_import(  # noqa: C901
         "oob_candidate": None,  # dict {device, type, version, ip} when oob_candidate detected
         # promote_to_host is only set when the host-promotion path is available; absent otherwise.
         "existing_librenms_link": None,  # dict {host_id, oob_id, oob_type} describing existing device's current LibreNMS linkage
-        "merge_candidates": None,  # dict {host_named: {pk,name,librenms_link}, oob_named: {pk,name,librenms_link}} when two NB devices look like the same physical box
+        "merge_candidates": None,  # dict {host_named: {pk,name,model_name}, oob_named: {pk,name,model_name}} when two NB devices look like the same physical box
         "name_matches": False,  # True when existing device name matches LibreNMS sysName
         "name_sync_available": False,  # True when existing device name differs from sysName
         "suggested_name": None,  # sysName to suggest when name_sync_available is True
@@ -1281,7 +1336,6 @@ def validate_device_for_import(  # noqa: C901
                                 host_named={
                                     "pk": _hostname_match.pk,
                                     "name": _hostname_match.name,
-                                    "librenms_link": host_link,
                                     # Carry the concrete model so bulk-collision detection keys the
                                     # right bucket. Stage-2 merge is Device-only today (gated on
                                     # not import_as_vm), but reading it from the object future-proofs
@@ -1291,7 +1345,6 @@ def validate_device_for_import(  # noqa: C901
                                 oob_named={
                                     "pk": _serial_match.pk,
                                     "name": _serial_match.name,
-                                    "librenms_link": oob_link,
                                     "model_name": _serial_match._meta.model_name,
                                 },
                                 warning=(
@@ -1363,19 +1416,7 @@ def validate_device_for_import(  # noqa: C901
                         # wrongly read is_oob_ip as False.
                         is_oob_ip = device.oob_ip_id is not None and matching_ips.filter(pk=device.oob_ip_id).exists()
                         has_primary_ip = bool(device.primary_ip4_id or device.primary_ip6_id)
-                        # When the incoming IP already IS the device's oob_ip this is an OOB
-                        # candidate regardless of whether the LibreNMS os/hardware tokens let us
-                        # classify a type. Requiring oob_type here silently downgrades such a row
-                        # to a plain primary-IP match and loses the OOB action flow, so infer a
-                        # type from the hostname (or a generic "oob" fallback), mirroring the
-                        # serial-match branch above.
-                        inferred_oob_type = (
-                            oob_type
-                            or _detect_oob_type_from_name(
-                                libre_device.get("hostname") or libre_device.get("sysName") or ""
-                            )
-                            or "oob"
-                        )
+                        # A row at the device's oob_ip is an OOB candidate, also when nothing names its type.
                         if is_oob_ip or (oob_type and not has_primary_ip):
                             if not read_mapping(device).has_oob(server_key):
                                 result["existing_device"] = device
@@ -1383,7 +1424,7 @@ def validate_device_for_import(  # noqa: C901
                                 result["serial_action"] = "oob_candidate"
                                 result["oob_candidate"] = {
                                     "device": device,
-                                    "type": inferred_oob_type,
+                                    "type": oob_type_of_row(libre_device),
                                     "version": libre_device.get("version") or None,
                                     "ip": libre_device.get("ip") or None,
                                 }

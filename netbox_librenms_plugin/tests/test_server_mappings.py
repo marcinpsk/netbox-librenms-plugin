@@ -8,6 +8,7 @@ marker; a test puts a built change on its object with ``apply_mapping_change``.
 """
 
 import itertools
+import re
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
@@ -23,11 +24,9 @@ from netbox_librenms_plugin.server_mappings import (
     PreferenceStatus,
     assign_own,
     assign_port,
-    attach_oob,
     chassis_holder_refusal,
     chassis_links,
     clear_oob,
-    convert_legacy,
     find_mapping,
     find_port_owner,
     port_holders,
@@ -35,6 +34,7 @@ from netbox_librenms_plugin.server_mappings import (
     identity_q,
     mapped_device_servers,
     mark_migrated,
+    merge_geometry,
     merge_links,
     name_match_may_be_port,
     read_mapping,
@@ -50,7 +50,12 @@ from netbox_librenms_plugin.tests.conftest import (
     transactional_db_with_all_apps,
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import (
+    accepted,
     apply_mapping_change,
+    legacy_change,
+    merge_change,
+    merge_verdicts,
+    oob_change,
     own_id_change,
     own_id_verdict,
     seed_mapping,
@@ -93,7 +98,7 @@ def _decoded(value):
 
 def _merge_into_winner(winner, donor, server):
     """Build the merge, put the winner's side on *winner*, and return the summary."""
-    merge = merge_links(winner, donor, server)
+    merge = merge_change(winner, donor, server)
     apply_mapping_change(winner, merge.winner)
     return merge.summary
 
@@ -913,27 +918,27 @@ class TestConvertLegacy:
 
     def test_returns_true_when_migrated(self):
 
-        assert convert_legacy(_dev(42), "default").changed is True
+        assert legacy_change(_dev(42), "default").changed is True
 
     def test_migrates_integer_to_dict_format(self):
 
         dev = _dev(42)
-        apply_mapping_change(dev, convert_legacy(dev, "production"))
+        apply_mapping_change(dev, legacy_change(dev, "production"))
         assert stored_mapping_for_test(dev) == {"production": 42}
 
     def test_returns_false_when_already_dict(self):
 
-        assert convert_legacy(_dev({"default": 42}), "default").changed is False
+        assert legacy_change(_dev({"default": 42}), "default").changed is False
 
     def test_returns_false_when_value_is_none(self):
 
-        assert convert_legacy(_dev(None), "default").changed is False
+        assert legacy_change(_dev(None), "default").changed is False
 
     def test_returns_false_for_boolean_value(self):
         """A bool is an int subclass, so True/False must not be migrated."""
 
         dev = _dev(True)
-        assert convert_legacy(dev, "default").changed is False
+        assert legacy_change(dev, "default").changed is False
         assert stored_mapping_for_test(dev) is True  # unchanged
 
     def test_does_not_save(self):
@@ -941,13 +946,13 @@ class TestConvertLegacy:
         from dcim.models import Device
 
         dev = _dev(7)
-        apply_mapping_change(dev, convert_legacy(dev, "default"))
+        apply_mapping_change(dev, legacy_change(dev, "default"))
         assert stored_mapping_for_test(Device.objects.get(pk=dev.pk)) == 7
 
     def test_preserves_value_in_migrated_dict(self):
 
         dev = _dev(99)
-        apply_mapping_change(dev, convert_legacy(dev, "secondary"))
+        apply_mapping_change(dev, legacy_change(dev, "secondary"))
         assert stored_mapping_for_test(dev)["secondary"] == 99
 
 
@@ -972,7 +977,7 @@ class TestLibreNMSIdRoundtrip:
     def test_migrate_then_get_returns_value(self):
 
         dev = _dev(55)
-        apply_mapping_change(dev, convert_legacy(dev, "default"))
+        apply_mapping_change(dev, legacy_change(dev, "default"))
         assert read_mapping(dev).own_id("default") == 55
 
 
@@ -1183,13 +1188,13 @@ class TestConvertLegacyRejectsNonPositive:
     def test_zero_is_not_migrated(self):
 
         obj = _dev(0)
-        assert convert_legacy(obj, "default").changed is False
+        assert legacy_change(obj, "default").changed is False
         assert stored_mapping_for_test(obj) == 0  # left untouched, not {"default": 0}
 
     def test_negative_is_not_migrated(self):
 
         obj = _dev("-5")
-        assert convert_legacy(obj, "default").changed is False
+        assert legacy_change(obj, "default").changed is False
         assert stored_mapping_for_test(obj) == "-5"
 
 
@@ -1267,7 +1272,7 @@ class TestOOBHelpers:
         """attach_oob stores only id + type; ip/version are not persisted."""
 
         dev = _dev({"primary": 42})
-        apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="drac"))
+        apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="drac"))
         assert stored_mapping_for_test(dev)["primary"]["oob"] == {"id": 17, "type": "drac"}
         assert read_mapping(dev).oob_id("primary") == 17
 
@@ -1275,7 +1280,7 @@ class TestOOBHelpers:
         """attach_oob promotes a bare-int entry to dict form, preserving the main id."""
 
         dev = _dev({"primary": 42})
-        apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))
+        apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
         assert read_mapping(dev).own_id("primary") == 42
 
     def test_set_oob_fails_closed_on_non_positive_int_host_id(self):
@@ -1284,47 +1289,47 @@ class TestOOBHelpers:
         for bad in (0, -5):
             dev = _dev({"primary": bad})
             with pytest.raises(ValueError, match="not a valid id"):
-                apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))
+                apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_rejects_unknown_type(self):
         """attach_oob raises ValueError for a type that doesn't match OOB_TYPE_PATTERN."""
 
         dev = _dev({"primary": 42})
         with pytest.raises(ValueError, match="does not match any known OOB type"):
-            apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="ubuntu"))
+            apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="ubuntu"))
 
     def test_set_oob_fails_closed_on_corrupt_host_string(self):
         """A non-empty, unparseable stored host id must raise rather than be collapsed to {}."""
 
         dev = _dev({"primary": "not-an-id"})
         with pytest.raises(ValueError, match="not a valid id"):
-            apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))
+            apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_fails_closed_on_corrupt_dict_host_id(self):
         """A dict-form entry with a non-empty unparseable host id (e.g. {"id": "abc"}) must raise."""
 
         dev = _dev({"primary": {"id": "abc"}})
         with pytest.raises(ValueError, match="not a valid id"):
-            apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))
+            apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))
 
     def test_set_oob_lenient_on_dict_without_host_id(self):
         """A dict entry with no host id (absent/None) stays lenient — OOB is attached."""
 
         dev = _dev({"primary": {"id": None}})
-        apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))  # must not raise
+        apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))  # must not raise
         assert stored_mapping_for_test(dev)["primary"]["oob"] == {"id": 17, "type": "idrac"}
 
     def test_set_oob_lenient_on_empty_host_string(self):
         """An empty/whitespace host string is treated leniently (→ fresh dict), not an error."""
 
         dev = _dev({"primary": "   "})
-        apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="idrac"))  # must not raise
+        apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="idrac"))  # must not raise
 
     def test_set_oob_accepts_generic_oob_sentinel(self):
         """attach_oob must accept "oob" as a generic fallback type."""
 
         dev = _dev({"default": 99})
-        apply_mapping_change(dev, attach_oob(dev, "default", 55, oob_type="oob"))
+        apply_mapping_change(dev, oob_change(dev, "default", 55, oob_type="oob"))
         entry = read_mapping(dev).server("default")
         assert entry.oob_recorded
         assert entry.oob_id == 55
@@ -1334,7 +1339,7 @@ class TestOOBHelpers:
         """The "oob" sentinel is accepted case-insensitively (OOB, Oob, etc.)."""
 
         dev = _dev({"default": 99})
-        apply_mapping_change(dev, attach_oob(dev, "default", 55, oob_type="OOB"))  # should not raise
+        apply_mapping_change(dev, oob_change(dev, "default", 55, oob_type="OOB"))  # should not raise
         assert stored_mapping_for_test(dev)["default"]["oob"]["type"] == "oob"
 
     def test_set_oob_does_not_save(self):
@@ -1342,7 +1347,7 @@ class TestOOBHelpers:
         from dcim.models import Device
 
         dev = _dev({"primary": 42})
-        apply_mapping_change(dev, attach_oob(dev, "primary", 17, oob_type="ilo"))
+        apply_mapping_change(dev, oob_change(dev, "primary", 17, oob_type="ilo"))
         # DB row still holds the bare-int entry; the OOB promotion lives only in memory.
         assert stored_mapping_for_test(Device.objects.get(pk=dev.pk)) == {"primary": 42}
 
@@ -1414,16 +1419,92 @@ class TestMergeLinks:
         assert stored_mapping_for_test(winner)["default"]["oob"]["type"] == "idrac"
         assert summary["donor_id_demoted_to_oob"] == {"id": 99, "type": "idrac"}
 
-    def test_distinct_donor_host_and_oob_with_only_one_winner_slot_fails_closed(self):
-        """Two distinct donor links cannot be compressed into the winner's one free OOB slot."""
-        import pytest
+    def test_an_empty_winner_oob_entry_is_a_free_slot(self):
+        """The reader sees no OOB link in an empty entry, so the merge does not see one either."""
+        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {}}})
+        donor = self._make_dev("idrac-jhw6nc4", {"default": {"id": 99}})
+        _merge_into_winner(winner, donor, "default")
 
+        assert stored_mapping_for_test(winner)["default"] == {"id": 42, "oob": {"id": 99, "type": "idrac"}}
+
+    @pytest.mark.parametrize("verdicts", ["none", "of another donor"])
+    def test_a_moved_id_needs_a_verdict_with_its_own_transfer(self, verdicts):
         winner = self._make_dev("eve-ng-02", {"default": {"id": 42}})
-        donor = self._make_dev("idrac-jhw6nc4", {"default": {"id": 99, "oob": {"id": 77, "type": "ilo"}}})
-        with pytest.raises(ValueError, match="two distinct LibreNMS links"):
+        donor = self._make_dev("idrac-jhw6nc4", {"default": {"id": 99}})
+        other = self._make_dev("idrac-other", {"default": {"id": 99}})
+        given = [] if verdicts == "none" else merge_verdicts(winner, other, "default")
+
+        with pytest.raises(ValueError, match="not checked for this object"):
+            merge_links(winner, donor, "default", verdicts=given)
+
+    @pytest.mark.parametrize(
+        ("winner_entry", "donor_entry", "stuck"),
+        [
+            ({"id": 42}, {"id": 99, "oob": {"id": 77, "type": "ilo"}}, {77}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"id": 99}, {99}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"oob": {"id": 77, "type": "ipmi"}}, {77}),
+            ({"id": 42, "oob": {"id": 50, "type": "idrac"}}, {"id": 99, "oob": {"id": 77}}, {99, 77}),
+            ({"id": 42, "oob": {"type": "drac"}}, {"oob": {"id": 77, "type": "ipmi"}}, {77}),
+            ({"oob": {"id": 50, "type": "idrac"}}, {"id": 99, "oob": {"id": 77}}, {77}),
+        ],
+    )
+    def test_a_donor_link_without_a_free_slot_refuses_the_merge(self, winner_entry, donor_entry, stuck):
+        """The text names each link that has no place, and no other one."""
+        winner = self._make_dev("eve-ng-02", {"default": winner_entry})
+        donor = self._make_dev("router-spare", {"default": donor_entry})
+
+        with pytest.raises(ValueError, match="Cannot merge") as refused:
             _merge_into_winner(winner, donor, "default")
 
-        assert stored_mapping_for_test(winner)["default"] == {"id": 42}
+        assert {int(device_id) for device_id in re.findall(r"#(\d+)", str(refused.value))} == stuck
+        assert stored_mapping_for_test(winner)["default"] == winner_entry
+        assert stored_mapping_for_test(donor)["default"] == donor_entry
+
+    @pytest.mark.parametrize("winner_oob_id", [99, "99"])
+    @pytest.mark.parametrize(("donor_host", "helps"), [(99, False), (42, True)])
+    def test_a_refused_merge_names_the_winner_link_only_when_its_removal_helps(self, donor_host, helps, winner_oob_id):
+        """The donor holds the winner's OOB ID too, so that ID would take the free slot again."""
+        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": winner_oob_id, "type": "idrac"}}})
+        donor = self._make_dev("router-spare", {"default": {"id": donor_host, "oob": {"id": 77, "type": "ilo"}}})
+
+        with pytest.raises(ValueError, match="Cannot merge") as refused:
+            merge_geometry(winner, donor, "default")
+
+        assert (str(refused.value).count(winner.name) == 2) is helps
+        seed_stored_mapping(winner, {"default": {"id": 42}}, save=True)
+        if helps:
+            assert merge_geometry(winner, donor, "default").oob_after == 77
+        else:
+            with pytest.raises(ValueError, match="Cannot merge"):
+                merge_geometry(winner, donor, "default")
+
+    def test_a_merge_keeps_each_link_of_both_sides(self):
+        """Every combination: the winner keeps its slots, and it has each ID of the donor afterwards."""
+        winner, donor = self._make_dev("host-win", {}), self._make_dev("host-don", {})
+        entries = [
+            {name: value for name, value in (("id", host), ("oob", oob)) if value is not None}
+            for host, oob in itertools.product(
+                (None, 1, 2, 3), (None, {"type": "idrac"}, {"id": 1}, {"id": 2}, {"id": 4})
+            )
+        ]
+
+        def ids(entry):
+            return {entry.get("id"), (entry.get("oob") or {}).get("id")} - {None}
+
+        merged = 0
+        for winner_entry, donor_entry in itertools.product(entries, entries):
+            seed_stored_mapping(winner, {"default": winner_entry})
+            seed_stored_mapping(donor, {"default": donor_entry})
+            try:
+                geometry = merge_geometry(winner, donor, "default")
+            except ValueError:
+                continue
+            merged += 1
+            after = {geometry.host_after, geometry.oob_after} - {None}
+            assert after == ids(winner_entry) | ids(donor_entry), (winner_entry, donor_entry)
+            assert geometry.host_after == winner_entry.get("id", geometry.host_after)
+            assert "oob" not in winner_entry or geometry.oob_entry is None
+        assert merged
 
     def test_donor_id_demoted_to_oob_generic_when_no_pattern_in_name(self):
         """Donor id is always demoted; type falls back to 'oob' when no keyword in name."""
@@ -1537,26 +1618,14 @@ class TestMergeLinks:
         # Must not raise; the blank winner oob id is treated leniently as "no id".
         _merge_into_winner(winner, donor, "default")
 
-    def test_distinct_donor_host_id_with_winner_holding_both_slots_fails_closed(self):
-        """A distinct donor host id with the winner holding both its host and oob slots fails closed."""
-        import pytest
-
+    @pytest.mark.parametrize("donor_entry", [{"id": 100}, {"oob": {"id": 50}}, {"id": 50, "oob": {"id": 100}}])
+    def test_a_donor_id_that_the_winner_holds_already_changes_nothing(self, donor_entry):
         winner = self._make_dev("eve-ng-02", {"default": {"id": 100, "oob": {"id": 50, "type": "idrac"}}})
-        donor = self._make_dev("router-spare", {"default": {"id": 200}})
-        with pytest.raises(ValueError, match="already holds both a LibreNMS host id and an OOB link"):
-            _merge_into_winner(winner, donor, "default")
-        # The donor's link must be left untouched (nothing captured, no partial mutation of winner).
-        assert stored_mapping_for_test(winner)["default"] == {"id": 100, "oob": {"id": 50, "type": "idrac"}}
-
-    def test_duplicate_donor_host_id_with_winner_holding_both_slots_is_allowed(self):
-        """A donor host id equal to the winner's is a duplicate mapping, not an orphan, so it is allowed."""
-
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 100, "oob": {"id": 50, "type": "idrac"}}})
-        donor = self._make_dev("eve-ng-02-dup", {"default": {"id": 100}})
+        donor = self._make_dev("eve-ng-02-dup", {"default": donor_entry})
         summary = _merge_into_winner(winner, donor, "default")
-        # Winner is unchanged (same host id, keeps its own oob); nothing was demoted or dropped.
+
         assert stored_mapping_for_test(winner)["default"] == {"id": 100, "oob": {"id": 50, "type": "idrac"}}
-        assert summary["donor_id_demoted_to_oob"] is None
+        assert summary == {"host_id_from_donor": None, "oob_from_donor": None, "donor_id_demoted_to_oob": None}
 
     def test_donor_oob_id_coerced_to_int_on_inherit(self):
         """A numeric-string donor oob id is normalized to int when inherited."""
@@ -1607,15 +1676,6 @@ class TestMergeLinks:
         donor = self._make_dev("idrac-host", {"default": {"id": 99, "oob": {"id": "abc", "type": "idrac"}}})
         with pytest.raises(ValueError, match="unparseable librenms_id.*oob id"):
             _merge_into_winner(winner, donor, "default")
-
-    def test_winner_oob_never_overwritten(self):
-
-        winner = self._make_dev("eve-ng-02", {"default": {"id": 42, "oob": {"id": 11, "type": "drac"}}})
-        donor = self._make_dev("eve-ng-02-old", {"default": {"oob": {"id": 77, "type": "ipmi"}}})
-        summary = _merge_into_winner(winner, donor, "default")
-
-        assert stored_mapping_for_test(winner)["default"]["oob"] == {"id": 11, "type": "drac"}
-        assert summary["oob_from_donor"] is None
 
     def test_legacy_bare_int_raises(self):
         import pytest
@@ -1873,7 +1933,7 @@ class TestMergeEntryNormalization:
     @staticmethod
     def _merged_winner_entry(entry):
         winner = _dev({"default": entry}, name=f"winner-{next(_counter)}")
-        apply_mapping_change(winner, merge_links(winner, _dev({}), "default").winner)
+        apply_mapping_change(winner, merge_change(winner, _dev({}), "default").winner)
         return stored_mapping_for_test(winner)["default"]
 
     def test_coerces_scalars_and_blank_to_no_link(self):
@@ -1894,7 +1954,7 @@ class TestMergeEntryNormalization:
         winner = _dev({"default": {"id": 5}})
         donor = _dev({"default": {"oob": {"id": 7, "type": "ipmi"}}})
 
-        merge = merge_links(winner, donor, "default")
+        merge = merge_change(winner, donor, "default")
 
         assert merge.summary["oob_from_donor"] == {"id": 7, "type": "ipmi"}
         assert stored_mapping_for_test(winner) == {"default": {"id": 5}}
@@ -1965,11 +2025,13 @@ class TestIdentityOwners:
 
         owner = _dev("4_2")
         target = make_vm("owners-target") if target_model == "vm" else _dev()
+        # The verdict that a concurrent writer of the owner has overtaken.
+        verdict = accepted(own_id_verdict(target, "default", 42))
 
         with transaction.atomic(), pytest.raises(IdentityOwned) as refused:
             persist_mapping(
                 target,
-                link_import(target, "default", 42, configured_servers=["default"]),
+                link_import(target, "default", 42, configured_servers=["default"], verdict=verdict),
                 write=lambda row, fields: row.save(update_fields=[*fields]),
             )
 

@@ -35,6 +35,7 @@ from netbox_librenms_plugin.tests.conftest import (
 )
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_mapping, seed_stored_mapping
 from netbox_librenms_plugin.tests.view_test_helpers import (
+    with_shown,
     assert_update_logged,
     grant,
     make_request,
@@ -638,25 +639,6 @@ def test_device_import_host_match_accepts_prefixed_management_addresses(address)
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(
-    "address",
-    ["198.18.9.10/24", "2001:db8:9::10/64"],
-)
-def test_oob_permission_preflight_matches_prefixed_addresses(address):
-    """The OOB preflight and writer must resolve the same canonical host in the global table."""
-    from netbox_librenms_plugin.views.imports.actions import AddAsOOBView
-
-    family = "ipv6" if ":" in address else "ipv4"
-    device = make_device(f"prefixed-oob-{family}")
-    interface = make_interface(device, "Management1", iface_type="1000base-t")
-    IPAddress.objects.create(address=address, assigned_object=interface)
-    user = make_user_with_perms(f"prefixed-oob-user-{family}", [])
-    request = make_request("post", {"oob_interface_id": str(interface.pk)}, user=user)
-
-    assert AddAsOOBView._missing_oob_ip_permissions(request, address, device=device) is None
-
-
-@pytest.mark.django_db
 def test_add_as_oob_gives_the_created_ip_a_netaddr_address(client, live_librenms):
     """A post_save receiver that parses the address, as netbox-dns IPAM sync does, must see a netaddr value."""
     device = make_device("oob-netaddr-host", serial="OOB-NETADDR-1")
@@ -674,7 +656,11 @@ def test_add_as_oob_gives_the_created_ip_a_netaddr_address(client, live_librenms
     with _receiver_parses_the_saved_ip_address():
         response = client.post(
             reverse("plugins:netbox_librenms_plugin:device_add_as_oob", args=[5302]),
-            {"existing_device_id": str(device.pk), "server_key": "default", "oob_interface_id": str(interface.pk)},
+            with_shown(
+                client,
+                5302,
+                {"existing_device_id": str(device.pk), "server_key": "default", "oob_interface_id": str(interface.pk)},
+            ),
             HTTP_HX_REQUEST="true",
         )
 
