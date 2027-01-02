@@ -4061,8 +4061,8 @@ class TestSyncLagAndParentRelationships:
     def test_oob_row_excluded_from_relationship_sync(self, client, settings):
         """An OOB-controller row sharing a selected host display name must not contribute its port_id, or the LAG pass would link the hidden controller interface instead of the host."""
         device = _link_oob(self._make_device())
-        self._iface(device, "Gi0/1", 10)  # real host member sharing the name
-        self._iface(device, "Po1", 100, itype="lag")  # the LAG aggregate (port_id 100)
+        member = self._iface(device, "Gi0/1", 10)  # real host member sharing the name
+        aggregate = self._iface(device, "Po1", 100, itype="lag")  # the LAG aggregate (port_id 100)
         # The OOB controller's interface, which the OOB row's port_id would resolve to.
         oob_iface = self._iface(device, "idrac0", 999)
 
@@ -4070,15 +4070,24 @@ class TestSyncLagAndParentRelationships:
             {**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 10},
             {**_PORT_KEYS_UNSET, "ifName": "Po1", "port_id": 100, "ifType": "ieee8023adLag"},
         ]
-        # The OOB row shares the selected host name "Gi0/1", and the host reports Gi0/1 as a LAG member.
-        oob_ports = [{**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 999}]
+        # The OOB row shares the selected host name "Gi0/1", and port_stack pairs both ports with the LAG.
+        oob_ports = [{**_PORT_KEYS_UNSET, "ifName": "Gi0/1", "port_id": 999, "ifType": "ethernetCsmacd"}]
 
         response = _post_sync(
-            client, settings, device, ports_data, [999], port_stack=[port_pair(10, 100)], oob_ports=oob_ports
+            client,
+            settings,
+            device,
+            ports_data,
+            [10, 999],
+            port_stack=[port_pair(10, 100), port_pair(999, 100)],
+            oob_ports=oob_ports,
         )
 
-        oob_iface.refresh_from_db()
+        assert response.status_code == 302
         _assert_snapshot_read(response.wsgi_request)
+        member.refresh_from_db()
+        oob_iface.refresh_from_db()
+        assert member.lag_id == aggregate.pk
         assert oob_iface.lag_id is None  # OOB row skipped → no link persisted on the controller iface
 
     def test_relationship_selector_drops_a_selected_oob_port_with_its_own_edge(self, db):
