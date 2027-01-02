@@ -1346,8 +1346,8 @@ def test_response_free_text_is_scrubbed(field):
 @pytest.mark.parametrize(
     "route,method,message",
     [
-        ("devices/1/links", "get_device_links", "Device does not have any links"),
-        ("devices/1/links", "get_device_links", "Links do not exist"),
+        ("devices/1/links", "links", "Device does not have any links"),
+        ("devices/1/links", "links", "Links do not exist"),
         # Acquisition reads this route; no client method does.
         ("devices/1/ip", "acquisition", "Device does not have any ip addresses"),
         ("routing/vrf", "get_device_vrfs", "VRFs do not exist"),
@@ -1357,7 +1357,7 @@ def test_response_free_text_is_scrubbed(field):
 @pytest.mark.parametrize("include_device_name", [False, True])
 def test_anonymization_preserves_empty_response_replay(recording_server, route, method, message, include_device_name):
     from netbox_librenms_plugin.data_shapes.envelope import wrap_response
-    from netbox_librenms_plugin.tests.test_recordings import read_ip_addresses_as_acquisition
+    from netbox_librenms_plugin.tests.test_recordings import read_ip_addresses_as_acquisition, read_links_as_acquisition
 
     if include_device_name:
         message = f"device.example.invalid: {message.upper()}"
@@ -1368,12 +1368,14 @@ def test_anonymization_preserves_empty_response_replay(recording_server, route, 
     for replay in (recording, anonymize_recording(recording)):
         _server, api = recording_server(replay)
         kwargs = {"sensor_types": {"serial": "Port {N}"}} if method == "get_serial_port_sensors" else {}
-        if method == "acquisition":
+        if method == "links":
+            success, result = read_links_as_acquisition(api, replay["device_id"])
+        elif method == "acquisition":
             success, result = read_ip_addresses_as_acquisition(api, replay["device_id"])
         else:
             success, result = getattr(api, method)(replay["device_id"], **kwargs)
         assert success, result
-        assert (result["links"] if method == "get_device_links" else result) == []
+        assert result == []
     assert "device.example.invalid" not in str(replay)
     assert find_pii(replay) == []
 
@@ -2210,9 +2212,9 @@ def test_number_that_is_no_sub_unit_is_hashed_whole_next_to_its_base(base, name)
         ([("FastEthernet1private", "FastEthernet1private")], "Fa\ufb06Ethernet1private", 0),
     ],
 )
-def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, names, advertised, port_index):
+def test_remote_port_of_a_recorded_device_finds_the_same_port(names, advertised, port_index):
     """A link back to the recorded device, without a remote port ID, finds by name what the raw link finds."""
-    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+    from netbox_librenms_plugin.assessment.cables import _attach_remote_port_aliases
 
     ports = [
         {"port_id": i, "ifName": if_name, "ifDescr": if_descr, "ifType": "other"}
@@ -2223,10 +2225,10 @@ def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, 
     rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": [link]}
 
     def matched_port(recording):
-        view = BaseCableTableView()
-        _server, view._librenms_api = recording_server(recording)
         rows = [dict(_response(recording, "GET /api/v0/devices/1/links")["links"][0])]
-        view._attach_remote_port_aliases(rows)
+        ports = _response(recording, "GET /api/v0/devices/1/ports")["ports"]
+        # The anonymizer gives the device another ID.
+        _attach_remote_port_aliases(rows, {rows[0]["remote_device_id"]: ports})
         return rows[0].get("remote_port_key")
 
     def expected_port(recording):
@@ -2240,9 +2242,9 @@ def test_remote_port_of_a_recorded_device_finds_the_same_port(recording_server, 
 @pytest.mark.parametrize("remote_device_id", [1, 9, 0])
 @pytest.mark.parametrize("local_is_base", [False, True])
 @pytest.mark.parametrize("base", ["5", "wlan-1-1", "ether1-customer"])
-def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base, local_is_base, remote_device_id):
+def test_remote_sub_unit_is_still_masked_by_its_port(base, local_is_base, remote_device_id):
     """A neighbour that reports a port and its sub-unit on one link still gives one cable row."""
-    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+    from netbox_librenms_plugin.assessment.cables import _collect_cable_links
 
     rec = _ports({"port_id": 1, "ifName": base if local_is_base else "ether9", "ifType": "ethernetCsmacd"})
     rec["responses"]["GET /api/v0/devices/1/links"] = {
@@ -2261,9 +2263,8 @@ def test_remote_sub_unit_is_still_masked_by_its_port(recording_server, base, loc
     }
 
     def remote_ports(recording):
-        _server, api = recording_server(recording)
-        _links_ok, links = api.get_device_links(recording["device_id"])
-        return [row["remote_port"] for row in BaseCableTableView._collect_cable_links(links["links"], {}, {}, "main")]
+        links = _response(recording, "GET /api/v0/devices/1/links")["links"]
+        return [row["remote_port"] for row in _collect_cable_links(links, {}, {}, "main")]
 
     assert remote_ports(rec) == [base]
     assert len(remote_ports(anonymize_recording(rec))) == 1
@@ -2353,9 +2354,9 @@ def test_anonymization_keeps_each_name_relation_of_two_ports():
 
 
 @pytest.mark.parametrize("remote_device_id", [1, 9, 0])
-def test_a_shortened_remote_port_does_not_mask_a_sub_unit(recording_server, remote_device_id):
+def test_a_shortened_remote_port_does_not_mask_a_sub_unit(remote_device_id):
     """Two links stay two cable rows when the raw names are not a port and its sub-unit."""
-    from netbox_librenms_plugin.views.base.cables_view import BaseCableTableView
+    from netbox_librenms_plugin.assessment.cables import _collect_cable_links
 
     rec = _ports({"port_id": 1, "ifName": "ether9", "ifType": "ethernetCsmacd"})
     link = {"local_port_id": 1, "remote_device_id": remote_device_id, "remote_hostname": "neighbour"}
@@ -2364,9 +2365,8 @@ def test_a_shortened_remote_port_does_not_mask_a_sub_unit(recording_server, remo
     rec["responses"]["GET /api/v0/devices/1/links"] = {"status": "ok", "links": links}
 
     for recording in (rec, anonymize_recording(rec)):
-        _server, api = recording_server(recording)
-        _links_ok, found = api.get_device_links(recording["device_id"])
-        assert len(BaseCableTableView._collect_cable_links(found["links"], {}, {}, "main")) == 2
+        found = _response(recording, "GET /api/v0/devices/1/links")["links"]
+        assert len(_collect_cable_links(found, {}, {}, "main")) == 2
 
 
 def test_a_port_name_is_kept_when_a_link_spells_it_in_another_case():
