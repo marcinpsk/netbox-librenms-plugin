@@ -3007,7 +3007,7 @@ def _row_token(page):
     return page.locator('input[name="confirmation_intent"]').input_value()
 
 
-def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(page):
+def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(page, fetches):
     """A late group response must not replace the selected group's row state or token."""
     _on_device_page(page)
     page.set_content(
@@ -3039,6 +3039,7 @@ def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(pa
 
     page.route("**/plugins/librenms_plugin/verify-vlan-sync-group/", hold_verification)
     _add_page_scripts(page)
+    fetches.install()
     page.evaluate("initializeVlanSyncGroupSelects()")
 
     with page.expect_request("**/plugins/librenms_plugin/verify-vlan-sync-group/"):
@@ -3084,7 +3085,7 @@ def test_vlan_group_verification_ignores_a_late_response_for_an_old_selection(pa
             }
         ),
     )
-    page.wait_for_timeout(100)
+    fetches.wait_until_settled()
 
     assert page.locator(".vlan-sync-group-select").input_value() == "2"
     assert page.locator("#group-a-status").count() == 0
@@ -3200,7 +3201,7 @@ def test_a_failed_verification_of_a_superseded_group_neither_rolls_back_nor_hide
     assert select.input_value() == "1"
 
 
-def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_selection(page):
+def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_selection(page, fetches):
     """A late modal response must not replace the selected group's saved row state."""
     page.set_content(
         """
@@ -3228,6 +3229,7 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
 
     page.route("**/plugins/librenms_plugin/verify-vlan-group/", hold_verification)
     _add_page_scripts(page)
+    fetches.install()
     select = page.locator("#modal-vlan-group")
 
     select.select_option("1")
@@ -3251,7 +3253,7 @@ def test_vlan_modal_group_verification_ignores_a_late_response_for_an_old_select
         content_type="application/json",
         body=json.dumps({"status": "success", "css_class": "text-success", "is_missing": False}),
     )
-    page.wait_for_timeout(100)
+    fetches.wait_until_settled()
 
     row = page.locator("#modal-vlan-row")
     button_vlans = json.loads(page.locator('.vlan-edit-btn[data-row-key="port-1"]').get_attribute("data-vlans"))
