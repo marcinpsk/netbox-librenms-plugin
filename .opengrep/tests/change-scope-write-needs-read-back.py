@@ -43,3 +43,12 @@ def ok_refusal_helper(self, Device, pk, transaction):
         device.save()
         if refusal := self._refuse_rows_outside_change_scope(self.request, [device]):
             return refusal
+
+
+def ok_module_qualified_read_back(self, Device, pk, transactions):
+    with transactions.atomic_with_events():
+        # ok: change-scope-write-needs-read-back
+        device = self.restricted_queryset(Device, "change").get(pk=pk)
+        device.save()
+        if not transactions.saved_in_scope(device, self.request.user, "change"):
+            raise PermissionError
