@@ -195,7 +195,10 @@ def test_a_serial_rule_that_removes_identity_does_not_publish_the_original_seria
     from netbox_librenms_plugin.models import NormalizationRule
 
     NormalizationRule.objects.filter(scope="serial").delete()
-    NormalizationRule.objects.create(scope="serial", match_pattern=pattern, replacement=replacement)
+    # clean() refuses a substitution template on a serial rule, so the rule is a legacy row.
+    NormalizationRule.objects.bulk_create(
+        [NormalizationRule(scope="serial", match_pattern=pattern, replacement=replacement)]
+    )
     recording = {"device_id": 1, "responses": {"GET /api/v0/devices/1": {"devices": [{"serial": "CAPTURE-A"}]}}}
 
     anonymized = anonymize_recording(recording, serial_key=vc_serial_key())
