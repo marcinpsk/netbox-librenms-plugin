@@ -13,6 +13,7 @@ from django.urls import reverse
 from ipam.models import VLAN, VLANGroup
 from virtualization.models import VirtualMachine, VMInterface
 
+from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.tests.conftest import (
     configure_default_librenms_server,
     make_device,
@@ -20,6 +21,7 @@ from netbox_librenms_plugin.tests.conftest import (
     make_vm,
 )
 from netbox_librenms_plugin.tests.interface_sync_post_helpers import post_interface_sync, seed_ports, sync_port
+from netbox_librenms_plugin.tests.source_snapshot_helpers import seed_source_snapshot
 from netbox_librenms_plugin.tests.view_test_helpers import grant, make_user_with_perms, messages_on
 from netbox_librenms_plugin.views.mixins import VlanAssignmentMixin
 
@@ -252,14 +254,10 @@ def test_the_interface_sync_prefers_the_vlan_at_the_device_site_to_a_global_vlan
 @pytest.mark.parametrize("other_site", ["global", "other"])
 def test_the_vlan_tab_renames_only_the_vlan_at_the_device_site_after_confirmation(client, other_site):
     """A second VLAN without a group, global or at another site, neither blocks nor takes the confirmed rename."""
-    from django.core.cache import cache
-
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
-
     device = make_device(f"groupless-rename-{other_site}", librenms_cf={"default": {"id": LIBRENMS_ID}})
     local = VLAN.objects.create(vid=1, name="old", site=device.site)
     other = VLAN.objects.create(vid=1, name="old", site=_other_site() if other_site == "other" else None)
-    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser(f"groupless-rename-{other_site}-user"))
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_vlans",
@@ -320,13 +318,9 @@ def test_the_vlan_tab_group_check_shows_the_vlan_at_the_device_site_before_a_glo
 @pytest.mark.django_db
 def test_the_vlan_tab_refuses_a_confirmed_rename_after_the_disclosed_site_of_the_vlan_changes(client):
     """The disclosure names the site of the VLAN, so a VLAN made global after it needs a new confirmation."""
-    from django.core.cache import cache
-
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
-
     device = make_device("groupless-rename-site-cleared", librenms_cf={"default": {"id": LIBRENMS_ID}})
     local = VLAN.objects.create(vid=1, name="old", site=device.site)
-    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser("groupless-rename-site-cleared-user"))
     url = reverse(
         "plugins:netbox_librenms_plugin:sync_selected_vlans",
@@ -384,16 +378,13 @@ def test_the_name_map_keeps_the_vlan_at_the_device_site_before_a_global_vlan_wit
 @pytest.mark.parametrize("current_name", ["old", "new"], ids=["rename", "unchanged"])
 def test_the_vlan_tab_skips_a_vlan_that_moves_to_another_site_before_the_row_lock(client, current_name):
     """The writer finds the VLAN, then locks it, so a VLAN that leaves the device's scope between the two is skipped."""
-    from django.core.cache import cache
     from django.db import connection
-
-    from netbox_librenms_plugin.views.sync.vlans import SyncVLANsView
 
     device = make_device(f"groupless-moved-{current_name}", librenms_cf={"default": {"id": LIBRENMS_ID}})
     global_vlan = VLAN.objects.create(vid=1, name="global")
     local = VLAN.objects.create(vid=1, name=current_name, site=device.site)
     other_site = _other_site()
-    cache.set(SyncVLANsView().get_cache_key(device, "vlans", "default"), [{"vlan_vlan": 1, "vlan_name": "new"}], 60)
+    seed_source_snapshot(device, Resource.VLANS, "default", vlans=[{"vlan_vlan": 1, "vlan_name": "new"}])
     client.force_login(make_superuser(f"groupless-moved-{current_name}-user"))
     moved = []
 
