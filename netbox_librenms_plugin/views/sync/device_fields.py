@@ -18,7 +18,7 @@ from netbox_librenms_plugin.import_utils import _determine_device_name
 from netbox_librenms_plugin.import_utils.disclosure import serial_conflict_text
 from netbox_librenms_plugin.import_utils.naming import _name_candidates
 from netbox_librenms_plugin.models import RuleConfigurationError
-from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name
+from netbox_librenms_plugin.import_utils.virtual_chassis import existing_member_name, stack_rows_refusal
 from netbox_librenms_plugin.platform_versions import (
     FactsSource,
     NewOSPlatform,
@@ -48,6 +48,7 @@ from netbox_librenms_plugin.serial_identity import (
     assignment_fit_refusal,
     assignment_lock,
     device_assignment,
+    direct_serial_sync_refusal,
     display,
     is_serial_value,
     is_sole_holder,
@@ -57,6 +58,7 @@ from netbox_librenms_plugin.serial_identity import (
     retype_conflict,
     retype_lock,
     retype_scope,
+    stored_form_refusal,
     written_device_conflict,
 )
 from netbox_librenms_plugin.server_selection import build_server_mappings, get_librenms_sync_device, mapping_owner
@@ -94,7 +96,6 @@ FIELD_CHANGE_REFUSAL = "You cannot change this device, so this page cannot sync 
 NAME_ALREADY_MATCHES = "The NetBox name already matches LibreNMS."
 NO_LIBRENMS_HARDWARE = "No hardware information available in LibreNMS"
 DEVICE_TYPE_ALREADY_MATCHES = "The NetBox device type already matches LibreNMS."
-SERIAL_NOT_A_VALUE = "LibreNMS reports a serial that is not text or a number."
 SERIAL_NO_IDENTITY = "The LibreNMS serial identifies no hardware."
 SERIAL_ALREADY_MATCHES = "The NetBox serial already matches LibreNMS."
 # The refusals that report a state, not an error; the page shows a check mark for the ALREADY_MATCHES ones.
@@ -109,6 +110,7 @@ _REFUSAL_LEVELS = {
 VC_SERIALS_WRITE_REFUSAL = "You do not have the plugin write permission, so this dialog cannot assign serials."
 VC_SERIALS_PAGE_REFUSAL = "You cannot change this device, so this dialog cannot assign serials."
 VC_SERIALS_NO_CHASSIS = "Device is not part of a virtual chassis"
+VC_INVENTORY_UNREADABLE = "Could not read the LibreNMS inventory."
 # The refusals that only a stale page or a hand-made post meets; format them with the names in braces.
 DEVICE_GONE = "Device no longer exists."
 VC_SERIALS_DIALOG_STALE = "The VC Serials dialog is out of date. Reload the page and try again."
@@ -228,20 +230,26 @@ def _device_type_field_refusal(hardware, match, current_type, retype_refusal) ->
     return retype_refusal
 
 
-def device_serial_refusal(*, permission_refusal, incoming, fit_refusal, assignment, conflict_text) -> str:
+def device_serial_refusal(
+    *, permission_refusal, incoming, fit_refusal, assignment, conflict_text, chassis_refusal=""
+) -> str:
     """
     Return why a device serial write stores nothing, else ""; the Sync page and the serial writers call it.
 
     *assignment* is the ``device_assignment`` of *incoming*, or None before it is read. *fit_refusal* is the
     ``assignment_fit_refusal``, and *conflict_text* the text of ``assignment.conflict`` for the viewer.
+    *chassis_refusal* is the ``direct_serial_sync_refusal`` of a direct device serial sync: only the VC Serials
+    dialog assigns the serial of a chassis member.
     """
-    refusal = _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
+    # Only the VC Serials dialog assigns the serial of a chassis member.
+    refusal = chassis_refusal or _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text)
     return _permission_first(permission_refusal, refusal, SERIAL_ALREADY_MATCHES)
 
 
 def _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_text) -> str:
-    if not is_serial_value(incoming):
-        return SERIAL_NOT_A_VALUE
+    # A value that is not a serial, or that the database cannot hold, is refused before it locks or resolves.
+    if refusal := stored_form_refusal(incoming, Device):
+        return refusal
     if fit_refusal:
         return fit_refusal
     if assignment is None:
@@ -255,15 +263,19 @@ def _device_serial_field_refusal(incoming, fit_refusal, assignment, conflict_tex
     return ""
 
 
-def vc_serials_refusal(*, can_write, can_change, in_chassis) -> str:
-    """Return why the VC Serials dialog assigns no serial, else ""; the dialog and ``AssignVCSerialView`` call it."""
+def vc_serials_refusal(*, can_write, can_change, in_chassis, inventory_refusal) -> str:
+    """
+    Return why the VC Serials dialog assigns no serial, else ""; the dialog and ``AssignVCSerialView`` call it.
+
+    *inventory_refusal* is why the LibreNMS inventory of the chassis gives no stack: ``stack_rows_refusal``.
+    """
     if not can_write:
         return VC_SERIALS_WRITE_REFUSAL
     if not can_change:
         return VC_SERIALS_PAGE_REFUSAL
     if not in_chassis:
         return VC_SERIALS_NO_CHASSIS
-    return ""
+    return inventory_refusal
 
 
 def vc_member_refusal(member, refusal) -> str:
@@ -276,11 +288,14 @@ def _report_refusal(request, refusal, default=messages.ERROR):
     messages.add_message(request, _REFUSAL_LEVELS.get(refusal, default), refusal)
 
 
-def device_serial_sync(device, incoming, *, rules, user, context, permission_refusal, write_set_pks=()) -> tuple:
+def device_serial_sync(
+    device, incoming, *, rules, user, context, permission_refusal, write_set_pks=(), direct=False
+) -> tuple:
     """
     Return the ``device_serial_refusal`` of *incoming* on *device* under the serial *context*, and its assignment.
 
     The Sync page passes the context of the device that it shows; a writer passes ``locked_context`` of its row.
+    *direct* is true for the device serial row of the Sync page and its writer, not for the VC Serials dialog.
     """
     admitted = is_serial_value(incoming)
     fit = assignment_fit_refusal(incoming, Device, context) if admitted else ""
@@ -300,6 +315,7 @@ def device_serial_sync(device, incoming, *, rules, user, context, permission_ref
         fit_refusal=fit,
         assignment=assignment,
         conflict_text=serial_conflict_text(conflict, display(incoming), user) if conflict is not None else "",
+        chassis_refusal=direct_serial_sync_refusal(device) if direct else "",
     )
     return refusal, assignment
 
@@ -480,7 +496,7 @@ def _write_device_field(
 
 def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
     """
-    Write the LibreNMS serial *incoming* to the locked device, and report a refusal or failure to *request*.
+    Write the LibreNMS serial *incoming* to the locked standalone device.
 
     *incoming* comes from *checked*, the LibreNMS row of the device. The identity rule decides it again under the lock.
     The serial identity locks come before the row lock, then the conflict check reads the locked row.
@@ -502,6 +518,7 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
             user=request.user,
             context=locked_context(row, rules=serial_rules),
             permission_refusal="",
+            direct=True,
         )
         if refusal:
             raise _WriteRefused(refusal, _REFUSAL_LEVELS.get(refusal, messages.ERROR))
@@ -512,7 +529,6 @@ def _write_device_serial(view, request, pk, server_key, incoming, *, checked):
         with atomic_with_events():
             serial_rules = SerialRules.load()
             assignment_lock([incoming], model=Device, rules=serial_rules)
-            lock_chassis_of(pk)
             update_existing_row(view.restricted_queryset(Device, "change").filter(pk=pk), apply)
     except Device.DoesNotExist:
         messages.error(request, DEVICE_GONE)
@@ -971,8 +987,10 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         active_sync_tab = _validated_sync_tab(request)
 
         # The permission checks above ran; the dialog reads the same decision with the grants of the user.
+        in_chassis = device.virtual_chassis_id is not None
+        inventory_refusal, checked = self._checked_stack_row(device, request.POST) if in_chassis else ("", None)
         if refusal := vc_serials_refusal(
-            can_write=True, can_change=True, in_chassis=device.virtual_chassis is not None
+            can_write=True, can_change=True, in_chassis=in_chassis, inventory_refusal=inventory_refusal
         ):
             messages.error(request, refusal)
             return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
@@ -982,7 +1000,8 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
             messages.error(request, VC_SERIALS_DIALOG_STALE)
             return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-        assignments_made, errors = self._assign_checked_serials(request, device, rows)
+        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
+        assignments_made, errors = run_transaction(lambda: self._assign_serials(device, rows, checked))
 
         if assignments_made > 0:
             messages.success(
@@ -999,19 +1018,20 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
 
         return _server_mapping_redirect("device", pk, active_server_key, active_sync_tab)
 
-    def _assign_checked_serials(self, request, device, rows):
-        """Check the LibreNMS row of the chassis, then write the posted serials; return the count and the error texts."""
-        if not rows:
-            return 0, []
-        server_key = self.rebind_api_for_posted_server(request.POST)
+    def _checked_stack_row(self, device, data):
+        """Return why the chassis of *device* gives no stack on the posted server, else "", and the checked LibreNMS row."""
+        server_key = self.rebind_api_for_posted_server(data)
         if server_key is None:
-            return 0, [LIBRENMS_SERVER_UNCONFIGURED]
+            return LIBRENMS_SERVER_UNCONFIGURED, None
+        # The dialog reads the inventory of the chassis sync device; a read check must not store a discovered ID.
         source = field_sync_device(device, server_key=server_key)
-        checked = self.live_host_row(source)
+        checked = self.live_host_row(source, discovery=Discovery.NONE)
         if refusal := self.host_row_refusal(source, checked):
-            return 0, [refusal]
-        # One transaction for all members: a lock conflict rolls back every member, and the runner retries once.
-        return run_transaction(lambda: self._assign_serials(device, rows, checked))
+            return refusal, None
+        success, inventory = self.librenms_api.get_device_inventory(checked.device_id, missing_is_empty=True)
+        if not success:
+            return VC_INVENTORY_UNREADABLE, None
+        return stack_rows_refusal(inventory), checked
 
     def _assign_serials(self, device, rows, checked):
         """Run one attempt: write each posted member serial; return the count of writes and the error texts."""
@@ -1051,6 +1071,13 @@ class AssignVCSerialView(LibreNMSPermissionMixin, NetBoxObjectPermissionMixin, L
         )
         # Every member that the attempt writes must be in this chassis, so one chassis lock covers them.
         lock_chassis_of(device.pk)
+        if refusal := vc_serials_refusal(
+            can_write=True,
+            can_change=True,
+            in_chassis=Device.objects.filter(pk=device.pk, virtual_chassis_id=device.virtual_chassis_id).exists(),
+            inventory_refusal="",
+        ):
+            raise _SerialsRefused([*errors, refusal])
         try:
             source = _share_locked_source(checked)
         except Device.DoesNotExist:
@@ -1480,10 +1507,7 @@ class ConvertLegacyLibreNMSIdView(LibreNMSPermissionMixin, NetBoxObjectPermissio
         is_vm = object_type == "vm"
         serial_rules = SerialRules.load()
         incoming_serial = checked.row.get("serial")
-        # A list or an object is no serial, and the resolver can not look it up.
-        if not is_vm and not (
-            is_serial_value(incoming_serial) and is_sole_holder(obj, incoming_serial, rules=serial_rules)
-        ):
+        if not is_vm and not is_sole_holder(obj, incoming_serial, rules=serial_rules):
             messages.error(request, _SERIAL_MISMATCH_MESSAGE)
             return self._sync_url(object_type, pk)
 
