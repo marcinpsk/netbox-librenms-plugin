@@ -75,7 +75,7 @@ class BaseVLANTableView(
         # Discovery may find the LibreNMS device by IP or hostname and store the mapping; acquisition
         # then reads that mapping and never writes.
         plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.VLANS])
-        coordinator = SyncCacheConsistency.for_refresh(plan)
+        coordinator = SyncCacheConsistency.for_refresh(plan, request)
         self.librenms_id, lookup_error = self.resolve_librenms_id(obj)
         if self.librenms_id is None:
             # A failed refresh on a previously-synced device must not leave a stale VLAN table to act on.

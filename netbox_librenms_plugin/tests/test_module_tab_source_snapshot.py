@@ -11,8 +11,8 @@ from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.acquisition.resources import blocked_scopes
 from netbox_librenms_plugin.acquisition.snapshot import SourceSnapshot
 from netbox_librenms_plugin.constants import MAIN_INVENTORY_SOURCE, OOB_INVENTORY_SOURCE
-from netbox_librenms_plugin.sync_cache import SyncCacheConsistency
-from netbox_librenms_plugin.tests.view_test_helpers import make_request
+from netbox_librenms_plugin.sync_cache import SyncCacheConsistency, SyncTab
+from netbox_librenms_plugin.tests.view_test_helpers import announced_refresh_failure, make_request
 from netbox_librenms_plugin.tests.conftest import make_superuser
 from netbox_librenms_plugin.tests.mapping_fixtures import seed_stored_mapping_row
 from netbox_librenms_plugin.tests.source_snapshot_helpers import module_serial_context
@@ -148,6 +148,7 @@ def test_failed_refresh_removes_old_modules_and_names_the_failed_part(client, li
     complete = refresh(client, subject)
     assert source_cache.read(subject, Resource.MODULES, "default") is not None
     assert [message.level for message in complete.context["messages"]] == [messages.SUCCESS]
+    assert "librenmsRefreshFailed" not in complete.get("HX-Trigger", "")
     live_librenms.server.register(f"/api/v0/{path}", {"status": "error"}, status=500)
 
     response = refresh(client, subject)
@@ -157,8 +158,27 @@ def test_failed_refresh_removes_old_modules_and_names_the_failed_part(client, li
     status = SyncCacheConsistency(subject).status("default")["modules"]
     assert not status["snapshot_available"]
     assert status["state"] == "refresh_failed"
+    assert announced_refresh_failure(response, subject, SyncTab.MODULES, "default")["refresh_error_timestamp"] is None
     assert any(path in str(message) for message in response.context["messages"])
     assert [message for message in response.context["messages"] if message.level == messages.SUCCESS] == []
+
+
+@pytest.mark.django_db
+def test_a_failed_refresh_of_a_cleared_tab_announces_the_state_that_it_rendered(client, live_librenms):
+    """A tab that a NetBox change cleared keeps that reason; the failed refresh adds its own failure time."""
+    subject = device("module-tab-cleared-failed")
+    client.force_login(make_superuser("module-tab-cleared-failed-user"))
+    serve(live_librenms.server, inventory=INVENTORY)
+    assert refresh(client, subject).context["module_sync"]["table"] is not None
+    SyncCacheConsistency(subject).invalidate_every_tab()
+    live_librenms.server.register(f"/api/v0/devices/{HOST_ID}/ports", {"status": "error"}, status=500)
+
+    response = refresh(client, subject)
+
+    status = SyncCacheConsistency(subject).status("default")["modules"]
+    assert status["state"] == "invalidated"
+    assert status["refresh_error_timestamp"] is not None
+    assert announced_refresh_failure(response, subject, SyncTab.MODULES, "default")["revision"] == status["revision"]
 
 
 @pytest.mark.django_db
@@ -345,6 +365,34 @@ def test_a_version_change_requires_a_new_source_snapshot(client, live_librenms, 
     assert fragment(client, subject).status_code == 404
     assert cache.get(previous_key) == previous_snapshot
     assert live_librenms.server.requests == requests
+
+
+@pytest.mark.django_db
+def test_a_snapshot_that_an_older_decoder_stored_is_not_served(client, live_librenms):
+    """Schema 2 stored inventory rows before the decoder dropped underscore fields, so a row can carry a list key."""
+    from django.core.cache import cache
+
+    subject = device("module-tab-old-decoder")
+    client.force_login(make_superuser("module-tab-old-decoder-user"))
+    serve(live_librenms.server, inventory=INVENTORY, transceivers=[])
+    assert refresh(client, subject).context["module_sync"]["table"] is not None
+    key = source_cache.snapshot_key(subject, Resource.MODULES, "default")
+    payload = cache.get(key)
+    payload["schema"] = 2
+    for record in payload["responses"]:
+        if record["path"] == f"inventory/{HOST_ID}/all":
+            record["value"] = [{**row, "_row_key": ["forged", index]} for index, row in enumerate(record["value"])]
+    cache.set(key, payload, 300)
+
+    response = client.get(
+        reverse("plugins:netbox_librenms_plugin:device_librenms_sync", args=[subject.pk]),
+        {"tab": "modules", "server_key": "default"},
+    )
+
+    assert response.status_code == 200
+    assert response.context["module_sync"]["table"] is None
+    assert source_cache.read(subject, Resource.MODULES, "default") is None
+    assert fragment(client, subject).status_code == 404
 
 
 @pytest.mark.django_db

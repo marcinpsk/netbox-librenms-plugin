@@ -60,7 +60,11 @@ from netbox_librenms_plugin.tests.source_snapshot_helpers import (
     module_inventory,
     stored_source_value,
 )
-from netbox_librenms_plugin.tests.view_test_helpers import render_module_tab, rendered_module_form
+from netbox_librenms_plugin.tests.view_test_helpers import (
+    announced_refresh_failure,
+    render_module_tab,
+    rendered_module_form,
+)
 from netbox_librenms_plugin.server_mappings import mark_migrated
 from netbox_librenms_plugin.views.sync.ip_addresses import SyncIPAddressesView
 from netbox_librenms_plugin.tests.view_test_helpers import move_offer_fields
@@ -2262,26 +2266,23 @@ def test_a_module_snapshot_removed_and_stored_again_during_the_refresh_is_no_suc
 
 
 @pytest.mark.django_db
-def test_a_failed_ip_cache_write_does_not_claim_there_is_nothing_to_show(
-    client, settings, primary_librenms, monkeypatch
-):
-    """
-    The response still renders the freshly fetched rows when only the cache write failed.
-
-    Saying the tab has no snapshot to show contradicts the table beside it, and leaves the user
-    with no idea that those rows cannot be synced until the data is cached.
-    """
+def test_a_failed_ip_cache_write_exposes_no_unstored_rows(client, settings, primary_librenms, monkeypatch):
+    """A Sync reads the stored snapshot, so a refresh that stores none shows no rows, and the browser keeps its error."""
     _configure_servers(settings)
     device = make_device("cache-ip-rows", librenms_cf={"primary": {"id": 665}})
     client.force_login(make_superuser("cache-ip-rows-user"))
     _serve_ip_rows(primary_librenms, 665)
-    _drop_snapshot_write(monkeypatch, device, SyncTab.IP_ADDRESSES)
+    skipped = _drop_snapshot_write(monkeypatch, device, SyncTab.IP_ADDRESSES)
 
     response = _post_refresh(client, device, SyncTab.IP_ADDRESSES)
 
     assert response.status_code == 200
-    assert b"could not be cached" in response.content
-    assert b"no snapshot to show" not in response.content
+    assert skipped == [SyncCacheConsistency(device).snapshot_key(SyncTab.IP_ADDRESSES, "primary")]
+    assert response.context["ip_sync"]["table"] is None
+    assert b'id="ipaddress-sync-form"' not in response.content
+    assert source_cache.read(device, Resource.IP_ADDRESSES, "primary") is None
+    announced_refresh_failure(response, device, SyncTab.IP_ADDRESSES, "primary")
+    assert all(message.level_tag != "success" for message in get_messages(response.wsgi_request))
 
 
 @pytest.mark.django_db

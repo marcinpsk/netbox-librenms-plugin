@@ -9,9 +9,9 @@ from netbox_librenms_plugin import __version__
 from netbox_librenms_plugin.acquisition.registry import Resource
 from netbox_librenms_plugin.server_mappings import MappingRole
 
-# Increase when the payload changes meaning. A reader also refuses a payload that another plugin version
-# wrote, because a decoder change alters what a stored value means.
-SNAPSHOT_SCHEMA_VERSION = 2
+# Increase when the payload or a response decoder changes meaning. A reader refuses another schema and
+# another plugin version, so a stored value always comes from the current decoders.
+SNAPSHOT_SCHEMA_VERSION = 3
 
 
 class Outcome(StrEnum):

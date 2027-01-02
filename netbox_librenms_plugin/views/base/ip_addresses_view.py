@@ -199,7 +199,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
         # Discovery may find the LibreNMS device by IP or hostname and store the mapping; acquisition
         # then reads that mapping and never writes.
         plan = source_cache.authorized_plan(request, obj, server_key=server_key, resources=[Resource.IP_ADDRESSES])
-        coordinator = SyncCacheConsistency.for_refresh(plan)
+        coordinator = SyncCacheConsistency.for_refresh(plan, request)
         librenms_id, lookup_error = self.resolve_librenms_id(obj)
         if librenms_id is None:
             # A failed refresh must not leave an older snapshot to act on.
@@ -230,7 +230,14 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
             actor_id=request_actor_id(request),
         )
         try:
+            source_cache.require_cached(obj, Resource.IP_ADDRESSES, server_key, snapshot, user=request.user)
             context = self._snapshot_context(request, obj, snapshot, server_key)
+        except source_cache.SnapshotUnavailable:
+            coordinator.mark_refresh_failure(SyncTab.IP_ADDRESSES, server_key, actor_id=request_actor_id(request))
+            messages.error(request, "IP address data could not be cached. Refresh again before syncing.")
+            return self.render_sync_partial(
+                request, obj, server_key, {"ip_sync": self._empty_context(request, obj, server_key, server_key)}
+            )
         except source_cache.SourceChanged:
             coordinator.mark_refresh_failure(SyncTab.IP_ADDRESSES, server_key, actor_id=request_actor_id(request))
             messages.error(request, source_cache.IDENTITY_CHANGED)
@@ -240,14 +247,7 @@ class BaseIPAddressTableView(LibreNMSPermissionMixin, LibreNMSAPIMixin, NetBoxOb
         if snapshot_cached:
             messages.success(request, "IP address data refreshed successfully.")
         else:
-            # The rows below come from this refresh and are rendered, so the message must not
-            # claim there is nothing to show. Only the snapshot write failed, and a sync posts
-            # against that snapshot, so say what the user has to do before syncing.
-            messages.error(
-                request,
-                "IP address data could not be cached. The rows shown come from this refresh only "
-                "and will not survive a reload. Refresh again before syncing; see server logs for details.",
-            )
+            messages.error(request, "IP address data could not be cached. Refresh again before syncing.")
         return self.render_sync_partial(request, obj, server_key, {"ip_sync": context})
 
 
